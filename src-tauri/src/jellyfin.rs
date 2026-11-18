@@ -479,4 +479,517 @@ impl JellyfinService {
         }
         Ok(())
     }
+
+    /// Fetch full item details including MediaStreams, People, MediaSources
+    pub async fn get_item_details(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        item_id: &str,
+        token: &str,
+    ) -> Result<serde_json::Value> {
+        let url = format!(
+            "{}/Users/{}/Items/{}?Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,AlbumArtist,DateCreated,People,Studios,Taglines,Chapters",
+            server_url.trim_end_matches('/'),
+            user_id,
+            item_id
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to fetch item details: HTTP {}", resp.status());
+        }
+        let data: serde_json::Value = resp.json().await?;
+        Ok(data)
+    }
+
+    /// Fetch seasons for a show
+    pub async fn get_show_seasons(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        series_id: &str,
+        token: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let url = format!(
+            "{}/Shows/{}/Seasons?userId={}&Fields=Overview,PrimaryImageAspectRatio,UserData",
+            server_url.trim_end_matches('/'),
+            series_id,
+            user_id
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to fetch show seasons: HTTP {}", resp.status());
+        }
+        let data: serde_json::Value = resp.json().await?;
+        let items = data["Items"].as_array().cloned().unwrap_or_default();
+        Ok(items)
+    }
+
+    /// Fetch episodes for a specific season
+    pub async fn get_season_episodes(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        series_id: &str,
+        season_id: &str,
+        token: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let url = format!(
+            "{}/Shows/{}/Episodes?seasonId={}&userId={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData",
+            server_url.trim_end_matches('/'),
+            series_id,
+            season_id,
+            user_id
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to fetch season episodes: HTTP {}", resp.status());
+        }
+        let data: serde_json::Value = resp.json().await?;
+        let items = data["Items"].as_array().cloned().unwrap_or_default();
+        Ok(items)
+    }
+
+    /// Fetch music artists or album artists
+    pub async fn get_music_artists(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        parent_id: Option<&str>,
+        is_album_artist: bool,
+        token: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let endpoint = if is_album_artist { "Artists/AlbumArtists" } else { "Artists" };
+        let mut query = vec![
+            ("userId", user_id.to_string()),
+            ("Recursive", "true".to_string()),
+            ("Fields", "PrimaryImageAspectRatio,Genres,Overview".to_string()),
+            ("SortBy", "SortName".to_string()),
+            ("SortOrder", "Ascending".to_string()),
+        ];
+        if let Some(pid) = parent_id {
+            if !pid.is_empty() {
+                query.push(("ParentId", pid.to_string()));
+            }
+        }
+        let url = format!("{}/{}", server_url.trim_end_matches('/'), endpoint);
+        let resp = self
+            .client
+            .get(&url)
+            .query(&query)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to fetch music artists: HTTP {}", resp.status());
+        }
+        let data: serde_json::Value = resp.json().await?;
+        let items = data["Items"].as_array().cloned().unwrap_or_default();
+        Ok(items)
+    }
+
+    /// Toggle favorite status
+    pub async fn set_favorite(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        item_id: &str,
+        is_favorite: bool,
+        token: &str,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/Users/{}/FavoriteItems/{}",
+            server_url.trim_end_matches('/'),
+            user_id,
+            item_id
+        );
+        let resp = if is_favorite {
+            self.client
+                .post(&url)
+                .headers(Self::auth_headers(Some(token)))
+                .send()
+                .await?
+        } else {
+            self.client
+                .delete(&url)
+                .headers(Self::auth_headers(Some(token)))
+                .send()
+                .await?
+        };
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to toggle favorite: HTTP {}", resp.status());
+        }
+        Ok(())
+    }
+
+    /// Fetch local images for an item
+    pub async fn get_item_images(
+        &self,
+        server_url: &str,
+        item_id: &str,
+        token: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let url = format!("{}/Items/{}/Images", server_url.trim_end_matches('/'), item_id);
+        let resp = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to fetch item images: HTTP {}", resp.status());
+        }
+        let data: Vec<serde_json::Value> = resp.json().await?;
+        Ok(data)
+    }
+
+    /// Fetch remote images (TheMovieDb / Fanart)
+    pub async fn get_remote_images(
+        &self,
+        server_url: &str,
+        item_id: &str,
+        image_type: Option<&str>,
+        token: &str,
+    ) -> Result<serde_json::Value> {
+        let mut query = Vec::new();
+        if let Some(t) = image_type {
+            query.push(("type", t.to_string()));
+        }
+        let url = format!("{}/Items/{}/RemoteImages", server_url.trim_end_matches('/'), item_id);
+        let resp = self
+            .client
+            .get(&url)
+            .query(&query)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to fetch remote images: HTTP {}", resp.status());
+        }
+        let data: serde_json::Value = resp.json().await?;
+        Ok(data)
+    }
+
+    /// Download and set remote image
+    pub async fn download_remote_image(
+        &self,
+        server_url: &str,
+        item_id: &str,
+        image_type: &str,
+        image_url: &str,
+        token: &str,
+    ) -> Result<()> {
+        let url = format!("{}/Items/{}/RemoteImages/Download", server_url.trim_end_matches('/'), item_id);
+        let resp = self
+            .client
+            .post(&url)
+            .query(&[("Type", image_type), ("ImageUrl", image_url)])
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to download remote image: HTTP {}", resp.status());
+        }
+        Ok(())
+    }
+
+    /// Delete an image from an item
+    pub async fn delete_item_image(
+        &self,
+        server_url: &str,
+        item_id: &str,
+        image_type: &str,
+        index: Option<i32>,
+        token: &str,
+    ) -> Result<()> {
+        let mut url = format!("{}/Items/{}/Images/{}", server_url.trim_end_matches('/'), item_id, image_type);
+        if let Some(idx) = index {
+            url = format!("{}/{}", url, idx);
+        }
+        let resp = self
+            .client
+            .delete(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to delete image: HTTP {}", resp.status());
+        }
+        Ok(())
+    }
+
+    /// Report playback started
+    pub async fn report_playback_start(
+        &self,
+        server_url: &str,
+        item_id: &str,
+        token: &str,
+    ) -> Result<()> {
+        let url = format!("{}/Sessions/Playing", server_url.trim_end_matches('/'));
+        let body = serde_json::json!({
+            "ItemId": item_id,
+            "CanSeek": true,
+            "PlayMethod": "DirectPlay"
+        });
+        let _ = self
+            .client
+            .post(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .json(&body)
+            .send()
+            .await;
+        Ok(())
+    }
+
+    /// Report playback progress
+    pub async fn report_playback_progress(
+        &self,
+        server_url: &str,
+        item_id: &str,
+        position_ticks: i64,
+        is_paused: bool,
+        token: &str,
+    ) -> Result<()> {
+        let url = format!("{}/Sessions/Playing/Progress", server_url.trim_end_matches('/'));
+        let body = serde_json::json!({
+            "ItemId": item_id,
+            "PositionTicks": position_ticks,
+            "IsPaused": is_paused,
+            "EventName": "timeupdate"
+        });
+        let _ = self
+            .client
+            .post(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .json(&body)
+            .send()
+            .await;
+        Ok(())
+    }
+
+    /// Report playback stopped
+    pub async fn report_playback_stopped(
+        &self,
+        server_url: &str,
+        item_id: &str,
+        position_ticks: i64,
+        token: &str,
+    ) -> Result<()> {
+        let url = format!("{}/Sessions/Playing/Stopped", server_url.trim_end_matches('/'));
+        let body = serde_json::json!({
+            "ItemId": item_id,
+            "PositionTicks": position_ticks
+        });
+        let _ = self
+            .client
+            .post(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .json(&body)
+            .send()
+            .await;
+        Ok(())
+    }
+
+    /// Fetch active sessions on the server
+    pub async fn get_server_sessions(
+        &self,
+        server_url: &str,
+        token: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let url = format!("{}/Sessions", server_url.trim_end_matches('/'));
+        let resp = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to fetch server sessions: HTTP {}", resp.status());
+        }
+        let data: Vec<serde_json::Value> = resp.json().await?;
+        Ok(data)
+    }
+
+    /// Fetch scheduled tasks
+    pub async fn get_scheduled_tasks(
+        &self,
+        server_url: &str,
+        token: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let url = format!("{}/ScheduledTasks", server_url.trim_end_matches('/'));
+        let resp = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to fetch scheduled tasks: HTTP {}", resp.status());
+        }
+        let data: Vec<serde_json::Value> = resp.json().await?;
+        Ok(data)
+    }
+
+    /// Start a scheduled task
+    pub async fn start_scheduled_task(
+        &self,
+        server_url: &str,
+        task_id: &str,
+        token: &str,
+    ) -> Result<()> {
+        let url = format!("{}/ScheduledTasks/Running/{}", server_url.trim_end_matches('/'), task_id);
+        let resp = self
+            .client
+            .post(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to start scheduled task: HTTP {}", resp.status());
+        }
+        Ok(())
+    }
+
+    /// Stop a scheduled task
+    pub async fn stop_scheduled_task(
+        &self,
+        server_url: &str,
+        task_id: &str,
+        token: &str,
+    ) -> Result<()> {
+        let url = format!("{}/ScheduledTasks/Running/{}", server_url.trim_end_matches('/'), task_id);
+        let resp = self
+            .client
+            .delete(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to stop scheduled task: HTTP {}", resp.status());
+        }
+        Ok(())
+    }
+
+    /// Fetch activity logs
+    pub async fn get_activity_logs(
+        &self,
+        server_url: &str,
+        limit: u32,
+        token: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let url = format!("{}/System/ActivityLog/Entries", server_url.trim_end_matches('/'));
+        let resp = self
+            .client
+            .get(&url)
+            .query(&[("Limit", limit.to_string())])
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to fetch activity logs: HTTP {}", resp.status());
+        }
+        let data: serde_json::Value = resp.json().await?;
+        let items = data["Items"].as_array().cloned().unwrap_or_default();
+        Ok(items)
+    }
+
+    /// Fetch server system information
+    pub async fn get_system_info(
+        &self,
+        server_url: &str,
+        token: &str,
+    ) -> Result<serde_json::Value> {
+        let url = format!("{}/System/Info", server_url.trim_end_matches('/'));
+        let resp = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to fetch system info: HTTP {}", resp.status());
+        }
+        let data: serde_json::Value = resp.json().await?;
+        Ok(data)
+    }
+
+    /// Fetch virtual folders
+    pub async fn get_virtual_folders(
+        &self,
+        server_url: &str,
+        token: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let url = format!("{}/Library/VirtualFolders", server_url.trim_end_matches('/'));
+        let resp = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to fetch virtual folders: HTTP {}", resp.status());
+        }
+        let data: Vec<serde_json::Value> = resp.json().await?;
+        Ok(data)
+    }
+
+    /// Trigger metadata refresh
+    pub async fn refresh_metadata(
+        &self,
+        server_url: &str,
+        item_id: &str,
+        token: &str,
+    ) -> Result<()> {
+        let url = format!("{}/Items/{}/Refresh", server_url.trim_end_matches('/'), item_id);
+        let resp = self
+            .client
+            .post(&url)
+            .query(&[
+                ("MetadataRefreshMode", "Full"),
+                ("ImageRefreshMode", "Full"),
+                ("ReplaceAllMetadata", "true"),
+                ("ReplaceAllImages", "true"),
+            ])
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to refresh metadata: HTTP {}", resp.status());
+        }
+        Ok(())
+    }
+
+    /// Trigger library refresh scan
+    pub async fn refresh_library(
+        &self,
+        server_url: &str,
+        token: &str,
+    ) -> Result<()> {
+        let url = format!("{}/Library/Refresh", server_url.trim_end_matches('/'));
+        let resp = self
+            .client
+            .post(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to refresh library: HTTP {}", resp.status());
+        }
+        Ok(())
+    }
 }

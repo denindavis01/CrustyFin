@@ -1,21 +1,8 @@
 use anyhow::Result;
 use rusqlite::{params, Connection};
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CachedItem {
-    pub id: String,
-    pub name: String,
-    pub media_type: String,
-    pub container: String,
-    pub primary_image_tag: Option<String>,
-    pub playback_position_ticks: i64,
-    pub run_time_ticks: i64,
-    pub local_path: Option<String>,
-    pub updated_at: i64,
-}
+use crate::models::{CachedItem, JellyfinServer, JellyfinSession};
 
 pub struct CacheManager {
     db: Arc<Mutex<Connection>>,
@@ -26,6 +13,7 @@ impl CacheManager {
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
     }
+
     pub fn new<P: AsRef<Path>>(cache_dir: P) -> Result<Self> {
         let dir = cache_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
@@ -57,7 +45,26 @@ impl CacheManager {
                  user_id TEXT NOT NULL,
                  username TEXT NOT NULL,
                  auth_token TEXT NOT NULL,
+                 server_name TEXT,
+                 server_id TEXT,
+                 primary_image_tag TEXT,
                  is_active INTEGER NOT NULL DEFAULT 1
+             );
+
+             CREATE TABLE IF NOT EXISTS saved_servers (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 url TEXT NOT NULL,
+                 last_connected TEXT,
+                 last_user_id TEXT,
+                 last_username TEXT,
+                 ping_ms INTEGER,
+                 version TEXT
+             );
+
+             CREATE TABLE IF NOT EXISTS app_settings (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
              );",
         )?;
 
@@ -98,19 +105,47 @@ impl CacheManager {
         user_id: &str,
         username: &str,
         auth_token: &str,
+        server_name: Option<&str>,
+        server_id: Option<&str>,
+        primary_image_tag: Option<&str>,
     ) -> Result<()> {
         let conn = self.db.lock().unwrap();
         conn.execute(
-            "INSERT INTO server_profiles (id, server_url, user_id, username, auth_token, is_active)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1)
+            "INSERT INTO server_profiles (id, server_url, user_id, username, auth_token, server_name, server_id, primary_image_tag, is_active)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
              ON CONFLICT(id) DO UPDATE SET
                  server_url = excluded.server_url,
                  username = excluded.username,
                  auth_token = excluded.auth_token,
+                 server_name = excluded.server_name,
+                 server_id = excluded.server_id,
+                 primary_image_tag = excluded.primary_image_tag,
                  is_active = 1;",
-            params![user_id, server_url, user_id, username, auth_token],
+            params![user_id, server_url, user_id, username, auth_token, server_name, server_id, primary_image_tag],
         )?;
         Ok(())
+    }
+
+    pub fn get_saved_profiles(&self) -> Result<Vec<JellyfinSession>> {
+        let conn = self.db.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT server_url, user_id, username, auth_token, server_name, server_id, primary_image_tag FROM server_profiles WHERE is_active = 1")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(JellyfinSession {
+                server_url: row.get(0)?,
+                user_id: row.get(1)?,
+                username: row.get(2)?,
+                token: row.get(3)?,
+                server_name: row.get(4)?,
+                server_id: row.get(5)?,
+                primary_image_tag: row.get(6)?,
+            })
+        })?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
     }
 
     pub fn delete_profile(&self, user_id: &str) -> Result<()> {
@@ -125,6 +160,89 @@ impl CacheManager {
     pub fn clear_profiles(&self) -> Result<()> {
         let conn = self.db.lock().unwrap();
         conn.execute("DELETE FROM server_profiles", [])?;
+        Ok(())
+    }
+
+    // Servers
+    pub fn get_saved_servers(&self) -> Result<Vec<JellyfinServer>> {
+        let conn = self.db.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, name, url, last_connected, last_user_id, last_username, ping_ms, version FROM saved_servers ORDER BY last_connected DESC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(JellyfinServer {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                url: row.get(2)?,
+                last_connected: row.get(3)?,
+                last_user_id: row.get(4)?,
+                last_username: row.get(5)?,
+                ping_ms: row.get(6)?,
+                version: row.get(7)?,
+            })
+        })?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    pub fn save_server(&self, server: &JellyfinServer) -> Result<()> {
+        let conn = self.db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO saved_servers (id, name, url, last_connected, last_user_id, last_username, ping_ms, version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 url = excluded.url,
+                 last_connected = excluded.last_connected,
+                 last_user_id = excluded.last_user_id,
+                 last_username = excluded.last_username,
+                 ping_ms = excluded.ping_ms,
+                 version = excluded.version;",
+            params![
+                server.id,
+                server.name,
+                server.url,
+                server.last_connected,
+                server.last_user_id,
+                server.last_username,
+                server.ping_ms,
+                server.version,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_server(&self, server_id_or_url: &str) -> Result<()> {
+        let conn = self.db.lock().unwrap();
+        conn.execute(
+            "DELETE FROM saved_servers WHERE id = ?1 OR url = ?1",
+            params![server_id_or_url],
+        )?;
+        Ok(())
+    }
+
+    // App Settings
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.db.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT value FROM app_settings WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        if let Some(row) = rows.next()? {
+            let val: String = row.get(0)?;
+            Ok(Some(val))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn set_setting(&self, key: &str, val: &str) -> Result<()> {
+        let conn = self.db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            params![key, val],
+        )?;
         Ok(())
     }
 }

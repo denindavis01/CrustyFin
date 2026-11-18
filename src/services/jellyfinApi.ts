@@ -774,6 +774,29 @@ export async function fetchMusicArtists(
   const cleanUrl = session.serverUrl.replace(/\/+$/, '');
   const endpoint = isAlbumArtist ? 'AlbumArtists' : 'Artists';
   const cleanPid = parentId ? parentId.replace(/-/g, '') : undefined;
+
+  if (isTauri()) {
+    try {
+      const artists: any[] = await invoke('fetch_music_artists', {
+        serverUrl: session.serverUrl,
+        userId: session.userId,
+        parentId: cleanPid || null,
+        isAlbumArtist,
+        token: session.token,
+      });
+      if (Array.isArray(artists)) {
+        return artists.map((a: any) => ({
+          id: a.id,
+          name: a.name,
+          posterUrl: a.posterUrl || `${cleanUrl}/Items/${a.id}/Images/Primary?maxWidth=600&api_key=${session.token}`,
+          albumCount: a.albumsCount || 0,
+          songCount: 0,
+        }));
+      }
+    } catch (err) {
+      console.warn('Tauri fetch_music_artists failed, using HTTP fallback:', err);
+    }
+  }
   let url = `${cleanUrl}/Artists/${endpoint}?userId=${session.userId}&SortBy=SortName&SortOrder=Ascending&Fields=ItemCounts,Overview,Genres`;
   if (cleanPid && cleanPid.length === 32) {
     url += `&parentId=${cleanPid}`;
@@ -1225,6 +1248,22 @@ export async function fetchItemDetails(
   session: JellyfinSession,
   itemId: string
 ): Promise<MediaItem> {
+  if (isTauri()) {
+    try {
+      const item: any = await invoke('fetch_item_details', {
+        serverUrl: session.serverUrl,
+        userId: session.userId,
+        itemId,
+        token: session.token,
+      });
+      if (item && item.id) {
+        return mapJellyfinItemToMedia(item, session);
+      }
+    } catch (e) {
+      console.warn('Tauri fetch_item_details failed, using fallback:', e);
+    }
+  }
+
   const url = `${session.serverUrl}/Users/${session.userId}/Items/${itemId}?Fields=Overview,Genres,MediaStreams,MediaSources,People,Taglines,Chapters,UserData,OfficialRating,CommunityRating,OriginalTitle,ParentIndexNumber,IndexNumber,RunTimeTicks,ProductionLocations`;
   const h = authHeader(session.token);
   const res = await fetch(url, {
@@ -1246,6 +1285,22 @@ export async function fetchShowSeasons(
   session: JellyfinSession,
   seriesId: string
 ): Promise<SeasonItem[]> {
+  if (isTauri()) {
+    try {
+      const seasons: SeasonItem[] = await invoke('fetch_show_seasons', {
+        serverUrl: session.serverUrl,
+        userId: session.userId,
+        seriesId,
+        token: session.token,
+      });
+      if (Array.isArray(seasons)) {
+        return seasons;
+      }
+    } catch (e) {
+      console.warn('Tauri fetch_show_seasons failed, using fallback:', e);
+    }
+  }
+
   const url = `${session.serverUrl}/Shows/${seriesId}/Seasons?userId=${session.userId}&Fields=Overview,PrimaryImageAspectRatio,UserData,ChildCount,ImageTags,BackdropImageTags`;
   const h = authHeader(session.token);
   const res = await fetch(url, {
@@ -1290,6 +1345,23 @@ export async function fetchSeasonEpisodes(
   seriesId: string,
   seasonId: string
 ): Promise<MediaItem[]> {
+  if (isTauri()) {
+    try {
+      const episodes: any[] = await invoke('fetch_season_episodes', {
+        serverUrl: session.serverUrl,
+        userId: session.userId,
+        seriesId,
+        seasonId,
+        token: session.token,
+      });
+      if (Array.isArray(episodes)) {
+        return episodes.map((e) => mapJellyfinItemToMedia(e, session));
+      }
+    } catch (e) {
+      console.warn('Tauri fetch_season_episodes failed, using fallback:', e);
+    }
+  }
+
   const url = `${session.serverUrl}/Shows/${seriesId}/Episodes?seasonId=${seasonId}&userId=${session.userId}&Fields=Overview,Genres,MediaStreams,MediaSources,UserData,PrimaryImageAspectRatio,IndexNumber,ParentIndexNumber,RunTimeTicks`;
   const h = authHeader(session.token);
   const res = await fetch(url, {
@@ -1343,6 +1415,21 @@ export async function setItemFavoriteStatus(
   itemId: string,
   isFavorite: boolean
 ): Promise<boolean> {
+  if (isTauri()) {
+    try {
+      await invoke('set_item_favorite', {
+        serverUrl: session.serverUrl,
+        userId: session.userId,
+        itemId,
+        isFavorite,
+        token: session.token,
+      });
+      return true;
+    } catch (e) {
+      console.warn('Tauri set_item_favorite failed, using fallback:', e);
+    }
+  }
+
   const method = isFavorite ? 'POST' : 'DELETE';
   const url = `${session.serverUrl}/Users/${session.userId}/FavoriteItems/${itemId}`;
   const h = authHeader(session.token);
@@ -1369,6 +1456,19 @@ export async function fetchItemImages(
   session: JellyfinSession,
   itemId: string
 ): Promise<ItemImageInfo[]> {
+  if (isTauri()) {
+    try {
+      const images: any[] = await invoke('fetch_item_images', {
+        serverUrl: session.serverUrl,
+        itemId,
+        token: session.token,
+      });
+      if (Array.isArray(images)) return images;
+    } catch (e) {
+      console.warn('Tauri fetch_item_images failed, using fallback:', e);
+    }
+  }
+
   const url = `${session.serverUrl}/Items/${itemId}/Images`;
   const h = authHeader(session.token);
   const res = await fetch(url, {
@@ -1392,6 +1492,26 @@ export async function fetchRemoteImages(
   type?: string,
   includeAllLanguages = true
 ): Promise<RemoteImagesResult> {
+  if (isTauri()) {
+    try {
+      const data: any = await invoke('fetch_remote_images', {
+        serverUrl: session.serverUrl,
+        itemId,
+        imageType: type || null,
+        token: session.token,
+      });
+      if (data) {
+        return {
+          Images: data.Images || [],
+          TotalRecordCount: data.TotalRecordCount || data.Images?.length || 0,
+          Providers: data.Providers || [],
+        };
+      }
+    } catch (e) {
+      console.warn('Tauri fetch_remote_images failed, using fallback:', e);
+    }
+  }
+
   let url = `${session.serverUrl}/Items/${itemId}/RemoteImages?IncludeAllLanguages=${includeAllLanguages}`;
   if (type && type !== 'All') {
     url += `&Type=${encodeURIComponent(type)}`;
@@ -1426,6 +1546,21 @@ export async function downloadRemoteImage(
   imageUrl: string,
   providerName?: string
 ): Promise<boolean> {
+  if (isTauri()) {
+    try {
+      await invoke('download_remote_image', {
+        serverUrl: session.serverUrl,
+        itemId,
+        imageType: type,
+        imageUrl,
+        token: session.token,
+      });
+      return true;
+    } catch (e) {
+      console.warn('Tauri download_remote_image failed, using fallback:', e);
+    }
+  }
+
   let url = `${session.serverUrl}/Items/${itemId}/RemoteImages/Download?Type=${encodeURIComponent(type)}&ImageUrl=${encodeURIComponent(imageUrl)}`;
   if (providerName) {
     url += `&ProviderName=${encodeURIComponent(providerName)}`;
@@ -1451,6 +1586,21 @@ export async function deleteItemImage(
   imageType: string,
   imageIndex?: number
 ): Promise<boolean> {
+  if (isTauri()) {
+    try {
+      await invoke('delete_item_image', {
+        serverUrl: session.serverUrl,
+        itemId,
+        imageType,
+        index: imageIndex !== undefined ? imageIndex : null,
+        token: session.token,
+      });
+      return true;
+    } catch (e) {
+      console.warn('Tauri delete_item_image failed, using fallback:', e);
+    }
+  }
+
   const path = imageIndex !== undefined ? `${imageType}/${imageIndex}` : imageType;
   const url = `${session.serverUrl}/Items/${itemId}/Images/${path}`;
   const h = authHeader(session.token);
@@ -1469,6 +1619,19 @@ export async function reportPlaybackStart(
   session: JellyfinSession,
   itemId: string
 ): Promise<void> {
+  if (isTauri()) {
+    try {
+      await invoke('report_playback_start', {
+        serverUrl: session.serverUrl,
+        itemId,
+        token: session.token,
+      });
+      return;
+    } catch (e) {
+      console.warn('Tauri report_playback_start failed, using fallback:', e);
+    }
+  }
+
   try {
     const url = `${session.serverUrl}/Sessions/Playing`;
     const h = authHeader(session.token);
@@ -1492,6 +1655,20 @@ export async function reportPlaybackStopped(
   itemId: string,
   positionSeconds: number
 ): Promise<void> {
+  if (isTauri()) {
+    try {
+      await invoke('report_playback_stopped', {
+        serverUrl: session.serverUrl,
+        itemId,
+        positionTicks: Math.round(positionSeconds * 10000000),
+        token: session.token,
+      });
+      return;
+    } catch (e) {
+      console.warn('Tauri report_playback_stopped failed, using fallback:', e);
+    }
+  }
+
   try {
     const url = `${session.serverUrl}/Sessions/Playing/Stopped`;
     const h = authHeader(session.token);
@@ -1789,6 +1966,18 @@ function mapJellyfinItemToMedia(item: any, session: JellyfinSession): MediaItem 
 // ==========================================
 
 export async function fetchServerSessions(session: JellyfinSession): Promise<ServerSessionInfo[]> {
+  if (isTauri()) {
+    try {
+      const sessions: any[] = await invoke('fetch_server_sessions', {
+        serverUrl: session.serverUrl,
+        token: session.token,
+      });
+      if (Array.isArray(sessions)) return sessions;
+    } catch (e) {
+      console.warn('Tauri fetch_server_sessions failed, using fallback:', e);
+    }
+  }
+
   const cleanUrl = session.serverUrl.replace(/\/+$/, '');
   const url = `${cleanUrl}/Sessions`;
   const h = authHeader(session.token);
@@ -1854,6 +2043,18 @@ export async function fetchServerSessions(session: JellyfinSession): Promise<Ser
 }
 
 export async function fetchScheduledTasks(session: JellyfinSession): Promise<ScheduledTaskInfo[]> {
+  if (isTauri()) {
+    try {
+      const tasks: any[] = await invoke('fetch_scheduled_tasks', {
+        serverUrl: session.serverUrl,
+        token: session.token,
+      });
+      if (Array.isArray(tasks)) return tasks;
+    } catch (e) {
+      console.warn('Tauri fetch_scheduled_tasks failed, using fallback:', e);
+    }
+  }
+
   const cleanUrl = session.serverUrl.replace(/\/+$/, '');
   const url = `${cleanUrl}/ScheduledTasks`;
   const h = authHeader(session.token);
@@ -1894,6 +2095,19 @@ export async function fetchScheduledTasks(session: JellyfinSession): Promise<Sch
 }
 
 export async function startScheduledTask(session: JellyfinSession, taskId: string): Promise<boolean> {
+  if (isTauri()) {
+    try {
+      await invoke('start_scheduled_task', {
+        serverUrl: session.serverUrl,
+        taskId,
+        token: session.token,
+      });
+      return true;
+    } catch (e) {
+      console.warn('Tauri start_scheduled_task failed, using fallback:', e);
+    }
+  }
+
   const cleanUrl = session.serverUrl.replace(/\/+$/, '');
   const url = `${cleanUrl}/ScheduledTasks/Running/${taskId}`;
   const h = authHeader(session.token);
@@ -1915,6 +2129,19 @@ export async function startScheduledTask(session: JellyfinSession, taskId: strin
 }
 
 export async function stopScheduledTask(session: JellyfinSession, taskId: string): Promise<boolean> {
+  if (isTauri()) {
+    try {
+      await invoke('stop_scheduled_task', {
+        serverUrl: session.serverUrl,
+        taskId,
+        token: session.token,
+      });
+      return true;
+    } catch (e) {
+      console.warn('Tauri stop_scheduled_task failed, using fallback:', e);
+    }
+  }
+
   const cleanUrl = session.serverUrl.replace(/\/+$/, '');
   const url = `${cleanUrl}/ScheduledTasks/Running/${taskId}`;
   const h = authHeader(session.token);
@@ -1936,6 +2163,19 @@ export async function stopScheduledTask(session: JellyfinSession, taskId: string
 }
 
 export async function fetchActivityLogs(session: JellyfinSession, limit = 30): Promise<ActivityLogEntry[]> {
+  if (isTauri()) {
+    try {
+      const logs: any[] = await invoke('fetch_activity_logs', {
+        serverUrl: session.serverUrl,
+        limit,
+        token: session.token,
+      });
+      if (Array.isArray(logs)) return logs;
+    } catch (e) {
+      console.warn('Tauri fetch_activity_logs failed, using fallback:', e);
+    }
+  }
+
   const cleanUrl = session.serverUrl.replace(/\/+$/, '');
   const url = `${cleanUrl}/System/ActivityLog/Entries?limit=${limit}`;
   const h = authHeader(session.token);
@@ -1967,6 +2207,18 @@ export async function fetchActivityLogs(session: JellyfinSession, limit = 30): P
 }
 
 export async function fetchServerSystemInfo(session: JellyfinSession): Promise<ServerSystemInfo | null> {
+  if (isTauri()) {
+    try {
+      const info: any = await invoke('fetch_server_system_info', {
+        serverUrl: session.serverUrl,
+        token: session.token,
+      });
+      if (info) return info;
+    } catch (e) {
+      console.warn('Tauri fetch_server_system_info failed, using fallback:', e);
+    }
+  }
+
   const cleanUrl = session.serverUrl.replace(/\/+$/, '');
   const url = `${cleanUrl}/System/Info`;
   const h = authHeader(session.token);
@@ -1997,6 +2249,18 @@ export async function fetchServerSystemInfo(session: JellyfinSession): Promise<S
 }
 
 export async function fetchServerVirtualFolders(session: JellyfinSession): Promise<ServerVirtualFolder[]> {
+  if (isTauri()) {
+    try {
+      const folders: any[] = await invoke('fetch_server_virtual_folders', {
+        serverUrl: session.serverUrl,
+        token: session.token,
+      });
+      if (Array.isArray(folders)) return folders;
+    } catch (e) {
+      console.warn('Tauri fetch_server_virtual_folders failed, using fallback:', e);
+    }
+  }
+
   const cleanUrl = session.serverUrl.replace(/\/+$/, '');
   const url = `${cleanUrl}/Library/VirtualFolders`;
   const h = authHeader(session.token);
@@ -2027,6 +2291,19 @@ export async function fetchServerVirtualFolders(session: JellyfinSession): Promi
 }
 
 export async function refreshItemMetadata(session: JellyfinSession, itemId: string): Promise<boolean> {
+  if (isTauri()) {
+    try {
+      await invoke('refresh_item_metadata', {
+        serverUrl: session.serverUrl,
+        itemId,
+        token: session.token,
+      });
+      return true;
+    } catch (e) {
+      console.warn('Tauri refresh_item_metadata failed, using fallback:', e);
+    }
+  }
+
   const cleanUrl = session.serverUrl.replace(/\/+$/, '');
   const url = `${cleanUrl}/Items/${itemId}/Refresh?MetadataRefreshMode=FullRefresh&ImageRefreshMode=FullRefresh&ReplaceAllMetadata=false&ReplaceAllImages=false`;
   const h = authHeader(session.token);
@@ -2048,6 +2325,18 @@ export async function refreshItemMetadata(session: JellyfinSession, itemId: stri
 }
 
 export async function refreshLibraryScan(session: JellyfinSession): Promise<boolean> {
+  if (isTauri()) {
+    try {
+      await invoke('refresh_library_scan', {
+        serverUrl: session.serverUrl,
+        token: session.token,
+      });
+      return true;
+    } catch (e) {
+      console.warn('Tauri refresh_library_scan failed, using fallback:', e);
+    }
+  }
+
   const cleanUrl = session.serverUrl.replace(/\/+$/, '');
   const url = `${cleanUrl}/Library/Refresh`;
   const h = authHeader(session.token);

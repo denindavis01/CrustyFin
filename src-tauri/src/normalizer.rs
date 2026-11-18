@@ -1,0 +1,339 @@
+use crate::models::{CastMember, MediaItem, MediaSourceItem, MediaStreamTrack, SeasonItem};
+use serde_json::Value;
+
+pub fn normalize_server_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let url = if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        format!("http://{}", trimmed)
+    } else {
+        trimmed.to_string()
+    };
+    url.trim_end_matches('/').to_string()
+}
+
+pub fn build_image_url(
+    server_url: &str,
+    item_id: &str,
+    image_type: &str,
+    tag: Option<&str>,
+    max_width: Option<u32>,
+    quality: Option<u32>,
+) -> String {
+    let clean = normalize_server_url(server_url);
+    if clean.is_empty() || item_id.is_empty() {
+        return String::new();
+    }
+    let url = format!("{}/Items/{}/Images/{}", clean, item_id, image_type);
+    let mut query = vec![format!("quality={}", quality.unwrap_or(90))];
+    if let Some(t) = tag {
+        query.push(format!("tag={}", t));
+    }
+    if let Some(w) = max_width {
+        query.push(format!("maxWidth={}", w));
+    }
+    format!("{}?{}", url, query.join("&"))
+}
+
+pub fn normalize_jellyfin_item(item: &Value, server_url: &str) -> MediaItem {
+    let clean_server = normalize_server_url(server_url);
+    let id = item["Id"].as_str().or(item["id"].as_str()).unwrap_or_default().to_string();
+    let name = item["Name"].as_str().or(item["name"].as_str()).unwrap_or("Untitled").to_string();
+    let media_type = item["Type"].as_str().or(item["item_type"].as_str()).map(|s| s.to_string());
+    let series_name = item["SeriesName"].as_str().or(item["series_name"].as_str()).map(|s| s.to_string());
+    let series_id = item["SeriesId"].as_str().or(item["series_id"].as_str()).map(|s| s.to_string());
+    let season_id = item["SeasonId"].as_str().map(|s| s.to_string());
+    let season_number = item["SeasonNumber"].as_i64().or(item["season_number"].as_i64()).map(|n| n as i32);
+    let episode_number = item["IndexNumber"].as_i64().or(item["episode_number"].as_i64()).map(|n| n as i32);
+    let album_artist = item["AlbumArtist"].as_str().or(item["album_artist"].as_str()).map(|s| s.to_string());
+    let year = item["ProductionYear"].as_i64().or(item["year"].as_i64()).unwrap_or(0) as i32;
+    let overview = item["Overview"].as_str().or(item["overview"].as_str()).unwrap_or_default().to_string();
+    let original_title = item["OriginalTitle"].as_str().or(item["original_title"].as_str()).map(|s| s.to_string());
+    let date_created = item["DateCreated"].as_str().or(item["date_created"].as_str()).map(|s| s.to_string());
+    let community_rating = item["CommunityRating"].as_f64().map(|f| f as f32);
+    let official_rating = item["OfficialRating"].as_str().map(|s| s.to_string());
+
+    let genres: Vec<String> = item["Genres"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let production_locations: Vec<String> = item["ProductionLocations"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Duration & position
+    let run_time_ticks = item["RunTimeTicks"].as_i64().unwrap_or(0);
+    let total_duration_seconds = if run_time_ticks > 0 {
+        Some(run_time_ticks / 10_000_000)
+    } else {
+        None
+    };
+    let duration_minutes = total_duration_seconds.map(|s| s / 60).unwrap_or(0);
+
+    let user_data = &item["UserData"];
+    let playback_position_ticks = user_data["PlaybackPositionTicks"].as_i64().unwrap_or(0);
+    let playback_position_seconds = if playback_position_ticks > 0 {
+        Some(playback_position_ticks / 10_000_000)
+    } else {
+        None
+    };
+    let is_played = user_data["Played"].as_bool();
+    let is_favorite = user_data["IsFavorite"].as_bool();
+
+    // Image tags & URLs
+    let image_tags = &item["ImageTags"];
+    let primary_tag = image_tags["Primary"].as_str();
+    let backdrop_tags = item["BackdropImageTags"].as_array();
+    let first_backdrop_tag = backdrop_tags.and_then(|arr| arr.first()).and_then(|v| v.as_str());
+    let logo_tag = image_tags["Logo"].as_str();
+    let thumb_tag = image_tags["Thumb"].as_str();
+
+    let poster_url = if let Some(tag) = primary_tag {
+        build_image_url(&clean_server, &id, "Primary", Some(tag), Some(600), Some(90))
+    } else if let Some(sid) = &series_id {
+        build_image_url(&clean_server, sid, "Primary", None, Some(600), Some(90))
+    } else {
+        String::new()
+    };
+
+    let backdrop_url = if let Some(tag) = first_backdrop_tag {
+        build_image_url(&clean_server, &id, "Backdrop", Some(tag), Some(1920), Some(85))
+    } else if let Some(sid) = &series_id {
+        build_image_url(&clean_server, sid, "Backdrop", None, Some(1920), Some(85))
+    } else {
+        poster_url.clone()
+    };
+
+    let logo_url = if let Some(tag) = logo_tag {
+        Some(build_image_url(&clean_server, &id, "Logo", Some(tag), Some(800), Some(90)))
+    } else if let Some(sid) = &series_id {
+        Some(build_image_url(&clean_server, sid, "Logo", None, Some(800), Some(90)))
+    } else {
+        None
+    };
+
+    let thumb_url = if let Some(tag) = thumb_tag {
+        Some(build_image_url(&clean_server, &id, "Thumb", Some(tag), Some(600), Some(90)))
+    } else {
+        None
+    };
+
+    // Streams & Sources
+    let mut media_streams = Vec::new();
+    let mut resolution = "1080p".to_string();
+    let mut audio_codec = "AAC Stereo".to_string();
+
+    if let Some(streams_arr) = item["MediaStreams"].as_array() {
+        for s in streams_arr {
+            let index = s["Index"].as_i64().unwrap_or(0) as i32;
+            let stream_type = s["Type"].as_str().unwrap_or_default().to_string();
+            let codec = s["Codec"].as_str().unwrap_or_default().to_string();
+            let language = s["Language"].as_str().map(|l| l.to_string());
+            let display_title = s["DisplayTitle"].as_str().map(|d| d.to_string());
+            let title = s["Title"].as_str().map(|t| t.to_string());
+            let is_default = s["IsDefault"].as_bool();
+            let is_forced = s["IsForced"].as_bool();
+            let channels = s["Channels"].as_i64().map(|c| c as i32);
+            let channel_layout = s["ChannelLayout"].as_str().map(|c| c.to_string());
+            let bit_rate = s["BitRate"].as_i64();
+            let width = s["Width"].as_i64().map(|w| w as i32);
+            let height = s["Height"].as_i64().map(|h| h as i32);
+
+            if stream_type.eq_ignore_ascii_case("Video") {
+                if let Some(w) = width {
+                    let is_hdr = s["VideoRange"].as_str().map(|r| r.contains("HDR") || r.contains("DOVI")).unwrap_or(false);
+                    if w >= 3800 {
+                        resolution = if is_hdr { "4K HDR".to_string() } else { "4K".to_string() };
+                    } else if w >= 1900 {
+                        resolution = "1080p".to_string();
+                    } else if w >= 1200 {
+                        resolution = "720p".to_string();
+                    }
+                }
+            }
+
+            if stream_type.eq_ignore_ascii_case("Audio") && audio_codec == "AAC Stereo" {
+                let layout = channel_layout.clone().unwrap_or_default();
+                let codec_upper = codec.to_uppercase();
+                audio_codec = if !layout.is_empty() {
+                    format!("{} {}", codec_upper, layout)
+                } else {
+                    codec_upper
+                };
+            }
+
+            media_streams.push(MediaStreamTrack {
+                index,
+                stream_type,
+                codec,
+                language,
+                display_title,
+                title,
+                is_default,
+                is_forced,
+                channels,
+                channel_layout,
+                bit_rate,
+                width,
+                height,
+            });
+        }
+    }
+
+    let mut media_sources = Vec::new();
+    if let Some(sources_arr) = item["MediaSources"].as_array() {
+        for src in sources_arr {
+            let src_id = src["Id"].as_str().unwrap_or_default().to_string();
+            let src_name = src["Name"].as_str().unwrap_or_default().to_string();
+            let src_path = src["Path"].as_str().map(|s| s.to_string());
+            let src_container = src["Container"].as_str().map(|s| s.to_string());
+            let src_size = src["Size"].as_i64();
+            let src_bitrate = src["Bitrate"].as_i64();
+            let src_video_type = src["VideoType"].as_str().map(|s| s.to_string());
+
+            let mut src_streams = Vec::new();
+            if let Some(streams_arr) = src["MediaStreams"].as_array() {
+                for s in streams_arr {
+                    src_streams.push(MediaStreamTrack {
+                        index: s["Index"].as_i64().unwrap_or(0) as i32,
+                        stream_type: s["Type"].as_str().unwrap_or_default().to_string(),
+                        codec: s["Codec"].as_str().unwrap_or_default().to_string(),
+                        language: s["Language"].as_str().map(|l| l.to_string()),
+                        display_title: s["DisplayTitle"].as_str().map(|d| d.to_string()),
+                        title: s["Title"].as_str().map(|t| t.to_string()),
+                        is_default: s["IsDefault"].as_bool(),
+                        is_forced: s["IsForced"].as_bool(),
+                        channels: s["Channels"].as_i64().map(|c| c as i32),
+                        channel_layout: s["ChannelLayout"].as_str().map(|c| c.to_string()),
+                        bit_rate: s["BitRate"].as_i64(),
+                        width: s["Width"].as_i64().map(|w| w as i32),
+                        height: s["Height"].as_i64().map(|h| h as i32),
+                    });
+                }
+            }
+
+            media_sources.push(MediaSourceItem {
+                id: src_id,
+                name: src_name,
+                path: src_path,
+                container: src_container,
+                size: src_size,
+                bitrate: src_bitrate,
+                video_type: src_video_type,
+                media_streams: src_streams,
+            });
+        }
+    }
+
+    let mut people = Vec::new();
+    if let Some(people_arr) = item["People"].as_array() {
+        for p in people_arr {
+            let pid = p["Id"].as_str().unwrap_or_default().to_string();
+            let pname = p["Name"].as_str().unwrap_or_default().to_string();
+            let prole = p["Role"].as_str().map(|s| s.to_string());
+            let ptype = p["Type"].as_str().map(|s| s.to_string());
+            let ptag = p["PrimaryImageTag"].as_str().map(|s| s.to_string());
+            let pimg = ptag.as_ref().map(|t| {
+                format!("{}/Items/{}/Images/Primary?tag={}&quality=90&maxWidth=400", clean_server, pid, t)
+            });
+
+            people.push(CastMember {
+                id: pid,
+                name: pname,
+                role: prole,
+                member_type: ptype,
+                primary_image_tag: ptag,
+                image_url: pimg,
+            });
+        }
+    }
+
+    let rating_str = official_rating.clone().unwrap_or_else(|| {
+        if let Some(r) = community_rating {
+            format!("{:.1}", r)
+        } else {
+            "NR".to_string()
+        }
+    });
+
+    MediaItem {
+        id,
+        title: name,
+        series_title: series_name,
+        series_id,
+        season_id,
+        season_number,
+        episode_number,
+        album_artist,
+        year,
+        rating: rating_str,
+        resolution,
+        audio_codec,
+        duration_minutes,
+        playback_position_seconds,
+        total_duration_seconds,
+        overview,
+        tagline: item["Taglines"].as_array().and_then(|a| a.first()).and_then(|v| v.as_str()).map(|s| s.to_string()),
+        original_title,
+        genres,
+        backdrop_url,
+        poster_url,
+        thumb_url,
+        logo_url,
+        parent_thumb_item_id: item["ParentThumbItemId"].as_str().map(|s| s.to_string()),
+        parent_thumb_image_tag: item["ParentThumbImageTag"].as_str().map(|s| s.to_string()),
+        is_played,
+        is_favorite,
+        direct_play_supported: true,
+        media_type,
+        stream_url: None,
+        media_sources: if media_sources.is_empty() { None } else { Some(media_sources) },
+        media_streams: if media_streams.is_empty() { None } else { Some(media_streams) },
+        people: if people.is_empty() { None } else { Some(people) },
+        community_rating,
+        official_rating,
+        production_locations: if production_locations.is_empty() { None } else { Some(production_locations) },
+        date_created,
+    }
+}
+
+pub fn normalize_season_item(season: &Value, server_url: &str) -> SeasonItem {
+    let clean = normalize_server_url(server_url);
+    let id = season["Id"].as_str().unwrap_or_default().to_string();
+    let name = season["Name"].as_str().unwrap_or("Season").to_string();
+    let series_id = season["SeriesId"].as_str().unwrap_or_default().to_string();
+    let series_name = season["SeriesName"].as_str().map(|s| s.to_string());
+    let season_number = season["IndexNumber"].as_i64().unwrap_or(1) as i32;
+    let overview = season["Overview"].as_str().map(|s| s.to_string());
+    let is_played = season["UserData"]["Played"].as_bool();
+    let primary_image_tag = season["ImageTags"]["Primary"].as_str().map(|s| s.to_string());
+    let poster_url = primary_image_tag.as_ref().map(|tag| {
+        format!("{}/Items/{}/Images/Primary?tag={}&quality=90&maxWidth=500", clean, id, tag)
+    });
+
+    SeasonItem {
+        id,
+        name,
+        series_id,
+        series_name,
+        season_number,
+        overview,
+        poster_url,
+        backdrop_url: None,
+        is_played,
+        episode_count: None,
+        primary_image_tag,
+    }
+}
