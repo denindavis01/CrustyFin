@@ -1795,10 +1795,17 @@ function mapJellyfinItemToMedia(item: any, session: JellyfinSession): MediaItem 
     })),
   }));
 
-  // Parse top-level MediaStreams
-  const streams = item.MediaStreams || item.media_streams || [];
-  const mediaStreams: MediaStreamTrack[] = Array.isArray(streams)
-    ? streams.map((st: any) => ({
+  // Parse top-level MediaStreams (or fall back to first MediaSource streams)
+  const rawStreams = (Array.isArray(item.MediaStreams) && item.MediaStreams.length > 0)
+    ? item.MediaStreams
+    : (Array.isArray(item.media_streams) && item.media_streams.length > 0)
+    ? item.media_streams
+    : (Array.isArray(item.MediaSources?.[0]?.MediaStreams) && item.MediaSources[0].MediaStreams.length > 0)
+    ? item.MediaSources[0].MediaStreams
+    : [];
+
+  const mediaStreams: MediaStreamTrack[] = Array.isArray(rawStreams)
+    ? rawStreams.map((st: any) => ({
         index: st.Index ?? st.index ?? 0,
         type: st.Type || st.type || 'Video',
         codec: st.Codec || st.codec || '',
@@ -1818,12 +1825,46 @@ function mapJellyfinItemToMedia(item: any, session: JellyfinSession): MediaItem 
   const videoStream = mediaStreams.find((s) => s.type === 'Video');
   const audioStream = mediaStreams.find((s) => s.type === 'Audio');
 
-  let resStr: '4K HDR' | '1080p' | '720p' = '1080p';
+  const rawVideoStream = Array.isArray(rawStreams)
+    ? rawStreams.find((s: any) => (s.Type || s.type)?.toLowerCase() === 'video')
+    : undefined;
+
+  let isHdr = false;
+  if (rawVideoStream) {
+    const vr = String(rawVideoStream.VideoRange || rawVideoStream.video_range || '').toUpperCase();
+    const vrt = String(rawVideoStream.VideoRangeType || rawVideoStream.video_range_type || '').toUpperCase();
+    const dt = String(rawVideoStream.DisplayTitle || rawVideoStream.display_title || '').toUpperCase();
+    const cp = String(rawVideoStream.ColorPrimaries || rawVideoStream.color_primaries || '').toLowerCase();
+    const ct = String(rawVideoStream.ColorTransfer || rawVideoStream.color_transfer || '').toLowerCase();
+    isHdr = vr.includes('HDR') || vr.includes('DOVI') || vrt.includes('HDR') || vrt.includes('DOVI')
+      || dt.includes('HDR') || dt.includes('DOVI') || dt.includes('DOLBY VISION') || dt.includes('DV')
+      || cp.includes('bt2020') || ct.includes('2084') || ct.includes('b67')
+      || Boolean(rawVideoStream.VideoDoViTitle) || Boolean(rawVideoStream.IsHDR);
+  }
+
   const width = videoStream?.width;
-  if (width && width > 2500) {
-    resStr = '4K HDR';
-  } else if (width && width < 1300) {
+  const height = videoStream?.height;
+  const dt = String(videoStream?.displayTitle || '').toUpperCase();
+
+  let resStr = '1080p';
+  const is4k = (width && width >= 3200) || (height && height >= 1800) || dt.includes('4K') || dt.includes('2160P') || dt.includes('UHD');
+  const is1440p = !is4k && ((width && width >= 2400) || (height && height >= 1350) || dt.includes('1440P') || dt.includes('2K'));
+  const is1080p = !is4k && !is1440p && ((width && width >= 1600) || (height && height >= 900) || dt.includes('1080P') || dt.includes('FHD'));
+  const is720p = !is4k && !is1440p && !is1080p && ((width && width >= 1100) || (height && height >= 650) || dt.includes('720P') || dt.includes('HD'));
+  const is480p = !is4k && !is1440p && !is1080p && !is720p && ((width && width > 0) || (height && height > 0) || dt.includes('480P') || dt.includes('SD'));
+
+  if (is4k) {
+    resStr = isHdr ? '4K HDR' : '4K';
+  } else if (is1440p) {
+    resStr = isHdr ? '1440p HDR' : '1440p';
+  } else if (is1080p) {
+    resStr = isHdr ? '1080p HDR' : '1080p';
+  } else if (is720p) {
     resStr = '720p';
+  } else if (is480p) {
+    resStr = '480p';
+  } else if (!rawVideoStream && rawType === 'Series') {
+    resStr = '';
   }
 
   const audioCodec =

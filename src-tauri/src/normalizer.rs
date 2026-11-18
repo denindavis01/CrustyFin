@@ -194,10 +194,17 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
 
     // Streams & Sources
     let mut media_streams = Vec::new();
-    let mut resolution = "1080p".to_string();
+    let mut resolution = String::new();
     let mut audio_codec = "AAC Stereo".to_string();
 
-    if let Some(streams_arr) = item["MediaStreams"].as_array() {
+    let streams_arr_opt = item["MediaStreams"].as_array().or_else(|| {
+        item["MediaSources"]
+            .as_array()
+            .and_then(|sources| sources.first())
+            .and_then(|src| src["MediaStreams"].as_array())
+    });
+
+    if let Some(streams_arr) = streams_arr_opt {
         for s in streams_arr {
             let index = s["Index"].as_i64().unwrap_or(0) as i32;
             let stream_type = s["Type"].as_str().unwrap_or_default().to_string();
@@ -214,14 +221,82 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
             let height = s["Height"].as_i64().map(|h| h as i32);
 
             if stream_type.eq_ignore_ascii_case("Video") {
-                if let Some(w) = width {
-                    let is_hdr = s["VideoRange"].as_str().map(|r| r.contains("HDR") || r.contains("DOVI")).unwrap_or(false);
-                    if w >= 3800 {
-                        resolution = if is_hdr { "4K HDR".to_string() } else { "4K".to_string() };
-                    } else if w >= 1900 {
-                        resolution = "1080p".to_string();
-                    } else if w >= 1200 {
-                        resolution = "720p".to_string();
+                let vr = s["VideoRange"].as_str().unwrap_or_default().to_uppercase();
+                let vrt = s["VideoRangeType"].as_str().unwrap_or_default().to_uppercase();
+                let dt = s["DisplayTitle"].as_str().unwrap_or_default().to_uppercase();
+                let ct = s["ColorTransfer"].as_str().unwrap_or_default().to_lowercase();
+                let cp = s["ColorPrimaries"].as_str().unwrap_or_default().to_lowercase();
+                let has_dovi_title = s["VideoDoViTitle"].as_str().is_some();
+                let is_hdr_flag = s["IsHDR"].as_bool().unwrap_or(false);
+
+                let is_hdr = vr.contains("HDR")
+                    || vr.contains("DOVI")
+                    || vrt.contains("HDR")
+                    || vrt.contains("DOVI")
+                    || dt.contains("HDR")
+                    || dt.contains("DOVI")
+                    || dt.contains("DOLBY VISION")
+                    || dt.contains("DV")
+                    || ct.contains("2084")
+                    || ct.contains("b67")
+                    || cp.contains("bt2020")
+                    || has_dovi_title
+                    || is_hdr_flag;
+
+                let is_4k = width.map(|w| w >= 3200).unwrap_or(false)
+                    || height.map(|h| h >= 1800).unwrap_or(false)
+                    || dt.contains("4K")
+                    || dt.contains("2160P")
+                    || dt.contains("UHD");
+
+                let is_1440p = !is_4k && (
+                    width.map(|w| w >= 2400).unwrap_or(false)
+                    || height.map(|h| h >= 1350).unwrap_or(false)
+                    || dt.contains("1440P")
+                    || dt.contains("2K")
+                );
+
+                let is_1080p = !is_4k && !is_1440p && (
+                    width.map(|w| w >= 1600).unwrap_or(false)
+                    || height.map(|h| h >= 900).unwrap_or(false)
+                    || dt.contains("1080P")
+                    || dt.contains("FHD")
+                );
+
+                let is_720p = !is_4k && !is_1440p && !is_1080p && (
+                    width.map(|w| w >= 1100).unwrap_or(false)
+                    || height.map(|h| h >= 650).unwrap_or(false)
+                    || dt.contains("720P")
+                    || dt.contains("HD")
+                );
+
+                let is_480p = !is_4k && !is_1440p && !is_1080p && !is_720p && (
+                    width.map(|w| w > 0).unwrap_or(false)
+                    || height.map(|h| h > 0).unwrap_or(false)
+                    || dt.contains("480P")
+                    || dt.contains("SD")
+                );
+
+                let candidate_res = if is_4k {
+                    if is_hdr { "4K HDR".to_string() } else { "4K".to_string() }
+                } else if is_1440p {
+                    if is_hdr { "1440p HDR".to_string() } else { "1440p".to_string() }
+                } else if is_1080p {
+                    if is_hdr { "1080p HDR".to_string() } else { "1080p".to_string() }
+                } else if is_720p {
+                    "720p".to_string()
+                } else if is_480p {
+                    "480p".to_string()
+                } else {
+                    String::new()
+                };
+
+                if !candidate_res.is_empty() {
+                    if resolution.is_empty()
+                        || candidate_res.starts_with("4K")
+                        || (candidate_res.starts_with("1080p") && !resolution.starts_with("4K"))
+                    {
+                        resolution = candidate_res;
                     }
                 }
             }
@@ -296,6 +371,35 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
                 video_type: src_video_type,
                 media_streams: src_streams,
             });
+        }
+    }
+
+    if media_streams.is_empty() && !media_sources.is_empty() {
+        if let Some(first_src) = media_sources.first() {
+            if !first_src.media_streams.is_empty() {
+                media_streams = first_src.media_streams.clone();
+            }
+        }
+    }
+
+    if resolution.is_empty() && (is_episode || media_type.as_deref().map(|t| t.eq_ignore_ascii_case("Movie")).unwrap_or(false)) {
+        let top_w = item["Width"].as_i64().map(|w| w as i32);
+        let top_h = item["Height"].as_i64().map(|h| h as i32);
+        if top_w.is_some() || top_h.is_some() {
+            let is_4k = top_w.map(|w| w >= 3200).unwrap_or(false) || top_h.map(|h| h >= 1800).unwrap_or(false);
+            let is_1080p = !is_4k && (top_w.map(|w| w >= 1600).unwrap_or(false) || top_h.map(|h| h >= 900).unwrap_or(false));
+            let is_720p = !is_4k && !is_1080p && (top_w.map(|w| w >= 1100).unwrap_or(false) || top_h.map(|h| h >= 650).unwrap_or(false));
+            if is_4k {
+                resolution = "4K".to_string();
+            } else if is_1080p {
+                resolution = "1080p".to_string();
+            } else if is_720p {
+                resolution = "720p".to_string();
+            } else {
+                resolution = "1080p".to_string();
+            }
+        } else {
+            resolution = "1080p".to_string();
         }
     }
 

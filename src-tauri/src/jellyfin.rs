@@ -436,6 +436,35 @@ impl JellyfinService {
         Ok(res.items)
     }
 
+    /// Fetch preview episodes for a given series (JSON Value) to discover stream resolution, audio codec, etc.
+    pub async fn get_series_episodes_preview(
+        &self,
+        server_url: &str,
+        series_id: &str,
+        user_id: &str,
+        token: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<serde_json::Value>> {
+        let lim = limit.unwrap_or(10);
+        let url = format!(
+            "{}/Shows/{}/Episodes?userId={}&Limit={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags",
+            server_url.trim_end_matches('/'),
+            series_id,
+            user_id,
+            lim
+        );
+        let res: serde_json::Value = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let items = res["Items"].as_array().cloned().unwrap_or_default();
+        Ok(items)
+    }
+
     /// Mark an item (movie, series, season, episode) as played
     pub async fn mark_played(
         &self,

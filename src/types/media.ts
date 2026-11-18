@@ -65,7 +65,7 @@ export interface MediaItem {
   albumArtist?: string;
   year: number;
   rating: string;
-  resolution: '4K HDR' | '1080p' | '720p';
+  resolution: '4K HDR' | '4K' | '1440p HDR' | '1440p' | '1080p HDR' | '1080p' | '720p' | '480p' | string;
   audioCodec: string;
   durationMinutes: number;
   playbackPositionSeconds?: number;

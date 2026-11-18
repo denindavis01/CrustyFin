@@ -254,6 +254,59 @@ export const MediaDetailsPage: React.FC<MediaDetailsPageProps> = ({
     };
   }, [session, isSeries, media.id, selectedSeasonId]);
 
+  // Dynamic resolution calculation from loaded episodes for TV Series
+  const effectiveResolution = useMemo(() => {
+    if (isSeries && episodes.length > 0) {
+      if (episodes.some((e) => e.resolution === '4K HDR')) return '4K HDR';
+      if (episodes.some((e) => e.resolution === '4K')) return '4K';
+      if (episodes.some((e) => e.resolution === '1440p HDR')) return '1440p HDR';
+      if (episodes.some((e) => e.resolution === '1440p')) return '1440p';
+      if (episodes.some((e) => e.resolution === '1080p HDR')) return '1080p HDR';
+      if (episodes.some((e) => e.resolution === '1080p')) return '1080p';
+      if (episodes.some((e) => e.resolution === '720p')) return '720p';
+      if (episodes[0]?.resolution) return episodes[0].resolution;
+    }
+    return detailedItem.resolution;
+  }, [isSeries, episodes, detailedItem.resolution]);
+
+  useEffect(() => {
+    if (isSeries && episodes.length > 0) {
+      let bestRes = '';
+      if (episodes.some((e) => e.resolution === '4K HDR')) bestRes = '4K HDR';
+      else if (episodes.some((e) => e.resolution === '4K')) bestRes = '4K';
+      else if (episodes.some((e) => e.resolution === '1440p HDR')) bestRes = '1440p HDR';
+      else if (episodes.some((e) => e.resolution === '1440p')) bestRes = '1440p';
+      else if (episodes.some((e) => e.resolution === '1080p HDR')) bestRes = '1080p HDR';
+      else if (episodes.some((e) => e.resolution === '1080p')) bestRes = '1080p';
+      else if (episodes.some((e) => e.resolution === '720p')) bestRes = '720p';
+      else if (episodes[0]?.resolution) bestRes = episodes[0].resolution;
+
+      const firstEpWithStreams = episodes.find((e) => e.mediaStreams && e.mediaStreams.length > 0) || episodes[0];
+
+      setDetailedItem((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        if (bestRes && bestRes !== prev.resolution) {
+          next.resolution = bestRes as any;
+          changed = true;
+        }
+        if (firstEpWithStreams?.audioCodec && prev.audioCodec === 'AAC Stereo') {
+          next.audioCodec = firstEpWithStreams.audioCodec;
+          changed = true;
+        }
+        if ((!prev.mediaStreams || prev.mediaStreams.length === 0) && firstEpWithStreams?.mediaStreams) {
+          next.mediaStreams = firstEpWithStreams.mediaStreams;
+          changed = true;
+        }
+        if ((!prev.mediaSources || prev.mediaSources.length === 0) && firstEpWithStreams?.mediaSources) {
+          next.mediaSources = firstEpWithStreams.mediaSources;
+          changed = true;
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [isSeries, episodes]);
+
   // Determine active media source
   const activeSource: MediaSourceItem | undefined = useMemo(() => {
     if (!detailedItem.mediaSources || detailedItem.mediaSources.length === 0) {
@@ -417,7 +470,9 @@ export const MediaDetailsPage: React.FC<MediaDetailsPageProps> = ({
 
             {detailedItem.durationMinutes > 0 && (
               <span>
-                {Math.floor(detailedItem.durationMinutes / 60)}h {detailedItem.durationMinutes % 60}m
+                {Math.floor(detailedItem.durationMinutes / 60) > 0
+                  ? `${Math.floor(detailedItem.durationMinutes / 60)}h ${detailedItem.durationMinutes % 60}m`
+                  : `${detailedItem.durationMinutes}m`}
               </span>
             )}
 
@@ -434,9 +489,9 @@ export const MediaDetailsPage: React.FC<MediaDetailsPageProps> = ({
               </span>
             )}
 
-            {detailedItem.resolution && (
+            {effectiveResolution && (
               <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-white/10 text-zinc-300 border border-white/15">
-                {detailedItem.resolution}
+                {effectiveResolution}
               </span>
             )}
 

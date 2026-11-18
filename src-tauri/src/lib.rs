@@ -197,7 +197,88 @@ async fn fetch_item_details(
         .await
         .map_err(|e| format!("Failed to fetch item details: {:#}", e))?;
 
-    Ok(normalize_jellyfin_item(&raw, &server_url, Some(&token)))
+    let mut item = normalize_jellyfin_item(&raw, &server_url, Some(&token));
+
+    // If this item is a Series, inspect its episodes to populate accurate resolution,
+    // audio codec, media sources, and media streams
+    let is_series = raw["Type"]
+        .as_str()
+        .map(|t| t.eq_ignore_ascii_case("Series"))
+        .unwrap_or(false);
+
+    if is_series {
+        if let Ok(ep_values) = service
+            .get_series_episodes_preview(&server_url, &item_id, &user_id, &token, Some(10))
+            .await
+        {
+            let mut best_resolution = String::new();
+            let mut best_audio = String::new();
+            let mut first_streams: Option<Vec<crate::models::MediaStreamTrack>> = None;
+            let mut first_sources: Option<Vec<crate::models::MediaSourceItem>> = None;
+            let mut total_run_time_ticks = 0i64;
+            let mut episode_count = 0i64;
+
+            for ep_val in &ep_values {
+                let ep_item = normalize_jellyfin_item(ep_val, &server_url, Some(&token));
+                if !ep_item.resolution.is_empty() {
+                    if ep_item.resolution == "4K HDR" {
+                        best_resolution = "4K HDR".to_string();
+                    } else if ep_item.resolution == "4K" && best_resolution != "4K HDR" {
+                        best_resolution = "4K".to_string();
+                    } else if ep_item.resolution == "1440p HDR" && !best_resolution.starts_with("4K") {
+                        best_resolution = "1440p HDR".to_string();
+                    } else if ep_item.resolution == "1440p" && !best_resolution.starts_with("4K") && !best_resolution.ends_with("HDR") {
+                        best_resolution = "1440p".to_string();
+                    } else if ep_item.resolution == "1080p HDR" && !best_resolution.starts_with("4K") && !best_resolution.starts_with("1440p") {
+                        best_resolution = "1080p HDR".to_string();
+                    } else if ep_item.resolution == "1080p" && best_resolution.is_empty() {
+                        best_resolution = "1080p".to_string();
+                    } else if ep_item.resolution == "720p" && best_resolution.is_empty() {
+                        best_resolution = "720p".to_string();
+                    }
+                }
+
+                if best_audio.is_empty() && ep_item.audio_codec != "AAC Stereo" {
+                    best_audio = ep_item.audio_codec.clone();
+                }
+
+                if first_streams.is_none() && ep_item.media_streams.is_some() {
+                    first_streams = ep_item.media_streams;
+                }
+
+                if first_sources.is_none() && ep_item.media_sources.is_some() {
+                    first_sources = ep_item.media_sources;
+                }
+
+                if let Some(ticks) = ep_val["RunTimeTicks"].as_i64() {
+                    if ticks > 0 {
+                        total_run_time_ticks += ticks;
+                        episode_count += 1;
+                    }
+                }
+            }
+
+            if !best_resolution.is_empty() {
+                item.resolution = best_resolution;
+            }
+            if !best_audio.is_empty() {
+                item.audio_codec = best_audio;
+            }
+            if first_streams.is_some() {
+                item.media_streams = first_streams;
+            }
+            if first_sources.is_some() {
+                item.media_sources = first_sources;
+            }
+            if episode_count > 0 && item.duration_minutes == 0 {
+                let avg_secs = (total_run_time_ticks / episode_count) / 10_000_000;
+                item.duration_minutes = (avg_secs / 60) as i64;
+                item.total_duration_seconds = Some(avg_secs);
+            }
+        }
+    }
+
+    Ok(item)
 }
 
 #[tauri::command]
