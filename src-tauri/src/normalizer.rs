@@ -21,6 +21,7 @@ pub fn build_image_url(
     tag: Option<&str>,
     max_width: Option<u32>,
     quality: Option<u32>,
+    token: Option<&str>,
 ) -> String {
     let clean = normalize_server_url(server_url);
     if clean.is_empty() || item_id.is_empty() {
@@ -34,10 +35,15 @@ pub fn build_image_url(
     if let Some(w) = max_width {
         query.push(format!("maxWidth={}", w));
     }
+    if let Some(tok) = token {
+        if !tok.is_empty() {
+            query.push(format!("api_key={}", tok));
+        }
+    }
     format!("{}?{}", url, query.join("&"))
 }
 
-pub fn normalize_jellyfin_item(item: &Value, server_url: &str) -> MediaItem {
+pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&str>) -> MediaItem {
     let clean_server = normalize_server_url(server_url);
     let id = item["Id"].as_str().or(item["id"].as_str()).unwrap_or_default().to_string();
     let name = item["Name"].as_str().or(item["name"].as_str()).unwrap_or("Untitled").to_string();
@@ -94,38 +100,94 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str) -> MediaItem {
 
     // Image tags & URLs
     let image_tags = &item["ImageTags"];
-    let primary_tag = image_tags["Primary"].as_str();
+    let primary_tag = image_tags["Primary"].as_str().or(item["PrimaryImageTag"].as_str());
     let backdrop_tags = item["BackdropImageTags"].as_array();
     let first_backdrop_tag = backdrop_tags.and_then(|arr| arr.first()).and_then(|v| v.as_str());
+    let parent_backdrop_tags = item["ParentBackdropImageTags"].as_array();
+    let first_parent_backdrop_tag = parent_backdrop_tags.and_then(|arr| arr.first()).and_then(|v| v.as_str());
+    let parent_backdrop_id = item["ParentBackdropItemId"]
+        .as_str()
+        .or(item["parent_backdrop_item_id"].as_str());
+
     let logo_tag = image_tags["Logo"].as_str();
+    let parent_logo_id = item["ParentLogoItemId"]
+        .as_str()
+        .or(item["parent_logo_item_id"].as_str());
+
     let thumb_tag = image_tags["Thumb"].as_str();
+    let parent_thumb_id = item["ParentThumbItemId"]
+        .as_str()
+        .or(item["parent_thumb_item_id"].as_str());
+    let parent_thumb_tag = item["ParentThumbImageTag"]
+        .as_str()
+        .or(item["SeriesThumbImageTag"].as_str());
+
+    let is_episode = media_type
+        .as_deref()
+        .map(|t| t.eq_ignore_ascii_case("Episode"))
+        .unwrap_or(false)
+        || (item["IndexNumber"].as_i64().is_some() && series_id.is_some());
 
     let poster_url = if let Some(tag) = primary_tag {
-        build_image_url(&clean_server, &id, "Primary", Some(tag), Some(600), Some(90))
+        build_image_url(&clean_server, &id, "Primary", Some(tag), Some(600), Some(90), token)
     } else if let Some(sid) = &series_id {
-        build_image_url(&clean_server, sid, "Primary", None, Some(600), Some(90))
+        build_image_url(&clean_server, sid, "Primary", None, Some(600), Some(90), token)
     } else {
-        String::new()
+        build_image_url(&clean_server, &id, "Primary", None, Some(600), Some(90), token)
     };
 
     let backdrop_url = if let Some(tag) = first_backdrop_tag {
-        build_image_url(&clean_server, &id, "Backdrop", Some(tag), Some(1920), Some(85))
+        build_image_url(&clean_server, &id, "Backdrop/0", Some(tag), Some(1920), Some(85), token)
+    } else if let Some(p_id) = parent_backdrop_id {
+        build_image_url(
+            &clean_server,
+            p_id,
+            "Backdrop/0",
+            first_parent_backdrop_tag,
+            Some(1920),
+            Some(85),
+            token,
+        )
     } else if let Some(sid) = &series_id {
-        build_image_url(&clean_server, sid, "Backdrop", None, Some(1920), Some(85))
+        build_image_url(
+            &clean_server,
+            sid,
+            "Backdrop/0",
+            first_parent_backdrop_tag,
+            Some(1920),
+            Some(85),
+            token,
+        )
+    } else if let Some(tag) = thumb_tag {
+        build_image_url(&clean_server, &id, "Thumb", Some(tag), Some(1920), Some(85), token)
+    } else if !is_episode {
+        // Movies & TV series ALWAYS have Backdrop/0 in Jellyfin
+        build_image_url(&clean_server, &id, "Backdrop/0", None, Some(1920), Some(85), token)
     } else {
         poster_url.clone()
     };
 
     let logo_url = if let Some(tag) = logo_tag {
-        Some(build_image_url(&clean_server, &id, "Logo", Some(tag), Some(800), Some(90)))
+        Some(build_image_url(&clean_server, &id, "Logo", Some(tag), Some(800), Some(90), token))
+    } else if let Some(p_id) = parent_logo_id {
+        Some(build_image_url(&clean_server, p_id, "Logo", None, Some(800), Some(90), token))
     } else if let Some(sid) = &series_id {
-        Some(build_image_url(&clean_server, sid, "Logo", None, Some(800), Some(90)))
+        Some(build_image_url(&clean_server, sid, "Logo", None, Some(800), Some(90), token))
+    } else if !is_episode {
+        Some(build_image_url(&clean_server, &id, "Logo", None, Some(800), Some(90), token))
     } else {
         None
     };
 
     let thumb_url = if let Some(tag) = thumb_tag {
-        Some(build_image_url(&clean_server, &id, "Thumb", Some(tag), Some(600), Some(90)))
+        Some(build_image_url(&clean_server, &id, "Thumb", Some(tag), Some(1920), Some(90), token))
+    } else if let Some(p_id) = parent_thumb_id {
+        Some(build_image_url(&clean_server, p_id, "Thumb", parent_thumb_tag, Some(1920), Some(90), token))
+    } else if is_episode && primary_tag.is_some() {
+        // In Jellyfin, an Episode's Primary image IS the 16:9 episode thumbnail frame!
+        Some(build_image_url(&clean_server, &id, "Primary", primary_tag, Some(600), Some(90), token))
+    } else if is_episode {
+        Some(poster_url.clone())
     } else {
         None
     };
@@ -309,7 +371,7 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str) -> MediaItem {
     }
 }
 
-pub fn normalize_season_item(season: &Value, server_url: &str) -> SeasonItem {
+pub fn normalize_season_item(season: &Value, server_url: &str, token: Option<&str>) -> SeasonItem {
     let clean = normalize_server_url(server_url);
     let id = season["Id"].as_str().unwrap_or_default().to_string();
     let name = season["Name"].as_str().unwrap_or("Season").to_string();
@@ -319,9 +381,8 @@ pub fn normalize_season_item(season: &Value, server_url: &str) -> SeasonItem {
     let overview = season["Overview"].as_str().map(|s| s.to_string());
     let is_played = season["UserData"]["Played"].as_bool();
     let primary_image_tag = season["ImageTags"]["Primary"].as_str().map(|s| s.to_string());
-    let poster_url = primary_image_tag.as_ref().map(|tag| {
-        format!("{}/Items/{}/Images/Primary?tag={}&quality=90&maxWidth=500", clean, id, tag)
-    });
+    let poster_url = Some(build_image_url(&clean, &id, "Primary", primary_image_tag.as_deref(), Some(600), Some(90), token));
+    let backdrop_url = Some(build_image_url(&clean, &series_id, "Backdrop/0", None, Some(1920), Some(85), token));
 
     SeasonItem {
         id,
@@ -331,7 +392,7 @@ pub fn normalize_season_item(season: &Value, server_url: &str) -> SeasonItem {
         season_number,
         overview,
         poster_url,
-        backdrop_url: None,
+        backdrop_url,
         is_played,
         episode_count: None,
         primary_image_tag,

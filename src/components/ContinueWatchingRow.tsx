@@ -74,7 +74,9 @@ export const ContinueWatchingRow: React.FC<ContinueWatchingRowProps> = ({
             subTitle = `${media.year}`;
           }
 
-          const cardImage = media.thumbUrl || media.backdropUrl;
+          const cardImage = isEpisode
+            ? (media.thumbUrl || media.posterUrl || media.backdropUrl)
+            : (media.thumbUrl || media.backdropUrl || media.posterUrl);
 
           return (
             <div
@@ -98,8 +100,11 @@ export const ContinueWatchingRow: React.FC<ContinueWatchingRowProps> = ({
                   alt={mainTitle}
                   className="w-full h-full object-cover group-hover:scale-108 transition-transform duration-300"
                   onError={(e) => {
-                    if (cardImage !== media.backdropUrl) {
-                      (e.target as HTMLImageElement).src = media.backdropUrl;
+                    const img = e.target as HTMLImageElement;
+                    if (isEpisode && img.src !== media.posterUrl && media.posterUrl) {
+                      img.src = media.posterUrl;
+                    } else if (img.src !== media.backdropUrl && media.backdropUrl) {
+                      img.src = media.backdropUrl;
                     }
                   }}
                 />

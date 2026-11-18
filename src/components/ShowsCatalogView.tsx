@@ -148,9 +148,15 @@ export const ShowsCatalogView: React.FC<ShowsCatalogViewProps> = ({
                     }`}
                   >
                     <img
-                      src={ep.backdropUrl || ep.posterUrl}
+                      src={ep.thumbUrl || ep.posterUrl || ep.backdropUrl}
                       alt={ep.title}
                       className="w-full h-full object-cover group-hover:scale-108 transition-transform duration-300"
+                      onError={(e) => {
+                        const img = e.target as HTMLImageElement;
+                        if (img.src !== ep.backdropUrl && ep.backdropUrl) {
+                          img.src = ep.backdropUrl;
+                        }
+                      }}
                     />
 
                     {/* SxxExx Tag */}

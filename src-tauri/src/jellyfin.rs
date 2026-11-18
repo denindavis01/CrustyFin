@@ -120,6 +120,14 @@ pub struct JellyfinItem {
     pub official_rating: Option<String>,
     #[serde(rename = "DateCreated")]
     pub date_created: Option<String>,
+    #[serde(rename = "ParentBackdropItemId")]
+    pub parent_backdrop_item_id: Option<String>,
+    #[serde(rename = "ParentBackdropImageTags")]
+    pub parent_backdrop_image_tags: Option<Vec<String>>,
+    #[serde(rename = "ParentLogoItemId")]
+    pub parent_logo_item_id: Option<String>,
+    #[serde(rename = "ParentLogoImageTag")]
+    pub parent_logo_image_tag: Option<String>,
     #[serde(rename = "ParentThumbItemId")]
     pub parent_thumb_item_id: Option<String>,
     #[serde(rename = "ParentThumbImageTag")]
@@ -261,7 +269,7 @@ impl JellyfinService {
         token: &str,
     ) -> Result<Vec<JellyfinItem>> {
         let url = format!(
-            "{}/Users/{}/Items/Resume?Limit=12&MediaTypes=Video&Fields=Overview,Genres,PrimaryImageAspectRatio,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag",
+            "{}/Users/{}/Items/Resume?Limit=12&MediaTypes=Video&Fields=Overview,Genres,PrimaryImageAspectRatio,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ImageTags",
             server_url.trim_end_matches('/'),
             user_id
         );
@@ -284,7 +292,7 @@ impl JellyfinService {
         token: &str,
     ) -> Result<Vec<JellyfinItem>> {
         let url = format!(
-            "{}/Shows/NextUp?userId={}&Limit=12&Fields=Overview,Genres,PrimaryImageAspectRatio,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating",
+            "{}/Shows/NextUp?userId={}&Limit=12&Fields=Overview,Genres,PrimaryImageAspectRatio,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ImageTags",
             server_url.trim_end_matches('/'),
             user_id
         );
@@ -314,7 +322,7 @@ impl JellyfinService {
         let mut query_params = vec![
             ("Recursive", "true".to_string()),
             ("Limit", limit.unwrap_or(500).to_string()),
-            ("Fields", "Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,AlbumArtist,DateCreated".to_string()),
+            ("Fields", "Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,AlbumArtist,DateCreated,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags".to_string()),
         ];
 
         if let Some(pid) = parent_id {
@@ -412,7 +420,7 @@ impl JellyfinService {
         token: &str,
     ) -> Result<Vec<JellyfinItem>> {
         let url = format!(
-            "{}/Shows/{}/Episodes?userId={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio",
+            "{}/Shows/{}/Episodes?userId={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags",
             server_url.trim_end_matches('/'),
             series_id,
             user_id
@@ -489,7 +497,7 @@ impl JellyfinService {
         token: &str,
     ) -> Result<serde_json::Value> {
         let url = format!(
-            "{}/Users/{}/Items/{}?Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,AlbumArtist,DateCreated,People,Studios,Taglines,Chapters",
+            "{}/Users/{}/Items/{}?Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,AlbumArtist,DateCreated,People,Studios,Taglines,Chapters,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags",
             server_url.trim_end_matches('/'),
             user_id,
             item_id
@@ -516,7 +524,7 @@ impl JellyfinService {
         token: &str,
     ) -> Result<Vec<serde_json::Value>> {
         let url = format!(
-            "{}/Shows/{}/Seasons?userId={}&Fields=Overview,PrimaryImageAspectRatio,UserData",
+            "{}/Shows/{}/Seasons?userId={}&Fields=Overview,PrimaryImageAspectRatio,UserData,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ImageTags",
             server_url.trim_end_matches('/'),
             series_id,
             user_id
@@ -545,7 +553,7 @@ impl JellyfinService {
         token: &str,
     ) -> Result<Vec<serde_json::Value>> {
         let url = format!(
-            "{}/Shows/{}/Episodes?seasonId={}&userId={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData",
+            "{}/Shows/{}/Episodes?seasonId={}&userId={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags",
             server_url.trim_end_matches('/'),
             series_id,
             season_id,

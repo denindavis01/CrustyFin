@@ -1741,6 +1741,11 @@ export function buildHlsStreamUrl(session: JellyfinSession, itemId: string): str
 }
 
 function mapJellyfinItemToMedia(item: any, session: JellyfinSession): MediaItem {
+  // If item was already normalized by our Rust backend, preserve it completely
+  if (item && item.id && item.backdropUrl && item.posterUrl && typeof item.directPlaySupported === 'boolean') {
+    return item as MediaItem;
+  }
+
   const id = item.Id || item.id || '';
   const title = item.Name || item.name || item.Title || item.title || 'Untitled';
   const rawType = item.Type || item.item_type || item.ItemType || item.type || 'Movie';
@@ -1851,7 +1856,10 @@ function mapJellyfinItemToMedia(item: any, session: JellyfinSession): MediaItem 
       })
     : [];
 
-  const posterUrl = `${session.serverUrl}/Items/${id}/Images/Primary?maxWidth=600&api_key=${session.token}`;
+  const posterUrl =
+    item.posterUrl ||
+    item.poster_url ||
+    `${session.serverUrl}/Items/${id}/Images/Primary?maxWidth=600&api_key=${session.token}`;
   
   const backdropTags = item.BackdropImageTags || item.backdrop_image_tags;
   const parentBackdropTags = item.ParentBackdropImageTags || item.parent_backdrop_image_tags;
@@ -1862,28 +1870,40 @@ function mapJellyfinItemToMedia(item: any, session: JellyfinSession): MediaItem 
     item.series_id ||
     seriesId;
 
-  let backdropUrl = posterUrl;
-  if (Array.isArray(backdropTags) && backdropTags.length > 0) {
-    backdropUrl = `${session.serverUrl}/Items/${id}/Images/Backdrop/0?maxWidth=1920&api_key=${session.token}`;
-  } else if (parentBackdropId && Array.isArray(parentBackdropTags) && parentBackdropTags.length > 0) {
-    backdropUrl = `${session.serverUrl}/Items/${parentBackdropId}/Images/Backdrop/0?maxWidth=1920&api_key=${session.token}`;
-  } else if (parentBackdropId) {
-    backdropUrl = `${session.serverUrl}/Items/${parentBackdropId}/Images/Backdrop/0?maxWidth=1920&api_key=${session.token}`;
-  } else if (item.ImageTags?.Thumb) {
-    backdropUrl = `${session.serverUrl}/Items/${id}/Images/Thumb?maxWidth=1920&api_key=${session.token}`;
+  let backdropUrl =
+    item.backdropUrl && item.backdropUrl !== posterUrl
+      ? item.backdropUrl
+      : item.backdrop_url && item.backdrop_url !== posterUrl
+      ? item.backdrop_url
+      : undefined;
+
+  if (!backdropUrl) {
+    if (Array.isArray(backdropTags) && backdropTags.length > 0) {
+      backdropUrl = `${session.serverUrl}/Items/${id}/Images/Backdrop/0?maxWidth=1920&api_key=${session.token}`;
+    } else if (parentBackdropId && Array.isArray(parentBackdropTags) && parentBackdropTags.length > 0) {
+      backdropUrl = `${session.serverUrl}/Items/${parentBackdropId}/Images/Backdrop/0?maxWidth=1920&api_key=${session.token}`;
+    } else if (parentBackdropId) {
+      backdropUrl = `${session.serverUrl}/Items/${parentBackdropId}/Images/Backdrop/0?maxWidth=1920&api_key=${session.token}`;
+    } else if (item.ImageTags?.Thumb) {
+      backdropUrl = `${session.serverUrl}/Items/${id}/Images/Thumb?maxWidth=1920&api_key=${session.token}`;
+    } else {
+      backdropUrl = item.backdropUrl || item.backdrop_url || posterUrl;
+    }
   }
 
   const logoTags = item.ImageTags?.Logo || item.image_tags?.Logo || item.image_tags?.logo;
   const parentLogoId = item.ParentLogoItemId || item.parent_logo_item_id || item.SeriesId || item.series_id || seriesId;
   const parentLogoTag = item.ParentLogoImageTag || item.parent_logo_image_tag;
 
-  let logoUrl: string | undefined = undefined;
-  if (logoTags) {
-    logoUrl = `${session.serverUrl}/Items/${id}/Images/Logo?maxWidth=800&api_key=${session.token}`;
-  } else if (parentLogoId && parentLogoTag) {
-    logoUrl = `${session.serverUrl}/Items/${parentLogoId}/Images/Logo?maxWidth=800&api_key=${session.token}`;
-  } else if (id) {
-    logoUrl = `${session.serverUrl}/Items/${id}/Images/Logo?maxWidth=800&api_key=${session.token}`;
+  let logoUrl: string | undefined = item.logoUrl || item.logo_url || undefined;
+  if (!logoUrl) {
+    if (logoTags) {
+      logoUrl = `${session.serverUrl}/Items/${id}/Images/Logo?maxWidth=800&api_key=${session.token}`;
+    } else if (parentLogoId && parentLogoTag) {
+      logoUrl = `${session.serverUrl}/Items/${parentLogoId}/Images/Logo?maxWidth=800&api_key=${session.token}`;
+    } else if (id) {
+      logoUrl = `${session.serverUrl}/Items/${id}/Images/Logo?maxWidth=800&api_key=${session.token}`;
+    }
   }
 
   const streamUrl = buildStreamUrl(session, id);
@@ -1901,15 +1921,22 @@ function mapJellyfinItemToMedia(item: any, session: JellyfinSession): MediaItem 
     item.SeriesThumbImageTag ||
     item.series_thumb_image_tag;
 
-  let thumbUrl: string | undefined = undefined;
-  if (thumbTag) {
-    thumbUrl = `${session.serverUrl}/Items/${id}/Images/Thumb?maxWidth=1920&tag=${thumbTag}&api_key=${session.token}`;
-  } else if (parentThumbId && parentThumbTag) {
-    thumbUrl = `${session.serverUrl}/Items/${parentThumbId}/Images/Thumb?maxWidth=1920&tag=${parentThumbTag}&api_key=${session.token}`;
-  } else if (thumbTag) {
-    thumbUrl = `${session.serverUrl}/Items/${id}/Images/Thumb?maxWidth=1920&api_key=${session.token}`;
-  } else if (parentThumbId) {
-    thumbUrl = `${session.serverUrl}/Items/${parentThumbId}/Images/Thumb?maxWidth=1920&api_key=${session.token}`;
+  let thumbUrl: string | undefined = item.thumbUrl || item.thumb_url || undefined;
+  if (!thumbUrl) {
+    if (thumbTag) {
+      thumbUrl = `${session.serverUrl}/Items/${id}/Images/Thumb?maxWidth=1920&tag=${thumbTag}&api_key=${session.token}`;
+    } else if (parentThumbId && parentThumbTag) {
+      thumbUrl = `${session.serverUrl}/Items/${parentThumbId}/Images/Thumb?maxWidth=1920&tag=${parentThumbTag}&api_key=${session.token}`;
+    } else if (rawType === 'Episode' && (item.ImageTags?.Primary || item.PrimaryImageTag)) {
+      // In Jellyfin, an episode's Primary image IS its 16:9 episode thumbnail frame!
+      thumbUrl = `${session.serverUrl}/Items/${id}/Images/Primary?maxWidth=600&api_key=${session.token}`;
+    } else if (thumbTag) {
+      thumbUrl = `${session.serverUrl}/Items/${id}/Images/Thumb?maxWidth=1920&api_key=${session.token}`;
+    } else if (parentThumbId) {
+      thumbUrl = `${session.serverUrl}/Items/${parentThumbId}/Images/Thumb?maxWidth=1920&api_key=${session.token}`;
+    } else if (rawType === 'Episode') {
+      thumbUrl = posterUrl;
+    }
   }
 
   return {

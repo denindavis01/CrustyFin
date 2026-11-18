@@ -1011,7 +1011,7 @@ export const MediaDetailsPage: React.FC<MediaDetailsPageProps> = ({
                       {/* Direct-Fit Episode Thumbnail Card */}
                       <div className="relative aspect-video w-full rounded-[18px] overflow-hidden bg-zinc-900 shadow-lg group-hover:ring-2 group-hover:ring-inset group-hover:ring-white/80 group-hover:shadow-2xl transition-all duration-200">
                         <img
-                          src={ep.backdropUrl || ep.posterUrl}
+                          src={ep.thumbUrl || ep.posterUrl || ep.backdropUrl || detailedItem.backdropUrl}
                           alt={ep.title}
                           className="w-full h-full object-cover group-hover:scale-108 transition-transform duration-300"
                           onError={(e) => {

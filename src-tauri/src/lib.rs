@@ -112,11 +112,12 @@ async fn fetch_resume_items(
         .map_err(|e| format!("Failed to fetch continue watching: {:#}", e))?;
 
     let s_url = server_url.clone();
+    let s_tok = token.clone();
     let normalized = raw_items
         .into_iter()
         .map(|item| {
             let val = serde_json::to_value(&item).unwrap_or_default();
-            normalize_jellyfin_item(&val, &s_url)
+            normalize_jellyfin_item(&val, &s_url, Some(&s_tok))
         })
         .collect();
 
@@ -136,11 +137,12 @@ async fn fetch_nextup_items(
         .map_err(|e| format!("Failed to fetch next up: {:#}", e))?;
 
     let s_url = server_url.clone();
+    let s_tok = token.clone();
     let normalized = raw_items
         .into_iter()
         .map(|item| {
             let val = serde_json::to_value(&item).unwrap_or_default();
-            normalize_jellyfin_item(&val, &s_url)
+            normalize_jellyfin_item(&val, &s_url, Some(&s_tok))
         })
         .collect();
 
@@ -170,11 +172,12 @@ async fn fetch_library_items(
         .map_err(|e| format!("Failed to fetch library items: {:#}", e))?;
 
     let s_url = server_url.clone();
+    let s_tok = token.clone();
     let normalized = raw_items
         .into_iter()
         .map(|item| {
             let val = serde_json::to_value(&item).unwrap_or_default();
-            normalize_jellyfin_item(&val, &s_url)
+            normalize_jellyfin_item(&val, &s_url, Some(&s_tok))
         })
         .collect();
 
@@ -194,7 +197,7 @@ async fn fetch_item_details(
         .await
         .map_err(|e| format!("Failed to fetch item details: {:#}", e))?;
 
-    Ok(normalize_jellyfin_item(&raw, &server_url))
+    Ok(normalize_jellyfin_item(&raw, &server_url, Some(&token)))
 }
 
 #[tauri::command]
@@ -211,9 +214,10 @@ async fn fetch_show_seasons(
         .map_err(|e| format!("Failed to fetch seasons: {:#}", e))?;
 
     let s_url = server_url.clone();
+    let s_tok = token.clone();
     let list = raw_list
         .into_iter()
-        .map(|v| normalize_season_item(&v, &s_url))
+        .map(|v| normalize_season_item(&v, &s_url, Some(&s_tok)))
         .collect();
 
     Ok(list)
@@ -234,9 +238,10 @@ async fn fetch_season_episodes(
         .map_err(|e| format!("Failed to fetch season episodes: {:#}", e))?;
 
     let s_url = server_url.clone();
+    let s_tok = token.clone();
     let list = raw_list
         .into_iter()
-        .map(|v| normalize_jellyfin_item(&v, &s_url))
+        .map(|v| normalize_jellyfin_item(&v, &s_url, Some(&s_tok)))
         .collect();
 
     Ok(list)
@@ -256,11 +261,12 @@ async fn fetch_series_episodes(
         .map_err(|e| format!("Failed to fetch episodes: {:#}", e))?;
 
     let s_url = server_url.clone();
+    let s_tok = token.clone();
     let normalized = raw_items
         .into_iter()
         .map(|item| {
             let val = serde_json::to_value(&item).unwrap_or_default();
-            normalize_jellyfin_item(&val, &s_url)
+            normalize_jellyfin_item(&val, &s_url, Some(&s_tok))
         })
         .collect();
 
@@ -626,7 +632,7 @@ async fn fetch_server_sessions(
             let app_version = s["ApplicationVersion"].as_str().map(|a| a.to_string());
 
             let now_playing = if s["NowPlayingItem"].is_object() {
-                Some(normalize_jellyfin_item(&s["NowPlayingItem"], &server_url))
+                Some(normalize_jellyfin_item(&s["NowPlayingItem"], &server_url, Some(&token)))
             } else {
                 None
             };
