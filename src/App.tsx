@@ -42,6 +42,64 @@ import {
 } from './services/jellyfinApi';
 import { Loader2, CheckCircle2, Film, Tv, Lock } from 'lucide-react';
 
+const getInitialDetailsMedia = (): MediaItem | null => {
+  try {
+    const hash = window.location.hash;
+    const rawStored = sessionStorage.getItem('crustyfin_active_details_item');
+    if (rawStored) {
+      const parsed = JSON.parse(rawStored) as MediaItem;
+      if (parsed && parsed.id) {
+        if (hash.startsWith('#/details/')) {
+          const hashId = hash.slice(10);
+          if (hashId === parsed.id) {
+            return parsed;
+          }
+        } else {
+          return parsed;
+        }
+      }
+    }
+    if (hash.startsWith('#/details/')) {
+      const hashId = hash.slice(10);
+      if (hashId) {
+        return {
+          id: hashId,
+          title: 'Loading...',
+          year: new Date().getFullYear(),
+          rating: '',
+          resolution: '1080p',
+          audioCodec: '',
+          durationMinutes: 0,
+          overview: '',
+          genres: [],
+          backdropUrl: '',
+          posterUrl: '',
+          directPlaySupported: false,
+        };
+      }
+    }
+  } catch (e) {
+    console.warn('Could not restore details item:', e);
+  }
+  return null;
+};
+
+const getInitialViewId = (): string => {
+  try {
+    return sessionStorage.getItem('crustyfin_active_view_id') || 'all';
+  } catch {
+    return 'all';
+  }
+};
+
+const getInitialCollectionType = (): string | undefined => {
+  try {
+    return sessionStorage.getItem('crustyfin_active_collection_type') || undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 export const App: React.FC = () => {
   const [session, setSession] = useState<JellyfinSession | null>(getStoredSession);
   const [sessionAuthFailed, setSessionAuthFailed] = useState<boolean>(false);
@@ -49,8 +107,8 @@ export const App: React.FC = () => {
     { id: 'movies', name: 'Movies', collectionType: 'movies' },
     { id: 'tvshows', name: 'TV Shows', collectionType: 'tvshows' },
   ]);
-  const [selectedViewId, setSelectedViewId] = useState<string>('all');
-  const [selectedCollectionType, setSelectedCollectionType] = useState<string | undefined>(undefined);
+  const [selectedViewId, setSelectedViewId] = useState<string>(getInitialViewId);
+  const [selectedCollectionType, setSelectedCollectionType] = useState<string | undefined>(getInitialCollectionType);
   const [activeNavId, setActiveNavId] = useState<string>('');
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
   const [isProfileSwitcherOpen, setIsProfileSwitcherOpen] = useState<boolean>(false);
@@ -70,8 +128,100 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  // Dedicated Detailed Page Navigation State
-  const [selectedMediaForDetails, setSelectedMediaForDetails] = useState<MediaItem | null>(null);
+  // Dedicated Detailed Page Navigation State (restored on refresh)
+  const [selectedMediaForDetails, setSelectedMediaForDetails] = useState<MediaItem | null>(getInitialDetailsMedia);
+
+  const handleOpenDetails = useCallback((media: MediaItem) => {
+    setSelectedMediaForDetails(media);
+    try {
+      sessionStorage.setItem('crustyfin_active_details_item', JSON.stringify(media));
+      sessionStorage.setItem('crustyfin_active_details_id', media.id);
+    } catch (e) {
+      console.warn('Failed to save details media to sessionStorage:', e);
+    }
+    window.location.hash = `#/details/${media.id}`;
+  }, []);
+
+  const handleCloseDetails = useCallback(() => {
+    setSelectedMediaForDetails(null);
+    try {
+      sessionStorage.removeItem('crustyfin_active_details_item');
+      sessionStorage.removeItem('crustyfin_active_details_id');
+    } catch {}
+    if (window.location.hash.startsWith('#/details')) {
+      try {
+        history.replaceState(null, '', window.location.pathname + window.location.search);
+      } catch {
+        window.location.hash = '';
+      }
+    }
+  }, []);
+
+  // Ensure hash matches initial state if restored from sessionStorage
+  useEffect(() => {
+    if (selectedMediaForDetails && !window.location.hash.startsWith('#/details/')) {
+      window.location.hash = `#/details/${selectedMediaForDetails.id}`;
+    }
+  }, []);
+
+  // Listen for browser Back/Forward (Alt+Left, Alt+Right, or popstate)
+  useEffect(() => {
+    const handleHashOrPopState = () => {
+      const hash = window.location.hash;
+      if (!hash.startsWith('#/details/')) {
+        setSelectedMediaForDetails(null);
+        try {
+          sessionStorage.removeItem('crustyfin_active_details_item');
+          sessionStorage.removeItem('crustyfin_active_details_id');
+        } catch {}
+      } else {
+        const hashId = hash.slice(10);
+        if (hashId && (!selectedMediaForDetails || selectedMediaForDetails.id !== hashId)) {
+          const raw = sessionStorage.getItem('crustyfin_active_details_item');
+          if (raw) {
+            try {
+              const parsed = JSON.parse(raw);
+              if (parsed.id === hashId) {
+                setSelectedMediaForDetails(parsed);
+                return;
+              }
+            } catch {}
+          }
+          setSelectedMediaForDetails({
+            id: hashId,
+            title: 'Loading...',
+            year: new Date().getFullYear(),
+            rating: '',
+            resolution: '1080p',
+            audioCodec: '',
+            durationMinutes: 0,
+            overview: '',
+            genres: [],
+            backdropUrl: '',
+            posterUrl: '',
+            directPlaySupported: false,
+          });
+        }
+      }
+    };
+
+    window.addEventListener('hashchange', handleHashOrPopState);
+    window.addEventListener('popstate', handleHashOrPopState);
+    return () => {
+      window.removeEventListener('hashchange', handleHashOrPopState);
+      window.removeEventListener('popstate', handleHashOrPopState);
+    };
+  }, [selectedMediaForDetails]);
+
+  // Keep sessionStorage in sync whenever selectedMediaForDetails updates
+  useEffect(() => {
+    if (selectedMediaForDetails) {
+      try {
+        sessionStorage.setItem('crustyfin_active_details_item', JSON.stringify(selectedMediaForDetails));
+        sessionStorage.setItem('crustyfin_active_details_id', selectedMediaForDetails.id);
+      } catch {}
+    }
+  }, [selectedMediaForDetails]);
 
   // Real items from server segregated by category
   const [resumeItems, setResumeItems] = useState<MediaItem[]>([]);
@@ -119,12 +269,12 @@ export const App: React.FC = () => {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && selectedMediaForDetails) {
-        setSelectedMediaForDetails(null);
+        handleCloseDetails();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedMediaForDetails]);
+  }, [selectedMediaForDetails, handleCloseDetails]);
 
   // Dedicated Library View identifiers
   const movieView = useMemo(
@@ -387,14 +537,22 @@ export const App: React.FC = () => {
 
   const handleSelectView = (viewId: string, collectionType?: string) => {
     // When switching tabs, exit any open details page
-    setSelectedMediaForDetails(null);
+    handleCloseDetails();
     setSelectedViewId(viewId);
     setSelectedCollectionType(collectionType);
+    try {
+      sessionStorage.setItem('crustyfin_active_view_id', viewId);
+      if (collectionType) {
+        sessionStorage.setItem('crustyfin_active_collection_type', collectionType);
+      } else {
+        sessionStorage.removeItem('crustyfin_active_collection_type');
+      }
+    } catch {}
   };
 
   const handleSessionUpdated = (newSession: JellyfinSession | null) => {
     setSession(newSession);
-    setSelectedMediaForDetails(null);
+    handleCloseDetails();
     // Immediately clear previous server/profile media so old library items don't linger
     setResumeItems([]);
     setNextUpItems([]);
@@ -419,13 +577,20 @@ export const App: React.FC = () => {
   const handleProfileSwitched = (newSession: JellyfinSession) => {
     handleSessionUpdated(newSession);
     setSelectedViewId('all');
+    try {
+      sessionStorage.setItem('crustyfin_active_view_id', 'all');
+      sessionStorage.removeItem('crustyfin_active_collection_type');
+    } catch {}
     showToast(`✓ Connected to ${newSession.serverName || 'Jellyfin'} as ${newSession.username}`);
   };
 
   const handleSignOut = () => {
     clearSession(true);
     handleSessionUpdated(null);
-    setSelectedMediaForDetails(null);
+    handleCloseDetails();
+    try {
+      sessionStorage.clear();
+    } catch {}
     showToast('Signed out of Jellyfin profile');
   };
 
@@ -621,7 +786,7 @@ export const App: React.FC = () => {
             onOpenSearch={() => setIsSearchOpen(true)}
             onOpenServerDashboard={() => setIsServerDashboardOpen(true)}
             controllerConnected={controllerConnected}
-            onBack={selectedMediaForDetails ? () => setSelectedMediaForDetails(null) : undefined}
+            onBack={selectedMediaForDetails ? handleCloseDetails : undefined}
           />
         </div>
       </header>
@@ -676,11 +841,11 @@ export const App: React.FC = () => {
             <MediaDetailsPage
               media={selectedMediaForDetails}
               session={session}
-              onBack={() => setSelectedMediaForDetails(null)}
+              onBack={handleCloseDetails}
               onPlay={handlePlayMpv}
               onToggleWatched={handleToggleWatched}
               onToggleFavorite={handleToggleFavorite}
-              onSelectMedia={(item) => setSelectedMediaForDetails(item)}
+              onSelectMedia={handleOpenDetails}
             />
           </div>
         ) : isMoviesPage ? (
@@ -689,7 +854,7 @@ export const App: React.FC = () => {
             <MoviesCatalogView
               movies={activeMovies}
               onPlay={handlePlayMpv}
-              onOpenDetails={(media) => setSelectedMediaForDetails(media)}
+              onOpenDetails={handleOpenDetails}
               onToggleWatched={handleToggleWatched}
               onToggleFavorite={handleToggleFavorite}
               activeNavId={activeNavId}
@@ -704,7 +869,7 @@ export const App: React.FC = () => {
               shows={activeShows}
               nextUpItems={nextUpItems}
               onPlay={handlePlayMpv}
-              onOpenDetails={(media) => setSelectedMediaForDetails(media)}
+              onOpenDetails={handleOpenDetails}
               onToggleWatched={handleToggleWatched}
               onToggleFavorite={handleToggleFavorite}
               activeNavId={activeNavId}
@@ -718,7 +883,7 @@ export const App: React.FC = () => {
             <YouTubeCatalogView
               videos={allYouTube}
               onPlay={handlePlayMpv}
-              onOpenDetails={(media) => setSelectedMediaForDetails(media)}
+              onOpenDetails={handleOpenDetails}
               onToggleWatched={handleToggleWatched}
               onToggleFavorite={handleToggleFavorite}
               activeNavId={activeNavId}
@@ -734,7 +899,7 @@ export const App: React.FC = () => {
               session={session}
               parentId={musicView?.id}
               onPlay={handlePlayMpv}
-              onOpenDetails={(media) => setSelectedMediaForDetails(media)}
+              onOpenDetails={handleOpenDetails}
               onToggleWatched={handleToggleWatched}
               onToggleFavorite={handleToggleFavorite}
               activeNavId={activeNavId}
@@ -750,7 +915,7 @@ export const App: React.FC = () => {
               <HeroMediaBanner
                 items={spotlightItems}
                 onPlay={handlePlayMpv}
-                onOpenDetails={(media) => setSelectedMediaForDetails(media)}
+                onOpenDetails={handleOpenDetails}
                 onToggleWatched={handleToggleWatched}
                 onToggleFavorite={handleToggleFavorite}
                 activeNavId={activeNavId}
@@ -772,7 +937,7 @@ export const App: React.FC = () => {
                 <ContinueWatchingRow
                   items={activeResumeItems}
                   onPlay={handlePlayMpv}
-                  onOpenDetails={(media) => setSelectedMediaForDetails(media)}
+                  onOpenDetails={handleOpenDetails}
                   onToggleWatched={handleToggleWatched}
                   onToggleFavorite={handleToggleFavorite}
                   activeNavId={activeNavId}
@@ -787,7 +952,7 @@ export const App: React.FC = () => {
                   icon={<Film className="w-4 h-4 text-amber-400" />}
                   items={activeRecentlyAddedMovies}
                   onPlay={handlePlayMpv}
-                  onOpenDetails={(media) => setSelectedMediaForDetails(media)}
+                  onOpenDetails={handleOpenDetails}
                   onToggleWatched={handleToggleWatched}
                   onToggleFavorite={handleToggleFavorite}
                   activeNavId={activeNavId}
@@ -802,7 +967,7 @@ export const App: React.FC = () => {
                   icon={<Tv className="w-4 h-4 text-amber-400" />}
                   items={activeRecentlyAddedShows}
                   onPlay={handlePlayMpv}
-                  onOpenDetails={(media) => setSelectedMediaForDetails(media)}
+                  onOpenDetails={handleOpenDetails}
                   onToggleWatched={handleToggleWatched}
                   onToggleFavorite={handleToggleFavorite}
                   activeNavId={activeNavId}
@@ -862,7 +1027,7 @@ export const App: React.FC = () => {
         shows={allShows}
         youtube={allYouTube}
         onPlay={handlePlayMpv}
-        onOpenDetails={(media) => setSelectedMediaForDetails(media)}
+        onOpenDetails={handleOpenDetails}
       />
 
       {/* Preferences & Server Connection Settings Modal */}

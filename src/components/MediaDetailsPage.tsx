@@ -193,6 +193,16 @@ export const MediaDetailsPage: React.FC<MediaDetailsPageProps> = ({
     setLogoFailed(false);
   }, [detailedItem.id]);
 
+  // Keep sessionStorage in sync whenever detailedItem updates with fresh server data
+  useEffect(() => {
+    if (detailedItem && detailedItem.id) {
+      try {
+        sessionStorage.setItem('crustyfin_active_details_item', JSON.stringify(detailedItem));
+        sessionStorage.setItem('crustyfin_active_details_id', detailedItem.id);
+      } catch {}
+    }
+  }, [detailedItem]);
+
   // Fetch full item details
   useEffect(() => {
     let isMounted = true;
