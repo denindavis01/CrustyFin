@@ -105,7 +105,11 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
       setServers(saved);
       const activeUrl = normalizeServerUrl(session?.serverUrl || serverUrl || saved[0]?.url || '');
       setSelectedServerUrl(activeUrl);
-      setView(initialView);
+      if (saved.length === 0) {
+        setView('add_server');
+      } else {
+        setView(initialView);
+      }
       setSelectedUserForPassword(null);
       setPassword('');
       setAuthError(null);
@@ -494,6 +498,10 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
     setServers(updated);
     setConfirmDeleteServerId(null);
 
+    if (session && normalizeServerUrl(session.serverUrl).toLowerCase() === normalizeServerUrl(srv.url).toLowerCase()) {
+      onSignOut();
+    }
+
     if (normalizeServerUrl(selectedServerUrl).toLowerCase() === normalizeServerUrl(srv.url).toLowerCase()) {
       const nextServer = updated[0];
       if (nextServer) {
@@ -646,12 +654,14 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
                   <Plus className="w-3.5 h-3.5 stroke-[3]" />
                   <span>Add Server</span>
                 </button>
-                <button
-                  onClick={() => setView('profiles')}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold text-zinc-300 hover:text-white bg-white/5 hover:bg-white/10 border border-white/10 transition-colors cursor-pointer"
-                >
-                  <span>View Profiles</span>
-                </button>
+                {servers.length > 0 && (
+                  <button
+                    onClick={() => setView('profiles')}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold text-zinc-300 hover:text-white bg-white/5 hover:bg-white/10 border border-white/10 transition-colors cursor-pointer"
+                  >
+                    <span>View Profiles</span>
+                  </button>
+                )}
               </>
             )}
 
@@ -992,8 +1002,31 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
         {view === 'servers' && (
           <div className="w-full flex flex-col max-h-[64vh] overflow-y-auto no-scrollbar px-1">
             {/* List of Servers */}
-            <div className="w-full flex flex-col gap-3">
-              {servers.map((srv) => {
+            {servers.length === 0 ? (
+              <div className="w-full py-12 flex flex-col items-center justify-center text-center">
+                <div className="w-12 h-12 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-zinc-400 mb-3">
+                  <Server className="w-6 h-6" />
+                </div>
+                <h4 className="font-bold text-white text-base mb-1">No Saved Jellyfin Servers</h4>
+                <p className="text-xs text-zinc-400 max-w-xs mb-4">
+                  Add a Jellyfin server to start streaming your media library.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setView('add_server');
+                    setNewServerAddress('');
+                    setNewServerName('');
+                    setNewServerTestResult(null);
+                  }}
+                  className="px-5 py-2 rounded-full bg-white text-black font-extrabold text-xs uppercase tracking-wider hover:bg-zinc-200 transition-colors shadow-lg cursor-pointer"
+                >
+                  + Add Server
+                </button>
+              </div>
+            ) : (
+              <div className="w-full flex flex-col gap-3">
+                {servers.map((srv) => {
                 const isSelected = normalizeServerUrl(srv.url).toLowerCase() === selectedServerUrl.toLowerCase();
                 const isCurrentPlayingServer =
                   session && normalizeServerUrl(session.serverUrl).toLowerCase() === normalizeServerUrl(srv.url).toLowerCase();
@@ -1145,42 +1178,41 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
                         <Edit3 className="w-3.5 h-3.5" />
                       </button>
 
-                      {servers.length > 1 && (
-                        confirmDeleteServerId === srv.id ? (
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteServer(srv)}
-                              className="px-2.5 py-1 rounded-full bg-rose-500 hover:bg-rose-600 text-white text-[10px] font-extrabold transition-colors cursor-pointer"
-                            >
-                              Delete?
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteServerId(null)}
-                              className="px-2 py-1 rounded-full bg-zinc-800 text-zinc-400 text-[10px] transition-colors cursor-pointer"
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        ) : (
+                      {confirmDeleteServerId === srv.id ? (
+                        <div className="flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => setConfirmDeleteServerId(srv.id)}
-                            className="w-8 h-8 rounded-full bg-white/5 hover:bg-rose-500/20 text-zinc-400 hover:text-rose-400 flex items-center justify-center transition-colors cursor-pointer"
-                            title="Remove server"
+                            onClick={() => handleDeleteServer(srv)}
+                            className="px-2.5 py-1 rounded-full bg-rose-500 hover:bg-rose-600 text-white text-[10px] font-extrabold transition-colors cursor-pointer"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete?
                           </button>
-                        )
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteServerId(null)}
+                            className="px-2 py-1 rounded-full bg-zinc-800 text-zinc-400 text-[10px] transition-colors cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteServerId(srv.id)}
+                          className="w-8 h-8 rounded-full bg-white/5 hover:bg-rose-500/20 text-zinc-400 hover:text-rose-400 flex items-center justify-center transition-colors cursor-pointer"
+                          title="Remove server"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       )}
                     </div>
                   </div>
                 );
               })}
             </div>
-          </div>
-        )}
+          )}
+        </div>
+      )}
 
         {/* VIEW 5: ADD NEW SERVER */}
         {view === 'add_server' && (

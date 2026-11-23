@@ -440,19 +440,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             Switch
                           </button>
                         )}
-                        {savedServersList.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              removeServer(srv.id);
-                              setSavedServersList(getSavedServers());
-                            }}
-                            className="w-7 h-7 rounded-lg bg-white/5 hover:bg-rose-500/20 text-zinc-400 hover:text-rose-400 flex items-center justify-center transition-colors cursor-pointer"
-                            title="Remove server"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            removeServer(srv.id);
+                            if (currentSession && normalizeServerUrl(currentSession.serverUrl).toLowerCase() === normalizeServerUrl(srv.url).toLowerCase()) {
+                              clearSession();
+                              onSessionUpdated(null);
+                            }
+                            setSavedServersList(getSavedServers());
+                          }}
+                          className="w-7 h-7 rounded-lg bg-white/5 hover:bg-rose-500/20 text-zinc-400 hover:text-rose-400 flex items-center justify-center transition-colors cursor-pointer"
+                          title="Remove server"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
                   );

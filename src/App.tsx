@@ -14,7 +14,6 @@ import { ProfileSwitcherModal } from './components/ProfileSwitcherModal';
 import { EditImagesModal } from './components/EditImagesModal';
 import { ServerDashboardModal } from './components/ServerDashboardModal';
 import { MediaContextMenuProvider } from './context/MediaContextMenuContext';
-import { mockContinueWatching, mockLibraryItems } from './data/mockMedia';
 import { MediaItem, LibraryView } from './types/media';
 import { useSpatialNav } from './hooks/useSpatialNav';
 import {
@@ -257,11 +256,9 @@ export const App: React.FC = () => {
         }
       });
     } else {
-      // First-run without session: prompt user to configure server
-      const servers = getSavedServers();
-      if (servers.length === 0) {
-        setIsSettingsOpen(true);
-      }
+      // No server connected: open Connect Server modal
+      setProfileSwitcherInitialView('servers');
+      setIsProfileSwitcherOpen(true);
     }
   }, [session]);
 
@@ -698,7 +695,7 @@ export const App: React.FC = () => {
     }
 
     if (unwatchedWithBackdrop.length === 0) {
-      return session ? [] : mockContinueWatching.filter((m) => !m.isPlayed);
+      return [];
     }
 
     // Pseudo-random hash sort tied to the unique launch seed
@@ -717,9 +714,9 @@ export const App: React.FC = () => {
   }, [discoverUnwatchedResume, discoverUnwatchedMovies, discoverUnwatchedShows, session]);
 
   // Discover shelf items
-  const activeResumeItems = session ? discoverUnwatchedResume : mockContinueWatching;
-  const activeMovies = session ? allMovies : mockLibraryItems;
-  const activeShows = session ? allShows : [];
+  const activeResumeItems = discoverUnwatchedResume;
+  const activeMovies = allMovies;
+  const activeShows = allShows;
 
   const activeRecentlyAddedMovies = useMemo(() => {
     if (recentlyAddedMovies.length > 0) {
@@ -985,24 +982,31 @@ export const App: React.FC = () => {
                   <div className="flex-1 flex flex-col items-center justify-center p-12 text-center min-h-[35vh]">
                     <Film className="w-12 h-12 text-zinc-600 mb-3" />
                     <h3 className="text-lg font-bold text-white mb-1">
-                      No media available for {session?.username || 'this user'}
+                      {session ? `No media available for ${session.username}` : 'No Jellyfin Server Connected'}
                     </h3>
                     <p className="text-xs text-zinc-400 max-w-sm mb-5 leading-relaxed">
-                      No movies or TV shows were found for this profile. You can switch profiles or refresh your library scan.
+                      {session
+                        ? 'No movies or TV shows were found for this profile. You can switch profiles or refresh your library scan.'
+                        : 'Connect a Jellyfin server to stream your movies, shows, and music.'}
                     </p>
                     <div className="flex items-center gap-3">
                       <button
-                        onClick={() => setIsProfileSwitcherOpen(true)}
+                        onClick={() => {
+                          setProfileSwitcherInitialView('servers');
+                          setIsProfileSwitcherOpen(true);
+                        }}
                         className="px-5 py-2 rounded-full bg-white text-black font-bold text-xs uppercase tracking-wider hover:bg-zinc-200 transition-colors shadow-lg cursor-pointer"
                       >
-                        Switch Profile
+                        {session ? 'Switch Profile' : 'Connect Server'}
                       </button>
-                      <button
-                        onClick={() => session && loadContent(session)}
-                        className="px-5 py-2 rounded-full bg-white/10 hover:bg-white/20 text-white font-medium text-xs transition-colors cursor-pointer"
-                      >
-                        Reload Libraries
-                      </button>
+                      {session && (
+                        <button
+                          onClick={() => loadContent(session)}
+                          className="px-5 py-2 rounded-full bg-white/10 hover:bg-white/20 text-white font-medium text-xs transition-colors cursor-pointer"
+                        >
+                          Reload Libraries
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
