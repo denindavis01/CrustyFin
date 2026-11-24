@@ -47,6 +47,7 @@ interface ProfileSwitcherModalProps {
   onSignOut: () => void;
   onOpenSettings: () => void;
   initialView?: 'profiles' | 'servers';
+  onOpenStartupWizard?: () => void;
 }
 
 type ModalView = 'profiles' | 'servers' | 'password' | 'manual_login' | 'add_server' | 'edit_server';
@@ -60,6 +61,7 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
   onSignOut,
   onOpenSettings,
   initialView = 'profiles',
+  onOpenStartupWizard,
 }) => {
   const [view, setView] = useState<ModalView>(initialView);
   const [servers, setServers] = useState<JellyfinServer[]>(getSavedServers);
@@ -106,6 +108,11 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
       const activeUrl = normalizeServerUrl(session?.serverUrl || serverUrl || saved[0]?.url || '');
       setSelectedServerUrl(activeUrl);
       if (saved.length === 0) {
+        if (onOpenStartupWizard) {
+          onClose();
+          onOpenStartupWizard();
+          return;
+        }
         setView('add_server');
       } else {
         setView(initialView);
@@ -116,7 +123,7 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
       setNewServerTestResult(null);
       setConfirmDeleteServerId(null);
     }
-  }, [isOpen, initialView, session?.serverUrl, serverUrl]);
+  }, [isOpen, initialView, session?.serverUrl, serverUrl, onOpenStartupWizard, onClose]);
 
   // Load public users for the currently selected server
   useEffect(() => {
@@ -1008,21 +1015,35 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
                   <Server className="w-6 h-6" />
                 </div>
                 <h4 className="font-bold text-white text-base mb-1">No Saved Jellyfin Servers</h4>
-                <p className="text-xs text-zinc-400 max-w-xs mb-4">
-                  Add a Jellyfin server to start streaming your media library.
+                <p className="text-xs text-zinc-400 max-w-xs mb-5">
+                  Add a Jellyfin server or run the setup wizard to start streaming your media library.
                 </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setView('add_server');
-                    setNewServerAddress('');
-                    setNewServerName('');
-                    setNewServerTestResult(null);
-                  }}
-                  className="px-5 py-2 rounded-full bg-white text-black font-extrabold text-xs uppercase tracking-wider hover:bg-zinc-200 transition-colors shadow-lg cursor-pointer"
-                >
-                  + Add Server
-                </button>
+                <div className="flex items-center gap-3">
+                  {onOpenStartupWizard && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenStartupWizard();
+                      }}
+                      className="px-5 py-2.5 rounded-full bg-emerald-400 hover:bg-emerald-300 text-black font-extrabold text-xs uppercase tracking-wider transition-all shadow-lg shadow-emerald-500/20 cursor-pointer active:scale-95"
+                    >
+                      Run Setup Wizard
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setView('add_server');
+                      setNewServerAddress('');
+                      setNewServerName('');
+                      setNewServerTestResult(null);
+                    }}
+                    className="px-5 py-2.5 rounded-full bg-white/10 hover:bg-white/20 text-white font-bold text-xs uppercase tracking-wider transition-all cursor-pointer border border-white/10"
+                  >
+                    + Add Server
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="w-full flex flex-col gap-3">

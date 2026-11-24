@@ -11,6 +11,7 @@ import { MusicCatalogView } from './components/MusicCatalogView';
 import { MediaDetailsPage } from './components/MediaDetailsPage';
 import { SettingsModal } from './components/SettingsModal';
 import { ProfileSwitcherModal } from './components/ProfileSwitcherModal';
+import { StartupWizardModal } from './components/StartupWizardModal';
 import { EditImagesModal } from './components/EditImagesModal';
 import { ServerDashboardModal } from './components/ServerDashboardModal';
 import { MediaContextMenuProvider } from './context/MediaContextMenuContext';
@@ -236,6 +237,7 @@ export const App: React.FC = () => {
   const [playbackToast, setPlaybackToast] = useState<string | null>(null);
   const [mediaForEditImages, setMediaForEditImages] = useState<MediaItem | null>(null);
   const [refreshEpoch, setRefreshEpoch] = useState<number>(0);
+  const [isStartupWizardOpen, setIsStartupWizardOpen] = useState<boolean>(false);
 
   const { controllerConnected } = useSpatialNav(activeNavId, setActiveNavId);
 
@@ -246,7 +248,11 @@ export const App: React.FC = () => {
     if (didInitialAuthRef.current) return;
     didInitialAuthRef.current = true;
 
-    if (session && session.token && session.serverUrl) {
+    const savedServers = getSavedServers();
+    if (savedServers.length === 0) {
+      // First startup with no saved servers: show the startup wizard
+      setIsStartupWizardOpen(true);
+    } else if (session && session.token && session.serverUrl) {
       validateSessionToken(session.serverUrl, session.token).then((isValid) => {
         if (!isValid) {
           console.warn('Stored session token expired or invalid.');
@@ -256,7 +262,7 @@ export const App: React.FC = () => {
         }
       });
     } else {
-      // No server connected: open Connect Server modal
+      // Saved servers exist, but no active session -> open profile switcher
       setProfileSwitcherInitialView('servers');
       setIsProfileSwitcherOpen(true);
     }
@@ -992,12 +998,16 @@ export const App: React.FC = () => {
                     <div className="flex items-center gap-3">
                       <button
                         onClick={() => {
-                          setProfileSwitcherInitialView('servers');
-                          setIsProfileSwitcherOpen(true);
+                          if (!session && getSavedServers().length === 0) {
+                            setIsStartupWizardOpen(true);
+                          } else {
+                            setProfileSwitcherInitialView('servers');
+                            setIsProfileSwitcherOpen(true);
+                          }
                         }}
                         className="px-5 py-2 rounded-full bg-white text-black font-bold text-xs uppercase tracking-wider hover:bg-zinc-200 transition-colors shadow-lg cursor-pointer"
                       >
-                        {session ? 'Switch Profile' : 'Connect Server'}
+                        {session ? 'Switch Profile' : getSavedServers().length === 0 ? 'Start Setup Wizard' : 'Connect Server'}
                       </button>
                       {session && (
                         <button
@@ -1045,6 +1055,10 @@ export const App: React.FC = () => {
           setProfileSwitcherInitialView('profiles');
           setIsProfileSwitcherOpen(true);
         }}
+        onOpenStartupWizard={() => {
+          setIsSettingsOpen(false);
+          setIsStartupWizardOpen(true);
+        }}
       />
 
       {/* Profile Switcher & Jellyfin Users Modal */}
@@ -1057,6 +1071,21 @@ export const App: React.FC = () => {
         onSignOut={handleSignOut}
         onOpenSettings={() => setIsSettingsOpen(true)}
         initialView={profileSwitcherInitialView}
+        onOpenStartupWizard={() => {
+          setIsProfileSwitcherOpen(false);
+          setIsStartupWizardOpen(true);
+        }}
+      />
+
+      {/* First-Time Startup Wizard Modal */}
+      <StartupWizardModal
+        isOpen={isStartupWizardOpen}
+        onClose={() => setIsStartupWizardOpen(false)}
+        onComplete={(newSession) => {
+          setIsStartupWizardOpen(false);
+          handleProfileSwitched(newSession);
+        }}
+        canClose={getSavedServers().length > 0}
       />
 
       {/* Jellyfin Server Dashboard Modal */}

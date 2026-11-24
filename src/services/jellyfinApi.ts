@@ -87,7 +87,7 @@ export function getSavedServers(): JellyfinServer[] {
     if (current && current.serverUrl) {
       const initial: JellyfinServer = {
         id: current.serverId || 'server-1',
-        name: current.serverName || 'CreamPi',
+        name: current.serverName || 'Jellyfin Server',
         url: normalizeServerUrl(current.serverUrl),
         lastConnected: new Date().toISOString(),
         lastUserId: current.userId,

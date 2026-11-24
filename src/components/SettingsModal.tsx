@@ -47,6 +47,7 @@ interface SettingsModalProps {
   currentSession: JellyfinSession | null;
   onSessionUpdated: (session: JellyfinSession | null) => void;
   onOpenProfileSwitcher?: () => void;
+  onOpenStartupWizard?: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -55,6 +56,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   currentSession,
   onSessionUpdated,
   onOpenProfileSwitcher,
+  onOpenStartupWizard,
 }) => {
   const [activeTab, setActiveTab] = useState<'server' | 'playback' | 'mpv'>('server');
 
@@ -362,7 +364,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <div className="flex flex-col gap-2">
-                {savedServersList.map((srv) => {
+                {savedServersList.length === 0 ? (
+                  <div className="p-4 rounded-xl border border-white/5 bg-white/[0.02] text-center flex flex-col items-center justify-center">
+                    <p className="text-xs text-zinc-400 mb-2">No saved Jellyfin servers.</p>
+                    {onOpenStartupWizard && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onOpenStartupWizard();
+                        }}
+                        className="px-4 py-1.5 rounded-full bg-emerald-400 hover:bg-emerald-300 text-black font-extrabold text-[11px] uppercase tracking-wider transition-all cursor-pointer shadow active:scale-95"
+                      >
+                        Launch Setup Wizard
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  savedServersList.map((srv) => {
                   const isActive =
                     currentSession &&
                     normalizeServerUrl(currentSession.serverUrl).toLowerCase() ===
@@ -458,8 +477,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     </div>
                   );
-                })}
-              </div>
+                })
+              )}
+            </div>
             </div>
 
             {/* Connect / Add Server Form */}
