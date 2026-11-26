@@ -1,0 +1,478 @@
+use gpui::{ClipboardItem, Context, CursorStyle, Entity, IntoElement, Window, div, prelude::*, px};
+
+use crate::backend::models::MediaItem;
+use crate::ui::app_state::CrustyFinState;
+use crate::ui::icons::{IconName, icon};
+use crate::ui::theme::{self, colors, format_bytes, format_kbps, radii};
+
+pub struct MediaInfoModal {
+    app_state: Entity<CrustyFinState>,
+    item_id: String,
+    details: Option<MediaItem>,
+    loading: bool,
+}
+
+impl MediaInfoModal {
+    pub fn new(app_state: Entity<CrustyFinState>, item_id: String, cx: &mut Context<Self>) -> Self {
+        let preloaded = {
+            let st = app_state.read(cx);
+            st.selected_media_for_details
+                .as_ref()
+                .filter(|m| m.id == item_id && m.media_sources.is_some())
+                .cloned()
+        };
+
+        let mut this = Self {
+            app_state,
+            item_id: item_id.clone(),
+            details: preloaded.clone(),
+            loading: preloaded.is_none(),
+        };
+
+        if preloaded.is_none() {
+            this.fetch_details(cx);
+        }
+        this
+    }
+
+    fn fetch_details(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.app_state.read(cx).active_session.clone() else {
+            self.loading = false;
+            return;
+        };
+        let jf = self.app_state.read(cx).jellyfin.clone();
+        let iid = self.item_id.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = crate::tokio_rt::run_tokio(async move {
+                jf.fetch_typed_item_details(&sess.server_url, &sess.user_id, &iid, &sess.token)
+                    .await
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                if let Ok(m) = res {
+                    this.details = Some(m);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for MediaInfoModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("mi-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(colors::overlay_backdrop())
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.active_modal = None;
+                    cx.notify();
+                });
+            }))
+            .child(
+                div()
+                    .id("mi-panel")
+                    .w(px(768.))
+                    .max_w_full()
+                    .max_h(px(760.))
+                    .rounded(radii::modal())
+                    .bg(colors::modal_media_info())
+                    .border_1()
+                    .border_color(colors::border_subtle())
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(24.))
+                            .py(px(18.))
+                            .border_b_1()
+                            .border_color(colors::border_faint())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(icon(IconName::Info, 17., colors::blue_light()))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(gpui::FontWeight::BLACK)
+                                            .text_color(colors::white())
+                                            .child(
+                                                self.details
+                                                    .as_ref()
+                                                    .map(|d| format!("Media Info — {}", d.title))
+                                                    .unwrap_or_else(|| "Media Info".into()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("mi-close")
+                                    .cursor(CursorStyle::PointingHand)
+                                    .size(px(32.))
+                                    .rounded(radii::pill())
+                                    .bg(colors::pill_surface())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.app_state.update(cx, |s, cx| {
+                                            s.active_modal = None;
+                                            cx.notify();
+                                        });
+                                    }))
+                                    .child(icon(IconName::X, 15., colors::text_secondary())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("mi-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .p(px(24.))
+                            .map(|body| {
+                                if self.loading {
+                                    return body.child(
+                                        div()
+                                            .py(px(64.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(8.))
+                                            .text_size(px(13.))
+                                            .text_color(colors::text_muted())
+                                            .child(icon(IconName::Loader2, 16., colors::blue_light()))
+                                            .child("Reading media containers & streams..."),
+                                    );
+                                }
+                                let Some(item) = self.details.as_ref() else {
+                                    return body.child(
+                                        div()
+                                            .py(px(48.))
+                                            .text_center()
+                                            .text_size(px(13.))
+                                            .text_color(colors::text_muted())
+                                            .child("No stream telemetry available."),
+                                    );
+                                };
+
+                                let src = item.media_sources.as_ref().and_then(|v| v.first());
+                                let streams = src
+                                    .map(|s| s.media_streams.as_slice())
+                                    .or(item.media_streams.as_deref())
+                                    .unwrap_or(&[]);
+                                let videos: Vec<_> = streams
+                                    .iter()
+                                    .filter(|t| t.stream_type.eq_ignore_ascii_case("Video"))
+                                    .collect();
+                                let audios: Vec<_> = streams
+                                    .iter()
+                                    .filter(|t| t.stream_type.eq_ignore_ascii_case("Audio"))
+                                    .collect();
+                                let subs: Vec<_> = streams
+                                    .iter()
+                                    .filter(|t| t.stream_type.eq_ignore_ascii_case("Subtitle"))
+                                    .collect();
+
+                                let path_str = src
+                                    .and_then(|s| s.path.clone())
+                                    .unwrap_or_else(|| "Remote Stream".into());
+                                let path_copy = path_str.clone();
+
+                                body.flex()
+                                    .flex_col()
+                                    .gap(px(20.))
+                                    // File Specifications
+                                    .child(
+                                        div()
+                                            .p(px(16.))
+                                            .rounded(radii::control())
+                                            .bg(colors::surface())
+                                            .border_1()
+                                            .border_color(colors::border_subtle())
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(12.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(colors::text_muted())
+                                                    .child("FILE SPECIFICATIONS"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .grid()
+                                                    .grid_cols(3)
+                                                    .gap(px(12.))
+                                                    .child(mi_cell(
+                                                        "CONTAINER",
+                                                        src.and_then(|s| s.container.as_deref())
+                                                            .unwrap_or("—")
+                                                            .to_uppercase(),
+                                                    ))
+                                                    .child(mi_cell(
+                                                        "FILE SIZE",
+                                                        format_bytes(src.and_then(|s| s.size)),
+                                                    ))
+                                                    .child(mi_cell(
+                                                        "OVERALL BITRATE",
+                                                        format_kbps(src.and_then(|s| s.bitrate)),
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(12.))
+                                                    .py(px(8.))
+                                                    .rounded(px(8.))
+                                                    .bg(colors::canvas())
+                                                    .border_1()
+                                                    .border_color(colors::border_faint())
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(10.))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .font_family(theme::FONT_MONO)
+                                                            .text_size(px(11.))
+                                                            .text_color(colors::text_secondary())
+                                                            .truncate()
+                                                            .child(path_str),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("mi-copy-path")
+                                                            .cursor(CursorStyle::PointingHand)
+                                                            .size(px(28.))
+                                                            .rounded(px(6.))
+                                                            .bg(colors::pill_surface())
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                                    path_copy.clone(),
+                                                                ));
+                                                                this.app_state.update(cx, |s, cx| {
+                                                                    s.show_toast("Copied server file path", false, cx);
+                                                                });
+                                                            }))
+                                                            .child(icon(IconName::Copy, 12., colors::text_muted())),
+                                                    ),
+                                            ),
+                                    )
+                                    // Video Streams
+                                    .when(!videos.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(colors::text_muted())
+                                                        .child("VIDEO STREAMS"),
+                                                )
+                                                .children(videos.into_iter().map(|v| {
+                                                    let dims = match (v.width, v.height) {
+                                                        (Some(w), Some(h)) => format!("{}×{}", w, h),
+                                                        _ => "—".into(),
+                                                    };
+                                                    div()
+                                                        .p(px(12.))
+                                                        .rounded(radii::control())
+                                                        .bg(colors::surface())
+                                                        .border_1()
+                                                        .border_color(colors::border_subtle())
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(13.))
+                                                                .font_weight(gpui::FontWeight::BOLD)
+                                                                .text_color(colors::white())
+                                                                .child(
+                                                                    v.display_title
+                                                                        .clone()
+                                                                        .unwrap_or_else(|| v.codec.to_uppercase()),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_family(theme::FONT_MONO)
+                                                                .text_size(px(11.))
+                                                                .text_color(colors::text_muted())
+                                                                .child(format!(
+                                                                    "{} • {} • {}",
+                                                                    v.codec.to_uppercase(),
+                                                                    dims,
+                                                                    format_kbps(v.bit_rate)
+                                                                )),
+                                                        )
+                                                })),
+                                        )
+                                    })
+                                    // Audio Tracks (2-col)
+                                    .when(!audios.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(colors::text_muted())
+                                                        .child(format!("AUDIO TRACKS ({})", audios.len())),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .grid()
+                                                        .grid_cols(2)
+                                                        .gap(px(10.))
+                                                        .children(audios.into_iter().map(|a| {
+                                                            div()
+                                                                .p(px(12.))
+                                                                .rounded(radii::control())
+                                                                .bg(colors::surface())
+                                                                .border_1()
+                                                                .border_color(colors::border_subtle())
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(4.))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(12.))
+                                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                        .text_color(colors::white())
+                                                                        .truncate()
+                                                                        .child(
+                                                                            a.display_title
+                                                                                .clone()
+                                                                                .unwrap_or_else(|| a.codec.to_uppercase()),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .font_family(theme::FONT_MONO)
+                                                                        .text_size(px(10.))
+                                                                        .text_color(colors::text_muted())
+                                                                        .child(format!(
+                                                                            "{} • {}ch • {}",
+                                                                            a.language.as_deref().unwrap_or("und").to_uppercase(),
+                                                                            a.channels.unwrap_or(2),
+                                                                            a.codec.to_uppercase()
+                                                                        )),
+                                                                )
+                                                        })),
+                                                ),
+                                        )
+                                    })
+                                    // Subtitles (3-col)
+                                    .when(!subs.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(colors::text_muted())
+                                                        .child(format!("SUBTITLES ({})", subs.len())),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .grid()
+                                                        .grid_cols(3)
+                                                        .gap(px(10.))
+                                                        .children(subs.into_iter().map(|s| {
+                                                            div()
+                                                                .p(px(10.))
+                                                                .rounded(radii::control())
+                                                                .bg(colors::surface())
+                                                                .border_1()
+                                                                .border_color(colors::border_subtle())
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(2.))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(12.))
+                                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                        .text_color(colors::white())
+                                                                        .truncate()
+                                                                        .child(
+                                                                            s.display_title
+                                                                                .clone()
+                                                                                .or(s.language.clone())
+                                                                                .unwrap_or_else(|| "Subtitle".into()),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .font_family(theme::FONT_MONO)
+                                                                        .text_size(px(10.))
+                                                                        .text_color(colors::text_muted())
+                                                                        .child(format!(
+                                                                            "{}{}",
+                                                                            s.codec.to_uppercase(),
+                                                                            if s.is_forced.unwrap_or(false) { " • FORCED" } else { "" }
+                                                                        )),
+                                                                )
+                                                        })),
+                                                ),
+                                        )
+                                    })
+                            }),
+                    ),
+            )
+    }
+}
+
+fn mi_cell(label: &'static str, val: String) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .font_family(theme::FONT_MONO)
+                .text_size(px(10.))
+                .text_color(colors::text_muted())
+                .child(label),
+        )
+        .child(
+            div()
+                .font_family(theme::FONT_MONO)
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(colors::white())
+                .child(val),
+        )
+}

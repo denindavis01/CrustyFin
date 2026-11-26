@@ -1,0 +1,996 @@
+use gpui::{
+    AppContext, Context, CursorStyle, Entity, IntoElement, ObjectFit, SharedString, SharedUri,
+    Window, div, img, prelude::*, px,
+};
+use std::collections::HashSet;
+
+use crate::backend::{
+    models::{LocalImageItem, RemoteImageItem},
+    normalizer::normalize_server_url,
+};
+use crate::ui::app_state::CrustyFinState;
+use crate::ui::icons::{IconName, icon};
+use crate::ui::theme::{self, colors, radii};
+use crate::ui::widgets::text_input::TextInput;
+
+const IMAGE_TYPES: &[&str] = &[
+    "Primary",
+    "Backdrop",
+    "Logo",
+    "Thumb",
+    "Banner",
+    "Art",
+    "Disc",
+    "Box",
+    "Screenshot",
+    "Menu",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditImagesView {
+    Overview,
+    Search,
+}
+
+pub struct EditImagesModal {
+    app_state: Entity<CrustyFinState>,
+    item_id: String,
+    item_name: String,
+    view: EditImagesView,
+
+    local_images: Vec<LocalImageItem>,
+    loading_local: bool,
+    cache_bust: u64,
+
+    // Search view state
+    search_type: String,
+    search_provider: String,
+    include_all_languages: bool,
+    remote_images: Vec<RemoteImageItem>,
+    available_providers: Vec<String>,
+    loading_remote: bool,
+    downloading_urls: HashSet<String>,
+    downloaded_urls: HashSet<String>,
+
+    // Direct URL modal prompt
+    url_prompt_type: Option<String>,
+    url_input: Entity<TextInput>,
+}
+
+impl EditImagesModal {
+    pub fn new(
+        app_state: Entity<CrustyFinState>,
+        item_id: String,
+        item_name: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let url_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("https://image.tmdb.org/t/p/original/...")
+                .monospace(true)
+        });
+        let mut this = Self {
+            app_state,
+            item_id,
+            item_name,
+            view: EditImagesView::Overview,
+            local_images: Vec::new(),
+            loading_local: true,
+            cache_bust: 1,
+            search_type: "Primary".into(),
+            search_provider: "all".into(),
+            include_all_languages: false,
+            remote_images: Vec::new(),
+            available_providers: Vec::new(),
+            loading_remote: false,
+            downloading_urls: HashSet::new(),
+            downloaded_urls: HashSet::new(),
+            url_prompt_type: None,
+            url_input,
+        };
+        this.load_local_images(cx);
+        this
+    }
+
+    fn load_local_images(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.app_state.read(cx).active_session.clone() else {
+            self.loading_local = false;
+            return;
+        };
+        let jf = self.app_state.read(cx).jellyfin.clone();
+        let iid = self.item_id.clone();
+        self.loading_local = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = crate::tokio_rt::run_tokio(async move {
+                jf.fetch_typed_item_images(&sess.server_url, &iid, &sess.token)
+                    .await
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.loading_local = false;
+                if let Ok(list) = res {
+                    this.local_images = list;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_search_for(&mut self, img_type: &str, cx: &mut Context<Self>) {
+        self.search_type = img_type.to_string();
+        self.view = EditImagesView::Search;
+        self.fetch_remote(cx);
+    }
+
+    fn fetch_remote(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.app_state.read(cx).active_session.clone() else {
+            return;
+        };
+        let jf = self.app_state.read(cx).jellyfin.clone();
+        let iid = self.item_id.clone();
+        let stype = self.search_type.clone();
+        let all_lang = self.include_all_languages;
+        let prov = self.search_provider.clone();
+
+        self.loading_remote = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = crate::tokio_rt::run_tokio(async move {
+                jf.get_remote_images(
+                    &sess.server_url,
+                    &iid,
+                    Some(&stype),
+                    all_lang,
+                    Some(&prov),
+                    &sess.token,
+                )
+                .await
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.loading_remote = false;
+                if let Ok(r) = res {
+                    this.remote_images = r.images;
+                    if !r.providers.is_empty() {
+                        this.available_providers = r.providers;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn download_image(
+        &mut self,
+        image_type: String,
+        image_url: String,
+        provider_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.app_state.read(cx).active_session.clone() else {
+            return;
+        };
+        let jf = self.app_state.read(cx).jellyfin.clone();
+        let iid = self.item_id.clone();
+        let url_key = image_url.clone();
+        self.downloading_urls.insert(url_key.clone());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = crate::tokio_rt::run_tokio(async move {
+                jf.download_remote_image(
+                    &sess.server_url,
+                    &iid,
+                    &image_type,
+                    &image_url,
+                    provider_name.as_deref(),
+                    &sess.token,
+                )
+                .await
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.downloading_urls.remove(&url_key);
+                match res {
+                    Ok(_) => {
+                        this.downloaded_urls.insert(url_key);
+                        this.cache_bust += 1;
+                        this.load_local_images(cx);
+                        this.app_state.update(cx, |s, cx| {
+                            s.show_toast("Image saved to Jellyfin library", false, cx);
+                            s.load_content(cx);
+                        });
+                    }
+                    Err(e) => {
+                        this.app_state.update(cx, |s, cx| {
+                            s.show_toast(format!("Failed to apply image: {}", e), true, cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn delete_local_image(&mut self, img_type: String, idx: Option<i32>, cx: &mut Context<Self>) {
+        let Some(sess) = self.app_state.read(cx).active_session.clone() else {
+            return;
+        };
+        let jf = self.app_state.read(cx).jellyfin.clone();
+        let iid = self.item_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = crate::tokio_rt::run_tokio(async move {
+                jf.delete_item_image(&sess.server_url, &iid, &img_type, idx, &sess.token)
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if res.is_ok() {
+                    this.cache_bust += 1;
+                    this.load_local_images(cx);
+                    this.app_state.update(cx, |s, cx| {
+                        s.show_toast("Deleted image", false, cx);
+                        s.load_content(cx);
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for EditImagesModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("edit-img-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(colors::overlay_backdrop())
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.active_modal = None;
+                    cx.notify();
+                });
+            }))
+            .child(
+                div()
+                    .id("edit-img-panel")
+                    .w(px(1080.))
+                    .max_w_full()
+                    .max_h(px(800.))
+                    .rounded(radii::modal())
+                    .bg(colors::modal_edit_images())
+                    .border_1()
+                    .border_color(colors::border_subtle())
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .flex()
+                    .flex_col()
+                    // Header
+                    .child(
+                        div()
+                            .px(px(24.))
+                            .py(px(18.))
+                            .border_b_1()
+                            .border_color(colors::border_faint())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .when(self.view == EditImagesView::Search, |r| {
+                                        r.child(
+                                            div()
+                                                .id("ei-back-over")
+                                                .cursor(CursorStyle::PointingHand)
+                                                .size(px(30.))
+                                                .rounded(radii::pill())
+                                                .bg(colors::pill_surface())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.view = EditImagesView::Overview;
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(IconName::ArrowLeft, 14., colors::white())),
+                                        )
+                                    })
+                                    .child(icon(IconName::Image, 18., colors::emerald_light()))
+                                    .child(
+                                        div()
+                                            .text_size(px(17.))
+                                            .font_weight(gpui::FontWeight::BLACK)
+                                            .text_color(colors::white())
+                                            .child(format!("Edit Images — {}", self.item_name)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .when(self.view == EditImagesView::Overview, |r| {
+                                        r.child(
+                                            div()
+                                                .id("ei-browse-remote")
+                                                .cursor(CursorStyle::PointingHand)
+                                                .px(px(14.))
+                                                .py(px(7.))
+                                                .rounded(radii::pill())
+                                                .bg(colors::white())
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .text_size(px(12.))
+                                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                .text_color(colors::black())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_search_for("Primary", cx);
+                                                }))
+                                                .child(icon(IconName::Search, 13., colors::black()))
+                                                .child("Search Online Art"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("ei-close")
+                                            .cursor(CursorStyle::PointingHand)
+                                            .size(px(32.))
+                                            .rounded(radii::pill())
+                                            .bg(colors::pill_surface())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.app_state.update(cx, |s, cx| {
+                                                    s.active_modal = None;
+                                                    cx.notify();
+                                                });
+                                            }))
+                                            .child(icon(IconName::X, 15., colors::text_secondary())),
+                                    ),
+                            ),
+                    )
+                    // Direct URL sub-bar when toggled
+                    .when_some(self.url_prompt_type.clone(), |col, utype| {
+                        col.child(
+                            div()
+                                .px(px(24.))
+                                .py(px(12.))
+                                .bg(colors::modal_dashboard_header())
+                                .border_b_1()
+                                .border_color(colors::border_subtle())
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(colors::emerald_light())
+                                        .child(format!("Direct {} URL:", utype)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h(px(36.))
+                                        .px(px(12.))
+                                        .rounded(radii::control())
+                                        .bg(colors::surface())
+                                        .border_1()
+                                        .border_color(colors::border_medium())
+                                        .flex()
+                                        .items_center()
+                                        .child(div().flex_1().h(px(22.)).child(self.url_input.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .id("ei-url-save")
+                                        .cursor(CursorStyle::PointingHand)
+                                        .px(px(14.))
+                                        .py(px(7.))
+                                        .rounded(radii::pill())
+                                        .bg(colors::white())
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(colors::black())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let url = this.url_input.read(cx).text().trim().to_string();
+                                            if !url.is_empty() {
+                                                this.download_image(utype.clone(), url, None, cx);
+                                                this.url_prompt_type = None;
+                                            }
+                                        }))
+                                        .child("Apply"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ei-url-cancel")
+                                        .cursor(CursorStyle::PointingHand)
+                                        .px(px(10.))
+                                        .py(px(7.))
+                                        .text_size(px(12.))
+                                        .text_color(colors::text_muted())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.url_prompt_type = None;
+                                            cx.notify();
+                                        }))
+                                        .child("Cancel"),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("ei-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .p(px(24.))
+                            .map(|body| match self.view {
+                                EditImagesView::Overview => body.child(self.render_overview(cx)),
+                                EditImagesView::Search => body.child(self.render_search(cx)),
+                            }),
+                    ),
+            )
+    }
+}
+
+impl EditImagesModal {
+    fn render_overview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(sess) = self.app_state.read(cx).active_session.clone() else {
+            return div().into_any_element();
+        };
+        let clean = normalize_server_url(&sess.server_url);
+
+        let standard: Vec<_> = self
+            .local_images
+            .iter()
+            .filter(|i| !i.image_type.eq_ignore_ascii_case("Backdrop"))
+            .collect();
+        let backdrops: Vec<_> = self
+            .local_images
+            .iter()
+            .filter(|i| i.image_type.eq_ignore_ascii_case("Backdrop"))
+            .collect();
+
+        let has_primary = standard.iter().any(|i| i.image_type == "Primary");
+        let has_logo = standard.iter().any(|i| i.image_type == "Logo");
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(24.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(colors::text_muted())
+                            .child("STANDARD ARTWORK"),
+                    )
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(3)
+                            .gap(px(16.))
+                            .children(standard.into_iter().map(|img_item| {
+                                let itype = img_item.image_type.clone();
+                                let preview = format!(
+                                    "{}/Items/{}/Images/{}?quality=90&maxWidth=600&api_key={}&v={}",
+                                    clean, self.item_id, itype, sess.token, self.cache_bust
+                                );
+                                let itype_s = itype.clone();
+                                let itype_d = itype.clone();
+                                let idx_d = img_item.image_index;
+                                let dims = format!(
+                                    "{}×{}",
+                                    img_item.width.unwrap_or(0),
+                                    img_item.height.unwrap_or(0)
+                                );
+
+                                div()
+                                    .p(px(12.))
+                                    .rounded(radii::control())
+                                    .bg(colors::surface())
+                                    .border_1()
+                                    .border_color(colors::border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(180.))
+                                            .rounded(px(8.))
+                                            .bg(colors::canvas())
+                                            .overflow_hidden()
+                                            .child(
+                                                img(SharedUri::from(preview))
+                                                    .size_full()
+                                                    .object_fit(ObjectFit::Contain),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(colors::white())
+                                                            .child(itype),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(theme::FONT_MONO)
+                                                            .text_size(px(10.))
+                                                            .text_color(colors::text_muted())
+                                                            .child(dims),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!("ei-src-{}", itype_s)))
+                                                            .cursor(CursorStyle::PointingHand)
+                                                            .size(px(30.))
+                                                            .rounded(radii::pill())
+                                                            .bg(colors::pill_surface())
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.open_search_for(&itype_s, cx);
+                                                            }))
+                                                            .child(icon(IconName::Search, 13., colors::white())),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!("ei-del-{}", itype_d)))
+                                                            .cursor(CursorStyle::PointingHand)
+                                                            .size(px(30.))
+                                                            .rounded(radii::pill())
+                                                            .bg(colors::red_tint())
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.delete_local_image(itype_d.clone(), idx_d, cx);
+                                                            }))
+                                                            .child(icon(IconName::Trash2, 13., colors::red_light())),
+                                                    ),
+                                            ),
+                                    )
+                            }))
+                            .when(!has_primary, |g| g.child(missing_art_slot("Primary", cx)))
+                            .when(!has_logo, |g| g.child(missing_art_slot("Logo", cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(colors::text_muted())
+                                    .child(format!("BACKDROPS ({})", backdrops.len())),
+                            )
+                            .child(
+                                div()
+                                    .id("ei-add-bd")
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px(px(12.))
+                                    .py(px(5.))
+                                    .rounded(radii::pill())
+                                    .bg(colors::pill_surface())
+                                    .border_1()
+                                    .border_color(colors::border_subtle())
+                                    .text_size(px(11.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(colors::white())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_search_for("Backdrop", cx);
+                                    }))
+                                    .child("+ Add Backdrop"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(3)
+                            .gap(px(16.))
+                            .children(backdrops.into_iter().map(|bd| {
+                                let b_idx = bd.image_index.unwrap_or(0);
+                                let preview = format!(
+                                    "{}/Items/{}/Images/Backdrop/{}?quality=85&maxWidth=800&api_key={}&v={}",
+                                    clean, self.item_id, b_idx, sess.token, self.cache_bust
+                                );
+                                div()
+                                    .p(px(10.))
+                                    .rounded(radii::control())
+                                    .bg(colors::surface())
+                                    .border_1()
+                                    .border_color(colors::border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(172.))
+                                            .rounded(px(8.))
+                                            .overflow_hidden()
+                                            .child(
+                                                img(SharedUri::from(preview))
+                                                    .size_full()
+                                                    .rounded(px(8.))
+                                                    .object_fit(ObjectFit::Cover),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .font_family(theme::FONT_MONO)
+                                                    .text_size(px(11.))
+                                                    .text_color(colors::text_muted())
+                                                    .child(format!(
+                                                        "Backdrop #{} • {}×{}",
+                                                        b_idx,
+                                                        bd.width.unwrap_or(0),
+                                                        bd.height.unwrap_or(0)
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("ei-del-bd-{}", b_idx)))
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .size(px(28.))
+                                                    .rounded(radii::pill())
+                                                    .bg(colors::red_tint())
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.delete_local_image("Backdrop".into(), Some(b_idx), cx);
+                                                    }))
+                                                    .child(icon(IconName::Trash2, 12., colors::red_light())),
+                                            ),
+                                    )
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cols: u16 = if self.search_type == "Backdrop" || self.search_type == "Logo" {
+            3
+        } else {
+            4
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            // Type + Language filter bar
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .children(IMAGE_TYPES.iter().map(|t| {
+                                let active = self.search_type == *t;
+                                let ts = (*t).to_string();
+                                div()
+                                    .id(SharedString::from(format!("ei-type-{}", t)))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px(px(11.))
+                                    .py(px(5.))
+                                    .rounded(radii::pill())
+                                    .bg(if active { colors::white() } else { colors::pill_surface() })
+                                    .text_size(px(11.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(if active { colors::black() } else { colors::text_secondary() })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_search_for(&ts, cx);
+                                    }))
+                                    .child(*t)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("ei-all-lang")
+                            .cursor(CursorStyle::PointingHand)
+                            .px(px(12.))
+                            .py(px(5.))
+                            .rounded(radii::pill())
+                            .bg(if self.include_all_languages {
+                                colors::emerald_tint()
+                            } else {
+                                colors::pill_surface()
+                            })
+                            .border_1()
+                            .border_color(if self.include_all_languages {
+                                colors::emerald_border()
+                            } else {
+                                colors::border_subtle()
+                            })
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if self.include_all_languages {
+                                colors::emerald_light()
+                            } else {
+                                colors::text_secondary()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.include_all_languages = !this.include_all_languages;
+                                this.fetch_remote(cx);
+                            }))
+                            .child("All Languages"),
+                    ),
+            )
+            .map(|col| {
+                if self.loading_remote {
+                    col.child(
+                        div()
+                            .py(px(64.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.))
+                            .text_size(px(13.))
+                            .text_color(colors::text_muted())
+                            .child(icon(IconName::Loader2, 16., colors::emerald_light()))
+                            .child("Querying remote artwork providers..."),
+                    )
+                } else if self.remote_images.is_empty() {
+                    col.child(
+                        div()
+                            .py(px(64.))
+                            .text_center()
+                            .text_size(px(13.))
+                            .text_color(colors::text_muted())
+                            .child("No remote artwork found for this type."),
+                    )
+                } else {
+                    col.child(
+                        div()
+                            .grid()
+                            .grid_cols(cols)
+                            .gap(px(14.))
+                            .children(self.remote_images.iter().enumerate().map(|(i, r)| {
+                                let url = r.url.clone();
+                                let itype = r.image_type.clone();
+                                let prov = r.provider_name.clone();
+                                let is_dl = self.downloading_urls.contains(&url);
+                                let is_done = self.downloaded_urls.contains(&url);
+                                let dims = format!(
+                                    "{}×{}{}",
+                                    r.width.unwrap_or(0),
+                                    r.height.unwrap_or(0),
+                                    r.language
+                                        .as_deref()
+                                        .map(|l| format!(" • {}", l))
+                                        .unwrap_or_default()
+                                );
+
+                                div()
+                                    .p(px(10.))
+                                    .rounded(radii::control())
+                                    .bg(colors::surface())
+                                    .border_1()
+                                    .border_color(colors::border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(170.))
+                                            .rounded(px(8.))
+                                            .bg(colors::canvas())
+                                            .overflow_hidden()
+                                            .child(
+                                                img(SharedUri::from(url.clone()))
+                                                    .size_full()
+                                                    .object_fit(ObjectFit::Contain),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(colors::white())
+                                                            .truncate()
+                                                            .child(prov.clone().unwrap_or_else(|| "Provider".into())),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(theme::FONT_MONO)
+                                                            .text_size(px(10.))
+                                                            .text_color(colors::text_muted())
+                                                            .child(dims),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("ei-dl-{}", i)))
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .size(px(32.))
+                                                    .rounded(radii::pill())
+                                                    .bg(if is_done {
+                                                        colors::emerald_tint()
+                                                    } else {
+                                                        colors::white()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if !is_dl {
+                                                            this.download_image(
+                                                                itype.clone(),
+                                                                url.clone(),
+                                                                prov.clone(),
+                                                                cx,
+                                                            );
+                                                        }
+                                                    }))
+                                                    .child(icon(
+                                                        if is_done {
+                                                            IconName::Check
+                                                        } else if is_dl {
+                                                            IconName::Loader2
+                                                        } else {
+                                                            IconName::CloudDownload
+                                                        },
+                                                        14.,
+                                                        if is_done {
+                                                            colors::emerald_light()
+                                                        } else {
+                                                            colors::black()
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                            })),
+                    )
+                }
+            })
+    }
+}
+
+fn missing_art_slot(itype: &'static str, cx: &mut Context<EditImagesModal>) -> impl IntoElement {
+    div()
+        .p(px(16.))
+        .h(px(230.))
+        .rounded(radii::control())
+        .border_1()
+        .border_color(colors::border_medium())
+        .bg(gpui::rgba(0xFFFFFF04))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(10.))
+        .child(icon(IconName::Image, 22., colors::text_subtle()))
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(colors::text_secondary())
+                .child(format!("Add {}", itype)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("ei-slot-s-{}", itype)))
+                        .cursor(CursorStyle::PointingHand)
+                        .px(px(12.))
+                        .py(px(6.))
+                        .rounded(radii::pill())
+                        .bg(colors::pill_surface())
+                        .border_1()
+                        .border_color(colors::border_subtle())
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(colors::white())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_search_for(itype, cx);
+                        }))
+                        .child("Search"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("ei-slot-u-{}", itype)))
+                        .cursor(CursorStyle::PointingHand)
+                        .px(px(12.))
+                        .py(px(6.))
+                        .rounded(radii::pill())
+                        .bg(colors::pill_surface())
+                        .border_1()
+                        .border_color(colors::border_subtle())
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(colors::text_secondary())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.url_prompt_type = Some(itype.into());
+                            this.url_input.update(cx, |i, cx| {
+                                i.clear(cx);
+                                i.focus(window);
+                            });
+                            cx.notify();
+                        }))
+                        .child("+ URL"),
+                ),
+        )
+}

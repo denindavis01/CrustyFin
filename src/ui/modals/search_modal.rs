@@ -1,0 +1,353 @@
+use gpui::{
+    AppContext, Context, CursorStyle, Entity, Focusable, IntoElement, KeyDownEvent, ObjectFit,
+    SharedString, SharedUri, Subscription, Window, div, img, prelude::*, px,
+};
+use std::collections::HashSet;
+
+use crate::backend::models::MediaItem;
+use crate::ui::app_state::CrustyFinState;
+use crate::ui::icons::{IconName, icon};
+use crate::ui::theme::{self, colors, radii};
+use crate::ui::widgets::text_input::{TextInput, TextInputEvent};
+
+pub struct QuickSearchModal {
+    app_state: Entity<CrustyFinState>,
+    input: Entity<TextInput>,
+    selected_idx: usize,
+    _sub: Subscription,
+}
+
+impl QuickSearchModal {
+    pub fn new(app_state: Entity<CrustyFinState>, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("Search movies, TV series, episodes, YouTube, music...")
+                .text_size(px(15.))
+        });
+        let sub = cx.subscribe(&input, |this, _, ev: &TextInputEvent, cx| match ev {
+            TextInputEvent::Change(_) => {
+                this.selected_idx = 0;
+                cx.notify();
+            }
+            TextInputEvent::Submit(_) => {
+                this.activate_selected(cx);
+            }
+        });
+        Self {
+            app_state,
+            input,
+            selected_idx: 0,
+            _sub: sub,
+        }
+    }
+
+    pub fn focus_input(&self, window: &mut Window, cx: &gpui::App) {
+        self.input.read(cx).focus_handle(cx).focus(window);
+    }
+
+    fn compute_results(&self, cx: &gpui::App) -> Vec<MediaItem> {
+        let q = self.input.read(cx).text().trim().to_lowercase();
+        let st = self.app_state.read(cx);
+        let mut seen = HashSet::new();
+        let mut results = Vec::new();
+        for item in st
+            .movies_catalog
+            .iter()
+            .chain(st.shows_catalog.iter())
+            .chain(st.youtube_catalog.iter())
+            .chain(st.music_albums.iter())
+            .chain(st.music_songs.iter())
+        {
+            if !seen.insert(item.id.clone()) {
+                continue;
+            }
+            if q.is_empty()
+                || item.title.to_lowercase().contains(&q)
+                || item.genres.iter().any(|g| g.to_lowercase().contains(&q))
+                || item
+                    .album_artist
+                    .as_deref()
+                    .map(|a| a.to_lowercase().contains(&q))
+                    .unwrap_or(false)
+            {
+                results.push(item.clone());
+                if results.len() >= 18 {
+                    break;
+                }
+            }
+        }
+        results
+    }
+
+    fn activate_selected(&mut self, cx: &mut Context<Self>) {
+        let results = self.compute_results(cx);
+        if let Some(item) = results.get(self.selected_idx).cloned() {
+            self.app_state.update(cx, |s, cx| {
+                s.active_modal = None;
+                s.open_details(item, cx);
+            });
+        }
+    }
+}
+
+impl Render for QuickSearchModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let results = self.compute_results(cx);
+        if self.selected_idx >= results.len() && !results.is_empty() {
+            self.selected_idx = results.len() - 1;
+        }
+        let count = results.len();
+
+        div()
+            .id("search-overlay")
+            .absolute()
+            .inset_0()
+            .pt(px(64.))
+            .bg(colors::overlay_backdrop())
+            .flex()
+            .justify_center()
+            .items_start()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.active_modal = None;
+                    cx.notify();
+                });
+            }))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                let k = ev.keystroke.key.as_str();
+                if k == "down" || k == "ArrowDown" {
+                    if count > 0 {
+                        this.selected_idx = (this.selected_idx + 1) % count;
+                        cx.notify();
+                    }
+                } else if k == "up" || k == "ArrowUp" {
+                    if count > 0 {
+                        this.selected_idx = if this.selected_idx == 0 {
+                            count - 1
+                        } else {
+                            this.selected_idx - 1
+                        };
+                        cx.notify();
+                    }
+                }
+            }))
+            .child(
+                div()
+                    .id("search-panel")
+                    .w(px(672.))
+                    .max_w_full()
+                    .rounded(radii::modal())
+                    .bg(colors::surface())
+                    .border_1()
+                    .border_color(colors::border_medium())
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .flex()
+                    .flex_col()
+                    // Search header (#121214)
+                    .child(
+                        div()
+                            .px(px(18.))
+                            .py(px(14.))
+                            .bg(colors::search_input_bg())
+                            .border_b_1()
+                            .border_color(colors::border_subtle())
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(icon(IconName::Search, 18., colors::text_muted()))
+                            .child(div().flex_1().h(px(24.)).child(self.input.clone()))
+                            .child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(5.))
+                                    .bg(gpui::rgba(0xFFFFFF10))
+                                    .border_1()
+                                    .border_color(colors::border_subtle())
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(px(10.))
+                                    .text_color(colors::text_muted())
+                                    .child("ESC"),
+                            ),
+                    )
+                    // Results list
+                    .child(
+                        div()
+                            .id("search-results-list")
+                            .max_h(px(460.))
+                            .overflow_y_scroll()
+                            .p(px(10.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .when(results.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .py(px(42.))
+                                        .text_center()
+                                        .text_size(px(13.))
+                                        .text_color(colors::text_muted())
+                                        .child("No library matches found"),
+                                )
+                            })
+                            .children(results.into_iter().enumerate().map(|(i, item)| {
+                                let active = i == self.selected_idx;
+                                let m_open = item.clone();
+                                let m_play = item.clone();
+                                let kind = item.media_type.as_deref().unwrap_or("Movie");
+                                let (badge_txt, badge_fg, badge_bg) = if kind.eq_ignore_ascii_case("Series") {
+                                    ("Series", colors::purple_light(), gpui::rgba(0xA855F722).into())
+                                } else if kind.eq_ignore_ascii_case("Video") {
+                                    ("YouTube", colors::red_light(), colors::red_tint())
+                                } else if kind.eq_ignore_ascii_case("Audio") || kind.eq_ignore_ascii_case("MusicAlbum") {
+                                    ("Music", colors::indigo_pill(), gpui::rgba(0x5C5BF524).into())
+                                } else {
+                                    ("Movie", colors::blue_light(), colors::blue_tint())
+                                };
+
+                                div()
+                                    .id(SharedString::from(format!("qs-row-{}-{}", i, item.id)))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded(radii::control())
+                                    .bg(if active {
+                                        gpui::rgba(0xFFFFFF16)
+                                    } else {
+                                        gpui::rgba(0x00000000).into()
+                                    })
+                                    .hover(|s| s.bg(gpui::rgba(0xFFFFFF10)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.app_state.update(cx, |s, cx| {
+                                            s.active_modal = None;
+                                            s.open_details(m_open.clone(), cx);
+                                        });
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(44.))
+                                            .h(px(62.))
+                                            .rounded(px(8.))
+                                            .bg(colors::card_placeholder())
+                                            .overflow_hidden()
+                                            .flex_shrink_0()
+                                            .child(
+                                                img(SharedUri::from(item.poster_url.clone()))
+                                                    .size_full()
+                                                    .rounded(px(8.))
+                                                    .object_fit(ObjectFit::Cover),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .px(px(7.))
+                                                            .py(px(1.5))
+                                                            .rounded(px(4.))
+                                                            .bg(badge_bg)
+                                                            .text_size(px(10.))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(badge_fg)
+                                                            .child(badge_txt),
+                                                    )
+                                                    .when(item.year > 0, |r| {
+                                                        r.child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .text_color(colors::text_muted())
+                                                                .child(item.year.to_string()),
+                                                        )
+                                                    })
+                                                    .when_some(item.community_rating, |r, sc| {
+                                                        r.child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(3.))
+                                                                .text_size(px(11.))
+                                                                .text_color(colors::amber_light())
+                                                                .child(icon(IconName::StarFilled, 10., colors::amber_light()))
+                                                                .child(format!("{:.1}", sc)),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(colors::white())
+                                                    .truncate()
+                                                    .child(item.title.clone()),
+                                            )
+                                            .when(!item.genres.is_empty(), |col| {
+                                                col.child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(colors::text_muted())
+                                                        .truncate()
+                                                        .child(item.genres.join(" • ")),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("qs-play-{}", item.id)))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .px(px(12.))
+                                            .py(px(6.))
+                                            .rounded(radii::pill())
+                                            .bg(colors::white())
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .text_size(px(11.))
+                                            .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                            .text_color(colors::black())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.app_state.update(cx, |s, cx| {
+                                                    s.active_modal = None;
+                                                    s.play_item(m_play.clone(), None, None, None, true, cx);
+                                                });
+                                            }))
+                                            .child(icon(IconName::PlayFilled, 10., colors::black()))
+                                            .child("Play"),
+                                    )
+                            })),
+                    )
+                    // Footer hints (#101012)
+                    .child(
+                        div()
+                            .px(px(18.))
+                            .py(px(10.))
+                            .bg(colors::footer_hint_bg())
+                            .border_t_1()
+                            .border_color(colors::border_faint())
+                            .flex()
+                            .items_center()
+                            .gap(px(16.))
+                            .text_size(px(11.))
+                            .text_color(colors::text_muted())
+                            .child("↑↓ Navigate")
+                            .child("↵ Open Details")
+                            .child("ESC Close"),
+                    ),
+            )
+    }
+}

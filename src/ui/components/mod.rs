@@ -1,0 +1,10 @@
+pub mod catalog_movies;
+pub mod catalog_music;
+pub mod catalog_shows;
+pub mod catalog_youtube;
+pub mod context_menu;
+pub mod continue_watching;
+pub mod details_page;
+pub mod hero_banner;
+pub mod recently_added;
+pub mod top_nav;

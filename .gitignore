@@ -1,29 +1,16 @@
-# Dependencies
-node_modules/
-.pnp
-.pnp.js
-
-# Production / Build output
-dist/
-dist-ssr/
-*.local
+# Rust build artifacts
+/target/
 *.exe
 *.dll
 *.so
 *.dylib
-
-# Rust / Tauri build
-src-tauri/target/
-src-tauri/gen/schemas/
+*.pdb
 
 # Environment / Local settings
 .env
 .env.local
 .env.*.local
 *.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
 error.log
 
 # Editor & OS files
@@ -31,11 +18,6 @@ error.log
 .idea/
 .DS_Store
 Thumbs.db
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
-*.sw?
 
 # Scratch & temporary artifacts
 audit*.html
