@@ -1,57 +1,44 @@
 # CrustyFin 🦀
 
-A high-performance native Jellyfin desktop client built with **Tauri v2**, **Rust**, **React 19**, **TypeScript**, and **Tailwind CSS**, featuring an embedded **MPV** playback engine.
+A high-performance native Jellyfin desktop client built in pure **Rust** with **GPUI** (`0.2.2`), **Reqwest**, **Rusqlite**, and an embedded **MPV** playback engine.
+
+> **Note:** The original Tauri v2 + React/TypeScript version is deprecated and preserved for reference on the `tauri-legacy` branch.
 
 ## Features
 
-- ⚡ **Ultra-Fast & Lightweight**: Native Rust backend with zero bloat and minimal memory overhead.
-- 🎬 **MPV Player Integration**: Hardware-accelerated direct playback supporting 4K, HDR, Dolby Vision, custom audio tracks, and SSA/ASS subtitles.
-- 🏠 **Cinematic Spotlight**: Expansive dynamic hero carousel showcasing high-res backdrops and artwork.
-- 📺 **TV & Movies Exploration**: Dedicated catalog views with "Continue Watching", "Next Up", and "Recently Added" feeds.
-- 🎵 **Full Music Experience**: Comprehensive music library supporting 8 views:
-  - Albums
-  - Suggestions
-  - Album Artists
-  - Artists
-  - Playlists
-  - Songs (with 1-click playback)
-  - Genres
-  - Collections
-- 👥 **Multi-Profile & Multi-Server**: Fast profile switcher and server connection dashboard with live ping and status indicators.
-- 🖼️ **Image Editor & Scraper**: Built-in poster, backdrop, and logo selector fetching artwork directly from Jellyfin/TheMovieDb metadata.
+- ⚡ **Pure Rust Native UI**: Hardware-accelerated GPU rendering via GPUI (`Outfit` & `JetBrains Mono` typography, embedded Lucide SVG icons, Win32 dark titlebar) with zero webview overhead.
+- 🎬 **MPV Player Integration**: Direct playback supporting 4K, HDR, Dolby Vision, intelligent native/track audio ranking, and SSA/ASS/PGS subtitle selection.
+- 🏠 **Cinematic Spotlight**: Dynamic hero carousel with ClearLogo art, interactive scrims, Continue Watching, Next Up, and Recently Added feeds.
+- 📺 **Movies, TV Shows, YouTube & Playlists**: Paged high-performance catalog grids with search, sort, genre filters, hover actions, Season/Episode drilldowns, and 16:9 YouTube Archive view.
+- 🎵 **Full Music Experience**: 8-tab Music library supporting Albums, Suggestions, Album Artists, Artists, Playlists, Songs (1-click playback), Genres, and Collections.
+- 👥 **Multi-Profile & Multi-Server**: Startup setup wizard, profile switcher, quick search (`Ctrl+K`), right-click context menu, media technical info modal, artwork scraper (`Edit Images`), and live Jellyfin server dashboard.
 
 ## Tech Stack
 
-- **Desktop Framework**: [Tauri v2](https://v2.tauri.app/)
-- **Backend / Engine**: Rust, Reqwest, Rusqlite, MPV runner
-- **Frontend**: React 19, TypeScript, Vite, Tailwind CSS, Lucide React
+- **UI Framework**: [GPUI](https://www.gpui.rs/) (`gpui 0.2.2`)
+- **Backend / Engine**: Rust, Tokio, Reqwest, Rusqlite, MPV runner
 
 ## Development Setup
 
 ### Prerequisites
-- [Node.js](https://nodejs.org/) (v18+)
 - [Rust](https://rustup.rs/) (stable toolchain)
-- [MPV](https://mpv.io/) installed and accessible in system PATH (or local folder)
+- [MPV](https://mpv.io/) installed and accessible in system PATH (or application folder)
 
-### Install Dependencies
+### Run Tests
 ```bash
-npm install
+cargo test
 ```
 
 ### Run in Development
 ```bash
-npm run dev
-```
-Or with Tauri:
-```bash
-npx @tauri-apps/cli dev
+cargo run
 ```
 
 ### Build Production Binary
 ```bash
-npx @tauri-apps/cli build --no-bundle
+cargo build --release
 ```
-The compiled executable will be located at `src-tauri/target/release/crustyfin.exe`.
+The compiled executable will be located at `target/release/crustyfin.exe`.
 
 ## License
 Private repository. All rights reserved.
