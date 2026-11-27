@@ -1050,7 +1050,10 @@ mod tests {
         let dev1 = cache.get_or_create_device_id();
         let dev2 = cache.get_or_create_device_id();
         assert_eq!(dev1, dev2);
-        assert!(dev1.starts_with("crustyfin-win-"));
+        assert!(dev1.starts_with(&format!(
+            "{}-",
+            crate::backend::normalizer::client_device_prefix()
+        )));
 
         // Save CreamPi LAN server
         let lan = JellyfinServer {

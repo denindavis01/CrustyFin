@@ -168,7 +168,7 @@ pub fn is_probable_local_url(url: &str) -> bool {
 /// Derive a deterministic per-server-endpoint identifier.
 pub fn device_id_for_server(server_url: &str) -> String {
     let origin = server_origin(server_url).to_ascii_lowercase();
-    format!("crustyfin-win-{}", fnv1a64_hex(origin.as_bytes()))
+    format!("{}-{}", client_device_prefix(), fnv1a64_hex(origin.as_bytes()))
 }
 
 pub fn build_image_url(
