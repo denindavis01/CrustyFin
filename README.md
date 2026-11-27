@@ -2,8 +2,6 @@
 
 A fast native Jellyfin desktop client built in pure **Rust** with **GPUI** (`0.2.2`), **Tokio**, **Reqwest**, **Rusqlite**, and an external **MPV** playback engine.
 
-> **Note:** The legacy Tauri v2 + React/TypeScript implementation is preserved for reference on the `tauri-legacy` branch.
-
 ## Features
 
 - ⚡ **Pure Rust Native UI**: GPU-accelerated rendering via GPUI (`Outfit` & `JetBrains Mono` typography, embedded Lucide SVG icons, Win32 dark titlebar on Windows, native Metal/AppKit rendering on macOS) with zero webview overhead and smooth `ease_out_quint` hover transitions.
