@@ -188,9 +188,10 @@ impl JellyfinService {
         let dev_id = crate::backend::normalizer::client_device_id(server_url);
         let dev_name = crate::backend::normalizer::client_device_name();
         let auth_str = format!(
-            "MediaBrowser Client=\"CrustyFin\", Device=\"{}\", DeviceId=\"{}\", Version=\"0.1.0\"{}",
+            "MediaBrowser Client=\"CrustyFin\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\"{}",
             dev_name,
             dev_id,
+            env!("CARGO_PKG_VERSION"),
             token.map(|t| format!(", Token=\"{}\"", t)).unwrap_or_default()
         );
         if let Ok(val) = HeaderValue::from_str(&auth_str) {

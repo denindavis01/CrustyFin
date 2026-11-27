@@ -135,8 +135,8 @@ pub fn spawn_mpv(
         let dev_id = crate::backend::normalizer::device_id_for_server(stream_url);
         let dev_name = crate::backend::normalizer::client_device_name();
         cmd.arg(format!(
-            "--http-header-fields=X-Emby-Token: {0},Authorization: MediaBrowser Client=\"CrustyFin\", Device=\"{1}\", DeviceId=\"{2}\", Version=\"0.1.0\", Token=\"{0}\"",
-            t, dev_name, dev_id
+            "--http-header-fields=X-Emby-Token: {0},Authorization: MediaBrowser Client=\"CrustyFin\", Device=\"{1}\", DeviceId=\"{2}\", Version=\"{3}\", Token=\"{0}\"",
+            t, dev_name, dev_id, env!("CARGO_PKG_VERSION")
         ));
     }
 

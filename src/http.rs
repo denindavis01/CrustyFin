@@ -33,7 +33,7 @@ impl reqwest::dns::Resolve for PreferIpv4Resolver {
 
 pub fn build_reqwest_client(request_timeout: Option<Duration>) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
-        .user_agent("CrustyFin/0.1.0")
+        .user_agent(concat!("CrustyFin/", env!("CARGO_PKG_VERSION")))
         .pool_max_idle_per_host(16)
         .connect_timeout(Duration::from_secs(5))
         .dns_resolver(Arc::new(PreferIpv4Resolver));
@@ -54,7 +54,10 @@ impl ReqwestHttpClient {
         let client = build_reqwest_client(Some(Duration::from_secs(15)));
         Arc::new(Self {
             client,
-            user_agent: http_client::http::HeaderValue::from_static("CrustyFin/0.1.0"),
+            user_agent: http_client::http::HeaderValue::from_static(concat!(
+                "CrustyFin/",
+                env!("CARGO_PKG_VERSION")
+            )),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_HTTP)),
         })
     }

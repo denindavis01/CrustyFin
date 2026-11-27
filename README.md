@@ -70,7 +70,7 @@ The native release binary is written to `target/release/crustyfin`.
 - **Windows (`x86_64`)**: `CrustyFin.exe` and `CrustyFin-windows-x86_64.zip`
 - **macOS Universal (`arm64` + `x86_64`)**: `CrustyFin-macos-universal.dmg` and `CrustyFin-macos-universal.app.zip`
 
-Pushing a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) automatically publishes a GitHub Release with all Windows and macOS downloads attached.
+Pushing a version tag (e.g. `git tag v0.2.0 && git push origin v0.2.0`) automatically publishes a GitHub Release with all Windows and macOS downloads attached.
 
 ## App Data Location
 
