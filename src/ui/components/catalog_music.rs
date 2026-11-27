@@ -1,23 +1,33 @@
 use gpui::{
-    CursorStyle, Entity, IntoElement, ObjectFit, SharedString, SharedUri, Window, div, img,
-    prelude::*, px,
+    CursorStyle, Entity, IntoElement, MouseButton, SharedString, div, prelude::*, px,
 };
 
+use crate::backend::metadata::artist_to_media_item;
 use crate::backend::models::{MediaItem, MusicArtist};
-use crate::ui::app_state::{CrustyFinState, MusicSubView};
+use crate::ui::app_state::{ContextMenuState, CrustyFinState, MusicSubView};
 use crate::ui::icons::{IconName, icon};
-use crate::ui::theme::{colors, format_duration_colon, radii};
+use crate::ui::theme::{
+    DisplayMetrics, colors, format_duration_colon, hover_glow, hover_pill_layer, lerp_hsla, radii,
+};
+use crate::ui::transitions;
+use crate::ui::widgets::cover_image::{circle_avatar_img, cover_img};
 use crate::ui::widgets::text_input::TextInput;
 
 pub fn render_music_catalog(
     state: &CrustyFinState,
     entity: Entity<CrustyFinState>,
     search_input: &Entity<TextInput>,
-    window: &Window,
+    metrics: &DisplayMetrics,
 ) -> impl IntoElement {
-    let vw: f32 = window.viewport_size().width.into();
-    let cols_square = ((vw - 64.0) / 210.0).floor().clamp(3.0, 8.0) as u16;
-    let sq_h = ((vw - 64.0 - (cols_square as f32 - 1.0) * 18.0) / cols_square as f32).max(140.0);
+    let pad_x = metrics.page_pad_x;
+    let top_pad = metrics.nav_height + 16.0;
+    let title_px = metrics.section_title_px + 4.0;
+    let cols_square = metrics.poster_cols;
+    let gap = metrics.s(18.0);
+    let usable_w = (metrics.vw - pad_x * 2.0).max(720.0);
+    let sq_h = ((usable_w - (cols_square as f32 - 1.0) * gap) / cols_square as f32)
+        .max(140.0)
+        .round();
     let q = state.music_search.trim().to_lowercase();
 
     let st_refresh = entity.clone();
@@ -26,9 +36,9 @@ pub fn render_music_catalog(
 
     div()
         .w_full()
-        .pt(px(84.))
+        .pt(px(top_pad))
         .pb(px(48.))
-        .px(px(32.))
+        .px(px(pad_x))
         .flex()
         .flex_col()
         .gap(px(20.))
@@ -48,7 +58,7 @@ pub fn render_music_catalog(
                         .child(icon(IconName::Music, 24., colors::indigo_pill()))
                         .child(
                             div()
-                                .text_size(px(26.))
+                                .text_size(px(title_px))
                                 .font_weight(gpui::FontWeight::BLACK)
                                 .text_color(colors::white())
                                 .child("Music"),
@@ -57,36 +67,66 @@ pub fn render_music_catalog(
                         .child(
                             div()
                                 .relative()
-                                .child(
+                                .child({
+                                    let pop_t =
+                                        transitions::is_hover_animated("music-view-popover-btn");
                                     div()
                                         .id("music-view-popover-btn")
+                                        .relative()
                                         .cursor(CursorStyle::PointingHand)
                                         .px(px(12.))
                                         .py(px(6.))
-                                        .rounded(radii::pill())
-                                        .bg(colors::surface())
-                                        .border_1()
-                                        .border_color(colors::border_subtle())
-                                        .hover(|s| s.border_color(colors::border_medium()))
                                         .flex()
                                         .items_center()
                                         .gap(px(6.))
                                         .text_size(px(12.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(colors::text_secondary())
+                                        .text_color(lerp_hsla(
+                                            colors::text_secondary(),
+                                            colors::white(),
+                                            pop_t,
+                                        ))
+                                        .on_hover(move |hovered, window, cx| {
+                                            transitions::set_target(
+                                                "music-view-popover-btn",
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                175,
+                                                window,
+                                                cx,
+                                            );
+                                        })
                                         .on_click(move |_, _, cx| {
                                             st_popover.update(cx, |s, cx| {
-                                                s.music_view_popover_open = !s.music_view_popover_open;
+                                                s.music_view_popover_open =
+                                                    !s.music_view_popover_open;
                                                 cx.notify();
                                             });
                                         })
+                                        .child(hover_pill_layer(
+                                            pop_t,
+                                            1.5,
+                                            radii::pill(),
+                                            lerp_hsla(colors::surface(), colors::pill_hover(), pop_t),
+                                            lerp_hsla(
+                                                colors::border_subtle(),
+                                                colors::border_strong(),
+                                                pop_t,
+                                            ),
+                                            colors::white(),
+                                            0.22,
+                                        ))
                                         .child(format!("View: {}", state.music_sub_view.label()))
-                                        .child(icon(IconName::ChevronDown, 13., colors::text_muted())),
-                                )
+                                        .child(icon(
+                                            IconName::ChevronDown,
+                                            13.,
+                                            lerp_hsla(colors::text_muted(), colors::white(), pop_t),
+                                        ))
+                                })
                                 .when(state.music_view_popover_open, |wrap| {
                                     wrap.child(
                                         div()
                                             .id("music-view-popover")
+                                            .occlude()
                                             .absolute()
                                             .top(px(38.))
                                             .left_0()
@@ -103,27 +143,27 @@ pub fn render_music_catalog(
                                             .children(MusicSubView::all().into_iter().map(|sv| {
                                                 let active = state.music_sub_view == sv;
                                                 let st_sv = entity.clone();
+                                                let pop_key = format!("mpop-{}", sv.label());
+                                                let pop_key_h = pop_key.clone();
+                                                let row_t = transitions::is_hover_animated(&pop_key);
                                                 div()
-                                                    .id(SharedString::from(format!("mpop-{}", sv.label())))
+                                                    .id(SharedString::from(pop_key))
+                                                    .relative()
                                                     .cursor(CursorStyle::PointingHand)
                                                     .px(px(10.))
                                                     .py(px(7.))
-                                                    .rounded(px(8.))
-                                                    .bg(if active {
-                                                        colors::indigo_pill()
-                                                    } else {
-                                                        gpui::rgba(0x00000000).into()
-                                                    })
-                                                    .hover(|s| {
-                                                        if active {
-                                                            s
-                                                        } else {
-                                                            s.bg(colors::pill_hover())
-                                                        }
-                                                    })
                                                     .text_size(px(12.))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(colors::white())
+                                                    .on_hover(move |hovered, window, cx| {
+                                                        transitions::set_target(
+                                                            &pop_key_h,
+                                                            if *hovered { 1.0 } else { 0.0 },
+                                                            160,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })
                                                     .on_click(move |_, _, cx| {
                                                         st_sv.update(cx, |s, cx| {
                                                             s.music_sub_view = sv;
@@ -132,6 +172,31 @@ pub fn render_music_catalog(
                                                             cx.notify();
                                                         });
                                                     })
+                                                    .child(hover_pill_layer(
+                                                        row_t,
+                                                        1.0,
+                                                        px(8.),
+                                                        if active {
+                                                            colors::indigo_pill()
+                                                        } else {
+                                                            lerp_hsla(
+                                                                gpui::rgba(0x00000000).into(),
+                                                                colors::pill_hover(),
+                                                                row_t,
+                                                            )
+                                                        },
+                                                        if active {
+                                                            colors::indigo_pill()
+                                                        } else {
+                                                            lerp_hsla(
+                                                                gpui::rgba(0x00000000).into(),
+                                                                colors::border_subtle(),
+                                                                row_t,
+                                                            )
+                                                        },
+                                                        colors::indigo_pill(),
+                                                        if active { 0.30 } else { 0.16 },
+                                                    ))
                                                     .child(sv.label())
                                             })),
                                     )
@@ -158,24 +223,43 @@ pub fn render_music_catalog(
                                 .child(icon(IconName::Search, 14., colors::text_muted()))
                                 .child(div().flex_1().h(px(22.)).child(search_input.clone())),
                         )
-                        .child(
+                        .child({
+                            let ref_t = transitions::is_hover_animated("music-refresh-btn");
                             div()
                                 .id("music-refresh-btn")
+                                .relative()
                                 .cursor(CursorStyle::PointingHand)
                                 .size(px(36.))
-                                .rounded(radii::pill())
-                                .bg(colors::surface())
-                                .border_1()
-                                .border_color(colors::border_subtle())
-                                .hover(|s| s.border_color(colors::border_medium()))
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .on_hover(move |hovered, window, cx| {
+                                    transitions::set_target(
+                                        "music-refresh-btn",
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        175,
+                                        window,
+                                        cx,
+                                    );
+                                })
                                 .on_click(move |_, _, cx| {
                                     st_refresh.update(cx, |s, cx| s.load_music_catalog(cx));
                                 })
-                                .child(icon(IconName::RefreshCw, 14., colors::text_secondary())),
-                        ),
+                                .child(hover_pill_layer(
+                                    ref_t,
+                                    1.5,
+                                    radii::pill(),
+                                    lerp_hsla(colors::surface(), colors::pill_hover(), ref_t),
+                                    lerp_hsla(colors::border_subtle(), colors::border_strong(), ref_t),
+                                    colors::white(),
+                                    0.24,
+                                ))
+                                .child(icon(
+                                    IconName::RefreshCw,
+                                    14.,
+                                    lerp_hsla(colors::text_secondary(), colors::white(), ref_t),
+                                ))
+                        }),
                 ),
         )
         // Horizontal 8-tab strip with #5c5bf5 active pill
@@ -188,36 +272,33 @@ pub fn render_music_catalog(
                 .children(MusicSubView::all().into_iter().map(|sv| {
                     let active = state.music_sub_view == sv && state.music_drill_title.is_none();
                     let st_tab = entity.clone();
+                    let tab_id = format!("mtab-{}", sv.label());
+                    let tab_id_h = tab_id.clone();
+                    let tab_t = transitions::is_hover_animated(&tab_id);
                     div()
-                        .id(SharedString::from(format!("mtab-{}", sv.label())))
+                        .id(SharedString::from(tab_id))
+                        .relative()
                         .cursor(CursorStyle::PointingHand)
                         .px(px(14.))
                         .py(px(7.))
-                        .rounded(radii::pill())
-                        .bg(if active {
-                            colors::indigo_pill()
-                        } else {
-                            colors::surface()
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            colors::indigo_pill()
-                        } else {
-                            colors::border_subtle()
-                        })
-                        .hover(|s| {
-                            if active {
-                                s
-                            } else {
-                                s.bg(colors::pill_hover()).border_color(colors::border_medium())
-                            }
-                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .text_size(px(12.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(if active {
                             colors::white()
                         } else {
-                            colors::text_secondary()
+                            lerp_hsla(colors::text_secondary(), colors::white(), tab_t)
+                        })
+                        .on_hover(move |hovered, window, cx| {
+                            transitions::set_target(
+                                &tab_id_h,
+                                if *hovered { 1.0 } else { 0.0 },
+                                170,
+                                window,
+                                cx,
+                            );
                         })
                         .on_click(move |_, _, cx| {
                             st_tab.update(cx, |s, cx| {
@@ -227,6 +308,27 @@ pub fn render_music_catalog(
                                 cx.notify();
                             });
                         })
+                        .child(hover_pill_layer(
+                            tab_t,
+                            1.5,
+                            radii::pill(),
+                            if active {
+                                colors::indigo_pill()
+                            } else {
+                                lerp_hsla(colors::surface(), colors::pill_hover(), tab_t)
+                            },
+                            if active {
+                                colors::indigo_pill()
+                            } else {
+                                lerp_hsla(colors::border_subtle(), colors::border_medium(), tab_t)
+                            },
+                            if active {
+                                colors::indigo_pill()
+                            } else {
+                                colors::white()
+                            },
+                            if active { 0.34 } else { 0.22 },
+                        ))
                         .child(sv.label())
                 })),
         )
@@ -258,23 +360,29 @@ pub fn render_music_catalog(
                                 .flex()
                                 .items_center()
                                 .gap(px(12.))
-                                .child(
+                                .child({
+                                    let back_t = transitions::is_hover_animated("music-drill-back");
                                     div()
                                         .id("music-drill-back")
+                                        .relative()
                                         .cursor(CursorStyle::PointingHand)
                                         .px(px(12.))
                                         .py(px(6.))
-                                        .rounded(radii::pill())
-                                        .bg(colors::pill_surface())
-                                        .border_1()
-                                        .border_color(colors::border_subtle())
-                                        .hover(|s| s.bg(colors::pill_hover()))
                                         .flex()
                                         .items_center()
                                         .gap(px(6.))
                                         .text_size(px(12.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(colors::white())
+                                        .on_hover(move |hovered, window, cx| {
+                                            transitions::set_target(
+                                                "music-drill-back",
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                170,
+                                                window,
+                                                cx,
+                                            );
+                                        })
                                         .on_click(move |_, _, cx| {
                                             st_back.update(cx, |s, cx| {
                                                 s.music_drill_title = None;
@@ -283,9 +391,26 @@ pub fn render_music_catalog(
                                                 cx.notify();
                                             });
                                         })
+                                        .child(hover_pill_layer(
+                                            back_t,
+                                            1.5,
+                                            radii::pill(),
+                                            lerp_hsla(
+                                                colors::pill_surface(),
+                                                colors::pill_hover(),
+                                                back_t,
+                                            ),
+                                            lerp_hsla(
+                                                colors::border_subtle(),
+                                                colors::border_strong(),
+                                                back_t,
+                                            ),
+                                            colors::white(),
+                                            0.22,
+                                        ))
                                         .child(icon(IconName::ArrowLeft, 13., colors::white()))
-                                        .child("Back"),
-                                )
+                                        .child("Back")
+                                })
                                 .child(
                                     div()
                                         .flex()
@@ -424,9 +549,22 @@ fn render_album_grid(
         .children(items.iter().map(|item| {
             let st_click = entity.clone();
             let st_play = entity.clone();
+            let st_ctx = entity.clone();
             let item_click = item.clone();
             let item_play = item.clone();
-            let grp: SharedString = format!("mus-{}-{}", prefix, item.id).into();
+            let item_ctx = item.clone();
+            let card_id_str = format!("mus-card-{}-{}", prefix, item.id);
+            let card_key_h = card_id_str.clone();
+            let play_key = format!("mus-play-{}-{}", prefix, item.id);
+            let play_key_h = play_key.clone();
+            let card_hover_t = transitions::is_hover_animated(&card_id_str);
+            let play_hover_t = transitions::is_hover_animated(&play_key);
+            let grow = 3.5 * card_hover_t;
+            let border_col = lerp_hsla(
+                gpui::rgba(0xFFFFFF0D).into(),
+                colors::border_strong(),
+                card_hover_t,
+            );
             let subtitle = item
                 .album_artist
                 .clone()
@@ -443,55 +581,114 @@ fn render_album_grid(
                 .id(SharedString::from(format!("mus-wrap-{}-{}", prefix, item.id)))
                 .flex()
                 .flex_col()
-                .gap(px(8.))
+                .gap(px(10.))
                 .child(
                     div()
-                        .id(SharedString::from(format!("mus-card-{}-{}", prefix, item.id)))
-                        .group(grp.clone())
+                        .id(SharedString::from(card_id_str))
                         .cursor(CursorStyle::PointingHand)
                         .relative()
                         .w_full()
                         .h(px(sq_h))
-                        .rounded(radii::modal())
-                        .bg(colors::card_placeholder())
-                        .border_1()
-                        .border_color(colors::border_subtle())
-                        .hover(|s| s.border_color(colors::border_strong()))
-                        .overflow_hidden()
+                        .on_hover(move |hovered, window, cx| {
+                            transitions::set_target(
+                                &card_key_h,
+                                if *hovered { 1.0 } else { 0.0 },
+                                175,
+                                window,
+                                cx,
+                            );
+                        })
                         .on_click(move |_, _, cx| {
                             drill_into_container(st_click.clone(), item_click.clone(), cx);
                         })
-                        .child(
-                            img(SharedUri::from(item.poster_url.clone()))
-                                .size_full()
-                                .rounded(radii::modal())
-                                .object_fit(ObjectFit::Cover),
-                        )
+                        .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                            cx.stop_propagation();
+                            let pos = ev.position;
+                            st_ctx.update(cx, |s, cx| {
+                                s.context_menu = Some(ContextMenuState {
+                                    item: item_ctx.clone(),
+                                    position: pos,
+                                });
+                                cx.notify();
+                            });
+                        })
                         .child(
                             div()
-                                .id(SharedString::from(format!("mus-play-{}-{}", prefix, item.id)))
-                                .cursor(CursorStyle::PointingHand)
                                 .absolute()
-                                .bottom(px(10.))
-                                .right(px(10.))
-                                .size(px(38.))
-                                .rounded(radii::pill())
-                                .bg(colors::indigo_pill())
-                                .shadow_lg()
-                                .opacity(0.0)
-                                .group_hover(grp, |s| s.opacity(1.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    play_container_first_track(
-                                        st_play.clone(),
-                                        item_play.clone(),
-                                        cx,
-                                    );
-                                })
-                                .child(icon(IconName::PlayFilled, 14., colors::white())),
+                                .top(px(-grow))
+                                .bottom(px(-grow))
+                                .left(px(-grow))
+                                .right(px(-grow))
+                                .rounded(radii::modal())
+                                .bg(colors::card_placeholder())
+                                .shadow(hover_glow(colors::white(), card_hover_t, 0.34))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .size_full()
+                                        .rounded(radii::modal())
+                                        .overflow_hidden()
+                                        .child(
+                                            cover_img(
+                                                SharedString::from(format!(
+                                                    "mus-img-{}-{}",
+                                                    prefix, item.id
+                                                )),
+                                                item.poster_url.clone(),
+                                            )
+                                            .rounded(radii::modal()),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .rounded(radii::modal())
+                                                .border_1()
+                                                .border_color(border_col),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(play_key))
+                                                .relative()
+                                                .cursor(CursorStyle::PointingHand)
+                                                .absolute()
+                                                .bottom(px(10.))
+                                                .right(px(10.))
+                                                .size(px(38.))
+                                                .opacity(card_hover_t)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_hover(move |hovered, window, cx| {
+                                                    transitions::set_target(
+                                                        &play_key_h,
+                                                        if *hovered { 1.0 } else { 0.0 },
+                                                        165,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    play_container_first_track(
+                                                        st_play.clone(),
+                                                        item_play.clone(),
+                                                        cx,
+                                                    );
+                                                })
+                                                .child(hover_pill_layer(
+                                                    (card_hover_t * 0.25 + play_hover_t * 0.75)
+                                                        .clamp(0.0, 1.0),
+                                                    2.5,
+                                                    radii::pill(),
+                                                    colors::indigo_pill(),
+                                                    colors::indigo_pill(),
+                                                    colors::indigo_pill(),
+                                                    0.42,
+                                                ))
+                                                .child(icon(IconName::PlayFilled, 14., colors::white())),
+                                        ),
+                                ),
                         ),
                 )
                 .child(
@@ -535,6 +732,8 @@ fn render_artist_grid(
         .gap(px(18.))
         .children(artists.iter().map(|artist| {
             let st_click = entity.clone();
+            let st_ctx = entity.clone();
+            let art_ctx = artist_to_media_item(artist);
             let art_id = artist.id.clone();
             let art_name = artist.name.clone();
             let poster = artist.poster_url.clone().unwrap_or_default();
@@ -545,22 +744,50 @@ fn render_artist_grid(
                 .map(|c| c.to_uppercase().to_string())
                 .unwrap_or_else(|| "A".to_string());
 
+            let art_key = format!("mart-{}-{}", prefix, artist.id);
+            let art_key_h = art_key.clone();
+            let art_t = transitions::is_hover_animated(&art_key);
             div()
-                .id(SharedString::from(format!("mart-{}-{}", prefix, artist.id)))
+                .id(SharedString::from(art_key))
+                .relative()
                 .cursor(CursorStyle::PointingHand)
                 .p(px(14.))
-                .rounded(radii::modal())
-                .bg(colors::surface())
-                .border_1()
-                .border_color(colors::border_subtle())
-                .hover(|s| s.border_color(colors::border_medium()))
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap(px(10.))
+                .on_hover(move |hovered, window, cx| {
+                    transitions::set_target(
+                        &art_key_h,
+                        if *hovered { 1.0 } else { 0.0 },
+                        175,
+                        window,
+                        cx,
+                    );
+                })
                 .on_click(move |_, _, cx| {
                     drill_into_artist(st_click.clone(), art_id.clone(), art_name.clone(), cx);
                 })
+                .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                    cx.stop_propagation();
+                    let pos = ev.position;
+                    st_ctx.update(cx, |s, cx| {
+                        s.context_menu = Some(ContextMenuState {
+                            item: art_ctx.clone(),
+                            position: pos,
+                        });
+                        cx.notify();
+                    });
+                })
+                .child(hover_pill_layer(
+                    art_t,
+                    3.0,
+                    radii::modal(),
+                    lerp_hsla(colors::surface(), colors::pill_surface(), art_t),
+                    lerp_hsla(colors::border_subtle(), colors::border_strong(), art_t),
+                    colors::white(),
+                    0.26,
+                ))
                 .child(
                     div()
                         .size(px(116.))
@@ -573,22 +800,22 @@ fn render_artist_grid(
                         .items_center()
                         .justify_center()
                         .child(
-                            img(SharedUri::from(poster))
-                                .size_full()
-                                .rounded(radii::pill())
-                                .object_fit(ObjectFit::Cover)
-                                .with_fallback(move || {
-                                    div()
-                                        .size_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(28.))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(colors::text_muted())
-                                        .child(init.clone())
-                                        .into_any_element()
-                                }),
+                            circle_avatar_img(
+                                SharedString::from(format!("mart-av-{}-{}", prefix, artist.id)),
+                                poster,
+                            )
+                            .with_fallback(move || {
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(28.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(colors::text_muted())
+                                    .child(init.clone())
+                                    .into_any_element()
+                            }),
                         ),
                 )
                 .child(
@@ -626,21 +853,38 @@ fn render_genres_grid(
                 g.album_count.unwrap_or(0),
                 g.song_count.unwrap_or(0)
             );
+            let gen_key = format!("mgen-{}", g.id);
+            let gen_key_h = gen_key.clone();
+            let gen_t = transitions::is_hover_animated(&gen_key);
             div()
-                .id(SharedString::from(format!("mgen-{}", g.id)))
+                .id(SharedString::from(gen_key))
+                .relative()
                 .cursor(CursorStyle::PointingHand)
                 .p(px(18.))
-                .rounded(radii::modal())
-                .bg(colors::surface())
-                .border_1()
-                .border_color(colors::border_subtle())
-                .hover(|s| s.border_color(colors::indigo_pill()))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
+                .on_hover(move |hovered, window, cx| {
+                    transitions::set_target(
+                        &gen_key_h,
+                        if *hovered { 1.0 } else { 0.0 },
+                        175,
+                        window,
+                        cx,
+                    );
+                })
                 .on_click(move |_, _, cx| {
                     drill_into_genre(st_click.clone(), name.clone(), cx);
                 })
+                .child(hover_pill_layer(
+                    gen_t,
+                    3.0,
+                    radii::modal(),
+                    lerp_hsla(colors::surface(), colors::pill_surface(), gen_t),
+                    lerp_hsla(colors::border_subtle(), colors::indigo_pill(), gen_t),
+                    colors::indigo_pill(),
+                    0.28,
+                ))
                 .child(icon(IconName::Disc3, 20., colors::indigo_pill()))
                 .child(
                     div()
@@ -695,7 +939,9 @@ fn render_songs_table(songs: &[MediaItem], entity: Entity<CrustyFinState>) -> im
         )
         .children(songs.iter().enumerate().map(|(i, track)| {
             let st_play = entity.clone();
+            let st_ctx = entity.clone();
             let tr = track.clone();
+            let tr_ctx = track.clone();
             let artist_txt = track
                 .album_artist
                 .clone()
@@ -708,20 +954,47 @@ fn render_songs_table(songs: &[MediaItem], entity: Entity<CrustyFinState>) -> im
                     .unwrap_or(track.duration_minutes * 60),
             );
 
+            let row_key = format!("song-row-{}-{}", i, track.id);
+            let row_key_h = row_key.clone();
+            let row_t = transitions::is_hover_animated(&row_key);
             div()
-                .id(SharedString::from(format!("song-row-{}-{}", i, track.id)))
+                .id(SharedString::from(row_key))
                 .cursor(CursorStyle::PointingHand)
                 .px(px(16.))
                 .py(px(10.))
                 .border_b_1()
                 .border_color(colors::border_faint())
-                .hover(|s| s.bg(colors::pill_surface()))
+                .bg(lerp_hsla(
+                    gpui::rgba(0x00000000).into(),
+                    colors::pill_surface(),
+                    row_t,
+                ))
+                .on_hover(move |hovered, window, cx| {
+                    transitions::set_target(
+                        &row_key_h,
+                        if *hovered { 1.0 } else { 0.0 },
+                        160,
+                        window,
+                        cx,
+                    );
+                })
                 .flex()
                 .items_center()
                 .gap(px(12.))
                 .on_click(move |_, _, cx| {
                     st_play.update(cx, |s, cx| {
                         s.play_item(tr.clone(), None, None, None, false, cx);
+                    });
+                })
+                .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                    cx.stop_propagation();
+                    let pos = ev.position;
+                    st_ctx.update(cx, |s, cx| {
+                        s.context_menu = Some(ContextMenuState {
+                            item: tr_ctx.clone(),
+                            position: pos,
+                        });
+                        cx.notify();
                     });
                 })
                 .child(

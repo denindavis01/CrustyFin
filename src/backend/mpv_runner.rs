@@ -91,9 +91,10 @@ pub fn spawn_mpv(
     }
 
     if let Some(t) = token {
+        let dev_id = crate::backend::normalizer::device_id_for_server(stream_url);
         cmd.arg(format!(
-            "--http-header-fields=X-Emby-Token: {0},Authorization: MediaBrowser Client=\"CrustyFin\", Device=\"Windows Desktop\", DeviceId=\"crustyfin-win-01\", Version=\"0.1.0\", Token=\"{0}\"",
-            t
+            "--http-header-fields=X-Emby-Token: {0},Authorization: MediaBrowser Client=\"CrustyFin\", Device=\"Windows Desktop\", DeviceId=\"{1}\", Version=\"0.1.0\", Token=\"{0}\"",
+            t, dev_id
         ));
     }
 

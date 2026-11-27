@@ -26,6 +26,10 @@ pub struct JellyfinSession {
     pub server_name: Option<String>,
     pub server_id: Option<String>,
     pub primary_image_tag: Option<String>,
+    #[serde(default)]
+    pub local_url: Option<String>,
+    #[serde(default)]
+    pub remote_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,11 +38,126 @@ pub struct JellyfinServer {
     pub id: String,
     pub name: String,
     pub url: String,
+    #[serde(default)]
+    pub local_url: Option<String>,
+    #[serde(default)]
+    pub remote_url: Option<String>,
     pub last_connected: Option<String>,
     pub last_user_id: Option<String>,
     pub last_username: Option<String>,
     pub ping_ms: Option<u64>,
     pub version: Option<String>,
+}
+
+impl JellyfinServer {
+    /// Resolve cleaned `(local_url, remote_url)` slots, inferring from `self.url`
+    /// when explicit slots are absent (such as legacy single-URL database rows).
+    pub fn normalized_endpoints(&self) -> (Option<String>, Option<String>) {
+        let mut local = self
+            .local_url
+            .as_deref()
+            .map(super::normalizer::normalize_server_url)
+            .filter(|u| !u.is_empty());
+        let mut remote = self
+            .remote_url
+            .as_deref()
+            .map(super::normalizer::normalize_server_url)
+            .filter(|u| !u.is_empty());
+
+        let fallback = super::normalizer::normalize_server_url(&self.url);
+        if !fallback.is_empty() && local.is_none() && remote.is_none() {
+            if super::normalizer::is_probable_local_url(&fallback) {
+                local = Some(fallback);
+            } else {
+                remote = Some(fallback);
+            }
+        } else if !fallback.is_empty() {
+            let matches_local = local
+                .as_deref()
+                .map(|l| super::normalizer::server_urls_equal(l, &fallback))
+                .unwrap_or(false);
+            let matches_remote = remote
+                .as_deref()
+                .map(|r| super::normalizer::server_urls_equal(r, &fallback))
+                .unwrap_or(false);
+            if !matches_local && !matches_remote {
+                if super::normalizer::is_probable_local_url(&fallback) && local.is_none() {
+                    local = Some(fallback);
+                } else if remote.is_none() {
+                    remote = Some(fallback);
+                }
+            }
+        }
+
+        if let (Some(l), Some(r)) = (&local, &remote) {
+            if super::normalizer::server_urls_equal(l, r) {
+                remote = None;
+            }
+        }
+
+        (local, remote)
+    }
+
+    /// Return ordered endpoints `(is_local, url)` with the local LAN endpoint
+    /// always prioritized before the remote HTTPS endpoint.
+    pub fn endpoints_prioritized(&self) -> Vec<(bool, String)> {
+        let (local, remote) = self.normalized_endpoints();
+        let mut out = Vec::new();
+        if let Some(l) = local {
+            out.push((true, l));
+        }
+        if let Some(r) = remote {
+            out.push((false, r));
+        }
+        if out.is_empty() {
+            let clean = super::normalizer::normalize_server_url(&self.url);
+            if !clean.is_empty() {
+                out.push((super::normalizer::is_probable_local_url(&clean), clean));
+            }
+        }
+        out
+    }
+
+    pub fn has_dual_endpoints(&self) -> bool {
+        let (l, r) = self.normalized_endpoints();
+        l.is_some() && r.is_some()
+    }
+
+    pub fn matches_url(&self, candidate: &str) -> bool {
+        let clean = super::normalizer::normalize_server_url(candidate);
+        if clean.is_empty() {
+            return false;
+        }
+        if super::normalizer::server_urls_equal(&self.url, &clean) {
+            return true;
+        }
+        let (l, r) = self.normalized_endpoints();
+        l.as_deref()
+            .map(|u| super::normalizer::server_urls_equal(u, &clean))
+            .unwrap_or(false)
+            || r.as_deref()
+                .map(|u| super::normalizer::server_urls_equal(u, &clean))
+                .unwrap_or(false)
+    }
+
+    pub fn is_endpoint_local(&self, active_url: &str) -> bool {
+        let (local, remote) = self.normalized_endpoints();
+        if local
+            .as_deref()
+            .map(|u| super::normalizer::server_urls_equal(u, active_url))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if remote
+            .as_deref()
+            .map(|u| super::normalizer::server_urls_equal(u, active_url))
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        super::normalizer::is_probable_local_url(active_url)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,6 +364,8 @@ pub struct ServerSessionInfo {
     pub application_version: Option<String>,
     pub remote_end_point: Option<String>,
     pub is_active: Option<bool>,
+    #[serde(default)]
+    pub last_activity_date: Option<String>,
     pub now_playing_item: Option<MediaItem>,
     pub play_state: Option<ServerPlayState>,
     pub transcoding_info: Option<TranscodingInfo>,
@@ -357,4 +478,243 @@ pub struct MusicGenreItem {
     pub name: String,
     pub album_count: Option<i32>,
     pub song_count: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HomeSectionKind {
+    HeroSpotlight,
+    ContinueWatching,
+    RecentlyAddedMovies,
+    RecentlyAddedShows,
+    RecentlyAddedAll,
+    NextUpEpisodes,
+}
+
+impl HomeSectionKind {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::HeroSpotlight,
+            Self::ContinueWatching,
+            Self::RecentlyAddedMovies,
+            Self::RecentlyAddedShows,
+            Self::RecentlyAddedAll,
+            Self::NextUpEpisodes,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HeroSpotlight => "Hero Spotlight Banner",
+            Self::ContinueWatching => "Continue Watching",
+            Self::RecentlyAddedMovies => "Recently Added Movies",
+            Self::RecentlyAddedShows => "Recently Added Shows",
+            Self::RecentlyAddedAll => "Recently Added (Combined)",
+            Self::NextUpEpisodes => "Next Up Episodes",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::HeroSpotlight => "Full-bleed featured showcase carousel at the top of Home",
+            Self::ContinueWatching => "Resume in-progress movies and episodes with progress bars",
+            Self::RecentlyAddedMovies => "Latest movies added to your Jellyfin library",
+            Self::RecentlyAddedShows => "Latest TV series added or updated in your library",
+            Self::RecentlyAddedAll => "Combined feed mixing recently added movies and shows",
+            Self::NextUpEpisodes => "Upcoming unwatched TV episodes in active series",
+        }
+    }
+
+    pub fn default_enabled(self) -> bool {
+        matches!(
+            self,
+            Self::HeroSpotlight
+                | Self::ContinueWatching
+                | Self::RecentlyAddedMovies
+                | Self::RecentlyAddedShows
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeSectionConfig {
+    pub kind: HomeSectionKind,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UiScaleMode {
+    #[default]
+    Auto,
+    Compact,
+    Standard,
+    Large,
+    ExtraLarge,
+}
+
+impl UiScaleMode {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Auto,
+            Self::Compact,
+            Self::Standard,
+            Self::Large,
+            Self::ExtraLarge,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Display)",
+            Self::Compact => "85%",
+            Self::Standard => "100%",
+            Self::Large => "120%",
+            Self::ExtraLarge => "140%",
+        }
+    }
+
+    pub fn factor(self, viewport_width: f32) -> f32 {
+        match self {
+            Self::Auto => {
+                if viewport_width >= 3200.0 {
+                    1.32
+                } else if viewport_width >= 2400.0 {
+                    1.16
+                } else if viewport_width >= 1800.0 {
+                    1.05
+                } else {
+                    1.0
+                }
+            }
+            Self::Compact => 0.85,
+            Self::Standard => 1.0,
+            Self::Large => 1.20,
+            Self::ExtraLarge => 1.40,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserHomePreferences {
+    pub sections: Vec<HomeSectionConfig>,
+    #[serde(default)]
+    pub ui_scale: UiScaleMode,
+}
+
+impl Default for UserHomePreferences {
+    fn default() -> Self {
+        Self {
+            sections: HomeSectionKind::all()
+                .iter()
+                .copied()
+                .map(|kind| HomeSectionConfig {
+                    kind,
+                    enabled: kind.default_enabled(),
+                })
+                .collect(),
+            ui_scale: UiScaleMode::Auto,
+        }
+    }
+}
+
+impl UserHomePreferences {
+    pub fn normalized(&self) -> Self {
+        let mut sections = Vec::new();
+        for existing in &self.sections {
+            if !sections.iter().any(|s: &HomeSectionConfig| s.kind == existing.kind) {
+                sections.push(existing.clone());
+            }
+        }
+        for &kind in HomeSectionKind::all() {
+            if !sections.iter().any(|s| s.kind == kind) {
+                sections.push(HomeSectionConfig {
+                    kind,
+                    enabled: kind.default_enabled(),
+                });
+            }
+        }
+        Self {
+            sections,
+            ui_scale: self.ui_scale,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_home_prefs_show_requested_three_sliders_plus_hero() {
+        let prefs = UserHomePreferences::default().normalized();
+        let enabled: Vec<HomeSectionKind> = prefs
+            .sections
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.kind)
+            .collect();
+        assert_eq!(
+            enabled,
+            vec![
+                HomeSectionKind::HeroSpotlight,
+                HomeSectionKind::ContinueWatching,
+                HomeSectionKind::RecentlyAddedMovies,
+                HomeSectionKind::RecentlyAddedShows,
+            ]
+        );
+        assert_eq!(prefs.sections.len(), HomeSectionKind::all().len());
+    }
+
+    #[test]
+    fn normalized_home_prefs_dedups_and_appends_missing() {
+        let partial = UserHomePreferences {
+            sections: vec![
+                HomeSectionConfig {
+                    kind: HomeSectionKind::ContinueWatching,
+                    enabled: true,
+                },
+                HomeSectionConfig {
+                    kind: HomeSectionKind::ContinueWatching,
+                    enabled: false,
+                },
+            ],
+            ui_scale: UiScaleMode::Large,
+        };
+        let norm = partial.normalized();
+        assert_eq!(norm.sections.len(), HomeSectionKind::all().len());
+        assert_eq!(norm.sections[0].kind, HomeSectionKind::ContinueWatching);
+        assert!(norm.sections[0].enabled);
+        assert_eq!(norm.ui_scale, UiScaleMode::Large);
+    }
+
+    #[test]
+    fn server_endpoints_prioritize_local_before_remote() {
+        let srv = JellyfinServer {
+            id: "srv-creampi".into(),
+            name: "CreamPi".into(),
+            url: "https://jelly.denindavis.com".into(),
+            local_url: Some("http://192.168.2.104:8096/".into()),
+            remote_url: Some("https://jelly.denindavis.com/".into()),
+            last_connected: None,
+            last_user_id: None,
+            last_username: None,
+            ping_ms: None,
+            version: None,
+        };
+        assert!(srv.has_dual_endpoints());
+        assert_eq!(
+            srv.endpoints_prioritized(),
+            vec![
+                (true, "http://192.168.2.104:8096".to_string()),
+                (false, "https://jelly.denindavis.com".to_string()),
+            ]
+        );
+        assert!(srv.matches_url("http://192.168.2.104:8096"));
+        assert!(srv.matches_url("https://jelly.denindavis.com"));
+        assert!(srv.is_endpoint_local("http://192.168.2.104:8096"));
+        assert!(!srv.is_endpoint_local("https://jelly.denindavis.com"));
+    }
 }

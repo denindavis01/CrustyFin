@@ -1,18 +1,22 @@
 use gpui::{
-    CursorStyle, Entity, IntoElement, MouseButton, ObjectFit, SharedString, SharedUri, Window,
-    div, img, linear_color_stop, linear_gradient, prelude::*, px,
+    CursorStyle, Entity, IntoElement, MouseButton, SharedString, div, linear_color_stop,
+    linear_gradient, prelude::*, px,
 };
 
 use crate::ui::app_state::{ContextMenuState, CrustyFinState};
 use crate::ui::icons::{IconName, icon};
-use crate::ui::theme::{colors, format_duration_colon, radii};
+use crate::ui::theme::{
+    DisplayMetrics, colors, format_duration_colon, hover_glow, hover_pill_layer, lerp_hsla, radii,
+};
+use crate::ui::transitions;
+use crate::ui::widgets::cover_image::cover_img;
 use crate::ui::widgets::text_input::TextInput;
 
 pub fn render_youtube_catalog(
     state: &CrustyFinState,
     entity: Entity<CrustyFinState>,
     search_input: &Entity<TextInput>,
-    window: &Window,
+    metrics: &DisplayMetrics,
 ) -> impl IntoElement {
     let q = state.youtube_search.trim().to_lowercase();
     let filtered: Vec<_> = state
@@ -22,15 +26,20 @@ pub fn render_youtube_catalog(
         .cloned()
         .collect();
 
-    let vw: f32 = window.viewport_size().width.into();
-    let cols = ((vw - 64.0) / 340.0).floor().clamp(2.0, 5.0) as u16;
-    let wide_h = ((vw - 64.0 - (cols as f32 - 1.0) * 18.0) / cols as f32).max(200.0) * (9.0 / 16.0);
+    let cols = metrics.wide_cols;
+    let wide_h = metrics.wide_card_h.round();
+    let pad_x = metrics.page_pad_x;
+    let top_pad = metrics.nav_height + 16.0;
+    let title_px = metrics.section_title_px + 4.0;
+    let card_title_px = metrics.card_title_px;
+    let card_sub_px = metrics.card_sub_px;
+    let ui_scale = metrics.scale;
 
     div()
         .w_full()
-        .pt(px(84.))
+        .pt(px(top_pad))
         .pb(px(48.))
-        .px(px(32.))
+        .px(px(pad_x))
         .flex()
         .flex_col()
         .gap(px(22.))
@@ -49,7 +58,7 @@ pub fn render_youtube_catalog(
                         .child(icon(IconName::Video, 24., colors::red()))
                         .child(
                             div()
-                                .text_size(px(26.))
+                                .text_size(px(title_px))
                                 .font_weight(gpui::FontWeight::BLACK)
                                 .text_color(colors::white())
                                 .child("YouTube Archive"),
@@ -132,27 +141,45 @@ pub fn render_youtube_catalog(
                                 vid.total_duration_seconds
                                     .unwrap_or(vid.duration_minutes * 60),
                             );
-                            let grp: SharedString = format!("yt-grp-{}", vid.id).into();
+                            let card_id_str = format!("yt-card-{}", vid.id);
+                            let card_key_hover = card_id_str.clone();
+                            let play_key = format!("yt-play-{}", vid.id);
+                            let fav_key = format!("yt-fav-{}", vid.id);
+                            let fav_key_h = fav_key.clone();
+                            let watch_key = format!("yt-watch-{}", vid.id);
+                            let watch_key_h = watch_key.clone();
+                            let card_hover_t = transitions::is_hover_animated(&card_id_str);
+                            let play_hover_t = transitions::is_hover_animated(&play_key);
+                            let fav_hover_t = transitions::is_hover_animated(&fav_key);
+                            let watch_hover_t = transitions::is_hover_animated(&watch_key);
+                            let grow = 3.5 * ui_scale * card_hover_t;
+                            let border_col = lerp_hsla(
+                                gpui::rgba(0xFFFFFF0D).into(),
+                                colors::border_strong(),
+                                card_hover_t,
+                            );
 
                             div()
                                 .id(SharedString::from(format!("yt-wrap-{}", vid.id)))
                                 .flex()
                                 .flex_col()
-                                .gap(px(8.))
+                                .gap(px(10.0 * ui_scale))
                                 .child(
                                     div()
-                                        .id(SharedString::from(format!("yt-card-{}", vid.id)))
-                                        .group(grp.clone())
+                                        .id(SharedString::from(card_id_str))
                                         .cursor(CursorStyle::PointingHand)
                                         .relative()
                                         .w_full()
                                         .h(px(wide_h))
-                                        .rounded(radii::media_card())
-                                        .bg(colors::card_placeholder())
-                                        .border_1()
-                                        .border_color(colors::border_subtle())
-                                        .hover(|s| s.border_color(colors::border_strong()))
-                                        .overflow_hidden()
+                                        .on_hover(move |hovered, window, cx| {
+                                            transitions::set_target(
+                                                &card_key_hover,
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                175,
+                                                window,
+                                                cx,
+                                            );
+                                        })
                                         .on_click(move |_, _, cx| {
                                             st_open.update(cx, |s, cx| s.open_details(vid_open.clone(), cx));
                                         })
@@ -168,173 +195,267 @@ pub fn render_youtube_catalog(
                                             });
                                         })
                                         .child(
-                                            img(SharedUri::from(thumb))
-                                                .id(yt_img_id)
-                                                .size_full()
+                                            div()
+                                                .absolute()
+                                                .top(px(-grow))
+                                                .bottom(px(-grow))
+                                                .left(px(-grow))
+                                                .right(px(-grow))
                                                 .rounded(radii::media_card())
-                                                .object_fit(ObjectFit::Cover)
-                                                .with_fallback(move || {
-                                                    img(SharedUri::from(fallback_thumb.clone()))
+                                                .bg(colors::card_placeholder())
+                                                .shadow(hover_glow(
+                                                    colors::white(),
+                                                    card_hover_t,
+                                                    0.34,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .relative()
                                                         .size_full()
                                                         .rounded(radii::media_card())
-                                                        .object_fit(ObjectFit::Cover)
-                                                        .into_any_element()
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .bottom_0()
-                                                .left_0()
-                                                .right_0()
-                                                .h(px(64.))
-                                                .bg(linear_gradient(
-                                                    0.0,
-                                                    linear_color_stop(gpui::rgba(0x0D0D0FE8), 0.0),
-                                                    linear_color_stop(gpui::rgba(0x0D0D0F00), 1.0),
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .top(px(10.))
-                                                .left(px(10.))
-                                                .px(px(8.))
-                                                .py(px(3.))
-                                                .rounded(radii::pill())
-                                                .bg(colors::cream_badge())
-                                                .text_size(px(10.))
-                                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                                .text_color(colors::black())
-                                                .child("YouTube"),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .top(px(10.))
-                                                .right(px(10.))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!("yt-fav-{}", vid.id)))
-                                                        .cursor(CursorStyle::PointingHand)
-                                                        .size(px(26.))
-                                                        .rounded(radii::pill())
-                                                        .bg(if is_fav {
-                                                            colors::rose_tint()
-                                                        } else {
-                                                            gpui::rgba(0x0000008A).into()
-                                                        })
-                                                        .border_1()
-                                                        .border_color(if is_fav {
-                                                            colors::rose_border()
-                                                        } else {
-                                                            colors::border_medium()
-                                                        })
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .on_click(move |_, _, cx| {
-                                                            cx.stop_propagation();
-                                                            st_fav.update(cx, |s, cx| {
-                                                                s.toggle_favorite(vid_fav.clone(), cx);
-                                                            });
-                                                        })
-                                                        .child(icon(
-                                                            if is_fav {
-                                                                IconName::HeartFilled
-                                                            } else {
-                                                                IconName::Heart
-                                                            },
-                                                            12.,
-                                                            if is_fav {
-                                                                colors::rose()
-                                                            } else {
-                                                                colors::white()
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!("yt-watch-{}", vid.id)))
-                                                        .cursor(CursorStyle::PointingHand)
-                                                        .size(px(26.))
-                                                        .rounded(radii::pill())
-                                                        .bg(if is_played {
-                                                            colors::emerald_tint()
-                                                        } else {
-                                                            gpui::rgba(0x0000008A).into()
-                                                        })
-                                                        .border_1()
-                                                        .border_color(if is_played {
-                                                            colors::emerald_border()
-                                                        } else {
-                                                            colors::border_medium()
-                                                        })
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .on_click(move |_, _, cx| {
-                                                            cx.stop_propagation();
-                                                            st_watch.update(cx, |s, cx| {
-                                                                s.toggle_watched(vid_watch.clone(), cx);
-                                                            });
-                                                        })
-                                                        .child(icon(
-                                                            IconName::Check,
-                                                            12.,
-                                                            if is_played {
-                                                                colors::emerald_light()
-                                                            } else {
-                                                                colors::white()
-                                                            },
-                                                        )),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .bottom(px(10.))
-                                                .right(px(10.))
-                                                .px(px(7.))
-                                                .py(px(2.))
-                                                .rounded(px(5.))
-                                                .bg(gpui::rgba(0x000000B3))
-                                                .font_family(crate::ui::theme::FONT_MONO)
-                                                .text_size(px(10.))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(colors::white())
-                                                .child(dur_str),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .inset_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .opacity(0.0)
-                                                .group_hover(grp, |s| s.opacity(1.0))
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!("yt-play-{}", vid.id)))
-                                                        .cursor(CursorStyle::PointingHand)
-                                                        .size(px(44.))
-                                                        .rounded(radii::pill())
-                                                        .bg(colors::white())
-                                                        .shadow_lg()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .on_click(move |_, _, cx| {
-                                                            cx.stop_propagation();
-                                                            st_play.update(cx, |s, cx| {
-                                                                s.play_item(vid_play.clone(), None, None, None, true, cx);
-                                                            });
-                                                        })
-                                                        .child(icon(IconName::PlayFilled, 17., colors::black())),
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            cover_img(yt_img_id, thumb)
+                                                                .rounded(radii::media_card())
+                                                                .with_fallback_uri(fallback_thumb),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .bottom_0()
+                                                                .left_0()
+                                                                .right_0()
+                                                                .h(px(64.))
+                                                                .bg(linear_gradient(
+                                                                    0.0,
+                                                                    linear_color_stop(gpui::rgba(0x0D0D0FE8), 0.0),
+                                                                    linear_color_stop(gpui::rgba(0x0D0D0F00), 1.0),
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .inset_0()
+                                                                .rounded(radii::media_card())
+                                                                .border_1()
+                                                                .border_color(border_col),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(px(10.))
+                                                                .left(px(10.))
+                                                                .px(px(8.))
+                                                                .py(px(3.))
+                                                                .rounded(radii::pill())
+                                                                .bg(colors::cream_badge())
+                                                                .text_size(px(10.))
+                                                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                                .text_color(colors::black())
+                                                                .child("YouTube"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(px(10.))
+                                                                .right(px(10.))
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(6.))
+                                                                .child(
+                                                                    div()
+                                                                        .id(SharedString::from(fav_key))
+                                                                        .relative()
+                                                                        .cursor(CursorStyle::PointingHand)
+                                                                        .size(px(26.))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .on_hover(move |hovered, window, cx| {
+                                                                            transitions::set_target(
+                                                                                &fav_key_h,
+                                                                                if *hovered { 1.0 } else { 0.0 },
+                                                                                165,
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        })
+                                                                        .on_click(move |_, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            st_fav.update(cx, |s, cx| {
+                                                                                s.toggle_favorite(vid_fav.clone(), cx);
+                                                                            });
+                                                                        })
+                                                                        .child(hover_pill_layer(
+                                                                            fav_hover_t,
+                                                                            1.5 * ui_scale,
+                                                                            radii::pill(),
+                                                                            if is_fav {
+                                                                                colors::rose_tint()
+                                                                            } else {
+                                                                                lerp_hsla(
+                                                                                    gpui::rgba(0x0000008A).into(),
+                                                                                    gpui::rgba(0xFFFFFF2A).into(),
+                                                                                    fav_hover_t,
+                                                                                )
+                                                                            },
+                                                                            if is_fav {
+                                                                                colors::rose_border()
+                                                                            } else {
+                                                                                lerp_hsla(
+                                                                                    colors::border_medium(),
+                                                                                    colors::border_strong(),
+                                                                                    fav_hover_t,
+                                                                                )
+                                                                            },
+                                                                            if is_fav {
+                                                                                colors::rose()
+                                                                            } else {
+                                                                                colors::white()
+                                                                            },
+                                                                            if is_fav { 0.32 } else { 0.22 },
+                                                                        ))
+                                                                        .child(icon(
+                                                                            if is_fav {
+                                                                                IconName::HeartFilled
+                                                                            } else {
+                                                                                IconName::Heart
+                                                                            },
+                                                                            12.,
+                                                                            if is_fav {
+                                                                                colors::rose()
+                                                                            } else {
+                                                                                colors::white()
+                                                                            },
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id(SharedString::from(watch_key))
+                                                                        .relative()
+                                                                        .cursor(CursorStyle::PointingHand)
+                                                                        .size(px(26.))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .on_hover(move |hovered, window, cx| {
+                                                                            transitions::set_target(
+                                                                                &watch_key_h,
+                                                                                if *hovered { 1.0 } else { 0.0 },
+                                                                                165,
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        })
+                                                                        .on_click(move |_, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            st_watch.update(cx, |s, cx| {
+                                                                                s.toggle_watched(vid_watch.clone(), cx);
+                                                                            });
+                                                                        })
+                                                                        .child(hover_pill_layer(
+                                                                            watch_hover_t,
+                                                                            1.5 * ui_scale,
+                                                                            radii::pill(),
+                                                                            if is_played {
+                                                                                colors::emerald_tint()
+                                                                            } else {
+                                                                                lerp_hsla(
+                                                                                    gpui::rgba(0x0000008A).into(),
+                                                                                    gpui::rgba(0xFFFFFF2A).into(),
+                                                                                    watch_hover_t,
+                                                                                )
+                                                                            },
+                                                                            if is_played {
+                                                                                colors::emerald_border()
+                                                                            } else {
+                                                                                lerp_hsla(
+                                                                                    colors::border_medium(),
+                                                                                    colors::border_strong(),
+                                                                                    watch_hover_t,
+                                                                                )
+                                                                            },
+                                                                            if is_played {
+                                                                                colors::emerald_light()
+                                                                            } else {
+                                                                                colors::white()
+                                                                            },
+                                                                            if is_played { 0.32 } else { 0.22 },
+                                                                        ))
+                                                                        .child(icon(
+                                                                            IconName::Check,
+                                                                            12.,
+                                                                            if is_played {
+                                                                                colors::emerald_light()
+                                                                            } else {
+                                                                                colors::white()
+                                                                            },
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .bottom(px(10.))
+                                                                .right(px(10.))
+                                                                .px(px(7.))
+                                                                .py(px(2.))
+                                                                .rounded(px(5.))
+                                                                .bg(gpui::rgba(0x000000B3))
+                                                                .font_family(crate::ui::theme::FONT_MONO)
+                                                                .text_size(px(10.))
+                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                .text_color(colors::white())
+                                                                .child(dur_str),
+                                                        )
+                                                        .child({
+                                                            let play_alpha = card_hover_t * 0.96;
+                                                            let btn_t = (card_hover_t * 0.2 + play_hover_t * 0.8)
+                                                                .clamp(0.0, 1.0);
+                                                            let play_key_h = play_key.clone();
+                                                            div()
+                                                                .absolute()
+                                                                .inset_0()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .opacity(play_alpha)
+                                                                .child(
+                                                                    div()
+                                                                        .id(SharedString::from(play_key))
+                                                                        .relative()
+                                                                        .cursor(CursorStyle::PointingHand)
+                                                                        .size(px(40.0 * ui_scale))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .on_hover(move |hovered, window, cx| {
+                                                                            transitions::set_target(
+                                                                                &play_key_h,
+                                                                                if *hovered { 1.0 } else { 0.0 },
+                                                                                165,
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        })
+                                                                        .on_click(move |_, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            st_play.update(cx, |s, cx| {
+                                                                                s.play_item(vid_play.clone(), None, None, None, true, cx);
+                                                                            });
+                                                                        })
+                                                                        .child(hover_pill_layer(
+                                                                            btn_t,
+                                                                            3.0 * ui_scale,
+                                                                            radii::pill(),
+                                                                            colors::white(),
+                                                                            colors::white(),
+                                                                            colors::white(),
+                                                                            0.42,
+                                                                        ))
+                                                                        .child(icon(IconName::PlayFilled, 17., colors::black())),
+                                                                )
+                                                        }),
                                                 ),
                                         ),
                                 )
@@ -346,7 +467,7 @@ pub fn render_youtube_catalog(
                                         .px(px(2.))
                                         .child(
                                             div()
-                                                .text_size(px(13.))
+                                                .text_size(px(card_title_px))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(colors::white())
                                                 .truncate()
@@ -354,7 +475,7 @@ pub fn render_youtube_catalog(
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .text_size(px(card_sub_px))
                                                 .text_color(colors::text_muted())
                                                 .child("YouTube Video"),
                                         ),

@@ -1,76 +1,163 @@
 use gpui::{
-    CursorStyle, Entity, IntoElement, MouseButton, ObjectFit, ScrollHandle, SharedString,
-    SharedUri, div, img, linear_color_stop, linear_gradient, point, prelude::*, px,
+    CursorStyle, Entity, IntoElement, IsZero, MouseButton, ScrollHandle, SharedString, div,
+    linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 
 use crate::ui::app_state::{ContextMenuState, CrustyFinState};
 use crate::ui::icons::{IconName, icon};
-use crate::ui::theme::{colors, radii};
+use crate::ui::theme::{DisplayMetrics, colors, hover_glow, hover_pill_layer, lerp_f32, lerp_hsla, radii};
+use crate::ui::transitions;
+use crate::ui::widgets::cover_image::cover_img;
 
 pub fn render_continue_watching(
     state: &CrustyFinState,
     entity: Entity<CrustyFinState>,
     scroll_handle: &ScrollHandle,
+    metrics: &DisplayMetrics,
 ) -> impl IntoElement {
     if state.continue_watching.is_empty() {
         return div().into_any_element();
     }
 
+    let sh_prev = scroll_handle.clone();
     let sh_next = scroll_handle.clone();
     let sh_track = scroll_handle.clone();
+    let card_w = metrics.cw_card_w;
+    let card_h = metrics.cw_card_h;
+    let pad_x = metrics.page_pad_x;
+    let gap = metrics.s(18.0);
+    let step = (card_w + gap) * 2.0;
+    let arrow_sz = metrics.s(30.0);
+    let arrow_icon_sz = metrics.s(14.0);
+    let circle_sz = metrics.s(28.0);
+    let circle_icon_sz = metrics.s(12.0);
+    let base_play = metrics.s(48.0);
+    let play_icon_sz = metrics.s(17.0);
+    let prev_t = transitions::is_hover_animated("cw-scroll-prev");
+    let next_t = transitions::is_hover_animated("cw-scroll-next");
+    let track_pad = metrics.s(8.0);
+    let outer_pad_x = (pad_x - track_pad).max(12.0);
+    let header_pad_x = pad_x - outer_pad_x;
 
     div()
         .w_full()
         .flex_shrink_0()
-        .px(px(32.))
+        .px(px(outer_pad_x))
         .flex()
         .flex_col()
-        .gap(px(14.))
+        .gap(px((metrics.s(14.) - metrics.s(8.)).max(4.0)))
         // Header row
         .child(
             div()
+                .px(px(header_pad_x))
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(18.))
+                        .text_size(px(metrics.section_title_px))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(colors::white())
                         .child("Continue Watching"),
                 )
                 .child(
                     div()
-                        .id("cw-scroll-next")
-                        .cursor(CursorStyle::PointingHand)
-                        .size(px(28.))
-                        .rounded(radii::pill())
-                        .bg(colors::pill_surface())
-                        .border_1()
-                        .border_color(colors::border_subtle())
-                        .hover(|s| s.bg(colors::pill_hover()).border_color(colors::border_strong()))
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .on_click(move |_, _, _| {
-                            let cur = sh_next.offset();
-                            let next_x = cur.x - px(560.);
-                            sh_next.set_offset(point(next_x, cur.y));
-                        })
-                        .child(icon(IconName::ChevronRight, 14., colors::text_secondary())),
+                        .gap(px(metrics.s(8.)))
+                        .child(
+                            div()
+                                .id("cw-scroll-prev")
+                                .cursor(CursorStyle::PointingHand)
+                                .relative()
+                                .size(px(arrow_sz))
+                                .on_hover(|hovered, window, cx| {
+                                    transitions::set_target(
+                                        "cw-scroll-prev",
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        175,
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(move |_, _, _| {
+                                    let cur = sh_prev.offset();
+                                    let next_x = (cur.x + px(step)).min(px(0.));
+                                    sh_prev.set_offset(point(next_x, cur.y));
+                                })
+                                .child(hover_pill_layer(
+                                    prev_t,
+                                    1.5 * metrics.scale,
+                                    radii::pill(),
+                                    lerp_hsla(colors::pill_surface(), colors::pill_hover(), prev_t),
+                                    lerp_hsla(colors::border_subtle(), colors::white(), prev_t * 0.7),
+                                    colors::white(),
+                                    0.85,
+                                ))
+                                .child(icon(IconName::ChevronLeft, arrow_icon_sz, colors::text_secondary())),
+                        )
+                        .child(
+                            div()
+                                .id("cw-scroll-next")
+                                .cursor(CursorStyle::PointingHand)
+                                .relative()
+                                .size(px(arrow_sz))
+                                .on_hover(|hovered, window, cx| {
+                                    transitions::set_target(
+                                        "cw-scroll-next",
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        175,
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(move |_, _, _| {
+                                    let cur = sh_next.offset();
+                                    let next_x = cur.x - px(step);
+                                    sh_next.set_offset(point(next_x, cur.y));
+                                })
+                                .child(hover_pill_layer(
+                                    next_t,
+                                    1.5 * metrics.scale,
+                                    radii::pill(),
+                                    lerp_hsla(colors::pill_surface(), colors::pill_hover(), next_t),
+                                    lerp_hsla(colors::border_subtle(), colors::white(), next_t * 0.7),
+                                    colors::white(),
+                                    0.85,
+                                ))
+                                .child(icon(IconName::ChevronRight, arrow_icon_sz, colors::text_secondary())),
+                        ),
                 ),
         )
-        // Horizontal 16:9 card strip
+        // Horizontal 16:9 card strip (extra pt/pb/px prevents card grow & glow clipping)
         .child(
             div()
                 .id("cw-scroll-row")
                 .w_full()
                 .overflow_x_scroll()
+                .map(|mut d| {
+                    d.style().restrict_scroll_to_axis = Some(true);
+                    d
+                })
+                .on_scroll_wheel(|ev, _, cx| {
+                    let delta = ev.delta.pixel_delta(px(20.));
+                    if !delta.x.is_zero() || ev.modifiers.shift {
+                        cx.stop_propagation();
+                    }
+                })
                 .track_scroll(&sh_track)
-                .pb(px(6.))
+                .pt(px(metrics.s(8.)))
+                .pb(px(metrics.s(14.)))
+                .px(px(header_pad_x))
                 .flex()
                 .flex_row()
-                .gap(px(16.))
+                .gap(px(gap))
                 .children(state.continue_watching.iter().map(|item| {
                     let st_open = entity.clone();
                     let st_play = entity.clone();
@@ -94,6 +181,7 @@ pub fn render_continue_watching(
                                 item.poster_url.clone()
                             }
                         });
+                    let fb_poster = item.poster_url.clone();
 
                     let pos = item.playback_position_seconds.unwrap_or(0).max(0);
                     let total = item
@@ -115,226 +203,335 @@ pub fn render_continue_watching(
                         item.resolution.clone()
                     };
 
-                    let grp: SharedString = format!("cw-group-{}", item.id).into();
+                    let card_key = format!("cw-card-{}", item.id);
+                    let fav_key = format!("cw-fav-{}", item.id);
+                    let watch_key = format!("cw-watch-{}", item.id);
+                    let play_key = format!("cw-play-{}", item.id);
+                    let card_t = transitions::is_hover_animated(&card_key);
+                    let fav_t = transitions::is_hover_animated(&fav_key);
+                    let watch_t = transitions::is_hover_animated(&watch_key);
+                    let play_t = transitions::is_hover_animated(&play_key);
+                    let emphasis = card_t;
+                    let card_grow = lerp_f32(0.0, 4.0 * metrics.scale, card_t);
 
                     div()
                         .id(SharedString::from(format!("cw-wrap-{}", item.id)))
-                        .w(px(328.))
+                        .w(px(card_w))
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
-                        .gap(px(8.))
-                        .child(
+                        .gap(px(metrics.s(10.)))
+                        .child({
+                            let c_key_hover = card_key.clone();
+                            let c_id = SharedString::from(card_key);
                             div()
-                                .id(SharedString::from(format!("cw-card-{}", item.id)))
-                                .group(grp.clone())
-                                .cursor(CursorStyle::PointingHand)
                                 .relative()
                                 .w_full()
-                                .h(px(184.))
-                                .rounded(radii::media_card())
-                                .bg(colors::card_placeholder())
-                                .border_1()
-                                .border_color(colors::border_subtle())
-                                .hover(|s| s.border_color(colors::border_strong()))
-                                .overflow_hidden()
-                                .on_click(move |_, _, cx| {
-                                    st_open.update(cx, |s, cx| s.open_details(item_open.clone(), cx));
-                                })
-                                .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
-                                    cx.stop_propagation();
-                                    let pos = ev.position;
-                                    st_ctx.update(cx, |s, cx| {
-                                        s.context_menu = Some(ContextMenuState {
-                                            item: item_ctx.clone(),
-                                            position: pos,
-                                        });
-                                        cx.notify();
-                                    });
-                                })
+                                .h(px(card_h))
                                 .child(
-                                    img(SharedUri::from(thumb))
-                                        .size_full()
+                                    div()
+                                        .id(c_id)
+                                        .cursor(CursorStyle::PointingHand)
+                                        .absolute()
+                                        .top(px(-card_grow))
+                                        .bottom(px(-card_grow))
+                                        .left(px(-card_grow))
+                                        .right(px(-card_grow))
                                         .rounded(radii::media_card())
-                                        .object_fit(ObjectFit::Cover),
-                                )
-                                // Bottom vignette
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .bottom_0()
-                                        .left_0()
-                                        .right_0()
-                                        .h(px(70.))
-                                        .bg(linear_gradient(
-                                            0.0,
-                                            linear_color_stop(gpui::rgba(0x0D0D0FE8), 0.0),
-                                            linear_color_stop(gpui::rgba(0x0D0D0F00), 1.0),
-                                        )),
-                                )
-                                // Top-right Heart & Check circles
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .top(px(10.))
-                                        .right(px(10.))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
+                                        .bg(colors::card_placeholder())
+                                        .shadow(hover_glow(colors::white(), card_t, 1.0))
+                                        .on_hover(move |hovered, window, cx| {
+                                            transitions::set_target(
+                                                &c_key_hover,
+                                                if *hovered { 1.0 } else { 0.0 },
+                                                175,
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st_open.update(cx, |s, cx| s.open_details(item_open.clone(), cx));
+                                        })
+                                        .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                                            cx.stop_propagation();
+                                            let pos = ev.position;
+                                            st_ctx.update(cx, |s, cx| {
+                                                s.context_menu = Some(ContextMenuState {
+                                                    item: item_ctx.clone(),
+                                                    position: pos,
+                                                });
+                                                cx.notify();
+                                            });
+                                        })
                                         .child(
                                             div()
-                                                .id(SharedString::from(format!("cw-fav-{}", item.id)))
-                                                .cursor(CursorStyle::PointingHand)
-                                                .size(px(26.))
-                                                .rounded(radii::pill())
-                                                .bg(if is_fav {
-                                                    colors::rose_tint()
-                                                } else {
-                                                    gpui::rgba(0x0000008A).into()
-                                                })
-                                                .border_1()
-                                                .border_color(if is_fav {
-                                                    colors::rose_border()
-                                                } else {
-                                                    colors::border_medium()
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .on_click(move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    st_fav.update(cx, |s, cx| {
-                                                        s.toggle_favorite(item_fav.clone(), cx);
-                                                    });
-                                                })
-                                                .child(icon(
-                                                    if is_fav {
-                                                        IconName::HeartFilled
-                                                    } else {
-                                                        IconName::Heart
-                                                    },
-                                                    12.,
-                                                    if is_fav {
-                                                        colors::rose()
-                                                    } else {
-                                                        colors::white()
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("cw-watch-{}", item.id)))
-                                                .cursor(CursorStyle::PointingHand)
-                                                .size(px(26.))
-                                                .rounded(radii::pill())
-                                                .bg(if is_played {
-                                                    colors::emerald_tint()
-                                                } else {
-                                                    gpui::rgba(0x0000008A).into()
-                                                })
-                                                .border_1()
-                                                .border_color(if is_played {
-                                                    colors::emerald_border()
-                                                } else {
-                                                    colors::border_medium()
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .on_click(move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    st_watch.update(cx, |s, cx| {
-                                                        s.toggle_watched(item_watch.clone(), cx);
-                                                    });
-                                                })
-                                                .child(icon(
-                                                    IconName::Check,
-                                                    12.,
-                                                    if is_played {
-                                                        colors::emerald_light()
-                                                    } else {
-                                                        colors::white()
-                                                    },
-                                                )),
-                                        ),
-                                )
-                                // Hover Play button
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .opacity(0.0)
-                                        .group_hover(grp, |s| s.opacity(1.0))
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("cw-play-{}", item.id)))
-                                                .cursor(CursorStyle::PointingHand)
-                                                .size(px(44.))
-                                                .rounded(radii::pill())
-                                                .bg(colors::white())
-                                                .shadow_lg()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .on_click(move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    st_play.update(cx, |s, cx| {
-                                                        s.play_item(item_play.clone(), None, None, None, true, cx);
-                                                    });
-                                                })
-                                                .child(icon(IconName::PlayFilled, 17., colors::black())),
-                                        ),
-                                )
-                                // Bottom progress track & remaining minutes
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .bottom(px(10.))
-                                        .left(px(12.))
-                                        .right(px(12.))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(5.))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .text_size(px(10.))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(colors::text_secondary())
-                                                .child(format!("{}m left", rem_mins))
-                                                .child(format!("{:.0}%", pct)),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .h(px(3.))
-                                                .rounded(radii::pill())
-                                                .bg(gpui::rgba(0xFFFFFF38))
+                                                .relative()
+                                                .size_full()
+                                                .rounded(radii::media_card())
                                                 .overflow_hidden()
                                                 .child(
+                                                    cover_img(
+                                                        SharedString::from(format!("cw-img-{}", item.id)),
+                                                        thumb,
+                                                    )
+                                                    .rounded(radii::media_card())
+                                                    .with_fallback_uri(fb_poster),
+                                                )
+                                                .child(
                                                     div()
-                                                        .h_full()
-                                                        .w(gpui::relative(pct / 100.0))
-                                                        .rounded(radii::pill())
-                                                        .bg(colors::white()),
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .rounded(radii::media_card())
+                                                        .bg(gpui::rgba(0x00000038))
+                                                        .opacity(emphasis),
+                                                )
+                                                // Bottom vignette
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .bottom_0()
+                                                        .left_0()
+                                                        .right_0()
+                                                        .h(px(76.))
+                                                        .rounded_b(radii::media_card())
+                                                        .bg(linear_gradient(
+                                                            0.0,
+                                                            linear_color_stop(gpui::rgba(0x0D0D0FF2), 0.0),
+                                                            linear_color_stop(gpui::rgba(0x0D0D0F00), 1.0),
+                                                        )),
+                                                )
+                                                // Top-right Heart & Check circles (fixed size + floating glow/grow)
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(10.))
+                                                        .right(px(10.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .child({
+                                                            let fk = fav_key.clone();
+                                                            div()
+                                                                .id(SharedString::from(fav_key))
+                                                                .cursor(CursorStyle::PointingHand)
+                                                                .relative()
+                                                                .size(px(circle_sz))
+                                                                .on_hover(move |hovered, window, cx| {
+                                                                    transitions::set_target(
+                                                                        &fk,
+                                                                        if *hovered { 1.0 } else { 0.0 },
+                                                                        165,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .on_click(move |_, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    st_fav.update(cx, |s, cx| {
+                                                                        s.toggle_favorite(item_fav.clone(), cx);
+                                                                    });
+                                                                })
+                                                                .child(hover_pill_layer(
+                                                                    fav_t,
+                                                                    1.5 * metrics.scale,
+                                                                    radii::pill(),
+                                                                    if is_fav {
+                                                                        lerp_hsla(colors::rose_tint(), gpui::rgba(0xF43F5E44).into(), fav_t)
+                                                                    } else {
+                                                                        lerp_hsla(gpui::rgba(0x0000008A).into(), gpui::rgba(0xFFFFFF2A).into(), fav_t)
+                                                                    },
+                                                                    if is_fav {
+                                                                        colors::rose_border()
+                                                                    } else {
+                                                                        lerp_hsla(colors::border_medium(), colors::white(), fav_t)
+                                                                    },
+                                                                    if is_fav { colors::rose() } else { colors::white() },
+                                                                    0.9,
+                                                                ))
+                                                                .child(icon(
+                                                                    if is_fav {
+                                                                        IconName::HeartFilled
+                                                                    } else {
+                                                                        IconName::Heart
+                                                                    },
+                                                                    circle_icon_sz,
+                                                                    if is_fav {
+                                                                        colors::rose()
+                                                                    } else {
+                                                                        colors::white()
+                                                                    },
+                                                                ))
+                                                        })
+                                                        .child({
+                                                            let wk = watch_key.clone();
+                                                            div()
+                                                                .id(SharedString::from(watch_key))
+                                                                .cursor(CursorStyle::PointingHand)
+                                                                .relative()
+                                                                .size(px(circle_sz))
+                                                                .on_hover(move |hovered, window, cx| {
+                                                                    transitions::set_target(
+                                                                        &wk,
+                                                                        if *hovered { 1.0 } else { 0.0 },
+                                                                        165,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .on_click(move |_, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    st_watch.update(cx, |s, cx| {
+                                                                        s.toggle_watched(item_watch.clone(), cx);
+                                                                    });
+                                                                })
+                                                                .child(hover_pill_layer(
+                                                                    watch_t,
+                                                                    1.5 * metrics.scale,
+                                                                    radii::pill(),
+                                                                    if is_played {
+                                                                        lerp_hsla(colors::emerald_tint(), gpui::rgba(0x10B98144).into(), watch_t)
+                                                                    } else {
+                                                                        lerp_hsla(gpui::rgba(0x0000008A).into(), gpui::rgba(0xFFFFFF2A).into(), watch_t)
+                                                                    },
+                                                                    if is_played {
+                                                                        colors::emerald_border()
+                                                                    } else {
+                                                                        lerp_hsla(colors::border_medium(), colors::white(), watch_t)
+                                                                    },
+                                                                    if is_played { colors::emerald_light() } else { colors::white() },
+                                                                    0.9,
+                                                                ))
+                                                                .child(icon(
+                                                                    IconName::Check,
+                                                                    circle_icon_sz,
+                                                                    if is_played {
+                                                                        colors::emerald_light()
+                                                                    } else {
+                                                                        colors::white()
+                                                                    },
+                                                                ))
+                                                        }),
+                                                )
+                                                // Hover Play button
+                                                .when(emphasis > 0.02, |d| {
+                                                    let pk = play_key.clone();
+                                                    d.child(
+                                                        div()
+                                                            .absolute()
+                                                            .inset_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .opacity(emphasis)
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(play_key))
+                                                                    .cursor(CursorStyle::PointingHand)
+                                                                    .relative()
+                                                                    .size(px(base_play))
+                                                                    .on_hover(move |hovered, window, cx| {
+                                                                        transitions::set_target(
+                                                                            &pk,
+                                                                            if *hovered { 1.0 } else { 0.0 },
+                                                                            165,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .on_click(move |_, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        st_play.update(cx, |s, cx| {
+                                                                            s.play_item(item_play.clone(), None, None, None, true, cx);
+                                                                        });
+                                                                    })
+                                                                    .child(hover_pill_layer(
+                                                                        play_t.max(emphasis * 0.45),
+                                                                        2.5 * metrics.scale,
+                                                                        radii::pill(),
+                                                                        lerp_hsla(colors::white(), gpui::rgb(0xF6F6FB).into(), play_t),
+                                                                        colors::white(),
+                                                                        colors::white(),
+                                                                        1.1,
+                                                                    ))
+                                                                    .child(icon(
+                                                                        IconName::PlayFilled,
+                                                                        play_icon_sz,
+                                                                        colors::black(),
+                                                                    )),
+                                                            ),
+                                                    )
+                                                })
+                                                // Bottom progress track & remaining minutes
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .bottom(px(metrics.s(10.)))
+                                                        .left(px(metrics.s(12.)))
+                                                        .right(px(metrics.s(12.)))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(metrics.s(5.)))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .text_size(px(metrics.s(11.)))
+                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                .text_color(colors::text_secondary())
+                                                                .child(format!("{}m left", rem_mins))
+                                                                .child(format!("{:.0}%", pct)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .h(px(metrics.s(3.5)))
+                                                                .rounded(radii::pill())
+                                                                .bg(gpui::rgba(0xFFFFFF38))
+                                                                .overflow_hidden()
+                                                                .child(
+                                                                    div()
+                                                                        .h_full()
+                                                                        .w(gpui::relative(pct / 100.0))
+                                                                        .rounded(radii::pill())
+                                                                        .bg(colors::white()),
+                                                                ),
+                                                        ),
+                                                )
+                                                // Outer border overlay
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .rounded(radii::media_card())
+                                                        .border_1()
+                                                        .border_color(lerp_hsla(
+                                                            gpui::rgba(0xFFFFFF10).into(),
+                                                            colors::white(),
+                                                            card_t * 0.65,
+                                                        )),
                                                 ),
                                         ),
-                                ),
-                        )
+                                )
+                        })
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.))
+                                .gap(px(3.))
                                 .px(px(2.))
                                 .child(
                                     div()
-                                        .text_size(px(13.))
+                                        .text_size(px(metrics.card_title_px))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(colors::text_primary())
                                         .truncate()
@@ -342,7 +539,7 @@ pub fn render_continue_watching(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(metrics.card_sub_px))
                                         .text_color(colors::text_muted())
                                         .truncate()
                                         .child(subtitle),

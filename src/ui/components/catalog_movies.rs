@@ -1,18 +1,19 @@
-use gpui::{CursorStyle, Entity, IntoElement, SharedString, Window, div, prelude::*, px};
+use gpui::{CursorStyle, Entity, IntoElement, SharedString, div, prelude::*, px};
 
 use crate::ui::app_state::{
     CatalogFilterMode, CrustyFinState, collect_sorted_genres, filter_and_sort_catalog,
 };
 use crate::ui::icons::{IconName, icon};
-use crate::ui::theme::{colors, radii};
-use crate::ui::widgets::media_card::render_poster_card;
+use crate::ui::theme::{DisplayMetrics, colors, hover_pill_layer, lerp_hsla, radii};
+use crate::ui::transitions;
+use crate::ui::widgets::media_card::render_poster_card_scaled;
 use crate::ui::widgets::text_input::TextInput;
 
 pub fn render_movies_catalog(
     state: &CrustyFinState,
     entity: Entity<CrustyFinState>,
     search_input: &Entity<TextInput>,
-    window: &Window,
+    metrics: &DisplayMetrics,
 ) -> impl IntoElement {
     let filtered = filter_and_sort_catalog(
         &state.movies_catalog,
@@ -22,9 +23,14 @@ pub fn render_movies_catalog(
         &state.movies_search,
     );
     let genres = collect_sorted_genres(&state.movies_catalog);
-    let vw: f32 = window.viewport_size().width.into();
-    let cols = ((vw - 64.0) / 215.0).floor().clamp(3.0, 8.0) as u16;
-    let col_h = ((vw - 64.0 - (cols as f32 - 1.0) * 18.0) / cols as f32).max(120.0) * 1.5;
+    let cols = metrics.poster_cols;
+    let col_h = metrics.poster_card_h;
+    let pad_x = metrics.page_pad_x;
+    let top_pad = metrics.nav_height + 16.0;
+    let title_px = metrics.section_title_px + metrics.s(4.0);
+    let card_title_px = metrics.card_title_px;
+    let card_sub_px = metrics.card_sub_px;
+    let ui_scale = metrics.scale;
 
     let st_sort = entity.clone();
     let st_all = entity.clone();
@@ -34,9 +40,9 @@ pub fn render_movies_catalog(
 
     div()
         .w_full()
-        .pt(px(84.))
+        .pt(px(top_pad))
         .pb(px(48.))
-        .px(px(32.))
+        .px(px(pad_x))
         .flex()
         .flex_col()
         .gap(px(20.))
@@ -55,7 +61,7 @@ pub fn render_movies_catalog(
                         .gap(px(10.))
                         .child(
                             div()
-                                .text_size(px(26.))
+                                .text_size(px(title_px))
                                 .font_weight(gpui::FontWeight::BLACK)
                                 .text_color(colors::white())
                                 .child("Movies"),
@@ -90,32 +96,59 @@ pub fn render_movies_catalog(
                                 .child(div().flex_1().h(px(22.)).child(search_input.clone())),
                         )
                         // Sort cycle button
-                        .child(
+                        .child({
+                            let sort_t = transitions::is_hover_animated("movies-sort-btn");
                             div()
                                 .id("movies-sort-btn")
+                                .relative()
                                 .cursor(CursorStyle::PointingHand)
                                 .h(px(36.))
                                 .px(px(14.))
-                                .rounded(radii::pill())
-                                .bg(colors::surface())
-                                .border_1()
-                                .border_color(colors::border_subtle())
-                                .hover(|s| s.border_color(colors::border_medium()))
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
                                 .text_size(px(12.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(colors::text_secondary())
+                                .text_color(lerp_hsla(
+                                    colors::text_secondary(),
+                                    colors::white(),
+                                    sort_t,
+                                ))
+                                .on_hover(move |hovered, window, cx| {
+                                    transitions::set_target(
+                                        "movies-sort-btn",
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        175,
+                                        window,
+                                        cx,
+                                    );
+                                })
                                 .on_click(move |_, _, cx| {
                                     st_sort.update(cx, |s, cx| {
                                         s.movies_sort = s.movies_sort.next();
                                         cx.notify();
                                     });
                                 })
-                                .child(icon(IconName::ArrowUpDown, 13., colors::text_muted()))
-                                .child(state.movies_sort.label()),
-                        )
+                                .child(hover_pill_layer(
+                                    sort_t,
+                                    1.5 * ui_scale,
+                                    radii::pill(),
+                                    lerp_hsla(colors::surface(), colors::pill_hover(), sort_t),
+                                    lerp_hsla(
+                                        colors::border_subtle(),
+                                        colors::border_strong(),
+                                        sort_t,
+                                    ),
+                                    colors::white(),
+                                    0.22,
+                                ))
+                                .child(icon(
+                                    IconName::ArrowUpDown,
+                                    13.,
+                                    lerp_hsla(colors::text_muted(), colors::white(), sort_t),
+                                ))
+                                .child(state.movies_sort.label())
+                        })
                         // Filter pill switch
                         .child(
                             div()
@@ -243,7 +276,18 @@ pub fn render_movies_catalog(
                             filtered
                                 .iter()
                                 .take(visible_limit)
-                                .map(|m| render_poster_card(m, "mov", None, col_h, entity.clone())),
+                                .map(|m| {
+                                    render_poster_card_scaled(
+                                        m,
+                                        "mov",
+                                        None,
+                                        col_h,
+                                        card_title_px,
+                                        card_sub_px,
+                                        ui_scale,
+                                        entity.clone(),
+                                    )
+                                }),
                         ),
                 )
                 .when(visible_limit < total_filtered, |c| {
@@ -266,47 +310,106 @@ pub fn render_movies_catalog(
                             .child(
                                 div()
                                     .id("movies-load-more-btn")
+                                    .relative()
                                     .cursor(CursorStyle::PointingHand)
                                     .px(px(16.))
                                     .py(px(7.))
-                                    .rounded(radii::pill())
-                                    .bg(colors::surface())
-                                    .border_1()
-                                    .border_color(colors::border_medium())
-                                    .hover(|s| s.border_color(colors::white()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .text_size(px(12.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(colors::white())
+                                    .on_hover(move |hovered, window, cx| {
+                                        transitions::set_target(
+                                            "movies-load-more-btn",
+                                            if *hovered { 1.0 } else { 0.0 },
+                                            175,
+                                            window,
+                                            cx,
+                                        );
+                                    })
                                     .on_click(move |_, _, cx| {
                                         st_more.update(cx, |s, cx| {
                                             s.movies_visible_limit += 80;
                                             cx.notify();
                                         });
                                     })
+                                    .child({
+                                        let more_t =
+                                            transitions::is_hover_animated("movies-load-more-btn");
+                                        hover_pill_layer(
+                                            more_t,
+                                            1.5 * ui_scale,
+                                            radii::pill(),
+                                            lerp_hsla(
+                                                colors::surface(),
+                                                colors::pill_hover(),
+                                                more_t,
+                                            ),
+                                            lerp_hsla(
+                                                colors::border_medium(),
+                                                colors::border_strong(),
+                                                more_t,
+                                            ),
+                                            colors::white(),
+                                            0.24,
+                                        )
+                                    })
                                     .child("Load More"),
                             )
-                            .child(
+                            .child({
+                                let all_t = transitions::is_hover_animated("movies-show-all-btn");
                                 div()
                                     .id("movies-show-all-btn")
+                                    .relative()
                                     .cursor(CursorStyle::PointingHand)
                                     .px(px(14.))
                                     .py(px(7.))
-                                    .rounded(radii::pill())
-                                    .bg(colors::pill_surface())
-                                    .border_1()
-                                    .border_color(colors::border_subtle())
-                                    .hover(|s| s.border_color(colors::border_medium()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .text_size(px(12.))
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(colors::text_secondary())
+                                    .text_color(lerp_hsla(
+                                        colors::text_secondary(),
+                                        colors::white(),
+                                        all_t,
+                                    ))
+                                    .on_hover(move |hovered, window, cx| {
+                                        transitions::set_target(
+                                            "movies-show-all-btn",
+                                            if *hovered { 1.0 } else { 0.0 },
+                                            175,
+                                            window,
+                                            cx,
+                                        );
+                                    })
                                     .on_click(move |_, _, cx| {
                                         st_all_btn.update(cx, |s, cx| {
                                             s.movies_visible_limit = total_filtered.max(80);
                                             cx.notify();
                                         });
                                     })
-                                    .child("Show All"),
-                            ),
+                                    .child(hover_pill_layer(
+                                        all_t,
+                                        1.5 * ui_scale,
+                                        radii::pill(),
+                                        lerp_hsla(
+                                            colors::pill_surface(),
+                                            colors::pill_hover(),
+                                            all_t,
+                                        ),
+                                        lerp_hsla(
+                                            colors::border_subtle(),
+                                            colors::border_strong(),
+                                            all_t,
+                                        ),
+                                        colors::white(),
+                                        0.20,
+                                    ))
+                                    .child("Show All")
+                            }),
                     )
                 })
             }
@@ -319,32 +422,55 @@ pub fn filter_pill(
     active: bool,
     on_click: impl Fn(&mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let id_el: gpui::ElementId = id.into();
+    let hover_key = format!("fpill-{:?}", id_el);
+    let hover_t = transitions::is_hover_animated(&hover_key);
+    let key_h = hover_key;
     div()
-        .id(id.into())
+        .id(id_el)
+        .relative()
         .cursor(CursorStyle::PointingHand)
         .px(px(12.))
         .py(px(5.))
-        .rounded(radii::pill())
-        .bg(if active {
-            colors::white()
-        } else {
-            gpui::rgba(0x00000000).into()
-        })
+        .flex()
+        .items_center()
+        .justify_center()
         .text_size(px(12.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(if active {
             colors::black()
         } else {
-            colors::text_muted()
+            lerp_hsla(colors::text_muted(), colors::white(), hover_t)
         })
-        .hover(|s| {
-            if active {
-                s
-            } else {
-                s.text_color(colors::white())
-            }
+        .on_hover(move |hovered, window, cx| {
+            transitions::set_target(&key_h, if *hovered { 1.0 } else { 0.0 }, 165, window, cx);
         })
         .on_click(move |_, _, cx| on_click(cx))
+        .child(hover_pill_layer(
+            hover_t,
+            1.2,
+            radii::pill(),
+            if active {
+                colors::white()
+            } else {
+                lerp_hsla(
+                    gpui::rgba(0x00000000).into(),
+                    gpui::rgba(0xFFFFFF16).into(),
+                    hover_t,
+                )
+            },
+            if active {
+                colors::white()
+            } else {
+                lerp_hsla(
+                    gpui::rgba(0x00000000).into(),
+                    colors::border_subtle(),
+                    hover_t,
+                )
+            },
+            colors::white(),
+            if active { 0.24 } else { 0.16 },
+        ))
         .child(label.to_string())
 }
 
@@ -354,37 +480,46 @@ pub fn genre_pill(
     active: bool,
     on_click: impl Fn(&mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let id_el: gpui::ElementId = id.into();
+    let hover_key = format!("gpill-{:?}", id_el);
+    let hover_t = transitions::is_hover_animated(&hover_key);
+    let key_h = hover_key;
     div()
-        .id(id.into())
+        .id(id_el)
+        .relative()
         .cursor(CursorStyle::PointingHand)
         .px(px(13.))
         .py(px(5.))
-        .rounded(radii::pill())
-        .bg(if active {
-            colors::white()
-        } else {
-            colors::pill_surface()
-        })
-        .border_1()
-        .border_color(if active {
-            colors::white()
-        } else {
-            colors::border_subtle()
-        })
-        .hover(|s| {
-            if active {
-                s
-            } else {
-                s.bg(colors::pill_hover()).border_color(colors::border_medium())
-            }
-        })
+        .flex()
+        .items_center()
+        .justify_center()
         .text_size(px(12.))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(if active {
             colors::black()
         } else {
-            colors::text_secondary()
+            lerp_hsla(colors::text_secondary(), colors::white(), hover_t)
+        })
+        .on_hover(move |hovered, window, cx| {
+            transitions::set_target(&key_h, if *hovered { 1.0 } else { 0.0 }, 165, window, cx);
         })
         .on_click(move |_, _, cx| on_click(cx))
+        .child(hover_pill_layer(
+            hover_t,
+            1.5,
+            radii::pill(),
+            if active {
+                colors::white()
+            } else {
+                lerp_hsla(colors::pill_surface(), colors::pill_hover(), hover_t)
+            },
+            if active {
+                colors::white()
+            } else {
+                lerp_hsla(colors::border_subtle(), colors::border_medium(), hover_t)
+            },
+            colors::white(),
+            if active { 0.24 } else { 0.20 },
+        ))
         .child(label.into())
 }

@@ -14,7 +14,17 @@ use gpui::{
 use assets::{EmbeddedAssets, load_bundled_fonts};
 use http::ReqwestHttpClient;
 
-actions!(crusty_global, [QuickSearch, EscapePressed]);
+actions!(
+    crusty_global,
+    [
+        QuickSearch,
+        EscapePressed,
+        ToggleFullscreen,
+        OpenSettings,
+        RefreshView,
+        GoBack,
+    ]
+);
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -29,6 +39,11 @@ fn main() {
             cx.bind_keys([
                 gpui::KeyBinding::new("secondary-k", QuickSearch, None),
                 gpui::KeyBinding::new("escape", EscapePressed, None),
+                gpui::KeyBinding::new("f11", ToggleFullscreen, None),
+                gpui::KeyBinding::new("secondary-,", OpenSettings, None),
+                gpui::KeyBinding::new("secondary-r", RefreshView, None),
+                gpui::KeyBinding::new("f5", RefreshView, None),
+                gpui::KeyBinding::new("alt-left", GoBack, None),
             ]);
 
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);

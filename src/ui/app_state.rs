@@ -10,11 +10,15 @@ use crate::backend::{
     cache::{CacheManager, default_cache_dir},
     jellyfin::JellyfinService,
     models::{
-        JellyfinPublicUser, JellyfinServer, JellyfinSession, LibraryView, MediaItem,
-        MpvEngineSettings, MusicArtist, MusicGenreItem, SeasonItem, UserMediaPreferences,
+        HomeSectionKind, JellyfinPublicUser, JellyfinServer, JellyfinSession, LibraryView,
+        MediaItem, MpvEngineSettings, MusicArtist, MusicGenreItem, SeasonItem, UiScaleMode,
+        UserHomePreferences, UserMediaPreferences,
     },
     mpv_runner,
-    normalizer::{build_stream_url, normalize_jellyfin_item, normalize_server_url},
+    normalizer::{
+        build_stream_url, is_probable_local_url, normalize_jellyfin_item, normalize_server_url,
+        server_host_label, server_urls_equal, set_client_device_id,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +127,10 @@ pub enum ViewCategory {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     StartupWizard,
-    ProfileSwitcher { initial_tab_servers: bool },
+    ProfileSwitcher {
+        initial_tab_servers: bool,
+        initial_server_url: Option<String>,
+    },
     Settings(SettingsTab),
     QuickSearch,
     ServerDashboard,
@@ -132,12 +139,19 @@ pub enum ActiveModal {
         item_name: String,
         item_type: Option<String>,
     },
+    EditMetadata {
+        item_id: String,
+        item_name: String,
+        item_type: Option<String>,
+        initial_identify: bool,
+    },
     MediaInfo(String), // item_id
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Servers,
+    HomeLayout,
     Preferences,
     Engine,
 }
@@ -195,6 +209,7 @@ pub struct CrustyFinState {
     // Settings
     pub media_prefs: UserMediaPreferences,
     pub mpv_settings: MpvEngineSettings,
+    pub home_prefs: UserHomePreferences,
 
     // Navigation
     pub library_views: Vec<LibraryView>,
@@ -211,10 +226,17 @@ pub struct CrustyFinState {
     pub details_more_menu_open: bool,
 
     // Home / Catalog state
+    pub content_generation: u64,
     pub launch_seed: u64,
     pub is_loading_content: bool,
     pub hero_items: Vec<MediaItem>,
     pub hero_index: usize,
+    pub prev_hero_index: Option<usize>,
+    pub hero_transition_epoch: u64,
+    pub hero_elapsed_ms: u64,
+    pub hero_anim_start_ms: u64,
+    pub hero_resume_epoch: u64,
+    pub hero_hover_mask: u8,
     pub hero_hovered: bool,
     pub continue_watching: Vec<MediaItem>,
     pub next_up_shows: Vec<MediaItem>,
@@ -271,12 +293,21 @@ impl CrustyFinState {
         let cache = Arc::new(
             CacheManager::new(&cache_dir).expect("Failed to open CrustyFin SQLite cache"),
         );
+        let client_dev_id = cache.get_or_create_device_id();
+        set_client_device_id(&client_dev_id);
         let jellyfin = Arc::new(JellyfinService::new());
 
         let saved_servers = cache.get_saved_servers().unwrap_or_default();
         let saved_profiles = cache.get_saved_profiles().unwrap_or_default();
         let active_session = cache.get_active_session();
-        let media_prefs = cache.get_media_prefs();
+        let (media_prefs, home_prefs) = if let Some(sess) = active_session.as_ref() {
+            (
+                cache.get_user_media_prefs(&sess.server_url, &sess.user_id),
+                cache.get_user_home_prefs(&sess.server_url, &sess.user_id),
+            )
+        } else {
+            (cache.get_media_prefs(), UserHomePreferences::default())
+        };
         let mpv_settings = cache.get_mpv_settings();
 
         let launch_seed = SystemTime::now()
@@ -289,6 +320,7 @@ impl CrustyFinState {
         } else if active_session.is_none() {
             Some(ActiveModal::ProfileSwitcher {
                 initial_tab_servers: true,
+                initial_server_url: None,
             })
         } else {
             None
@@ -308,6 +340,7 @@ impl CrustyFinState {
             server_version: None,
             media_prefs,
             mpv_settings,
+            home_prefs,
             library_views: Vec::new(),
             active_view_id: "home".to_string(),
             selected_media_for_details: None,
@@ -320,10 +353,17 @@ impl CrustyFinState {
             selected_audio_stream_index: None,
             selected_subtitle_stream_index: None,
             details_more_menu_open: false,
+            content_generation: 0,
             launch_seed,
             is_loading_content: false,
             hero_items: Vec::new(),
             hero_index: 0,
+            prev_hero_index: None,
+            hero_transition_epoch: 0,
+            hero_elapsed_ms: 0,
+            hero_anim_start_ms: 0,
+            hero_resume_epoch: 0,
+            hero_hover_mask: 0,
             hero_hovered: false,
             continue_watching: Vec::new(),
             next_up_shows: Vec::new(),
@@ -380,20 +420,14 @@ impl CrustyFinState {
             self.is_initializing = false;
         }
 
-        // Start Hero auto-advance timer (every 6 seconds)
+        // Start Hero auto-advance timer (50ms tick ensures smooth transitions without end-of-slide stall)
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_secs(6))
+                    .timer(Duration::from_millis(50))
                     .await;
                 let ok = this.update(cx, |state, cx| {
-                    if state.active_view_id == "home"
-                        && state.selected_media_for_details.is_none()
-                        && state.active_modal.is_none()
-                        && !state.hero_hovered
-                        && state.hero_items.len() > 1
-                    {
-                        state.hero_index = (state.hero_index + 1) % state.hero_items.len();
+                    if state.tick_hero_auto_advance(50) {
                         cx.notify();
                     }
                 });
@@ -456,75 +490,391 @@ impl CrustyFinState {
     ) {
         self.is_initializing = true;
         self.session_auth_failed = false;
+        let req_gen = self.content_generation;
         let jf = self.jellyfin.clone();
         let cache = self.cache.clone();
-        let url = session.server_url.clone();
-        let tok = session.token.clone();
+        let (local_ep, remote_ep) = self.endpoints_for_session(&session);
 
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let ping_fut = {
+            let resolved_ep = {
                 let jf = jf.clone();
-                let u = url.clone();
-                crate::tokio_rt::run_tokio(async move { jf.ping_server(&u).await })
-            };
-            let auth_fut = {
-                let jf = jf.clone();
-                let u = url.clone();
-                let t = tok.clone();
-                crate::tokio_rt::run_tokio(async move { jf.validate_session(&u, &t).await })
-            };
+                let l = local_ep.clone();
+                let r = remote_ep.clone();
+                crate::tokio_rt::run_tokio(async move {
+                    jf.resolve_best_endpoint(l.as_deref(), r.as_deref()).await
+                })
+            }
+            .await;
 
-            let (ping_res, auth_res) = futures::future::join(ping_fut, auth_fut).await;
+            match resolved_ep {
+                Ok(ep) => {
+                    let tok = session.token.clone();
+                    let active_url = ep.url.clone();
+                    let auth_res = {
+                        let jf = jf.clone();
+                        let u = active_url.clone();
+                        crate::tokio_rt::run_tokio(async move {
+                            jf.validate_session(&u, &tok).await
+                        })
+                    }
+                    .await;
 
-            let _ = this.update(cx, |state, cx| {
-                state.is_initializing = false;
-                if let Ok((info, ms)) = ping_res {
-                    state.server_online = true;
-                    state.server_ping_ms = Some(ms);
-                    state.server_version = Some(info.version.clone());
-                }
-
-                match auth_res {
-                    Ok(Some(user)) => {
-                        state.session_auth_failed = false;
-                        state.server_online = true;
-                        let mut updated = session.clone();
-                        if user.primary_image_tag.is_some() {
-                            updated.primary_image_tag = user.primary_image_tag.clone();
+                    let _ = this.update(cx, |state, cx| {
+                        if state.content_generation != req_gen {
+                            return;
                         }
-                        let _ = cache.set_active_session(Some(&updated));
-                        let _ = cache.save_profile(
-                            &updated.server_url,
-                            &updated.user_id,
-                            &updated.username,
-                            &updated.token,
-                            updated.server_name.as_deref(),
-                            updated.server_id.as_deref(),
-                            updated.primary_image_tag.as_deref(),
-                        );
-                        state.active_session = Some(updated);
-                        state.persist_from_cache();
-                        state.load_content(cx);
-                    }
-                    Ok(None) => {
-                        state.session_auth_failed = true;
+                        state.is_initializing = false;
                         state.server_online = true;
-                    }
-                    Err(e) => {
-                        state.server_online = false;
-                        state.show_toast(format!("Server unreachable: {}", e), true, cx);
-                    }
+                        state.server_ping_ms = Some(ep.ping_ms);
+                        state.server_version = Some(ep.info.version.clone());
+                        let _ = cache.update_server_ping(&active_url, ep.ping_ms, &ep.info.version);
+
+                        match auth_res {
+                            Ok(Some(user)) => {
+                                state.session_auth_failed = false;
+                                let mut updated = session.clone();
+                                updated.server_url = active_url.clone();
+                                updated.local_url = local_ep.clone().or(updated.local_url);
+                                updated.remote_url = remote_ep.clone().or(updated.remote_url);
+                                if updated.server_id.is_none() && !ep.info.id.is_empty() {
+                                    updated.server_id = Some(ep.info.id.clone());
+                                }
+                                if updated.server_name.is_none() && !ep.info.server_name.is_empty() {
+                                    updated.server_name = Some(ep.info.server_name.clone());
+                                }
+                                if user.primary_image_tag.is_some() {
+                                    updated.primary_image_tag = user.primary_image_tag.clone();
+                                }
+                                let upsert_srv = JellyfinServer {
+                                    id: updated
+                                        .server_id
+                                        .clone()
+                                        .unwrap_or_else(|| active_url.clone()),
+                                    name: updated
+                                        .server_name
+                                        .clone()
+                                        .unwrap_or_else(|| ep.info.server_name.clone()),
+                                    url: active_url.clone(),
+                                    local_url: updated.local_url.clone(),
+                                    remote_url: updated.remote_url.clone(),
+                                    last_connected: Some(chrono::Utc::now().to_rfc3339()),
+                                    last_user_id: Some(updated.user_id.clone()),
+                                    last_username: Some(updated.username.clone()),
+                                    ping_ms: Some(ep.ping_ms),
+                                    version: Some(ep.info.version.clone()),
+                                };
+                                if let Ok(saved) = cache.upsert_server_endpoints(
+                                    &upsert_srv,
+                                    updated.server_id.as_deref(),
+                                    true,
+                                ) {
+                                    updated.server_name = Some(saved.name);
+                                    updated.local_url = saved.local_url;
+                                    updated.remote_url = saved.remote_url;
+                                }
+                                let _ = cache.set_active_session(Some(&updated));
+                                let _ = cache.save_profile(
+                                    &updated.server_url,
+                                    &updated.user_id,
+                                    &updated.username,
+                                    &updated.token,
+                                    updated.server_name.as_deref(),
+                                    updated.server_id.as_deref(),
+                                    updated.primary_image_tag.as_deref(),
+                                );
+                                state.active_session = Some(updated.clone());
+                                state.media_prefs =
+                                    cache.get_user_media_prefs(&updated.server_url, &updated.user_id);
+                                state.home_prefs =
+                                    cache.get_user_home_prefs(&updated.server_url, &updated.user_id);
+                                state.persist_from_cache();
+                                state.load_content(cx);
+                            }
+                            Ok(None) => {
+                                state.session_auth_failed = true;
+                            }
+                            Err(e) => {
+                                state.server_online = false;
+                                state.show_toast(format!("Server unreachable: {:#}", e), true, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
                 }
-                cx.notify();
-            });
+                Err(e) => {
+                    let _ = this.update(cx, |state, cx| {
+                        if state.content_generation != req_gen {
+                            return;
+                        }
+                        state.is_initializing = false;
+                        state.server_online = false;
+                        state.show_toast(format!("{:#}", e), true, cx);
+                        cx.notify();
+                    });
+                }
+            }
         })
         .detach();
     }
 
+    pub fn endpoints_for_session(&self, session: &JellyfinSession) -> (Option<String>, Option<String>) {
+        if let Some(srv) = self.saved_servers.iter().find(|s| s.matches_url(&session.server_url)) {
+            let (mut l, mut r) = srv.normalized_endpoints();
+            let active = normalize_server_url(&session.server_url);
+            if !active.is_empty() && !srv.matches_url(&active) {
+                if is_probable_local_url(&active) && l.is_none() {
+                    l = Some(active);
+                } else if r.is_none() {
+                    r = Some(active);
+                }
+            }
+            return (l, r);
+        }
+        let mut temp = JellyfinServer {
+            id: session.server_id.clone().unwrap_or_default(),
+            name: session.server_name.clone().unwrap_or_default(),
+            url: session.server_url.clone(),
+            local_url: session.local_url.clone(),
+            remote_url: session.remote_url.clone(),
+            last_connected: None,
+            last_user_id: None,
+            last_username: None,
+            ping_ms: None,
+            version: None,
+        };
+        if temp.local_url.is_none() && temp.remote_url.is_none() {
+            let clean = normalize_server_url(&temp.url);
+            if is_probable_local_url(&clean) {
+                temp.local_url = Some(clean);
+            } else if !clean.is_empty() {
+                temp.remote_url = Some(clean);
+            }
+        }
+        temp.normalized_endpoints()
+    }
+
+    pub fn open_profile_switcher(
+        &mut self,
+        initial_tab_servers: bool,
+        initial_server_url: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_modal = Some(ActiveModal::ProfileSwitcher {
+            initial_tab_servers,
+            initial_server_url,
+        });
+        cx.notify();
+    }
+
+    pub fn preferred_profile_for_server(&self, server: &JellyfinServer) -> Option<JellyfinSession> {
+        let candidates: Vec<&JellyfinSession> = self
+            .saved_profiles
+            .iter()
+            .filter(|p| server.matches_url(&p.server_url))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        if let Some(active) = self.active_session.as_ref() {
+            if let Some(m) = candidates
+                .iter()
+                .find(|p| p.username.eq_ignore_ascii_case(&active.username))
+            {
+                return Some((*m).clone());
+            }
+        }
+        if let Some(uid) = server.last_user_id.as_deref() {
+            if let Some(m) = candidates.iter().find(|p| p.user_id == uid) {
+                return Some((*m).clone());
+            }
+        }
+        if let Some(uname) = server.last_username.as_deref() {
+            if let Some(m) = candidates
+                .iter()
+                .find(|p| p.username.eq_ignore_ascii_case(uname))
+            {
+                return Some((*m).clone());
+            }
+        }
+        Some(candidates[0].clone())
+    }
+
+    pub fn server_display_label(&self, server: &JellyfinServer) -> String {
+        let duplicate_name = self
+            .saved_servers
+            .iter()
+            .filter(|s| s.name.eq_ignore_ascii_case(&server.name))
+            .count()
+            > 1;
+        if duplicate_name {
+            let host = server_host_label(&server.url);
+            if !host.is_empty() {
+                return format!("{} ({})", server.name, host);
+            }
+        }
+        server.name.clone()
+    }
+
+    pub fn active_server_display_label(&self) -> String {
+        if let Some(sess) = self.active_session.as_ref() {
+            if let Some(srv) = self
+                .saved_servers
+                .iter()
+                .find(|s| s.matches_url(&sess.server_url))
+            {
+                let base = self.server_display_label(srv);
+                if srv.has_dual_endpoints() {
+                    let clean_base = base
+                        .strip_suffix(" (Local)")
+                        .or_else(|| base.strip_suffix(" (Remote)"))
+                        .or_else(|| base.strip_suffix(" (local)"))
+                        .or_else(|| base.strip_suffix(" (remote)"))
+                        .unwrap_or(&base);
+                    let route = if srv.is_endpoint_local(&sess.server_url) {
+                        "Local"
+                    } else {
+                        "Remote"
+                    };
+                    return format!("{} · {}", clean_base, route);
+                }
+                return base;
+            }
+            let name = sess
+                .server_name
+                .clone()
+                .unwrap_or_else(|| "Jellyfin".to_string());
+            let duplicate_name = self
+                .saved_servers
+                .iter()
+                .any(|s| !s.matches_url(&sess.server_url) && s.name.eq_ignore_ascii_case(&name));
+            if duplicate_name {
+                let host = server_host_label(&sess.server_url);
+                if !host.is_empty() {
+                    return format!("{} ({})", name, host);
+                }
+            }
+            return name;
+        }
+        self.saved_servers
+            .first()
+            .map(|s| self.server_display_label(s))
+            .unwrap_or_else(|| "Jellyfin".to_string())
+    }
+
+    pub fn clear_server_session_content(&mut self) {
+        self.public_users_cache.clear();
+        self.library_views.clear();
+        self.hero_items.clear();
+        self.hero_index = 0;
+        self.prev_hero_index = None;
+        self.hero_transition_epoch = 0;
+        self.hero_elapsed_ms = 0;
+        self.hero_anim_start_ms = 0;
+        self.hero_resume_epoch = 0;
+        self.hero_hover_mask = 0;
+        self.hero_hovered = false;
+        self.continue_watching.clear();
+        self.next_up_shows.clear();
+        self.recently_added.clear();
+        self.recently_added_movies.clear();
+        self.recently_added_shows.clear();
+        self.movies_catalog.clear();
+        self.shows_catalog.clear();
+        self.youtube_catalog.clear();
+        self.playlists_catalog.clear();
+        self.playlists_loading = false;
+        self.movies_filter = CatalogFilterMode::All;
+        self.movies_genre = None;
+        self.movies_search.clear();
+        self.shows_filter = CatalogFilterMode::All;
+        self.shows_genre = None;
+        self.shows_search.clear();
+        self.youtube_search.clear();
+        self.music_albums.clear();
+        self.music_suggestions.clear();
+        self.music_artists.clear();
+        self.music_album_artists.clear();
+        self.music_playlists.clear();
+        self.music_songs.clear();
+        self.music_genres.clear();
+        self.music_collections.clear();
+        self.music_loading = false;
+        self.music_search.clear();
+        self.music_drill_title = None;
+        self.music_drill_subtitle = None;
+        self.music_drill_items.clear();
+        self.music_view_popover_open = false;
+        self.selected_media_for_details = None;
+        self.details_loading = false;
+        self.details_seasons.clear();
+        self.selected_season_id = None;
+        self.details_episodes.clear();
+        self.details_episodes_loading = false;
+        self.selected_media_source_id = None;
+        self.selected_audio_stream_index = None;
+        self.selected_subtitle_stream_index = None;
+        self.details_more_menu_open = false;
+        self.context_menu = None;
+        self.recent_scroll_offset = 0.0;
+    }
+
     pub fn activate_session(&mut self, session: JellyfinSession, cx: &mut Context<Self>) {
+        self.content_generation = self.content_generation.wrapping_add(1);
         let clean_url = normalize_server_url(&session.server_url);
+        let switching_endpoint = self
+            .active_session
+            .as_ref()
+            .map(|prev| !server_urls_equal(&prev.server_url, &clean_url))
+            .unwrap_or(true);
+
         let mut norm_session = session;
         norm_session.server_url = clean_url.clone();
+        if let Some(existing_srv) = self.saved_servers.iter().find(|s| s.matches_url(&clean_url)) {
+            let (l, r) = existing_srv.normalized_endpoints();
+            if norm_session.local_url.is_none() {
+                norm_session.local_url = l;
+            }
+            if norm_session.remote_url.is_none() {
+                norm_session.remote_url = r;
+            }
+        }
+
+        if switching_endpoint {
+            self.server_ping_ms = None;
+            self.server_version = None;
+        }
+
+        let now_iso = chrono::Utc::now().to_rfc3339();
+        let candidate_server = JellyfinServer {
+            id: norm_session
+                .server_id
+                .clone()
+                .unwrap_or_else(|| clean_url.clone()),
+            name: norm_session
+                .server_name
+                .clone()
+                .unwrap_or_else(|| "Jellyfin Server".to_string()),
+            url: clean_url.clone(),
+            local_url: norm_session.local_url.clone(),
+            remote_url: norm_session.remote_url.clone(),
+            last_connected: Some(now_iso),
+            last_user_id: Some(norm_session.user_id.clone()),
+            last_username: Some(norm_session.username.clone()),
+            ping_ms: None,
+            version: None,
+        };
+        if let Ok(saved_server) = self.cache.upsert_server_endpoints(
+            &candidate_server,
+            norm_session.server_id.as_deref(),
+            true,
+        ) {
+            norm_session.server_name = Some(saved_server.name);
+            norm_session.local_url = saved_server.local_url;
+            norm_session.remote_url = saved_server.remote_url;
+            if self.server_version.is_none() {
+                self.server_version = saved_server.version;
+            }
+        }
 
         let _ = self.cache.save_profile(
             &norm_session.server_url,
@@ -537,40 +887,16 @@ impl CrustyFinState {
         );
         let _ = self.cache.set_active_session(Some(&norm_session));
 
-        // Update or insert saved server entry
-        let server_id = norm_session
-            .server_id
-            .clone()
-            .unwrap_or_else(|| clean_url.clone());
-        let existing_server = self
-            .saved_servers
-            .iter()
-            .find(|s| normalize_server_url(&s.url).eq_ignore_ascii_case(&clean_url) || s.id == server_id)
-            .cloned();
-        let now_iso = chrono::Utc::now().to_rfc3339();
-        let server_entry = JellyfinServer {
-            id: existing_server
-                .as_ref()
-                .map(|s| s.id.clone())
-                .unwrap_or(server_id),
-            name: norm_session
-                .server_name
-                .clone()
-                .or_else(|| existing_server.as_ref().map(|s| s.name.clone()))
-                .unwrap_or_else(|| "Jellyfin Server".to_string()),
-            url: clean_url,
-            last_connected: Some(now_iso),
-            last_user_id: Some(norm_session.user_id.clone()),
-            last_username: Some(norm_session.username.clone()),
-            ping_ms: self.server_ping_ms.or_else(|| existing_server.as_ref().and_then(|s| s.ping_ms)),
-            version: self.server_version.clone().or_else(|| existing_server.and_then(|s| s.version)),
-        };
-        let _ = self.cache.save_server(&server_entry);
-
-        self.active_session = Some(norm_session);
+        self.clear_server_session_content();
+        self.active_session = Some(norm_session.clone());
         self.session_auth_failed = false;
         self.server_online = true;
-        self.selected_media_for_details = None;
+        self.media_prefs = self
+            .cache
+            .get_user_media_prefs(&norm_session.server_url, &norm_session.user_id);
+        self.home_prefs = self
+            .cache
+            .get_user_home_prefs(&norm_session.server_url, &norm_session.user_id);
         self.active_view_id = "home".to_string();
         self.active_modal = None;
         self.persist_from_cache();
@@ -579,7 +905,16 @@ impl CrustyFinState {
     }
 
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.content_generation = self.content_generation.wrapping_add(1);
         if let Some(sess) = &self.active_session {
+            let jf = self.jellyfin.clone();
+            let u = sess.server_url.clone();
+            let t = sess.token.clone();
+            cx.spawn(async move |_: WeakEntity<Self>, _cx| {
+                let _ = crate::tokio_rt::run_tokio(async move { jf.logout_session(&u, &t).await })
+                    .await;
+            })
+            .detach();
             let _ = self
                 .cache
                 .delete_profile(Some(&sess.server_url), &sess.user_id);
@@ -587,39 +922,53 @@ impl CrustyFinState {
         let _ = self.cache.set_active_session(None);
         self.active_session = None;
         self.session_auth_failed = false;
-        self.library_views.clear();
-        self.hero_items.clear();
-        self.continue_watching.clear();
-        self.next_up_shows.clear();
-        self.recently_added.clear();
-        self.movies_catalog.clear();
-        self.shows_catalog.clear();
-        self.youtube_catalog.clear();
-        self.selected_media_for_details = None;
+        self.server_ping_ms = None;
+        self.server_version = None;
+        self.is_loading_content = false;
+        self.clear_server_session_content();
+        self.home_prefs = crate::backend::models::UserHomePreferences::default();
         self.persist_from_cache();
-        self.active_modal = if self.saved_servers.is_empty() {
-            Some(ActiveModal::StartupWizard)
+        if self.saved_servers.is_empty() {
+            self.active_modal = Some(ActiveModal::StartupWizard);
+            cx.notify();
         } else {
-            Some(ActiveModal::ProfileSwitcher {
-                initial_tab_servers: false,
-            })
-        };
-        cx.notify();
+            self.open_profile_switcher(false, None, cx);
+        }
     }
 
     pub fn load_content(&mut self, cx: &mut Context<Self>) {
         let Some(sess) = self.active_session.clone() else {
             return;
         };
+        let req_gen = self.content_generation;
         self.is_loading_content = true;
         let jf = self.jellyfin.clone();
-        let url = sess.server_url.clone();
+        let initial_url = sess.server_url.clone();
+        let (local_ep, remote_ep) = self.endpoints_for_session(&sess);
         let uid = sess.user_id.clone();
         let tok = sess.token.clone();
         let seed = self.launch_seed;
 
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result = crate::tokio_rt::run_tokio(async move {
+                // Automatic mid-session Local <-> Remote failover: if current active URL is unreachable,
+                // seamlessly resolve Local-first -> Remote HTTPS before loading content.
+                let mut url = initial_url.clone();
+                let initial_timeout = if is_probable_local_url(&url) {
+                    Duration::from_millis(1400)
+                } else {
+                    Duration::from_secs(6)
+                };
+                if jf.ping_server_with_timeout(&url, initial_timeout).await.is_err() {
+                    if let Ok(resolved) = jf
+                        .resolve_best_endpoint(local_ep.as_deref(), remote_ep.as_deref())
+                        .await
+                    {
+                        url = resolved.url;
+                    }
+                }
+
+                let auth_fut = jf.validate_session(&url, &tok);
                 let views_fut = jf.get_user_views(&url, &uid, &tok);
                 let cw_fut = jf.fetch_continue_watching(&url, &uid, &tok);
                 let next_fut = jf.fetch_next_up(&url, &uid, &tok);
@@ -630,10 +979,11 @@ impl CrustyFinState {
                 let shw_fut = jf.fetch_library_media(&url, &uid, &tok, None, Some("tvshows"), Some(500));
                 let ping_fut = jf.ping_server(&url);
 
-                let (views_r, cw_r, next_r, rec_r, rec_m_r, rec_s_r, mov_r, shw_r, ping_r) = tokio::join!(
-                    views_fut, cw_fut, next_fut, rec_fut, rec_m_fut, rec_s_fut, mov_fut, shw_fut, ping_fut
+                let (auth_r, views_r, cw_r, next_r, rec_r, rec_m_r, rec_s_r, mov_r, shw_r, ping_r) = tokio::join!(
+                    auth_fut, views_fut, cw_fut, next_fut, rec_fut, rec_m_fut, rec_s_fut, mov_fut, shw_fut, ping_fut
                 );
 
+                let views_err = views_r.as_ref().err().map(|e| format!("{:#}", e));
                 let views: Vec<LibraryView> = views_r
                     .unwrap_or_default()
                     .into_iter()
@@ -658,6 +1008,9 @@ impl CrustyFinState {
                 };
 
                 (
+                    url,
+                    matches!(auth_r, Ok(None)),
+                    views_err,
                     views,
                     cw_r.unwrap_or_default(),
                     next_r.unwrap_or_default(),
@@ -667,13 +1020,19 @@ impl CrustyFinState {
                     mov_r.unwrap_or_default(),
                     shw_r.unwrap_or_default(),
                     youtube_items,
-                    ping_r.ok(),
+                    ping_r.map_err(|e| format!("{:#}", e)),
                 )
             })
             .await;
 
             let _ = this.update(cx, |state, cx| {
+                if state.content_generation != req_gen {
+                    return;
+                }
                 let (
+                    loaded_url,
+                    auth_unauthorized,
+                    views_err,
                     views,
                     cw,
                     next_up,
@@ -683,7 +1042,7 @@ impl CrustyFinState {
                     raw_movies,
                     shows,
                     youtube,
-                    ping_opt,
+                    ping_res,
                 ) = result;
 
                 let yt_ids: HashSet<String> = youtube.iter().map(|y| y.id.clone()).collect();
@@ -707,19 +1066,58 @@ impl CrustyFinState {
                 state.movies_catalog = movies;
                 state.shows_catalog = shows;
                 state.youtube_catalog = youtube;
+                let had_hero = !state.hero_items.is_empty();
                 state.hero_items = build_hero_spotlight(
                     &state.recently_added,
                     &state.movies_catalog,
                     &state.shows_catalog,
                     seed,
                 );
-                if state.hero_index >= state.hero_items.len() {
+                if !had_hero && !state.hero_items.is_empty() {
+                    state.hero_index = 0;
+                    state.prev_hero_index = None;
+                    state.hero_elapsed_ms = 0;
+                    state.hero_anim_start_ms = 0;
+                    state.hero_hover_mask = 0;
+                    state.hero_hovered = false;
+                    state.hero_resume_epoch = state.hero_resume_epoch.wrapping_add(1);
+                } else if state.hero_index >= state.hero_items.len() {
                     state.hero_index = 0;
                 }
-                if let Some((info, ms)) = ping_opt {
-                    state.server_online = true;
-                    state.server_ping_ms = Some(ms);
-                    state.server_version = Some(info.version);
+                if state
+                    .prev_hero_index
+                    .map(|p| p >= state.hero_items.len())
+                    .unwrap_or(false)
+                {
+                    state.prev_hero_index = None;
+                }
+                if auth_unauthorized {
+                    state.session_auth_failed = true;
+                }
+                if !loaded_url.is_empty() {
+                    if let Some(ref mut sess) = state.active_session {
+                        if !server_urls_equal(&sess.server_url, &loaded_url) {
+                            sess.server_url = loaded_url.clone();
+                            let _ = state.cache.set_active_session(Some(sess));
+                        }
+                    }
+                }
+                match ping_res {
+                    Ok((info, ms)) => {
+                        state.server_online = true;
+                        state.server_ping_ms = Some(ms);
+                        state.server_version = Some(info.version.clone());
+                        let _ = state.cache.update_server_ping(&loaded_url, ms, &info.version);
+                        state.persist_from_cache();
+                    }
+                    Err(ping_err) => {
+                        if state.library_views.is_empty() && state.movies_catalog.is_empty() && state.shows_catalog.is_empty() {
+                            state.server_online = false;
+                            state.server_ping_ms = None;
+                            let detail = views_err.unwrap_or(ping_err);
+                            state.show_toast(format!("Could not reach server: {}", detail), true, cx);
+                        }
+                    }
                 }
                 state.is_loading_content = false;
                 cx.notify();
@@ -732,6 +1130,7 @@ impl CrustyFinState {
         let Some(sess) = self.active_session.clone() else {
             return;
         };
+        let req_gen = self.content_generation;
         let music_view_id = self
             .library_views
             .iter()
@@ -776,6 +1175,9 @@ impl CrustyFinState {
             .await;
 
             let _ = this.update(cx, |state, cx| {
+                if state.content_generation != req_gen {
+                    return;
+                }
                 let (albums, sug, art, aart, pl, songs, genres, cols) = out;
                 state.music_albums = albums;
                 state.music_suggestions = sug;
@@ -796,6 +1198,7 @@ impl CrustyFinState {
         let Some(sess) = self.active_session.clone() else {
             return;
         };
+        let req_gen = self.content_generation;
         let pl_view_id = self
             .library_views
             .iter()
@@ -826,6 +1229,9 @@ impl CrustyFinState {
             .await;
 
             let _ = this.update(cx, |state, cx| {
+                if state.content_generation != req_gen {
+                    return;
+                }
                 state.playlists_catalog = res;
                 state.playlists_loading = false;
                 cx.notify();
@@ -837,6 +1243,7 @@ impl CrustyFinState {
     pub fn select_nav_view(&mut self, view_id: impl Into<String>, cx: &mut Context<Self>) {
         let id = view_id.into();
         self.active_view_id = id;
+        self.clear_hero_hover();
         self.selected_media_for_details = None;
         self.details_more_menu_open = false;
         self.context_menu = None;
@@ -865,7 +1272,201 @@ impl CrustyFinState {
         cx.notify();
     }
 
+    pub fn save_home_prefs(&self) {
+        if let Some(sess) = &self.active_session {
+            let _ = self
+                .cache
+                .set_user_home_prefs(&sess.server_url, &sess.user_id, &self.home_prefs);
+        }
+    }
+
+    pub fn save_media_prefs(&self) {
+        if let Some(sess) = &self.active_session {
+            let _ = self
+                .cache
+                .set_user_media_prefs(&sess.server_url, &sess.user_id, &self.media_prefs);
+        } else {
+            let _ = self.cache.set_media_prefs(&self.media_prefs);
+        }
+    }
+
+    pub fn set_home_section_enabled(
+        &mut self,
+        kind: HomeSectionKind,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.home_prefs = self.home_prefs.normalized();
+        if let Some(sec) = self.home_prefs.sections.iter_mut().find(|s| s.kind == kind) {
+            sec.enabled = enabled;
+        }
+        self.save_home_prefs();
+        cx.notify();
+    }
+
+    pub fn move_home_section(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) {
+        self.home_prefs = self.home_prefs.normalized();
+        let len = self.home_prefs.sections.len();
+        if index >= len {
+            return;
+        }
+        let target = index as isize + delta;
+        if target < 0 || target >= len as isize {
+            return;
+        }
+        self.move_home_section_to(index, target as usize, cx);
+    }
+
+    pub fn move_home_section_to(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        self.home_prefs = self.home_prefs.normalized();
+        if reorder_home_sections(&mut self.home_prefs.sections, from, to) {
+            self.save_home_prefs();
+            cx.notify();
+        }
+    }
+
+    pub fn reset_home_prefs(&mut self, cx: &mut Context<Self>) {
+        let keep_scale = self.home_prefs.ui_scale;
+        self.home_prefs = UserHomePreferences::default();
+        self.home_prefs.ui_scale = keep_scale;
+        self.save_home_prefs();
+        cx.notify();
+    }
+
+    pub fn set_ui_scale(&mut self, scale: UiScaleMode, cx: &mut Context<Self>) {
+        self.home_prefs.ui_scale = scale;
+        self.save_home_prefs();
+        cx.notify();
+    }
+
+    pub fn current_details_or_hero_item(&self) -> Option<MediaItem> {
+        if let Some(item) = &self.selected_media_for_details {
+            return Some(item.clone());
+        }
+        if self.active_view_category() == ViewCategory::Home && !self.hero_items.is_empty() {
+            let idx = self.hero_index % self.hero_items.len();
+            return Some(self.hero_items[idx].clone());
+        }
+        None
+    }
+
+    pub fn set_hero_index(&mut self, next_idx: usize) {
+        if self.hero_items.is_empty() {
+            self.hero_index = 0;
+            self.prev_hero_index = None;
+            self.hero_elapsed_ms = 0;
+            self.hero_anim_start_ms = 0;
+            return;
+        }
+        let target = next_idx % self.hero_items.len();
+        self.hero_elapsed_ms = 0;
+        self.hero_anim_start_ms = 0;
+        self.hero_resume_epoch = self.hero_resume_epoch.wrapping_add(1);
+        if target != self.hero_index {
+            self.prev_hero_index = Some(self.hero_index % self.hero_items.len());
+            self.hero_index = target;
+            self.hero_transition_epoch = self.hero_transition_epoch.wrapping_add(1);
+        }
+    }
+
+    pub fn apply_hero_control_hover(&mut self, control_bit: u8, hovered: bool) -> bool {
+        let was_hovered = self.hero_hovered;
+        if hovered {
+            self.hero_hover_mask |= control_bit;
+        } else {
+            self.hero_hover_mask &= !control_bit;
+        }
+        let now_hovered = self.hero_hover_mask != 0;
+        if was_hovered != now_hovered {
+            self.hero_hovered = now_hovered;
+            self.hero_anim_start_ms = self.hero_elapsed_ms.min(6500);
+            if !now_hovered {
+                self.hero_resume_epoch = self.hero_resume_epoch.wrapping_add(1);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn set_hero_control_hovered(&mut self, control_bit: u8, hovered: bool, cx: &mut Context<Self>) {
+        if self.apply_hero_control_hover(control_bit, hovered) {
+            cx.notify();
+        }
+    }
+
+    pub fn clear_hero_hover(&mut self) {
+        if self.hero_hover_mask != 0 || self.hero_hovered {
+            self.hero_hover_mask = 0;
+            self.hero_hovered = false;
+            self.hero_anim_start_ms = self.hero_elapsed_ms.min(6500);
+            self.hero_resume_epoch = self.hero_resume_epoch.wrapping_add(1);
+        }
+    }
+
+    pub fn tick_hero_auto_advance(&mut self, delta_ms: u64) -> bool {
+        let home_visible = self.active_view_id == "home"
+            && self.selected_media_for_details.is_none()
+            && self.active_modal.is_none()
+            && self.context_menu.is_none();
+        if !home_visible {
+            self.clear_hero_hover();
+            return false;
+        }
+        if !self.hero_hovered && self.hero_items.len() > 1 {
+            self.hero_elapsed_ms = self.hero_elapsed_ms.saturating_add(delta_ms);
+            if self.hero_elapsed_ms >= 6500 {
+                let next = self.hero_index + 1;
+                self.set_hero_index(next);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn hero_prev(&mut self, cx: &mut Context<Self>) {
+        if self.hero_items.is_empty() {
+            return;
+        }
+        let next = if self.hero_index == 0 {
+            self.hero_items.len() - 1
+        } else {
+            self.hero_index - 1
+        };
+        self.set_hero_index(next);
+        cx.notify();
+    }
+
+    pub fn hero_next(&mut self, cx: &mut Context<Self>) {
+        if self.hero_items.is_empty() {
+            return;
+        }
+        self.set_hero_index(self.hero_index + 1);
+        cx.notify();
+    }
+
+    pub fn refresh_current_view(&mut self, cx: &mut Context<Self>) {
+        if let Some(details) = self.selected_media_for_details.clone() {
+            self.refresh_metadata_for(details, cx);
+            return;
+        }
+        match self.active_view_category() {
+            ViewCategory::Music => {
+                self.load_music_catalog(cx);
+                self.show_toast("Refreshing Music library...", false, cx);
+            }
+            ViewCategory::Playlists => {
+                self.load_playlists_catalog(cx);
+                self.show_toast("Refreshing Playlists...", false, cx);
+            }
+            _ => {
+                self.load_content(cx);
+                self.show_toast("Refreshing library feeds...", false, cx);
+            }
+        }
+    }
+
     pub fn open_details(&mut self, item: MediaItem, cx: &mut Context<Self>) {
+        self.clear_hero_hover();
         self.context_menu = None;
         self.details_more_menu_open = false;
         self.selected_media_source_id = item
@@ -1022,7 +1623,83 @@ impl CrustyFinState {
     pub fn close_details(&mut self, cx: &mut Context<Self>) {
         self.selected_media_for_details = None;
         self.details_more_menu_open = false;
+        self.clear_hero_hover();
         cx.notify();
+    }
+
+    pub fn reload_active_item_after_edit(&mut self, cx: &mut Context<Self>) {
+        self.load_content(cx);
+        match self.active_view_category() {
+            ViewCategory::Music => self.load_music_catalog(cx),
+            ViewCategory::Playlists => self.load_playlists_catalog(cx),
+            _ => {}
+        }
+
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let Some(current) = self.selected_media_for_details.clone() else {
+            return;
+        };
+        let target_id = current.id.clone();
+        let kept_season_id = self.selected_season_id.clone();
+        let jf = self.jellyfin.clone();
+        let url = sess.server_url;
+        let uid = sess.user_id;
+        let tok = sess.token;
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let fetched = crate::tokio_rt::run_tokio(async move {
+                let details = jf
+                    .fetch_typed_item_details(&url, &uid, &target_id, &tok)
+                    .await?;
+                let is_series = details
+                    .media_type
+                    .as_deref()
+                    .map(|t| t.eq_ignore_ascii_case("Series"))
+                    .unwrap_or(false);
+                if is_series {
+                    let seasons = jf
+                        .fetch_typed_show_seasons(&url, &uid, &details.id, &tok)
+                        .await
+                        .unwrap_or_default();
+                    let active_sid = kept_season_id
+                        .filter(|k| seasons.iter().any(|s| &s.id == k))
+                        .or_else(|| seasons.first().map(|s| s.id.clone()));
+                    let episodes = if let Some(sid) = active_sid.as_deref() {
+                        jf.fetch_typed_season_episodes(&url, &uid, &details.id, sid, &tok)
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    anyhow::Ok((details, seasons, active_sid, episodes))
+                } else {
+                    anyhow::Ok((details, Vec::new(), None, Vec::new()))
+                }
+            })
+            .await;
+
+            let _ = this.update(cx, |state, cx| {
+                if let Ok((details, seasons, sid, episodes)) = fetched {
+                    if state
+                        .selected_media_for_details
+                        .as_ref()
+                        .map(|m| m.id == details.id)
+                        .unwrap_or(false)
+                    {
+                        state.selected_media_for_details = Some(details);
+                        if !seasons.is_empty() {
+                            state.details_seasons = seasons;
+                            state.selected_season_id = sid;
+                            state.details_episodes = episodes;
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn toggle_watched(&mut self, item: MediaItem, cx: &mut Context<Self>) {
@@ -1610,9 +2287,21 @@ pub fn collect_sorted_genres(items: &[MediaItem]) -> Vec<String> {
     list
 }
 
+/// Moves a home section from `from` index to `to` index, shifting intermediate items.
+pub fn reorder_home_sections<T>(sections: &mut Vec<T>, from: usize, to: usize) -> bool {
+    let len = sections.len();
+    if from >= len || to >= len || from == to {
+        return false;
+    }
+    let item = sections.remove(from);
+    sections.insert(to, item);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::models::HomeSectionConfig;
 
     fn sample_item(id: &str, title: &str, year: i32, played: bool, fav: bool, rating: Option<f32>) -> MediaItem {
         MediaItem {
@@ -1686,5 +2375,28 @@ mod tests {
         let hero = build_hero_spotlight(&list, &[], &[], 42);
         assert_eq!(hero.len(), 10);
         assert!(hero.iter().all(|m| !m.is_played.unwrap_or(false)));
+    }
+
+    #[test]
+    fn reorder_home_sections_moves_target_cleanly() {
+        let mut sections = vec![
+            HomeSectionConfig { kind: HomeSectionKind::HeroSpotlight, enabled: true },
+            HomeSectionConfig { kind: HomeSectionKind::ContinueWatching, enabled: true },
+            HomeSectionConfig { kind: HomeSectionKind::RecentlyAddedMovies, enabled: true },
+            HomeSectionConfig { kind: HomeSectionKind::RecentlyAddedShows, enabled: true },
+        ];
+        assert!(!reorder_home_sections(&mut sections, 1, 1));
+        assert!(!reorder_home_sections(&mut sections, 0, 10));
+
+        assert!(reorder_home_sections(&mut sections, 3, 1));
+        assert_eq!(
+            sections.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            vec![
+                HomeSectionKind::HeroSpotlight,
+                HomeSectionKind::RecentlyAddedShows,
+                HomeSectionKind::ContinueWatching,
+                HomeSectionKind::RecentlyAddedMovies,
+            ]
+        );
     }
 }

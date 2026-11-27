@@ -6,9 +6,66 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::models::{
-    CachedItem, JellyfinServer, JellyfinSession, MpvEngineSettings, UserMediaPreferences,
+    CachedItem, JellyfinServer, JellyfinSession, MpvEngineSettings, UserHomePreferences,
+    UserMediaPreferences,
 };
-use super::normalizer::normalize_server_url;
+use super::normalizer::{is_probable_local_url, normalize_server_url, server_urls_equal};
+
+pub fn server_endpoint_id(server_url: &str) -> String {
+    format!("srv::{}", normalize_server_url(server_url).to_lowercase())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_type: &str) {
+    let pragma = format!("PRAGMA table_info({})", table);
+    let exists = conn
+        .prepare(&pragma)
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            Ok(rows
+                .filter_map(|r| r.ok())
+                .any(|name| name.eq_ignore_ascii_case(column)))
+        })
+        .unwrap_or(false);
+    if !exists {
+        let alter = format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, col_type);
+        let _ = conn.execute(&alter, []);
+    }
+}
+
+fn resolve_endpoints_for_write(server: &JellyfinServer, clean_active_url: &str) -> (String, Option<String>, Option<String>) {
+    let mut temp = server.clone();
+    if temp.url.trim().is_empty() {
+        temp.url = clean_active_url.to_string();
+    }
+    let (mut local, mut remote) = temp.normalized_endpoints();
+    let active = if !clean_active_url.is_empty() {
+        clean_active_url.to_string()
+    } else if let Some(l) = &local {
+        l.clone()
+    } else if let Some(r) = &remote {
+        r.clone()
+    } else {
+        String::new()
+    };
+    if !active.is_empty() {
+        let matches_local = local
+            .as_deref()
+            .map(|l| server_urls_equal(l, &active))
+            .unwrap_or(false);
+        let matches_remote = remote
+            .as_deref()
+            .map(|r| server_urls_equal(r, &active))
+            .unwrap_or(false);
+        if !matches_local && !matches_remote {
+            if is_probable_local_url(&active) && local.is_none() {
+                local = Some(active.clone());
+            } else if remote.is_none() {
+                remote = Some(active.clone());
+            }
+        }
+    }
+    (active, local, remote)
+}
 
 pub fn default_cache_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -87,10 +144,54 @@ impl CacheManager {
              );",
         )?;
 
+        ensure_column(&conn, "server_profiles", "local_url", "TEXT");
+        ensure_column(&conn, "server_profiles", "remote_url", "TEXT");
+        ensure_column(&conn, "saved_servers", "local_url", "TEXT");
+        ensure_column(&conn, "saved_servers", "remote_url", "TEXT");
+        ensure_column(&conn, "saved_servers", "jellyfin_server_id", "TEXT");
+
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
             cache_dir: dir,
         })
+    }
+
+    /// Return a single persistent installation DeviceId stored in SQLite so
+    /// switching between Local and Remote HTTPS or restarting CrustyFin reuses
+    /// the same Jellyfin device registration.
+    pub fn get_or_create_device_id(&self) -> String {
+        if let Ok(Some(existing)) = self.get_setting("client_device_id") {
+            let trimmed = existing.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        // Preserve existing active/saved session's legacy per-endpoint DeviceId on upgrade
+        // so the user's current token keeps matching "This Device" instead of duplicating.
+        if let Some(sess) = self.get_active_session().or_else(|| {
+            self.get_saved_profiles()
+                .ok()
+                .and_then(|mut list| list.drain(..).next())
+        }) {
+            if !sess.server_url.trim().is_empty() {
+                let migrated = super::normalizer::device_id_for_server(&sess.server_url);
+                let _ = self.set_setting("client_device_id", &migrated);
+                return migrated;
+            }
+        }
+        let host = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "desktop".to_string());
+        let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let seed = format!("{}:{}:{}", host.trim(), std::process::id(), nanos);
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in seed.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let generated = format!("crustyfin-win-{:016x}", hash);
+        let _ = self.set_setting("client_device_id", &generated);
+        generated
     }
 
     pub fn insert_media(&self, item: &CachedItem) -> Result<()> {
@@ -129,15 +230,67 @@ impl CacheManager {
         primary_image_tag: Option<&str>,
     ) -> Result<()> {
         let clean_url = normalize_server_url(server_url);
-        let scoped_id = profile_scoped_key(&clean_url, user_id);
         let conn = self.db.lock().unwrap();
-        let _ = conn.execute(
-            "DELETE FROM server_profiles WHERE user_id = ?1 AND lower(server_url) = lower(?2) AND id != ?3",
-            params![user_id, clean_url, scoped_id],
-        );
+        let servers = Self::load_servers_with_conn(&conn).unwrap_or_default();
+        let matched_server = servers.iter().find(|s| s.matches_url(&clean_url)).or_else(|| {
+            server_id.and_then(|sid| {
+                let tid = sid.trim();
+                if tid.is_empty() {
+                    None
+                } else {
+                    servers.iter().find(|s| s.id == format!("srv::{}", tid.to_lowercase()) || s.id == tid)
+                }
+            })
+        });
+        let (local_url, remote_url) = matched_server
+            .map(|s| s.normalized_endpoints())
+            .unwrap_or_else(|| {
+                if is_probable_local_url(&clean_url) {
+                    (Some(clean_url.clone()), None)
+                } else {
+                    (None, Some(clean_url.clone()))
+                }
+            });
+        let canonical_url = matched_server
+            .map(|s| s.url.clone())
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| clean_url.clone());
+        let scoped_id = profile_scoped_key(&canonical_url, user_id);
+
+        // Deduplicate existing profile rows for the same user on any endpoint of the same server
+        let mut to_remove = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT id, server_url, server_id FROM server_profiles WHERE user_id = ?1")?;
+            let rows = stmt.query_map(params![user_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            for r in rows.flatten() {
+                let (pid, purl, psid) = r;
+                if pid == scoped_id {
+                    continue;
+                }
+                let same_url = server_urls_equal(&purl, &clean_url)
+                    || matched_server.map(|s| s.matches_url(&purl)).unwrap_or(false);
+                let same_sid = match (server_id, psid.as_deref()) {
+                    (Some(a), Some(b)) => !a.trim().is_empty() && a.eq_ignore_ascii_case(b.trim()),
+                    _ => false,
+                };
+                if same_url || same_sid {
+                    to_remove.push(pid);
+                }
+            }
+        }
+        for pid in to_remove {
+            let _ = conn.execute("DELETE FROM server_profiles WHERE id = ?1", params![pid]);
+        }
+
         conn.execute(
-            "INSERT INTO server_profiles (id, server_url, user_id, username, auth_token, server_name, server_id, primary_image_tag, is_active)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
+            "INSERT INTO server_profiles (id, server_url, user_id, username, auth_token, server_name, server_id, primary_image_tag, is_active, local_url, remote_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                  server_url = excluded.server_url,
                  username = excluded.username,
@@ -145,15 +298,28 @@ impl CacheManager {
                  server_name = excluded.server_name,
                  server_id = excluded.server_id,
                  primary_image_tag = excluded.primary_image_tag,
-                 is_active = 1;",
-            params![scoped_id, clean_url, user_id, username, auth_token, server_name, server_id, primary_image_tag],
+                 is_active = 1,
+                 local_url = COALESCE(excluded.local_url, server_profiles.local_url),
+                 remote_url = COALESCE(excluded.remote_url, server_profiles.remote_url);",
+            params![
+                scoped_id,
+                clean_url,
+                user_id,
+                username,
+                auth_token,
+                server_name,
+                server_id,
+                primary_image_tag,
+                local_url,
+                remote_url
+            ],
         )?;
         Ok(())
     }
 
     pub fn get_saved_profiles(&self) -> Result<Vec<JellyfinSession>> {
         let conn = self.db.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT server_url, user_id, username, auth_token, server_name, server_id, primary_image_tag FROM server_profiles WHERE is_active = 1")?;
+        let mut stmt = conn.prepare("SELECT server_url, user_id, username, auth_token, server_name, server_id, primary_image_tag, local_url, remote_url FROM server_profiles WHERE is_active = 1")?;
         let rows = stmt.query_map([], |row| {
             Ok(JellyfinSession {
                 server_url: row.get(0)?,
@@ -163,6 +329,8 @@ impl CacheManager {
                 server_name: row.get(4)?,
                 server_id: row.get(5)?,
                 primary_image_tag: row.get(6)?,
+                local_url: row.get(7)?,
+                remote_url: row.get(8)?,
             })
         })?;
 
@@ -200,20 +368,81 @@ impl CacheManager {
     // Servers
     pub fn get_saved_servers(&self) -> Result<Vec<JellyfinServer>> {
         let conn = self.db.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id, name, url, last_connected, last_user_id, last_username, ping_ms, version FROM saved_servers ORDER BY last_connected DESC")?;
+        Self::load_servers_with_conn(&conn)
+    }
+
+    pub fn save_server(&self, server: &JellyfinServer) -> Result<()> {
+        let (active, local, remote) =
+            resolve_endpoints_for_write(server, &normalize_server_url(&server.url));
+        let mut normalized = server.clone();
+        normalized.url = active.clone();
+        normalized.local_url = local;
+        normalized.remote_url = remote;
+        let conn = self.db.lock().unwrap();
+        Self::save_server_with_conn(&conn, &normalized, &active, None)?;
+        Ok(())
+    }
+
+    fn save_server_with_conn(
+        conn: &Connection,
+        server: &JellyfinServer,
+        clean_url: &str,
+        jellyfin_server_id: Option<&str>,
+    ) -> Result<()> {
+        let sid_clean = jellyfin_server_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        conn.execute(
+            "INSERT INTO saved_servers (id, name, url, local_url, remote_url, last_connected, last_user_id, last_username, ping_ms, version, jellyfin_server_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 url = excluded.url,
+                 local_url = excluded.local_url,
+                 remote_url = excluded.remote_url,
+                 last_connected = excluded.last_connected,
+                 last_user_id = excluded.last_user_id,
+                 last_username = excluded.last_username,
+                 ping_ms = excluded.ping_ms,
+                 version = excluded.version,
+                 jellyfin_server_id = COALESCE(excluded.jellyfin_server_id, saved_servers.jellyfin_server_id);",
+            params![
+                server.id,
+                server.name,
+                clean_url,
+                server.local_url,
+                server.remote_url,
+                server.last_connected,
+                server.last_user_id,
+                server.last_username,
+                server.ping_ms,
+                server.version,
+                sid_clean,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn load_servers_with_conn(conn: &Connection) -> Result<Vec<JellyfinServer>> {
+        let mut stmt = conn.prepare("SELECT id, name, url, local_url, remote_url, last_connected, last_user_id, last_username, ping_ms, version FROM saved_servers ORDER BY last_connected DESC")?;
         let rows = stmt.query_map([], |row| {
-            Ok(JellyfinServer {
+            let mut srv = JellyfinServer {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 url: row.get(2)?,
-                last_connected: row.get(3)?,
-                last_user_id: row.get(4)?,
-                last_username: row.get(5)?,
-                ping_ms: row.get(6)?,
-                version: row.get(7)?,
-            })
+                local_url: row.get(3)?,
+                remote_url: row.get(4)?,
+                last_connected: row.get(5)?,
+                last_user_id: row.get(6)?,
+                last_username: row.get(7)?,
+                ping_ms: row.get(8)?,
+                version: row.get(9)?,
+            };
+            let (local, remote) = srv.normalized_endpoints();
+            srv.local_url = local;
+            srv.remote_url = remote;
+            Ok(srv)
         })?;
-
         let mut list = Vec::new();
         for r in rows {
             list.push(r?);
@@ -221,39 +450,364 @@ impl CacheManager {
         Ok(list)
     }
 
-    pub fn save_server(&self, server: &JellyfinServer) -> Result<()> {
+    fn find_server_id_for_jellyfin_id(conn: &Connection, jellyfin_id: &str) -> Option<String> {
+        let clean_sid = jellyfin_id.trim();
+        if clean_sid.is_empty() {
+            return None;
+        }
+        if let Ok(Some(id)) = conn
+            .prepare("SELECT id FROM saved_servers WHERE lower(jellyfin_server_id) = lower(?1) LIMIT 1")
+            .and_then(|mut s| {
+                let mut rows = s.query(params![clean_sid])?;
+                Ok(rows.next()?.and_then(|r| r.get::<_, String>(0).ok()))
+            })
+        {
+            return Some(id);
+        }
+        let mut profile_urls = Vec::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT server_url FROM server_profiles WHERE lower(server_id) = lower(?1)")
+        {
+            if let Ok(rows) = stmt.query_map(params![clean_sid], |row| row.get::<_, String>(0)) {
+                for r in rows.flatten() {
+                    profile_urls.push(r);
+                }
+            }
+        }
+        if !profile_urls.is_empty() {
+            if let Ok(all) = Self::load_servers_with_conn(conn) {
+                for srv in all {
+                    if srv.id == clean_sid || profile_urls.iter().any(|u| srv.matches_url(u)) {
+                        return Some(srv.id);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Upsert a saved server while preserving dual Local + Remote HTTPS endpoints.
+    /// When `jellyfin_server_id` matches an existing logical server row, merges endpoints
+    /// into that single server row so LAN & remote URLs stay unified under one server.
+    pub fn upsert_server_endpoints(
+        &self,
+        server: &JellyfinServer,
+        jellyfin_server_id: Option<&str>,
+        preserve_existing_name: bool,
+    ) -> Result<JellyfinServer> {
+        let (clean_active, req_local, req_remote) =
+            resolve_endpoints_for_write(server, &normalize_server_url(&server.url));
         let conn = self.db.lock().unwrap();
-        conn.execute(
-            "INSERT INTO saved_servers (id, name, url, last_connected, last_user_id, last_username, ping_ms, version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(id) DO UPDATE SET
-                 name = excluded.name,
-                 url = excluded.url,
-                 last_connected = excluded.last_connected,
-                 last_user_id = excluded.last_user_id,
-                 last_username = excluded.last_username,
-                 ping_ms = excluded.ping_ms,
-                 version = excluded.version;",
-            params![
-                server.id,
-                server.name,
-                server.url,
-                server.last_connected,
-                server.last_user_id,
-                server.last_username,
-                server.ping_ms,
-                server.version,
-            ],
-        )?;
+        let all = Self::load_servers_with_conn(&conn)?;
+        let sid_hint = jellyfin_server_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let t = server.id.trim();
+                if !t.is_empty() && !t.starts_with("srv::") {
+                    Some(t)
+                } else {
+                    None
+                }
+            });
+
+        let matched_by_sid = sid_hint.and_then(|sid| Self::find_server_id_for_jellyfin_id(&conn, sid));
+
+        let existing = all
+            .iter()
+            .find(|s| {
+                (!clean_active.is_empty() && s.matches_url(&clean_active))
+                    || req_local.as_deref().map(|l| s.matches_url(l)).unwrap_or(false)
+                    || req_remote.as_deref().map(|r| s.matches_url(r)).unwrap_or(false)
+                    || matched_by_sid.as_deref() == Some(s.id.as_str())
+                    || s.id == server.id
+            })
+            .cloned();
+
+        let resolved = if let Some(prev) = existing {
+            let name = if preserve_existing_name && !prev.name.trim().is_empty() {
+                prev.name.clone()
+            } else if !server.name.trim().is_empty() {
+                server.name.clone()
+            } else {
+                prev.name.clone()
+            };
+            let (prev_local, prev_remote) = prev.normalized_endpoints();
+            let merged_local = req_local.or(prev_local);
+            let mut merged_remote = req_remote.or(prev_remote);
+            if let (Some(l), Some(r)) = (&merged_local, &merged_remote) {
+                if server_urls_equal(l, r) {
+                    merged_remote = None;
+                }
+            }
+            let active_url = if !clean_active.is_empty() {
+                clean_active
+            } else if let Some(ref l) = merged_local {
+                l.clone()
+            } else if let Some(ref r) = merged_remote {
+                r.clone()
+            } else {
+                prev.url.clone()
+            };
+            JellyfinServer {
+                id: prev.id,
+                name,
+                url: active_url,
+                local_url: merged_local,
+                remote_url: merged_remote,
+                last_connected: server.last_connected.clone().or(prev.last_connected),
+                last_user_id: server.last_user_id.clone().or(prev.last_user_id),
+                last_username: server.last_username.clone().or(prev.last_username),
+                ping_ms: server.ping_ms.or(prev.ping_ms),
+                version: server.version.clone().or(prev.version),
+            }
+        } else {
+            let name = if server.name.trim().is_empty() {
+                "Jellyfin Server".to_string()
+            } else {
+                server.name.clone()
+            };
+            let primary_for_id = req_local
+                .as_deref()
+                .or(if clean_active.is_empty() { None } else { Some(clean_active.as_str()) })
+                .or(req_remote.as_deref())
+                .unwrap_or("");
+            JellyfinServer {
+                id: server_endpoint_id(primary_for_id),
+                name,
+                url: clean_active,
+                local_url: req_local,
+                remote_url: req_remote,
+                last_connected: server.last_connected.clone(),
+                last_user_id: server.last_user_id.clone(),
+                last_username: server.last_username.clone(),
+                ping_ms: server.ping_ms,
+                version: server.version.clone(),
+            }
+        };
+
+        let active_copy = resolved.url.clone();
+        Self::save_server_with_conn(&conn, &resolved, &active_copy, sid_hint)?;
+        Ok(resolved)
+    }
+
+    pub fn upsert_server_for_url(
+        &self,
+        server: &JellyfinServer,
+        preserve_existing_name: bool,
+    ) -> Result<JellyfinServer> {
+        self.upsert_server_endpoints(server, None, preserve_existing_name)
+    }
+
+    /// Update an explicitly edited server row while preserving exact submitted Local/Remote URLs,
+    /// preventing collisions, and migrating saved profiles linked to old endpoints.
+    pub fn update_server_by_id(
+        &self,
+        existing_id: &str,
+        server: &JellyfinServer,
+    ) -> Result<JellyfinServer> {
+        let clean_local = server
+            .local_url
+            .as_deref()
+            .map(normalize_server_url)
+            .filter(|u| !u.is_empty());
+        let mut clean_remote = server
+            .remote_url
+            .as_deref()
+            .map(normalize_server_url)
+            .filter(|u| !u.is_empty());
+        if let (Some(l), Some(r)) = (&clean_local, &clean_remote) {
+            if server_urls_equal(l, r) {
+                clean_remote = None;
+            }
+        }
+        let fallback_url = normalize_server_url(&server.url);
+        let (final_local, final_remote, clean_url) = if clean_local.is_some() || clean_remote.is_some() {
+            let active = if !fallback_url.is_empty()
+                && (clean_local.as_deref().map(|l| server_urls_equal(l, &fallback_url)).unwrap_or(false)
+                    || clean_remote.as_deref().map(|r| server_urls_equal(r, &fallback_url)).unwrap_or(false))
+            {
+                fallback_url
+            } else {
+                clean_local
+                    .clone()
+                    .or_else(|| clean_remote.clone())
+                    .unwrap_or_default()
+            };
+            (clean_local, clean_remote, active)
+        } else {
+            let is_loc = is_probable_local_url(&fallback_url);
+            (
+                if is_loc && !fallback_url.is_empty() { Some(fallback_url.clone()) } else { None },
+                if !is_loc && !fallback_url.is_empty() { Some(fallback_url.clone()) } else { None },
+                fallback_url,
+            )
+        };
+
+        let conn = self.db.lock().unwrap();
+        let all = Self::load_servers_with_conn(&conn)?;
+        let prev = all.iter().find(|s| s.id == existing_id).cloned();
+
+        for other in &all {
+            if other.id != existing_id
+                && ((!clean_url.is_empty() && other.matches_url(&clean_url))
+                    || final_local.as_deref().map(|l| other.matches_url(l)).unwrap_or(false)
+                    || final_remote.as_deref().map(|r| other.matches_url(r)).unwrap_or(false))
+            {
+                conn.execute("DELETE FROM saved_servers WHERE id = ?1", params![other.id])?;
+            }
+        }
+
+        let resolved = JellyfinServer {
+            id: existing_id.to_string(),
+            name: if server.name.trim().is_empty() {
+                prev.as_ref()
+                    .map(|p| p.name.clone())
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| "Jellyfin Server".to_string())
+            } else {
+                server.name.clone()
+            },
+            url: clean_url.clone(),
+            local_url: final_local.clone(),
+            remote_url: final_remote.clone(),
+            last_connected: server
+                .last_connected
+                .clone()
+                .or_else(|| prev.as_ref().and_then(|p| p.last_connected.clone())),
+            last_user_id: server
+                .last_user_id
+                .clone()
+                .or_else(|| prev.as_ref().and_then(|p| p.last_user_id.clone())),
+            last_username: server
+                .last_username
+                .clone()
+                .or_else(|| prev.as_ref().and_then(|p| p.last_username.clone())),
+            ping_ms: server
+                .ping_ms
+                .or_else(|| prev.as_ref().and_then(|p| p.ping_ms)),
+            version: server
+                .version
+                .clone()
+                .or_else(|| prev.as_ref().and_then(|p| p.version.clone())),
+        };
+
+        if let Some(prev_srv) = prev {
+            let profiles = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, server_url, user_id, username, auth_token, server_name, server_id, primary_image_tag
+                     FROM server_profiles",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                })?;
+                let mut v = Vec::new();
+                for r in rows {
+                    v.push(r?);
+                }
+                v
+            };
+            for (old_pid, old_purl, uid, uname, tok, _sname, sid, tag) in profiles {
+                if prev_srv.matches_url(&old_purl) {
+                    let target_url = if clean_url.is_empty() { &old_purl } else { &clean_url };
+                    let new_pid = profile_scoped_key(target_url, &uid);
+                    if new_pid != old_pid {
+                        conn.execute("DELETE FROM server_profiles WHERE id = ?1", params![old_pid])?;
+                    }
+                    conn.execute(
+                        "INSERT INTO server_profiles (id, server_url, user_id, username, auth_token, server_name, server_id, primary_image_tag, is_active, local_url, remote_url)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)
+                         ON CONFLICT(id) DO UPDATE SET
+                             server_url = excluded.server_url,
+                             username = excluded.username,
+                             auth_token = excluded.auth_token,
+                             server_name = excluded.server_name,
+                             server_id = excluded.server_id,
+                             primary_image_tag = excluded.primary_image_tag,
+                             is_active = 1,
+                             local_url = excluded.local_url,
+                             remote_url = excluded.remote_url;",
+                        params![
+                            new_pid,
+                            target_url,
+                            uid,
+                            uname,
+                            tok,
+                            Some(resolved.name.as_str()),
+                            sid,
+                            tag,
+                            final_local.as_deref(),
+                            final_remote.as_deref()
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        Self::save_server_with_conn(&conn, &resolved, &clean_url, None)?;
+        Ok(resolved)
+    }
+
+    pub fn update_server_ping(&self, server_url: &str, ping_ms: u64, version: &str) -> Result<()> {
+        let conn = self.db.lock().unwrap();
+        let all = Self::load_servers_with_conn(&conn)?;
+        for srv in all {
+            if srv.matches_url(server_url) {
+                conn.execute(
+                    "UPDATE saved_servers SET ping_ms = ?1, version = ?2 WHERE id = ?3",
+                    params![ping_ms, version, srv.id],
+                )?;
+            }
+        }
         Ok(())
     }
 
     pub fn remove_server(&self, server_id_or_url: &str) -> Result<()> {
         let conn = self.db.lock().unwrap();
-        conn.execute(
-            "DELETE FROM saved_servers WHERE id = ?1 OR url = ?1",
-            params![server_id_or_url],
-        )?;
+        let all = Self::load_servers_with_conn(&conn)?;
+        let mut matching_urls: Vec<String> = Vec::new();
+
+        for srv in &all {
+            if srv.id == server_id_or_url || srv.matches_url(server_id_or_url) {
+                matching_urls.push(srv.url.clone());
+                if let Some(ref l) = srv.local_url {
+                    matching_urls.push(l.clone());
+                }
+                if let Some(ref r) = srv.remote_url {
+                    matching_urls.push(r.clone());
+                }
+                conn.execute("DELETE FROM saved_servers WHERE id = ?1", params![srv.id])?;
+            }
+        }
+        if matching_urls.is_empty() {
+            conn.execute(
+                "DELETE FROM saved_servers WHERE id = ?1 OR url = ?1",
+                params![server_id_or_url],
+            )?;
+        }
+
+        // Remove orphaned saved profiles scoped to deleted server URL(s)
+        let mut stmt = conn.prepare("SELECT id, server_url FROM server_profiles")?;
+        let profs: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        for (pid, purl) in profs {
+            if matching_urls.iter().any(|u| server_urls_equal(&purl, u))
+                || server_urls_equal(&purl, server_id_or_url)
+            {
+                conn.execute("DELETE FROM server_profiles WHERE id = ?1", params![pid])?;
+            }
+        }
         Ok(())
     }
 
@@ -314,6 +868,92 @@ impl CacheManager {
         self.set_setting("media_preferences", &json)
     }
 
+    fn server_candidate_urls(&self, server_url: &str) -> Vec<String> {
+        let mut urls = Vec::new();
+        let clean = normalize_server_url(server_url);
+        if !clean.is_empty() {
+            urls.push(clean.clone());
+        }
+        if let Ok(servers) = self.get_saved_servers() {
+            if let Some(srv) = servers.into_iter().find(|s| s.matches_url(server_url)) {
+                let mut extra = vec![srv.url.clone()];
+                if let Some(l) = srv.local_url {
+                    extra.push(l);
+                }
+                if let Some(r) = srv.remote_url {
+                    extra.push(r);
+                }
+                for u in extra {
+                    let nu = normalize_server_url(&u);
+                    if !nu.is_empty() && !urls.iter().any(|x| server_urls_equal(x, &nu)) {
+                        urls.push(nu);
+                    }
+                }
+            }
+        }
+        urls
+    }
+
+    pub fn get_user_media_prefs(&self, server_url: &str, user_id: &str) -> UserMediaPreferences {
+        for url in self.server_candidate_urls(server_url) {
+            let key = format!("media_preferences::{}", profile_scoped_key(&url, user_id));
+            if let Some(prefs) = self
+                .get_setting(&key)
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<UserMediaPreferences>(&s).ok())
+            {
+                return prefs;
+            }
+        }
+        self.get_media_prefs()
+    }
+
+    pub fn set_user_media_prefs(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        prefs: &UserMediaPreferences,
+    ) -> Result<()> {
+        let json = serde_json::to_string(prefs)?;
+        for url in self.server_candidate_urls(server_url) {
+            let key = format!("media_preferences::{}", profile_scoped_key(&url, user_id));
+            self.set_setting(&key, &json)?;
+        }
+        let _ = self.set_media_prefs(prefs);
+        Ok(())
+    }
+
+    pub fn get_user_home_prefs(&self, server_url: &str, user_id: &str) -> UserHomePreferences {
+        for url in self.server_candidate_urls(server_url) {
+            let key = format!("home_layout::{}", profile_scoped_key(&url, user_id));
+            if let Some(prefs) = self
+                .get_setting(&key)
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<UserHomePreferences>(&s).ok())
+                .map(|p| p.normalized())
+            {
+                return prefs;
+            }
+        }
+        UserHomePreferences::default()
+    }
+
+    pub fn set_user_home_prefs(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        prefs: &UserHomePreferences,
+    ) -> Result<()> {
+        let json = serde_json::to_string(&prefs.normalized())?;
+        for url in self.server_candidate_urls(server_url) {
+            let key = format!("home_layout::{}", profile_scoped_key(&url, user_id));
+            self.set_setting(&key, &json)?;
+        }
+        Ok(())
+    }
+
     pub fn get_mpv_settings(&self) -> MpvEngineSettings {
         self.get_setting("mpv_settings")
             .ok()
@@ -325,5 +965,152 @@ impl CacheManager {
     pub fn set_mpv_settings(&self, settings: &MpvEngineSettings) -> Result<()> {
         let json = serde_json::to_string(settings)?;
         self.set_setting("mpv_settings", &json)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::models::{HomeSectionConfig, HomeSectionKind, UiScaleMode};
+
+    #[test]
+    fn per_user_home_and_media_prefs_persist_independently() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "crustyfin_cache_test_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cache = CacheManager::new(&temp_dir).expect("create temp CacheManager");
+
+        let mut denin_home = UserHomePreferences::default();
+        denin_home.ui_scale = UiScaleMode::Large;
+        denin_home.sections = vec![
+            HomeSectionConfig {
+                kind: HomeSectionKind::ContinueWatching,
+                enabled: true,
+            },
+            HomeSectionConfig {
+                kind: HomeSectionKind::RecentlyAddedMovies,
+                enabled: true,
+            },
+        ];
+        cache
+            .set_user_home_prefs("http://192.168.2.104:8096/", "user-denin", &denin_home)
+            .unwrap();
+
+        let other_home = cache.get_user_home_prefs("http://192.168.2.104:8096", "user-other");
+        assert_eq!(other_home.ui_scale, UiScaleMode::Auto);
+
+        let loaded_denin = cache.get_user_home_prefs("http://192.168.2.104:8096", "user-denin");
+        assert_eq!(loaded_denin.ui_scale, UiScaleMode::Large);
+        assert_eq!(loaded_denin.sections[0].kind, HomeSectionKind::ContinueWatching);
+        assert_eq!(loaded_denin.sections.len(), HomeSectionKind::all().len());
+
+        let mut denin_media = UserMediaPreferences::default();
+        denin_media.preferred_audio_language = "mal".into();
+        cache
+            .set_user_media_prefs("http://192.168.2.104:8096", "user-denin", &denin_media)
+            .unwrap();
+        let loaded_media =
+            cache.get_user_media_prefs("http://192.168.2.104:8096/", "user-denin");
+        assert_eq!(loaded_media.preferred_audio_language, "mal");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn dual_url_server_merges_endpoints_and_preserves_independent_servers_and_prefs() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "crustyfin_multi_srv_test_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cache = CacheManager::new(&temp_dir).expect("create temp CacheManager");
+
+        let dev1 = cache.get_or_create_device_id();
+        let dev2 = cache.get_or_create_device_id();
+        assert_eq!(dev1, dev2);
+        assert!(dev1.starts_with("crustyfin-win-"));
+
+        // Save CreamPi LAN server
+        let lan = JellyfinServer {
+            id: "2444ca0b1d2d437da09b69a99fc2ca52".into(),
+            name: "CreamPi".into(),
+            url: "http://192.168.2.104:8096".into(),
+            local_url: Some("http://192.168.2.104:8096".into()),
+            remote_url: None,
+            last_connected: Some("2026-11-26T06:00:00Z".into()),
+            last_user_id: Some("user-1".into()),
+            last_username: Some("Denin".into()),
+            ping_ms: Some(1),
+            version: Some("12.4.0".into()),
+        };
+        let saved_lan = cache
+            .upsert_server_endpoints(&lan, Some("2444ca0b1d2d437da09b69a99fc2ca52"), false)
+            .unwrap();
+        assert_eq!(saved_lan.local_url.as_deref(), Some("http://192.168.2.104:8096"));
+        assert_eq!(saved_lan.remote_url, None);
+
+        // Adding Cloudflare Tunnel pointing at the SAME Jellyfin server ID merges into dual-URL row
+        let tunnel_req = JellyfinServer {
+            id: "2444ca0b1d2d437da09b69a99fc2ca52".into(),
+            name: "CreamPi".into(),
+            url: "https://jelly.denindavis.com/".into(),
+            local_url: None,
+            remote_url: Some("https://jelly.denindavis.com/".into()),
+            last_connected: Some("2026-11-26T06:10:00Z".into()),
+            last_user_id: None,
+            last_username: None,
+            ping_ms: Some(220),
+            version: Some("12.4.0".into()),
+        };
+        let merged = cache
+            .upsert_server_endpoints(&tunnel_req, Some("2444ca0b1d2d437da09b69a99fc2ca52"), true)
+            .unwrap();
+        assert_eq!(merged.id, saved_lan.id);
+        assert_eq!(merged.local_url.as_deref(), Some("http://192.168.2.104:8096"));
+        assert_eq!(merged.remote_url.as_deref(), Some("https://jelly.denindavis.com"));
+        assert_eq!(
+            merged.endpoints_prioritized(),
+            vec![
+                (true, "http://192.168.2.104:8096".to_string()),
+                (false, "https://jelly.denindavis.com".to_string()),
+            ]
+        );
+
+        // A genuinely different second Jellyfin server stays an independent entry
+        let second = JellyfinServer {
+            id: "other-server-id".into(),
+            name: "FriendsBox".into(),
+            url: "http://10.0.0.50:8096".into(),
+            local_url: Some("http://10.0.0.50:8096".into()),
+            remote_url: None,
+            last_connected: Some("2026-11-26T06:20:00Z".into()),
+            last_user_id: None,
+            last_username: None,
+            ping_ms: Some(45),
+            version: Some("10.10.0".into()),
+        };
+        let saved_second = cache
+            .upsert_server_endpoints(&second, Some("other-server-id"), false)
+            .unwrap();
+        let all = cache.get_saved_servers().unwrap();
+        assert_eq!(all.len(), 2);
+
+        // User prefs saved while on LAN follow the user seamlessly when switching to Remote HTTPS
+        let mut custom_home = UserHomePreferences::default();
+        custom_home.ui_scale = UiScaleMode::Large;
+        cache
+            .set_user_home_prefs("http://192.168.2.104:8096", "user-1", &custom_home)
+            .unwrap();
+        let loaded_from_remote = cache.get_user_home_prefs("https://jelly.denindavis.com", "user-1");
+        assert_eq!(loaded_from_remote.ui_scale, UiScaleMode::Large);
+
+        cache.remove_server(&saved_second.id).unwrap();
+        let remaining_servers = cache.get_saved_servers().unwrap();
+        assert_eq!(remaining_servers.len(), 1);
+        assert_eq!(remaining_servers[0].id, saved_lan.id);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

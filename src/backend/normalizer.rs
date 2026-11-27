@@ -6,12 +6,132 @@ pub fn normalize_server_url(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let url = if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        format!("http://{}", trimmed)
+    let lower = trimmed.to_ascii_lowercase();
+    let url = if lower.starts_with("http://") {
+        format!("http://{}", &trimmed[7..])
+    } else if lower.starts_with("https://") {
+        format!("https://{}", &trimmed[8..])
     } else {
-        trimmed.to_string()
+        format!("http://{}", trimmed)
     };
     url.trim_end_matches('/').to_string()
+}
+
+pub fn server_urls_equal(a: &str, b: &str) -> bool {
+    let na = normalize_server_url(a);
+    let nb = normalize_server_url(b);
+    !na.is_empty() && na.eq_ignore_ascii_case(&nb)
+}
+
+pub fn server_host_label(server_url: &str) -> String {
+    let clean = normalize_server_url(server_url);
+    let rest = clean
+        .strip_prefix("https://")
+        .or_else(|| clean.strip_prefix("http://"))
+        .unwrap_or(&clean);
+    rest.split('/').next().unwrap_or(rest).to_string()
+}
+
+pub fn server_origin(server_url: &str) -> String {
+    let clean = normalize_server_url(server_url);
+    if let Some(scheme_idx) = clean.find("://") {
+        let after_scheme = &clean[scheme_idx + 3..];
+        let host_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        return clean[..scheme_idx + 3 + host_end].to_string();
+    }
+    clean
+}
+
+static CLIENT_DEVICE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn fnv1a64_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
+/// Register the installation's persistent Jellyfin DeviceId loaded from SQLite.
+pub fn set_client_device_id(device_id: &str) {
+    let trimmed = device_id.trim();
+    if !trimmed.is_empty() {
+        let _ = CLIENT_DEVICE_ID.set(trimmed.to_string());
+    }
+}
+
+/// Return a single stable DeviceId for this CrustyFin installation across all
+/// server URLs (LAN and remote HTTPS) so switching endpoints reuses one session
+/// instead of registering duplicate Jellyfin devices.
+pub fn client_device_id(fallback_server_url: &str) -> String {
+    if let Some(id) = CLIENT_DEVICE_ID.get() {
+        if !id.is_empty() {
+            return id.clone();
+        }
+    }
+    if let Ok(computer) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+        let trimmed = computer.trim();
+        if !trimmed.is_empty() {
+            return format!(
+                "crustyfin-win-{}",
+                fnv1a64_hex(trimmed.to_ascii_lowercase().as_bytes())
+            );
+        }
+    }
+    device_id_for_server(fallback_server_url)
+}
+
+/// Heuristic check for whether a server URL points to a LAN/local endpoint
+/// (loopback, RFC1918 private IP, link-local, Tailscale CGNAT, `.local`/`.lan`/`.home`/`.internal`,
+/// or a single-label hostname) vs a remote internet hostname such as a Cloudflare Tunnel.
+pub fn is_probable_local_url(url: &str) -> bool {
+    let clean = normalize_server_url(url);
+    if clean.is_empty() {
+        return false;
+    }
+    let host_port = server_host_label(&clean);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost"
+        || host == "::1"
+        || host.ends_with(".local")
+        || host.ends_with(".lan")
+        || host.ends_with(".home")
+        || host.ends_with(".internal")
+        || host.ends_with(".localdomain")
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let o = ip.octets();
+        return ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || (o[0] == 100 && (64..=127).contains(&o[1]));
+    }
+    if let Ok(ip6) = host.parse::<std::net::Ipv6Addr>() {
+        return ip6.is_loopback() || (ip6.segments()[0] & 0xfe00) == 0xfc00;
+    }
+    !host.contains('.')
+}
+
+/// Derive a deterministic per-server-endpoint identifier.
+pub fn device_id_for_server(server_url: &str) -> String {
+    let origin = server_origin(server_url).to_ascii_lowercase();
+    format!("crustyfin-win-{}", fnv1a64_hex(origin.as_bytes()))
 }
 
 pub fn build_image_url(
@@ -559,5 +679,56 @@ pub fn normalize_season_item(season: &Value, server_url: &str, token: Option<&st
         is_played,
         episode_count: None,
         primary_image_tag,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_ids_and_url_equality_distinguish_endpoints() {
+        assert!(server_urls_equal(
+            "HTTPS://jelly.denindavis.com/",
+            "https://jelly.denindavis.com"
+        ));
+        assert!(!server_urls_equal(
+            "http://192.168.2.104:8096",
+            "https://jelly.denindavis.com"
+        ));
+        assert_eq!(
+            server_host_label("https://jelly.denindavis.com/web/"),
+            "jelly.denindavis.com"
+        );
+        assert_eq!(
+            server_host_label("http://192.168.2.104:8096/"),
+            "192.168.2.104:8096"
+        );
+
+        let lan_id = device_id_for_server("http://192.168.2.104:8096");
+        let lan_stream_id =
+            device_id_for_server("http://192.168.2.104:8096/Videos/123/stream?Static=true");
+        let tunnel_id = device_id_for_server("https://jelly.denindavis.com/");
+        assert_eq!(lan_id, lan_stream_id);
+        assert_ne!(lan_id, tunnel_id);
+    }
+
+    #[test]
+    fn local_url_detection_and_unified_client_device_id() {
+        assert!(is_probable_local_url("http://192.168.2.104:8096"));
+        assert!(is_probable_local_url("https://192.168.1.10:8920"));
+        assert!(is_probable_local_url("http://10.0.0.12:8096"));
+        assert!(is_probable_local_url("http://172.18.0.5:8096"));
+        assert!(is_probable_local_url("http://100.88.1.2:8096"));
+        assert!(is_probable_local_url("http://creampi.local:8096"));
+        assert!(is_probable_local_url("http://localhost:8096"));
+        assert!(is_probable_local_url("http://creampi:8096"));
+        assert!(!is_probable_local_url("https://jelly.denindavis.com"));
+        assert!(!is_probable_local_url("http://media.example.org:8096"));
+
+        let dev_a = client_device_id("http://192.168.2.104:8096");
+        let dev_b = client_device_id("https://jelly.denindavis.com");
+        assert_eq!(dev_a, dev_b);
+        assert!(dev_a.starts_with("crustyfin-win-"));
     }
 }

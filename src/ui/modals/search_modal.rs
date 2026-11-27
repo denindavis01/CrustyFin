@@ -1,6 +1,6 @@
 use gpui::{
-    AppContext, Context, CursorStyle, Entity, Focusable, IntoElement, KeyDownEvent, ObjectFit,
-    SharedString, SharedUri, Subscription, Window, div, img, prelude::*, px,
+    AnimationExt, AppContext, Context, CursorStyle, Entity, Focusable, IntoElement, KeyDownEvent,
+    ObjectFit, SharedString, SharedUri, Subscription, Window, div, img, prelude::*, px,
 };
 use std::collections::HashSet;
 
@@ -100,10 +100,12 @@ impl Render for QuickSearchModal {
 
         div()
             .id("search-overlay")
+            .occlude()
             .absolute()
             .inset_0()
             .pt(px(64.))
             .bg(colors::overlay_backdrop())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .flex()
             .justify_center()
             .items_start()
@@ -347,6 +349,12 @@ impl Render for QuickSearchModal {
                             .child("↑↓ Navigate")
                             .child("↵ Open Details")
                             .child("ESC Close"),
+                    )
+                    .with_animation(
+                        "qs-fade-in",
+                        gpui::Animation::new(std::time::Duration::from_millis(140))
+                            .with_easing(gpui::ease_out_quint()),
+                        |el, delta| el.opacity(0.2 + delta * 0.8),
                     ),
             )
     }

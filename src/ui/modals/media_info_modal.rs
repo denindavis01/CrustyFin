@@ -1,4 +1,4 @@
-use gpui::{ClipboardItem, Context, CursorStyle, Entity, IntoElement, Window, div, prelude::*, px};
+use gpui::{AnimationExt, ClipboardItem, Context, CursorStyle, Entity, IntoElement, Window, div, prelude::*, px};
 
 use crate::backend::models::MediaItem;
 use crate::ui::app_state::CrustyFinState;
@@ -66,9 +66,11 @@ impl Render for MediaInfoModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("mi-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(colors::overlay_backdrop())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .flex()
             .items_center()
             .justify_center()
@@ -103,14 +105,19 @@ impl Render for MediaInfoModal {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(16.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.))
                                     .flex()
                                     .items_center()
                                     .gap(px(10.))
-                                    .child(icon(IconName::Info, 17., colors::blue_light()))
+                                    .child(div().flex_shrink_0().child(icon(IconName::Info, 17., colors::blue_light())))
                                     .child(
                                         div()
+                                            .min_w(px(0.))
+                                            .truncate()
                                             .text_size(px(16.))
                                             .font_weight(gpui::FontWeight::BLACK)
                                             .text_color(colors::white())
@@ -125,6 +132,7 @@ impl Render for MediaInfoModal {
                             .child(
                                 div()
                                     .id("mi-close")
+                                    .flex_shrink_0()
                                     .cursor(CursorStyle::PointingHand)
                                     .size(px(32.))
                                     .rounded(radii::pill())
@@ -450,6 +458,12 @@ impl Render for MediaInfoModal {
                                         )
                                     })
                             }),
+                    )
+                    .with_animation(
+                        "mi-fade-in",
+                        gpui::Animation::new(std::time::Duration::from_millis(160))
+                            .with_easing(gpui::ease_out_quint()),
+                        |el, delta| el.opacity(0.15 + delta * 0.85),
                     ),
             )
     }

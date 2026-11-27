@@ -1,6 +1,6 @@
 use gpui::{
-    AppContext, Context, CursorStyle, Entity, IntoElement, ObjectFit, SharedString, SharedUri,
-    Window, div, img, prelude::*, px,
+    AnimationExt, AppContext, Context, CursorStyle, Entity, IntoElement, ObjectFit, SharedString,
+    SharedUri, Window, div, img, prelude::*, px,
 };
 use std::collections::HashSet;
 
@@ -8,7 +8,7 @@ use crate::backend::{
     models::{LocalImageItem, RemoteImageItem},
     normalizer::normalize_server_url,
 };
-use crate::ui::app_state::CrustyFinState;
+use crate::ui::app_state::{ActiveModal, CrustyFinState};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{self, colors, radii};
 use crate::ui::widgets::text_input::TextInput;
@@ -253,9 +253,11 @@ impl Render for EditImagesModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("edit-img-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(colors::overlay_backdrop())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .flex()
             .items_center()
             .justify_center()
@@ -291,8 +293,11 @@ impl Render for EditImagesModal {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(16.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.))
                                     .flex()
                                     .items_center()
                                     .gap(px(10.))
@@ -300,6 +305,7 @@ impl Render for EditImagesModal {
                                         r.child(
                                             div()
                                                 .id("ei-back-over")
+                                                .flex_shrink_0()
                                                 .cursor(CursorStyle::PointingHand)
                                                 .size(px(30.))
                                                 .rounded(radii::pill())
@@ -314,9 +320,11 @@ impl Render for EditImagesModal {
                                                 .child(icon(IconName::ArrowLeft, 14., colors::white())),
                                         )
                                     })
-                                    .child(icon(IconName::Image, 18., colors::emerald_light()))
+                                    .child(div().flex_shrink_0().child(icon(IconName::Image, 18., colors::emerald_light())))
                                     .child(
                                         div()
+                                            .min_w(px(0.))
+                                            .truncate()
                                             .text_size(px(17.))
                                             .font_weight(gpui::FontWeight::BLACK)
                                             .text_color(colors::white())
@@ -325,11 +333,53 @@ impl Render for EditImagesModal {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
                                     .when(self.view == EditImagesView::Overview, |r| {
                                         r.child(
+                                            div()
+                                                .id("ei-jump-meta")
+                                                .cursor(CursorStyle::PointingHand)
+                                                .px(px(12.))
+                                                .py(px(7.))
+                                                .rounded(radii::pill())
+                                                .bg(colors::pill_surface())
+                                                .border_1()
+                                                .border_color(colors::border_subtle())
+                                                .hover(|s| {
+                                                    s.bg(colors::pill_hover())
+                                                        .border_color(colors::border_medium())
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .text_size(px(12.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(colors::text_secondary())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let iid = this.item_id.clone();
+                                                    let iname = this.item_name.clone();
+                                                    this.app_state.update(cx, |s, cx| {
+                                                        s.active_modal =
+                                                            Some(ActiveModal::EditMetadata {
+                                                                item_id: iid,
+                                                                item_name: iname,
+                                                                item_type: None,
+                                                                initial_identify: false,
+                                                            });
+                                                        cx.notify();
+                                                    });
+                                                }))
+                                                .child(icon(
+                                                    IconName::Edit3,
+                                                    13.,
+                                                    colors::emerald_light(),
+                                                ))
+                                                .child("Edit Metadata"),
+                                        )
+                                        .child(
                                             div()
                                                 .id("ei-browse-remote")
                                                 .cursor(CursorStyle::PointingHand)
@@ -353,6 +403,7 @@ impl Render for EditImagesModal {
                                     .child(
                                         div()
                                             .id("ei-close")
+                                            .flex_shrink_0()
                                             .cursor(CursorStyle::PointingHand)
                                             .size(px(32.))
                                             .rounded(radii::pill())
@@ -448,6 +499,12 @@ impl Render for EditImagesModal {
                                 EditImagesView::Overview => body.child(self.render_overview(cx)),
                                 EditImagesView::Search => body.child(self.render_search(cx)),
                             }),
+                    )
+                    .with_animation(
+                        "ei-fade-in",
+                        gpui::Animation::new(std::time::Duration::from_millis(160))
+                            .with_easing(gpui::ease_out_quint()),
+                        |el, delta| el.opacity(0.15 + delta * 0.85),
                     ),
             )
     }

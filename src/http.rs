@@ -2,11 +2,46 @@ use anyhow::Result;
 use futures::{FutureExt, future::BoxFuture};
 use gpui::http_client::{self, AsyncBody, HttpClient, RedirectPolicy, Response};
 use std::io::Read;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
 const MAX_CONCURRENT_IMAGE_HTTP: usize = 16;
+
+fn sort_addrs_prefer_ipv4(addrs: &mut [SocketAddr]) {
+    // Prefer IPv4 on dual-stack hosts so broken/blackholed IPv6 doesn't stall connections
+    // (IPv6 addresses are retained after IPv4 as a fallback).
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+}
+
+#[derive(Debug)]
+struct PreferIpv4Resolver;
+
+impl reqwest::dns::Resolve for PreferIpv4Resolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .collect();
+            sort_addrs_prefer_ipv4(&mut addrs);
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+pub fn build_reqwest_client(request_timeout: Option<Duration>) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .user_agent("CrustyFin/0.1.0")
+        .pool_max_idle_per_host(16)
+        .connect_timeout(Duration::from_secs(5))
+        .dns_resolver(Arc::new(PreferIpv4Resolver));
+    if let Some(t) = request_timeout {
+        builder = builder.timeout(t);
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
 
 pub struct ReqwestHttpClient {
     client: reqwest::Client,
@@ -16,13 +51,7 @@ pub struct ReqwestHttpClient {
 
 impl ReqwestHttpClient {
     pub fn new() -> Arc<Self> {
-        let client = reqwest::Client::builder()
-            .user_agent("CrustyFin/0.1.0")
-            .pool_max_idle_per_host(16)
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = build_reqwest_client(Some(Duration::from_secs(15)));
         Arc::new(Self {
             client,
             user_agent: http_client::http::HeaderValue::from_static("CrustyFin/0.1.0"),
@@ -97,5 +126,24 @@ impl HttpClient for ReqwestHttpClient {
 
     fn proxy(&self) -> Option<&http_client::Url> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn sort_addrs_prefer_ipv4_places_ipv4_before_ipv6() {
+        let v6_a = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
+        let v6_b = SocketAddr::new(IpAddr::V6("2606:4700:3036::ac43:a8b4".parse().unwrap()), 443);
+        let v4_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(104, 21, 79, 22)), 443);
+        let v4_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 67, 168, 180)), 443);
+
+        let mut addrs = vec![v6_a, v4_a, v6_b, v4_b];
+        sort_addrs_prefer_ipv4(&mut addrs);
+
+        assert_eq!(addrs, vec![v4_a, v4_b, v6_a, v6_b]);
     }
 }

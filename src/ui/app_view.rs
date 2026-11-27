@@ -1,9 +1,13 @@
+use std::time::Duration;
+
 use gpui::{
-    AppContext, Context, CursorStyle, Entity, FocusHandle, Focusable, IntoElement, ScrollHandle,
-    Subscription, Window, div, image_cache, prelude::*, px, retain_all,
+    Animation, AnimationExt, AppContext, Context, CursorStyle, Entity, FocusHandle, Focusable,
+    IntoElement, KeyDownEvent, ScrollHandle, Subscription, Window, div, image_cache, point,
+    prelude::*, px, retain_all,
 };
 
-use crate::ui::app_state::{ActiveModal, CrustyFinState, ViewCategory};
+use crate::backend::models::HomeSectionKind;
+use crate::ui::app_state::{ActiveModal, CrustyFinState, SettingsTab, ViewCategory};
 use crate::ui::components::{
     catalog_movies::render_movies_catalog,
     catalog_music::render_music_catalog,
@@ -12,22 +16,24 @@ use crate::ui::components::{
     context_menu::render_context_menu,
     continue_watching::render_continue_watching,
     details_page::render_details_page,
-    hero_banner::render_hero_banner,
+    hero_banner::{render_hero_backdrop, render_hero_banner, render_hero_foreground_sized},
     recently_added::render_recently_added_feed,
     top_nav::render_top_nav,
 };
-use crate::ui::widgets::media_card::render_poster_card;
 use crate::ui::icons::{IconName, icon};
 use crate::ui::modals::{
     dashboard_modal::ServerDashboardModal,
     edit_images_modal::EditImagesModal,
+    edit_metadata_modal::EditMetadataModal,
     media_info_modal::MediaInfoModal,
     profile_switcher_modal::ProfileSwitcherModal,
     search_modal::QuickSearchModal,
     settings_modal::SettingsModal,
     wizard_modal::StartupWizardModal,
 };
-use crate::ui::theme::{self, colors, radii};
+use crate::ui::theme::{self, DisplayMetrics, colors, hover_pill_layer, lerp_hsla, radii};
+use crate::ui::transitions;
+use crate::ui::widgets::media_card::render_poster_card_scaled;
 use crate::ui::widgets::text_input::{TextInput, TextInputEvent};
 
 enum MountedModal {
@@ -37,6 +43,7 @@ enum MountedModal {
     QuickSearch(Entity<QuickSearchModal>),
     ServerDashboard(Entity<ServerDashboardModal>),
     EditImages(Entity<EditImagesModal>),
+    EditMetadata(Entity<EditMetadataModal>),
     MediaInfo(Entity<MediaInfoModal>),
 }
 
@@ -48,6 +55,7 @@ pub struct CrustyFinApp {
     rec_all_scroll: ScrollHandle,
     rec_mov_scroll: ScrollHandle,
     rec_shw_scroll: ScrollHandle,
+    rec_nextup_scroll: ScrollHandle,
 
     movies_search_input: Entity<TextInput>,
     shows_search_input: Entity<TextInput>,
@@ -57,6 +65,9 @@ pub struct CrustyFinApp {
     mounted_modal_key: Option<ActiveModal>,
     mounted_modal: Option<MountedModal>,
     pending_modal_focus: bool,
+    needs_root_focus: bool,
+    last_nav_key: (String, Option<String>),
+    last_content_generation: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -85,7 +96,16 @@ impl CrustyFinApp {
                 .text_size(px(12.))
         });
 
-        let sub_state = cx.observe(&state, |this, _, cx| {
+        let sub_state = cx.observe(&state, |this, state_entity, cx| {
+            let cur_gen = state_entity.read(cx).content_generation;
+            if cur_gen != this.last_content_generation {
+                this.last_content_generation = cur_gen;
+                this.movies_search_input.update(cx, |i, cx| i.clear(cx));
+                this.shows_search_input.update(cx, |i, cx| i.clear(cx));
+                this.youtube_search_input.update(cx, |i, cx| i.clear(cx));
+                this.music_search_input.update(cx, |i, cx| i.clear(cx));
+                this.main_scroll.set_offset(point(px(0.), px(0.)));
+            }
             this.sync_modal(cx);
             cx.notify();
         });
@@ -142,6 +162,7 @@ impl CrustyFinApp {
             rec_all_scroll: ScrollHandle::new(),
             rec_mov_scroll: ScrollHandle::new(),
             rec_shw_scroll: ScrollHandle::new(),
+            rec_nextup_scroll: ScrollHandle::new(),
             movies_search_input,
             shows_search_input,
             youtube_search_input,
@@ -149,6 +170,9 @@ impl CrustyFinApp {
             mounted_modal_key: None,
             mounted_modal: None,
             pending_modal_focus: false,
+            needs_root_focus: true,
+            last_nav_key: ("home".into(), None),
+            last_content_generation: 0,
             _subs: vec![sub_state, sub_m, sub_s, sub_y, sub_mu],
         };
         app.sync_modal(cx);
@@ -160,7 +184,11 @@ impl CrustyFinApp {
         if desired == self.mounted_modal_key {
             return;
         }
+        let closing_modal = self.mounted_modal_key.is_some() && desired.is_none();
         self.mounted_modal_key = desired.clone();
+        if closing_modal {
+            self.needs_root_focus = true;
+        }
         self.mounted_modal = desired.map(|modal| {
             let st = self.state.clone();
             self.pending_modal_focus = true;
@@ -168,11 +196,12 @@ impl CrustyFinApp {
                 ActiveModal::StartupWizard => {
                     MountedModal::StartupWizard(cx.new(|cx| StartupWizardModal::new(st, cx)))
                 }
-                ActiveModal::ProfileSwitcher { initial_tab_servers } => {
-                    MountedModal::ProfileSwitcher(
-                        cx.new(|cx| ProfileSwitcherModal::new(st, initial_tab_servers, cx)),
-                    )
-                }
+                ActiveModal::ProfileSwitcher {
+                    initial_tab_servers,
+                    initial_server_url,
+                } => MountedModal::ProfileSwitcher(cx.new(|cx| {
+                    ProfileSwitcherModal::new(st, initial_tab_servers, initial_server_url, cx)
+                })),
                 ActiveModal::Settings(tab) => {
                     MountedModal::Settings(cx.new(|cx| SettingsModal::new(st, tab, cx)))
                 }
@@ -189,11 +218,26 @@ impl CrustyFinApp {
                 } => MountedModal::EditImages(
                     cx.new(|cx| EditImagesModal::new(st, item_id, item_name, cx)),
                 ),
+                ActiveModal::EditMetadata {
+                    item_id,
+                    item_name,
+                    item_type,
+                    initial_identify,
+                } => MountedModal::EditMetadata(cx.new(|cx| {
+                    EditMetadataModal::new(st, item_id, item_name, item_type, initial_identify, cx)
+                })),
                 ActiveModal::MediaInfo(item_id) => {
                     MountedModal::MediaInfo(cx.new(|cx| MediaInfoModal::new(st, item_id, cx)))
                 }
             }
         });
+    }
+
+    fn is_any_text_input_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.movies_search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.shows_search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.youtube_search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.music_search_input.read(cx).focus_handle(cx).is_focused(window)
     }
 
     fn on_quick_search(
@@ -210,15 +254,77 @@ impl CrustyFinApp {
         });
     }
 
-    fn on_escape(
+    fn on_toggle_fullscreen(
         &mut self,
-        _: &crate::EscapePressed,
+        _: &crate::ToggleFullscreen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.toggle_fullscreen();
+        cx.notify();
+    }
+
+    fn on_open_settings(
+        &mut self,
+        _: &crate::OpenSettings,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.state.update(cx, |s, cx| {
+            if s.active_session.is_some() {
+                s.active_modal = Some(ActiveModal::Settings(SettingsTab::HomeLayout));
+                cx.notify();
+            }
+        });
+    }
+
+    fn on_refresh_view(
+        &mut self,
+        _: &crate::RefreshView,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.update(cx, |s, cx| {
+            if s.active_session.is_some() && s.active_modal.is_none() {
+                s.refresh_current_view(cx);
+            }
+        });
+    }
+
+    fn on_go_back(
+        &mut self,
+        _: &crate::GoBack,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.update(cx, |s, cx| {
+            if s.active_modal.is_none() && s.selected_media_for_details.is_some() {
+                s.close_details(cx);
+            }
+        });
+    }
+
+    fn on_escape(
+        &mut self,
+        _: &crate::EscapePressed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_any_text_input_focused(window, cx) && self.mounted_modal.is_none() {
+            self.focus_handle.focus(window);
+            return;
+        }
+        let mut closed_something = false;
+        self.state.update(cx, |s, cx| {
             if s.context_menu.is_some() {
                 s.context_menu = None;
+                closed_something = true;
+                cx.notify();
+                return;
+            }
+            if s.details_more_menu_open {
+                s.details_more_menu_open = false;
+                closed_something = true;
                 cx.notify();
                 return;
             }
@@ -230,14 +336,136 @@ impl CrustyFinApp {
                 };
                 if can_dismiss {
                     s.active_modal = None;
+                    closed_something = true;
                     cx.notify();
                     return;
                 }
             }
             if s.selected_media_for_details.is_some() {
                 s.close_details(cx);
+                closed_something = true;
+                return;
             }
         });
+        if closed_something && self.state.read(cx).active_modal.is_none() {
+            self.needs_root_focus = true;
+        }
+    }
+
+    fn handle_root_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mounted_modal.is_some() || self.is_any_text_input_focused(window, cx) {
+            return;
+        }
+        if self.state.read(cx).active_session.is_none() {
+            return;
+        }
+        let mods = ev.keystroke.modifiers;
+        if mods.control || mods.alt || mods.platform || mods.function {
+            return;
+        }
+
+        let key = ev.keystroke.key.as_str();
+        let show_details = self.state.read(cx).selected_media_for_details.is_some();
+        let active_cat = self.state.read(cx).active_view_category();
+
+        match key {
+            "/" => {
+                self.state.update(cx, |s, cx| {
+                    s.active_modal = Some(ActiveModal::QuickSearch);
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            }
+            "1" | "2" | "3" | "4" | "5" | "6" => {
+                let idx = key.parse::<usize>().unwrap_or(1) - 1;
+                self.state.update(cx, |s, cx| {
+                    if idx == 0 {
+                        s.select_nav_view("home", cx);
+                    } else if let Some(view) = s.library_views.get(idx - 1) {
+                        let vid = view.id.clone();
+                        s.select_nav_view(vid, cx);
+                    }
+                });
+                cx.stop_propagation();
+            }
+            "backspace" => {
+                if show_details {
+                    self.state.update(cx, |s, cx| s.close_details(cx));
+                    cx.stop_propagation();
+                }
+            }
+            "r" => {
+                self.state.update(cx, |s, cx| s.refresh_current_view(cx));
+                cx.stop_propagation();
+            }
+            "p" | "space" => {
+                if let Some(it) = self.state.read(cx).current_details_or_hero_item() {
+                    self.state.update(cx, |s, cx| {
+                        s.play_item(it, None, None, None, true, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            }
+            "f" => {
+                if let Some(it) = self.state.read(cx).current_details_or_hero_item() {
+                    self.state.update(cx, |s, cx| s.toggle_favorite(it, cx));
+                    cx.stop_propagation();
+                }
+            }
+            "w" => {
+                if let Some(it) = self.state.read(cx).current_details_or_hero_item() {
+                    self.state.update(cx, |s, cx| s.toggle_watched(it, cx));
+                    cx.stop_propagation();
+                }
+            }
+            "i" => {
+                if let Some(it) = self.state.read(cx).current_details_or_hero_item() {
+                    self.state.update(cx, |s, cx| {
+                        s.active_modal = Some(ActiveModal::MediaInfo(it.id));
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                }
+            }
+            "[" | "," => {
+                if !show_details && active_cat == ViewCategory::Home {
+                    self.state.update(cx, |s, cx| s.hero_prev(cx));
+                    cx.stop_propagation();
+                }
+            }
+            "]" | "." => {
+                if !show_details && active_cat == ViewCategory::Home {
+                    self.state.update(cx, |s, cx| s.hero_next(cx));
+                    cx.stop_propagation();
+                }
+            }
+            "left" => {
+                if !show_details && active_cat == ViewCategory::Home {
+                    self.state.update(cx, |s, cx| s.hero_prev(cx));
+                    cx.stop_propagation();
+                }
+            }
+            "right" => {
+                if !show_details && active_cat == ViewCategory::Home {
+                    self.state.update(cx, |s, cx| s.hero_next(cx));
+                    cx.stop_propagation();
+                }
+            }
+            "enter" => {
+                if !show_details && active_cat == ViewCategory::Home {
+                    if let Some(hero) = self.state.read(cx).current_details_or_hero_item() {
+                        self.state.update(cx, |s, cx| s.open_details(hero, cx));
+                        cx.stop_propagation();
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -256,12 +484,54 @@ impl Render for CrustyFinApp {
                 Some(MountedModal::QuickSearch(q)) => q.read(cx).focus_input(window, cx),
                 _ => {}
             }
+        } else if self.needs_root_focus
+            || (self.mounted_modal.is_none() && window.focused(cx).is_none())
+        {
+            self.needs_root_focus = false;
+            self.focus_handle.focus(window);
+        }
+
+        let nav_key = {
+            let st = self.state.read(cx);
+            (
+                st.active_view_id.clone(),
+                st.selected_media_for_details.as_ref().map(|m| m.id.clone()),
+            )
+        };
+        if nav_key != self.last_nav_key {
+            self.last_nav_key = nav_key;
+            self.main_scroll.set_offset(point(px(0.), px(0.)));
+            self.needs_root_focus = true;
+            self.focus_handle.focus(window);
         }
 
         let state = self.state.read(cx);
-        let is_scrolled = f32::from(self.main_scroll.offset().y) < -24.0;
+        let vp = window.viewport_size();
+        let metrics = DisplayMetrics::compute(
+            vp.width.into(),
+            vp.height.into(),
+            state.home_prefs.ui_scale,
+        );
         let show_details = state.selected_media_for_details.is_some();
         let active_cat = state.active_view_category();
+        let home_prefs = state.home_prefs.normalized();
+        let hero_is_top = home_prefs
+            .sections
+            .iter()
+            .find(|s| s.enabled)
+            .map(|s| s.kind == HomeSectionKind::HeroSpotlight)
+            .unwrap_or(false)
+            && !state.hero_items.is_empty();
+        let has_top_backdrop = show_details || (active_cat == ViewCategory::Home && hero_is_top);
+        let is_scrolled = f32::from(self.main_scroll.offset().y) < -20.0;
+        let desired_nav_alpha = if !has_top_backdrop || is_scrolled {
+            1.0
+        } else {
+            0.0
+        };
+        transitions::set_target("top-nav-alpha", desired_nav_alpha, 210, window, cx);
+        let nav_alpha = transitions::get_or_init("top-nav-alpha", desired_nav_alpha);
+
         let auth_failed = state.session_auth_failed;
         let toast = state.toast.clone();
         let ctx_menu = state.context_menu.clone();
@@ -280,6 +550,27 @@ impl Render for CrustyFinApp {
                     .track_focus(&self.focus_handle)
                     .on_action(cx.listener(Self::on_quick_search))
                     .on_action(cx.listener(Self::on_escape))
+                    .on_action(cx.listener(Self::on_toggle_fullscreen))
+                    .on_action(cx.listener(Self::on_open_settings))
+                    .on_action(cx.listener(Self::on_refresh_view))
+                    .on_action(cx.listener(Self::on_go_back))
+                    .on_key_down(cx.listener(Self::handle_root_key_down))
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            let mut changed = false;
+                            if s.details_more_menu_open {
+                                s.details_more_menu_open = false;
+                                changed = true;
+                            }
+                            if s.music_view_popover_open {
+                                s.music_view_popover_open = false;
+                                changed = true;
+                            }
+                            if changed {
+                                cx.notify();
+                            }
+                        });
+                    }))
                     // Main Vertical Scroll Container
                     .child(
                         div()
@@ -288,6 +579,12 @@ impl Render for CrustyFinApp {
                             .overflow_y_scroll()
                             .track_scroll(&self.main_scroll)
                             .on_scroll_wheel(cx.listener(|this, _, window, cx| {
+                                if this.mounted_modal.is_some()
+                                    || this.state.read(cx).context_menu.is_some()
+                                {
+                                    cx.stop_propagation();
+                                    return;
+                                }
                                 let off_y: f32 = this.main_scroll.offset().y.into();
                                 let max_y: f32 = this.main_scroll.max_offset().height.into();
                                 let vh: f32 = window.viewport_size().height.into();
@@ -321,7 +618,7 @@ impl Render for CrustyFinApp {
                             return scroll_body.child(render_details_page(
                                 state,
                                 entity.clone(),
-                                window,
+                                &metrics,
                             ));
                         }
                         if auth_failed {
@@ -350,92 +647,202 @@ impl Render for CrustyFinApp {
                                             .text_color(colors::text_muted())
                                             .child("Re-authenticate your Jellyfin profile to resume browsing."),
                                     )
-                                    .child(
+                                    .child({
+                                        let reauth_t = transitions::is_hover_animated("reauth-btn");
                                         div()
                                             .id("reauth-btn")
+                                            .relative()
                                             .cursor(CursorStyle::PointingHand)
                                             .px(px(22.))
                                             .py(px(10.))
-                                            .rounded(radii::pill())
-                                            .bg(colors::white())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .text_size(px(13.))
                                             .font_weight(gpui::FontWeight::EXTRA_BOLD)
                                             .text_color(colors::black())
+                                            .on_hover(|hovered, window, cx| {
+                                                transitions::set_target(
+                                                    "reauth-btn",
+                                                    if *hovered { 1.0 } else { 0.0 },
+                                                    175,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
                                             .on_click(move |_, _, cx| {
                                                 st_reauth.update(cx, |s, cx| {
-                                                    s.active_modal = Some(ActiveModal::ProfileSwitcher {
-                                                        initial_tab_servers: false,
-                                                    });
-                                                    cx.notify();
+                                                    s.open_profile_switcher(false, None, cx);
                                                 });
                                             })
-                                            .child("Switch Profile / Sign In"),
-                                    ),
+                                            .child(hover_pill_layer(
+                                                reauth_t,
+                                                2.0,
+                                                radii::pill(),
+                                                lerp_hsla(
+                                                    colors::white(),
+                                                    gpui::rgb(0xF4F4F5).into(),
+                                                    reauth_t,
+                                                ),
+                                                colors::white(),
+                                                colors::white(),
+                                                0.36,
+                                            ))
+                                            .child("Switch Profile / Sign In")
+                                    }),
                             );
                         }
 
                         match active_cat {
-                            ViewCategory::Home => scroll_body
-                                .pb(px(56.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(30.))
-                                .child(render_hero_banner(state, entity.clone()))
-                                .child(render_continue_watching(
-                                    state,
-                                    entity.clone(),
-                                    &self.cw_scroll,
-                                ))
-                                .child(render_recently_added_feed(
-                                    "Recently Added",
-                                    "rec-all",
-                                    &state.recently_added,
-                                    entity.clone(),
-                                    &self.rec_all_scroll,
-                                ))
-                                .child(render_recently_added_feed(
-                                    "Recently Added Movies",
-                                    "rec-mov",
-                                    &state.recently_added_movies,
-                                    entity.clone(),
-                                    &self.rec_mov_scroll,
-                                ))
-                                .child(render_recently_added_feed(
-                                    "Recently Added Shows",
-                                    "rec-shw",
-                                    &state.recently_added_shows,
-                                    entity.clone(),
-                                    &self.rec_shw_scroll,
-                                )),
+                            ViewCategory::Home => {
+                                let fg_h = (metrics.hero_height - metrics.s(28.0)).max(metrics.s(460.0));
+                                let next_blend_tail = if !state.continue_watching.is_empty() {
+                                    metrics.cw_card_h + metrics.s(104.0)
+                                } else {
+                                    metrics.rec_card_h + metrics.s(90.0)
+                                };
+                                let backdrop_h = fg_h + next_blend_tail;
+
+                                let mut col = scroll_body
+                                    .relative()
+                                    .when(!hero_is_top, |d| d.pt(px(metrics.nav_height + metrics.s(16.0))))
+                                    .pb(px(metrics.s(56.)))
+                                    .flex()
+                                    .flex_col();
+
+                                if hero_is_top {
+                                    col = col.child(
+                                        div()
+                                            .id("home-hero-backdrop-layer")
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .right_0()
+                                            .h(px(backdrop_h))
+                                            .child(render_hero_backdrop(state, backdrop_h)),
+                                    );
+                                }
+
+                                let enabled_sections: Vec<_> =
+                                    home_prefs.sections.iter().filter(|s| s.enabled).collect();
+                                for (sec_idx, sec) in enabled_sections.into_iter().enumerate() {
+                                    let sec_el = match sec.kind {
+                                        HomeSectionKind::HeroSpotlight => {
+                                            if hero_is_top && sec_idx == 0 {
+                                                render_hero_foreground_sized(
+                                                    state,
+                                                    entity.clone(),
+                                                    &metrics,
+                                                    fg_h,
+                                                )
+                                                .into_any_element()
+                                            } else {
+                                                render_hero_banner(state, entity.clone(), &metrics)
+                                                    .into_any_element()
+                                            }
+                                        }
+                                        HomeSectionKind::ContinueWatching => {
+                                            render_continue_watching(
+                                                state,
+                                                entity.clone(),
+                                                &self.cw_scroll,
+                                                &metrics,
+                                            )
+                                            .into_any_element()
+                                        }
+                                        HomeSectionKind::RecentlyAddedMovies => {
+                                            render_recently_added_feed(
+                                                "Recently Added Movies",
+                                                "rec-mov",
+                                                &state.recently_added_movies,
+                                                entity.clone(),
+                                                &self.rec_mov_scroll,
+                                                &metrics,
+                                            )
+                                            .into_any_element()
+                                        }
+                                        HomeSectionKind::RecentlyAddedShows => {
+                                            render_recently_added_feed(
+                                                "Recently Added Shows",
+                                                "rec-shw",
+                                                &state.recently_added_shows,
+                                                entity.clone(),
+                                                &self.rec_shw_scroll,
+                                                &metrics,
+                                            )
+                                            .into_any_element()
+                                        }
+                                        HomeSectionKind::RecentlyAddedAll => {
+                                            render_recently_added_feed(
+                                                "Recently Added",
+                                                "rec-all",
+                                                &state.recently_added,
+                                                entity.clone(),
+                                                &self.rec_all_scroll,
+                                                &metrics,
+                                            )
+                                            .into_any_element()
+                                        }
+                                        HomeSectionKind::NextUpEpisodes => {
+                                            render_recently_added_feed(
+                                                "Next Up",
+                                                "rec-nextup",
+                                                &state.next_up_shows,
+                                                entity.clone(),
+                                                &self.rec_nextup_scroll,
+                                                &metrics,
+                                            )
+                                            .into_any_element()
+                                        }
+                                    };
+                                    let top_pad = if hero_is_top && sec_idx == 0 {
+                                        0.0
+                                    } else if hero_is_top && sec_idx == 1 {
+                                        metrics.s(4.0)
+                                    } else if sec_idx == 0 {
+                                        0.0
+                                    } else {
+                                        metrics.section_gap
+                                    };
+                                    col = col.child(
+                                        div()
+                                            .w_full()
+                                            .relative()
+                                            .when(top_pad > 0.0, |d| d.pt(px(top_pad)))
+                                            .child(sec_el),
+                                    );
+                                }
+                                col
+                            }
                             ViewCategory::Movies => scroll_body.child(render_movies_catalog(
                                 state,
                                 entity.clone(),
                                 &self.movies_search_input,
-                                window,
+                                &metrics,
                             )),
                             ViewCategory::TvShows => scroll_body.child(render_shows_catalog(
                                 state,
                                 entity.clone(),
                                 &self.shows_search_input,
-                                window,
+                                &metrics,
                             )),
                             ViewCategory::YouTube => scroll_body.child(render_youtube_catalog(
                                 state,
                                 entity.clone(),
                                 &self.youtube_search_input,
-                                window,
+                                &metrics,
                             )),
                             ViewCategory::Music => scroll_body.child(render_music_catalog(
                                 state,
                                 entity.clone(),
                                 &self.music_search_input,
-                                window,
+                                &metrics,
                             )),
                             ViewCategory::Playlists | ViewCategory::Other => {
                                 scroll_body.child(render_playlists_view(
                                     state,
                                     entity.clone(),
-                                    window,
+                                    &metrics,
                                 ))
                             }
                         }
@@ -450,7 +857,7 @@ impl Render for CrustyFinApp {
                         .top_0()
                         .left_0()
                         .right_0()
-                        .child(render_top_nav(state, entity.clone(), is_scrolled)),
+                        .child(render_top_nav(state, entity.clone(), &metrics, nav_alpha)),
                 )
             })
             // Floating Context Menu
@@ -466,6 +873,7 @@ impl Render for CrustyFinApp {
                     MountedModal::QuickSearch(m) => m.clone().into_any_element(),
                     MountedModal::ServerDashboard(m) => m.clone().into_any_element(),
                     MountedModal::EditImages(m) => m.clone().into_any_element(),
+                    MountedModal::EditMetadata(m) => m.clone().into_any_element(),
                     MountedModal::MediaInfo(m) => m.clone().into_any_element(),
                 })
             })
@@ -510,7 +918,12 @@ impl Render for CrustyFinApp {
                                 colors::emerald_light()
                             },
                         ))
-                        .child(t.message),
+                        .child(t.message)
+                        .with_animation(
+                            "toast-slide-in",
+                            Animation::new(Duration::from_millis(160)).with_easing(gpui::ease_out_quint()),
+                            |el, delta| el.opacity(delta),
+                        ),
                 )
             }),
             )
@@ -520,21 +933,29 @@ impl Render for CrustyFinApp {
 fn render_playlists_view(
     state: &CrustyFinState,
     entity: Entity<CrustyFinState>,
-    window: &Window,
+    metrics: &DisplayMetrics,
 ) -> impl IntoElement {
-    let vw: f32 = window.viewport_size().width.into();
-    let cols = ((vw - 64.0) / 215.0).floor().clamp(3.0, 8.0) as u16;
-    let col_h = ((vw - 64.0 - (cols as f32 - 1.0) * 18.0) / cols as f32).max(120.0);
+    let cols = metrics.poster_cols;
+    let gap = metrics.s(18.0);
+    let usable_w = (metrics.vw - metrics.page_pad_x * 2.0).max(720.0);
+    let col_h = ((usable_w - (cols as f32 - 1.0) * gap) / cols as f32)
+        .max(120.0)
+        .round();
+    let pad_x = metrics.page_pad_x;
+    let top_pad = metrics.nav_height + metrics.s(16.0);
+    let title_px = metrics.section_title_px + metrics.s(4.0);
+    let card_title_px = metrics.card_title_px;
+    let card_sub_px = metrics.card_sub_px;
     let st_ref = entity.clone();
 
     div()
         .w_full()
-        .pt(px(84.))
-        .pb(px(48.))
-        .px(px(32.))
+        .pt(px(top_pad))
+        .pb(px(metrics.s(48.)))
+        .px(px(pad_x))
         .flex()
         .flex_col()
-        .gap(px(20.))
+        .gap(px(metrics.s(20.)))
         .child(
             div()
                 .flex()
@@ -544,40 +965,63 @@ fn render_playlists_view(
                     div()
                         .flex()
                         .items_baseline()
-                        .gap(px(10.))
+                        .gap(px(metrics.s(10.)))
                         .child(
                             div()
-                                .text_size(px(26.))
+                                .text_size(px(title_px))
                                 .font_weight(gpui::FontWeight::BLACK)
                                 .text_color(colors::white())
                                 .child("Playlists"),
                         )
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .text_size(px(metrics.s(13.)))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(colors::text_muted())
                                 .child(format!("{} items", state.playlists_catalog.len())),
                         ),
                 )
-                .child(
+                .child({
+                    let ref_t = transitions::is_hover_animated("playlists-refresh-btn");
                     div()
                         .id("playlists-refresh-btn")
+                        .relative()
                         .cursor(CursorStyle::PointingHand)
-                        .size(px(36.))
-                        .rounded(radii::pill())
-                        .bg(colors::surface())
-                        .border_1()
-                        .border_color(colors::border_subtle())
-                        .hover(|s| s.border_color(colors::border_medium()))
+                        .size(px(metrics.s(36.)))
                         .flex()
                         .items_center()
                         .justify_center()
+                        .on_hover(|hovered, window, cx| {
+                            transitions::set_target(
+                                "playlists-refresh-btn",
+                                if *hovered { 1.0 } else { 0.0 },
+                                175,
+                                window,
+                                cx,
+                            );
+                        })
                         .on_click(move |_, _, cx| {
                             st_ref.update(cx, |s, cx| s.load_playlists_catalog(cx));
                         })
-                        .child(icon(IconName::RefreshCw, 14., colors::text_secondary())),
-                ),
+                        .child(hover_pill_layer(
+                            ref_t,
+                            1.5 * metrics.scale,
+                            radii::pill(),
+                            lerp_hsla(colors::surface(), colors::pill_hover(), ref_t),
+                            lerp_hsla(
+                                colors::border_subtle(),
+                                colors::border_strong(),
+                                ref_t,
+                            ),
+                            colors::white(),
+                            0.24,
+                        ))
+                        .child(icon(
+                            IconName::RefreshCw,
+                            metrics.s(14.),
+                            lerp_hsla(colors::text_secondary(), colors::white(), ref_t),
+                        ))
+                }),
         )
         .map(|col| {
             if state.playlists_loading {
@@ -616,9 +1060,18 @@ fn render_playlists_view(
                     div()
                         .grid()
                         .grid_cols(cols)
-                        .gap(px(18.))
+                        .gap(px(gap))
                         .children(state.playlists_catalog.iter().map(|pl| {
-                            render_poster_card(pl, "pl-view", None, col_h, entity.clone())
+                            render_poster_card_scaled(
+                                pl,
+                                "pl-view",
+                                None,
+                                col_h,
+                                card_title_px,
+                                card_sub_px,
+                                metrics.scale,
+                                entity.clone(),
+                            )
                         })),
                 )
             }

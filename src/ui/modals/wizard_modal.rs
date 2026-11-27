@@ -1,18 +1,19 @@
 #![allow(dead_code)]
 
 use gpui::{
-    AppContext, Context, CursorStyle, Entity, Focusable, IntoElement, ObjectFit, SharedString,
-    SharedUri, Subscription, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
+    AnimationExt, AppContext, Context, CursorStyle, Entity, Focusable, IntoElement, SharedString,
+    Subscription, Window, div, linear_color_stop, linear_gradient, prelude::*, px,
 };
 
 use crate::backend::{
     jellyfin::PublicServerInfo,
     models::{JellyfinPublicUser, JellyfinServer, JellyfinSession},
-    normalizer::{build_user_avatar_url, normalize_server_url},
+    normalizer::{build_user_avatar_url, is_probable_local_url, normalize_server_url, server_urls_equal},
 };
 use crate::ui::app_state::CrustyFinState;
 use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{self, colors, radii};
+use crate::ui::widgets::cover_image::circle_avatar_img;
 use crate::ui::widgets::text_input::{TextInput, TextInputEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub struct StartupWizardModal {
     step: WizardStep,
 
     url_input: Entity<TextInput>,
+    remote_url_input: Entity<TextInput>,
     name_input: Entity<TextInput>,
     manual_user_input: Entity<TextInput>,
     manual_pass_input: Entity<TextInput>,
@@ -39,6 +41,8 @@ pub struct StartupWizardModal {
     test_error: Option<String>,
 
     verified_url: String,
+    verified_local_url: Option<String>,
+    verified_remote_url: Option<String>,
     server_name: String,
 
     loading_users: bool,
@@ -55,7 +59,13 @@ impl StartupWizardModal {
     pub fn new(app_state: Entity<CrustyFinState>, cx: &mut Context<Self>) -> Self {
         let url_input = cx.new(|cx| {
             TextInput::new(cx)
-                .with_placeholder("http://192.168.1.100:8096 or https://media.example.com")
+                .with_placeholder("http://192.168.1.100:8096")
+                .monospace(true)
+                .text_size(px(13.))
+        });
+        let remote_url_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("https://jellyfin.example.com (optional)")
                 .monospace(true)
                 .text_size(px(13.))
         });
@@ -92,6 +102,15 @@ impl StartupWizardModal {
                 cx.notify();
             }
         });
+        let sub_remote = cx.subscribe(&remote_url_input, |this, _, ev: &TextInputEvent, cx| {
+            if matches!(ev, TextInputEvent::Submit(_)) {
+                this.test_and_continue(false, cx);
+            } else {
+                this.test_error = None;
+                this.test_ok = None;
+                cx.notify();
+            }
+        });
         let sub2 = cx.subscribe(&unlock_pass_input, |this, _, ev: &TextInputEvent, cx| {
             if matches!(ev, TextInputEvent::Submit(_)) {
                 this.submit_selected_user_login(cx);
@@ -107,16 +126,19 @@ impl StartupWizardModal {
             app_state,
             step: WizardStep::Server,
             url_input,
+            remote_url_input,
             name_input,
             manual_user_input,
             manual_pass_input,
             unlock_pass_input,
-            _subs: vec![sub1, sub2, sub3],
+            _subs: vec![sub1, sub_remote, sub2, sub3],
             is_testing: false,
             test_ok: None,
             test_ping_ms: None,
             test_error: None,
             verified_url: String::new(),
+            verified_local_url: None,
+            verified_remote_url: None,
             server_name: String::new(),
             loading_users: false,
             public_users: Vec::new(),
@@ -133,13 +155,32 @@ impl StartupWizardModal {
     }
 
     fn test_and_continue(&mut self, advance_if_ok: bool, cx: &mut Context<Self>) {
-        let raw_url = self.url_input.read(cx).text().trim().to_string();
-        if raw_url.is_empty() {
-            self.test_error = Some("Please enter a Jellyfin server URL".to_string());
+        let raw_primary = self.url_input.read(cx).text().trim().to_string();
+        let raw_remote = self.remote_url_input.read(cx).text().trim().to_string();
+        if raw_primary.is_empty() && raw_remote.is_empty() {
+            self.test_error = Some("Please enter at least a Local or Remote Jellyfin server URL".to_string());
             cx.notify();
             return;
         }
-        let clean = normalize_server_url(&raw_url);
+        let clean_primary = normalize_server_url(&raw_primary);
+        let clean_remote_in = normalize_server_url(&raw_remote);
+        let (local_ep, mut remote_ep) = if !clean_primary.is_empty() && !clean_remote_in.is_empty() {
+            (Some(clean_primary), Some(clean_remote_in))
+        } else if !clean_primary.is_empty() {
+            if is_probable_local_url(&clean_primary) {
+                (Some(clean_primary), None)
+            } else {
+                (None, Some(clean_primary))
+            }
+        } else {
+            (None, Some(clean_remote_in))
+        };
+        if let (Some(l), Some(r)) = (&local_ep, &remote_ep) {
+            if server_urls_equal(l, r) {
+                remote_ep = None;
+            }
+        }
+
         let custom_name = self.name_input.read(cx).text().trim().to_string();
         let jf = self.app_state.read(cx).jellyfin.clone();
         let cache = self.app_state.read(cx).cache.clone();
@@ -150,45 +191,56 @@ impl StartupWizardModal {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let clean_ping = clean.clone();
+            let l_req = local_ep.clone();
+            let r_req = remote_ep.clone();
             let res = crate::tokio_rt::run_tokio(async move {
-                let (info, ms) = jf.ping_server(&clean_ping).await?;
-                let users = jf.get_public_users(&clean_ping).await.unwrap_or_default();
-                anyhow::Ok((info, ms, users))
+                let ep = jf
+                    .resolve_best_endpoint(l_req.as_deref(), r_req.as_deref())
+                    .await?;
+                let users = jf.get_public_users(&ep.url).await.unwrap_or_default();
+                anyhow::Ok((ep, users))
             })
             .await;
 
             let _ = this.update(cx, |this, cx| {
                 this.is_testing = false;
                 match res {
-                    Ok((info, ms, users)) => {
+                    Ok((ep, users)) => {
                         let sname = if custom_name.is_empty() {
-                            info.server_name.clone()
+                            ep.info.server_name.clone()
                         } else {
                             custom_name
                         };
                         if this.name_input.read(cx).text().trim().is_empty() {
                             this.name_input.update(cx, |i, cx| i.set_text(sname.clone(), cx));
                         }
-                        let _ = cache.save_server(&JellyfinServer {
-                            id: info.id.clone(),
-                            name: sname.clone(),
-                            url: clean.clone(),
-                            last_connected: Some(chrono::Utc::now().to_rfc3339()),
-                            last_user_id: None,
-                            last_username: None,
-                            ping_ms: Some(ms),
-                            version: Some(info.version.clone()),
-                        });
+                        let _ = cache.upsert_server_endpoints(
+                            &JellyfinServer {
+                                id: ep.info.id.clone(),
+                                name: sname.clone(),
+                                url: ep.url.clone(),
+                                local_url: local_ep.clone(),
+                                remote_url: remote_ep.clone(),
+                                last_connected: Some(chrono::Utc::now().to_rfc3339()),
+                                last_user_id: None,
+                                last_username: None,
+                                ping_ms: Some(ep.ping_ms),
+                                version: Some(ep.info.version.clone()),
+                            },
+                            Some(&ep.info.id),
+                            false,
+                        );
                         this.app_state.update(cx, |s, _| {
-                            s.server_ping_ms = Some(ms);
-                            s.server_version = Some(info.version.clone());
+                            s.server_ping_ms = Some(ep.ping_ms);
+                            s.server_version = Some(ep.info.version.clone());
                             s.persist_from_cache();
                         });
-                        this.verified_url = clean;
+                        this.verified_url = ep.url;
+                        this.verified_local_url = local_ep;
+                        this.verified_remote_url = remote_ep;
                         this.server_name = sname;
-                        this.test_ping_ms = Some(ms);
-                        this.test_ok = Some(info);
+                        this.test_ping_ms = Some(ep.ping_ms);
+                        this.test_ok = Some(ep.info);
                         this.public_users = users;
                         if advance_if_ok {
                             this.step = WizardStep::Profile;
@@ -198,15 +250,7 @@ impl StartupWizardModal {
                         }
                     }
                     Err(e) => {
-                        let msg = if clean.starts_with("https://") && clean.contains(":8096") {
-                            format!(
-                                "TLS connection failed on port 8096 (default HTTP port). Try http:// instead ({})",
-                                e
-                            )
-                        } else {
-                            format!("Connection failed: {}", e)
-                        };
-                        this.test_error = Some(msg);
+                        this.test_error = Some(format!("{:#}", e));
                     }
                 }
                 cx.notify();
@@ -222,6 +266,8 @@ impl StartupWizardModal {
         cx: &mut Context<Self>,
     ) {
         let url = self.verified_url.clone();
+        let local_ep = self.verified_local_url.clone();
+        let remote_ep = self.verified_remote_url.clone();
         let jf = self.app_state.read(cx).jellyfin.clone();
         let sname = self.server_name.clone();
         self.is_logging_in = true;
@@ -249,11 +295,13 @@ impl StartupWizardModal {
                             server_name: Some(sname),
                             server_id: auth.server_id,
                             primary_image_tag: auth.user.primary_image_tag,
+                            local_url: local_ep,
+                            remote_url: remote_ep,
                         });
                         this.step = WizardStep::Ready;
                     }
                     Err(e) => {
-                        this.auth_error = Some(e.to_string());
+                        this.auth_error = Some(format!("{:#}", e));
                     }
                 }
                 cx.notify();
@@ -293,6 +341,8 @@ impl Render for StartupWizardModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("wizard-overlay")
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .absolute()
             .inset_0()
             .bg(colors::overlay_backdrop())
@@ -302,6 +352,7 @@ impl Render for StartupWizardModal {
             .p(px(24.))
             .child(
                 div()
+                    .id("wizard-panel")
                     .relative()
                     .w(px(640.))
                     .max_w_full()
@@ -426,6 +477,12 @@ impl Render for StartupWizardModal {
                                 WizardStep::Profile => self.render_step_profile(cx).into_any_element(),
                                 WizardStep::Ready => self.render_step_ready(cx).into_any_element(),
                             }),
+                    )
+                    .with_animation(
+                        "wiz-fade-in",
+                        gpui::Animation::new(std::time::Duration::from_millis(180))
+                            .with_easing(gpui::ease_out_quint()),
+                        |el, delta| el.opacity(0.15 + delta * 0.85),
                     ),
             )
     }
@@ -433,7 +490,8 @@ impl Render for StartupWizardModal {
 
 impl StartupWizardModal {
     fn render_step_server(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_url = !self.url_input.read(cx).text().trim().is_empty();
+        let has_url = !self.url_input.read(cx).text().trim().is_empty()
+            || !self.remote_url_input.read(cx).text().trim().is_empty();
         div()
             .p(px(28.))
             .flex()
@@ -457,7 +515,7 @@ impl StartupWizardModal {
                             .text_size(px(13.))
                             .line_height(px(19.))
                             .text_color(colors::text_muted())
-                            .child("Enter your server address below. CrustyFin communicates directly with your server for ultra-low latency direct playback."),
+                            .child("Enter your local network URL (prioritized) and optional Remote HTTPS URL for automatic failover away from home."),
                     ),
             )
             .child(
@@ -474,8 +532,8 @@ impl StartupWizardModal {
                             .text_size(px(11.))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(colors::text_muted())
-                            .child(icon(IconName::Server, 12., colors::emerald_light()))
-                            .child("SERVER ADDRESS / URL"),
+                            .child(icon(IconName::Wifi, 12., colors::emerald_light()))
+                            .child("LOCAL URL (LAN — PRIORITIZED)"),
                     )
                     .child(
                         div()
@@ -526,6 +584,31 @@ impl StartupWizardModal {
                                     ))
                                     .child(if self.is_testing { "Testing..." } else { "Test" }),
                             ),
+                    )
+                    .child(
+                        div()
+                            .pt(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .font_family(theme::FONT_MONO)
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(colors::text_muted())
+                            .child(icon(IconName::ShieldCheck, 12., colors::emerald_light()))
+                            .child("REMOTE HTTPS URL (OPTIONAL FALLBACK)"),
+                    )
+                    .child(
+                        div()
+                            .h(px(44.))
+                            .px(px(14.))
+                            .rounded(radii::control())
+                            .bg(gpui::rgba(0x00000070))
+                            .border_1()
+                            .border_color(colors::border_subtle())
+                            .flex()
+                            .items_center()
+                            .child(div().flex_1().h(px(22.)).child(self.remote_url_input.clone())),
                     ),
             )
             // Live test feedback banner
@@ -869,22 +952,22 @@ impl StartupWizardModal {
                                     .border_color(colors::emerald_border())
                                     .overflow_hidden()
                                     .child(
-                                        img(SharedUri::from(av))
-                                            .size_full()
-                                            .rounded(radii::pill())
-                                            .object_fit(ObjectFit::Cover)
-                                            .with_fallback(move || {
-                                                div()
-                                                    .size_full()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(px(28.))
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(colors::white())
-                                                    .child(init.clone())
-                                                    .into_any_element()
-                                            }),
+                                        circle_avatar_img(
+                                            SharedString::from(format!("wiz-sel-av-{}", sel.id)),
+                                            av,
+                                        )
+                                        .with_fallback(move || {
+                                            div()
+                                                .size_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(28.))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(colors::white())
+                                                .child(init.clone())
+                                                .into_any_element()
+                                        }),
                                     ),
                             )
                             .child(
@@ -1002,40 +1085,43 @@ impl StartupWizardModal {
                                             this.authenticate_user(u_click.name.clone(), String::new(), cx);
                                         }
                                     }))
-                                    .child(
+                                    .child({
+                                        let wiz_av_id: SharedString = format!("wiz-u-av-{}", u.id).into();
                                         div()
                                             .relative()
                                             .size(px(76.))
-                                            .rounded(radii::pill())
-                                            .bg(colors::surface())
-                                            .border_2()
-                                            .border_color(colors::border_subtle())
-                                            .hover(|s| s.border_color(colors::white()))
-                                            .overflow_hidden()
                                             .child(
-                                                img(SharedUri::from(av))
-                                                    .size_full()
+                                                div()
+                                                    .size(px(76.))
                                                     .rounded(radii::pill())
-                                                    .object_fit(ObjectFit::Cover)
-                                                    .with_fallback(move || {
-                                                        div()
-                                                            .size_full()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .text_size(px(26.))
-                                                            .font_weight(gpui::FontWeight::BOLD)
-                                                            .text_color(colors::white())
-                                                            .child(init.clone())
-                                                            .into_any_element()
-                                                    }),
+                                                    .bg(colors::surface())
+                                                    .border_2()
+                                                    .border_color(colors::border_subtle())
+                                                    .hover(|s| s.border_color(colors::white()))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        circle_avatar_img(wiz_av_id, av).with_fallback(
+                                                            move || {
+                                                                div()
+                                                                    .size_full()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_size(px(26.))
+                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                    .text_color(colors::white())
+                                                                    .child(init.clone())
+                                                                    .into_any_element()
+                                                            },
+                                                        ),
+                                                    ),
                                             )
                                             .when(has_pw, |d| {
                                                 d.child(
                                                     div()
                                                         .absolute()
-                                                        .bottom(px(2.))
-                                                        .right(px(2.))
+                                                        .bottom(px(0.))
+                                                        .right(px(0.))
                                                         .size(px(22.))
                                                         .rounded(radii::pill())
                                                         .bg(colors::modal_wizard())
@@ -1046,8 +1132,8 @@ impl StartupWizardModal {
                                                         .justify_center()
                                                         .child(icon(IconName::Lock, 11., colors::text_secondary())),
                                                 )
-                                            }),
-                                    )
+                                            })
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(13.))

@@ -1,5 +1,5 @@
 use chrono::Local;
-use gpui::{Context, CursorStyle, Entity, IntoElement, SharedString, Window, div, prelude::*, px};
+use gpui::{AnimationExt, Context, CursorStyle, Entity, IntoElement, SharedString, Window, div, prelude::*, px};
 use std::time::Duration;
 
 use crate::backend::models::{
@@ -111,6 +111,42 @@ impl ServerDashboardModal {
         .detach();
     }
 
+    fn revoke_session(&mut self, device_id: String, cx: &mut Context<Self>) {
+        let Some(sess) = self.app_state.read(cx).active_session.clone() else {
+            return;
+        };
+        let jf = self.app_state.read(cx).jellyfin.clone();
+        let url = sess.server_url;
+        let tok = sess.token;
+        let app_state = self.app_state.clone();
+        cx.spawn(async move |this, cx| {
+            let dev_c = device_id.clone();
+            let res = crate::tokio_rt::run_tokio(async move {
+                jf.revoke_device_session(&url, &tok, &dev_c).await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.sessions
+                            .retain(|s| s.device_id.as_deref() != Some(device_id.as_str()));
+                        app_state.update(cx, |st, cx| {
+                            st.show_toast("Session removed", false, cx);
+                        });
+                        this.refresh_all(cx);
+                    }
+                    Err(e) => {
+                        app_state.update(cx, |st, cx| {
+                            st.show_toast(format!("{:#}", e), true, cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn toggle_task(&mut self, task: ScheduledTaskInfo, cx: &mut Context<Self>) {
         let Some(sess) = self.app_state.read(cx).active_session.clone() else {
             return;
@@ -151,9 +187,11 @@ impl Render for ServerDashboardModal {
 
         div()
             .id("dash-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(colors::overlay_backdrop())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .flex()
             .items_center()
             .justify_center()
@@ -193,11 +231,14 @@ impl Render for ServerDashboardModal {
                             .gap(px(14.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.))
                                     .flex()
                                     .items_center()
                                     .gap(px(12.))
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .size(px(40.))
                                             .rounded(radii::control())
                                             .bg(colors::emerald_tint())
@@ -210,16 +251,21 @@ impl Render for ServerDashboardModal {
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.))
                                             .flex()
                                             .flex_col()
                                             .gap(px(3.))
                                             .child(
                                                 div()
+                                                    .min_w(px(0.))
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(8.))
                                                     .child(
                                                         div()
+                                                            .min_w(px(0.))
+                                                            .truncate()
                                                             .text_size(px(17.))
                                                             .font_weight(gpui::FontWeight::BLACK)
                                                             .text_color(colors::white())
@@ -227,6 +273,7 @@ impl Render for ServerDashboardModal {
                                                     )
                                                     .child(
                                                         div()
+                                                            .flex_shrink_0()
                                                             .px(px(8.))
                                                             .py(px(1.5))
                                                             .rounded(radii::pill())
@@ -240,6 +287,7 @@ impl Render for ServerDashboardModal {
                                                     )
                                                     .child(
                                                         div()
+                                                            .flex_shrink_0()
                                                             .font_family(theme::FONT_MONO)
                                                             .text_size(px(11.))
                                                             .text_color(colors::text_muted())
@@ -257,6 +305,7 @@ impl Render for ServerDashboardModal {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
@@ -300,6 +349,7 @@ impl Render for ServerDashboardModal {
                                     .child(
                                         div()
                                             .id("dash-close")
+                                            .flex_shrink_0()
                                             .cursor(CursorStyle::PointingHand)
                                             .size(px(34.))
                                             .rounded(radii::pill())
@@ -359,18 +409,24 @@ impl Render for ServerDashboardModal {
                             .flex_col()
                             .gap(px(16.))
                             .map(|body| match self.tab {
-                                DashboardTab::Sessions => body.child(self.render_sessions()),
+                                DashboardTab::Sessions => body.child(self.render_sessions(cx)),
                                 DashboardTab::Tasks => body.child(self.render_tasks(cx)),
                                 DashboardTab::Activity => body.child(self.render_activity()),
                                 DashboardTab::System => body.child(self.render_system()),
                             }),
+                    )
+                    .with_animation(
+                        "dash-fade-in",
+                        gpui::Animation::new(std::time::Duration::from_millis(160))
+                            .with_easing(gpui::ease_out_quint()),
+                        |el, delta| el.opacity(0.15 + delta * 0.85),
                     ),
             )
     }
 }
 
 impl ServerDashboardModal {
-    fn render_sessions(&self) -> impl IntoElement {
+    fn render_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         if self.sessions.is_empty() {
             return div()
                 .py(px(48.))
@@ -385,23 +441,47 @@ impl ServerDashboardModal {
                 .into_any_element();
         }
 
+        let current_device_id = crate::backend::normalizer::client_device_id("");
+
         div()
             .grid()
             .grid_cols(2)
             .gap(px(14.))
-            .children(self.sessions.iter().map(|sess| {
+            .children(self.sessions.iter().enumerate().map(|(idx, sess)| {
                 let device = sess.device_name.as_deref().unwrap_or("Unknown Device");
                 let client = sess.client.as_deref().unwrap_or("Client");
                 let user = sess.user_name.as_deref().unwrap_or("Guest");
                 let ip = sess.remote_end_point.as_deref().unwrap_or("—");
                 let is_transcoding = sess.transcoding_info.is_some();
+                let is_self = sess.device_id.as_deref() == Some(current_device_id.as_str());
+                let revoke_dev_id = sess.device_id.clone().filter(|id| !id.trim().is_empty());
+                let activity_hint = sess
+                    .last_activity_date
+                    .as_deref()
+                    .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                    .map(|dt| {
+                        let secs = (chrono::Utc::now() - dt.with_timezone(&chrono::Utc))
+                            .num_seconds()
+                            .max(0);
+                        if secs < 60 {
+                            "Active now".to_string()
+                        } else if secs < 3600 {
+                            format!("{}m ago", secs / 60)
+                        } else {
+                            format!("{}h ago", secs / 3600)
+                        }
+                    });
 
                 div()
                     .p(px(16.))
                     .rounded(radii::control())
                     .bg(colors::modal_dashboard_header())
                     .border_1()
-                    .border_color(colors::border_subtle())
+                    .border_color(if is_self {
+                        colors::emerald_border()
+                    } else {
+                        colors::border_subtle()
+                    })
                     .flex()
                     .flex_col()
                     .gap(px(10.))
@@ -410,14 +490,19 @@ impl ServerDashboardModal {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(10.))
                                     .child(icon(IconName::Laptop, 16., colors::text_secondary()))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .child(
@@ -425,6 +510,7 @@ impl ServerDashboardModal {
                                                     .text_size(px(13.))
                                                     .font_weight(gpui::FontWeight::BOLD)
                                                     .text_color(colors::white())
+                                                    .truncate()
                                                     .child(format!("{} • {}", user, device)),
                                             )
                                             .child(
@@ -432,37 +518,86 @@ impl ServerDashboardModal {
                                                     .font_family(theme::FONT_MONO)
                                                     .text_size(px(10.))
                                                     .text_color(colors::text_muted())
-                                                    .child(format!("{} • {}", client, ip)),
+                                                    .truncate()
+                                                    .child(match activity_hint {
+                                                        Some(ago) => format!("{} • {} • {}", client, ip, ago),
+                                                        None => format!("{} • {}", client, ip),
+                                                    }),
                                             ),
                                     ),
                             )
-                            .when(sess.now_playing_item.is_some(), |r| {
-                                r.child(
-                                    div()
-                                        .px(px(8.))
-                                        .py(px(2.))
-                                        .rounded(radii::pill())
-                                        .bg(if is_transcoding {
-                                            colors::amber_tint()
-                                        } else {
-                                            colors::emerald_tint()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when(is_self, |r| {
+                                        r.child(
+                                            div()
+                                                .px(px(8.))
+                                                .py(px(2.))
+                                                .rounded(radii::pill())
+                                                .bg(colors::emerald_tint())
+                                                .border_1()
+                                                .border_color(colors::emerald_border())
+                                                .font_family(theme::FONT_MONO)
+                                                .text_size(px(9.))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(colors::emerald_light())
+                                                .child("THIS DEVICE"),
+                                        )
+                                    })
+                                    .when(sess.now_playing_item.is_some(), |r| {
+                                        r.child(
+                                            div()
+                                                .px(px(8.))
+                                                .py(px(2.))
+                                                .rounded(radii::pill())
+                                                .bg(if is_transcoding {
+                                                    colors::amber_tint()
+                                                } else {
+                                                    colors::emerald_tint()
+                                                })
+                                                .border_1()
+                                                .border_color(if is_transcoding {
+                                                    colors::amber_border()
+                                                } else {
+                                                    colors::emerald_border()
+                                                })
+                                                .text_size(px(10.))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(if is_transcoding {
+                                                    colors::amber_light()
+                                                } else {
+                                                    colors::emerald_light()
+                                                })
+                                                .child(if is_transcoding { "Transcode" } else { "Direct Play" }),
+                                        )
+                                    })
+                                    .when(!is_self, |r| {
+                                        r.when_some(revoke_dev_id, |r, dev_id| {
+                                            r.child(
+                                                div()
+                                                    .id(SharedString::from(format!("dash-revoke-sess-{}", idx)))
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .px(px(8.))
+                                                    .py(px(3.))
+                                                    .rounded(radii::pill())
+                                                    .bg(colors::red_tint())
+                                                    .border_1()
+                                                    .border_color(colors::red_border())
+                                                    .hover(|s| s.bg(colors::red()))
+                                                    .text_size(px(10.))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(colors::red_light())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.revoke_session(dev_id.clone(), cx);
+                                                    }))
+                                                    .child("End"),
+                                            )
                                         })
-                                        .border_1()
-                                        .border_color(if is_transcoding {
-                                            colors::amber_border()
-                                        } else {
-                                            colors::emerald_border()
-                                        })
-                                        .text_size(px(10.))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(if is_transcoding {
-                                            colors::amber_light()
-                                        } else {
-                                            colors::emerald_light()
-                                        })
-                                        .child(if is_transcoding { "Transcode" } else { "Direct Play" }),
-                                )
-                            }),
+                                    }),
+                            ),
                     )
                     .when_some(sess.now_playing_item.as_ref(), |col, now| {
                         let pos_ticks = sess
@@ -723,7 +858,7 @@ impl ServerDashboardModal {
             .child(
                 div()
                     .grid()
-                    .grid_cols(4)
+                    .grid_cols(3)
                     .gap(px(12.))
                     .child(stat_card(
                         "SERVER NAME",
@@ -732,10 +867,6 @@ impl ServerDashboardModal {
                     .child(stat_card(
                         "VERSION",
                         info.map(|i| i.version.as_str()).unwrap_or("—"),
-                    ))
-                    .child(stat_card(
-                        "PLATFORM",
-                        info.and_then(|i| i.operating_system.as_deref()).unwrap_or("—"),
                     ))
                     .child(stat_card(
                         "LOCAL ADDRESS",

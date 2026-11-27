@@ -1,6 +1,7 @@
 pub mod audio_ranker;
 pub mod cache;
 pub mod jellyfin;
+pub mod metadata;
 pub mod models;
 pub mod mpv_runner;
 pub mod normalizer;

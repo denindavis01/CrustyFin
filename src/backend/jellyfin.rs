@@ -5,6 +5,10 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+use super::metadata::{
+    EditableItemMetadata, RemoteMetadataSearchQuery, RemoteMetadataSearchResult,
+    parse_remote_search_results, rank_and_filter_remote_search_results, remote_search_target,
+};
 use super::models::{
     ActivityLogEntry, JellyfinPublicUser, LocalImageItem, MediaItem, MusicArtist, MusicGenreItem,
     RemoteImageItem, RemoteImagesResponse, ScheduledTaskInfo, SeasonItem, ServerPlayState,
@@ -164,17 +168,27 @@ pub struct JellyfinService {
     client: reqwest::Client,
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedServerEndpoint {
+    pub url: String,
+    pub info: PublicServerInfo,
+    pub ping_ms: u64,
+    pub is_local: bool,
+}
+
 impl JellyfinService {
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::http::build_reqwest_client(Some(Duration::from_secs(20))),
         }
     }
 
-    fn auth_headers(token: Option<&str>) -> HeaderMap {
+    fn auth_headers(server_url: &str, token: Option<&str>) -> HeaderMap {
         let mut headers = HeaderMap::new();
+        let dev_id = crate::backend::normalizer::client_device_id(server_url);
         let auth_str = format!(
-            "MediaBrowser Client=\"CrustyFin\", Device=\"Windows Desktop\", DeviceId=\"crustyfin-win-01\", Version=\"0.1.0\"{}",
+            "MediaBrowser Client=\"CrustyFin\", Device=\"Windows Desktop\", DeviceId=\"{}\", Version=\"0.1.0\"{}",
+            dev_id,
             token.map(|t| format!(", Token=\"{}\"", t)).unwrap_or_default()
         );
         if let Ok(val) = HeaderValue::from_str(&auth_str) {
@@ -184,34 +198,23 @@ impl JellyfinService {
         headers
     }
 
-    /// Ping Jellyfin public info to verify server is reachable
-    pub async fn test_connection(&self, server_url: &str) -> Result<PublicServerInfo> {
+    /// Ping Jellyfin public info with a caller-specified timeout
+    pub async fn ping_server_with_timeout(
+        &self,
+        server_url: &str,
+        timeout: Duration,
+    ) -> Result<(PublicServerInfo, u64)> {
         let clean = normalize_server_url(server_url);
-        let url = format!("{}/System/Info/Public", clean);
-        let resp = self
-            .client
-            .get(&url)
-            .timeout(Duration::from_secs(6))
-            .headers(Self::auth_headers(None))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("Server returned HTTP {}", resp.status());
+        if clean.is_empty() {
+            anyhow::bail!("Empty server URL");
         }
-        let res: PublicServerInfo = resp.json().await?;
-        Ok(res)
-    }
-
-    /// Ping server and measure round-trip latency in ms
-    pub async fn ping_server(&self, server_url: &str) -> Result<(PublicServerInfo, u64)> {
-        let clean = normalize_server_url(server_url);
         let url = format!("{}/System/Info/Public", clean);
         let started = Instant::now();
         let resp = self
             .client
             .get(&url)
-            .timeout(Duration::from_secs(5))
-            .headers(Self::auth_headers(None))
+            .timeout(timeout)
+            .headers(Self::auth_headers(&clean, None))
             .send()
             .await?;
         let ms = started.elapsed().as_millis().max(1) as u64;
@@ -220,6 +223,118 @@ impl JellyfinService {
         }
         let res: PublicServerInfo = resp.json().await?;
         Ok((res, ms))
+    }
+
+    /// Resolve the best reachable endpoint for a server: always tries the Local LAN URL
+    /// first with a snappy 1.4s timeout, then falls back cleanly to the Remote HTTPS URL.
+    pub async fn resolve_best_endpoint(
+        &self,
+        local_url: Option<&str>,
+        remote_url: Option<&str>,
+    ) -> Result<ResolvedServerEndpoint> {
+        let local = local_url
+            .map(normalize_server_url)
+            .filter(|u| !u.is_empty());
+        let remote = remote_url
+            .map(normalize_server_url)
+            .filter(|u| !u.is_empty());
+
+        let mut errors = Vec::new();
+        if let Some(ref l) = local {
+            match self
+                .ping_server_with_timeout(l, Duration::from_millis(1400))
+                .await
+            {
+                Ok((info, ping_ms)) => {
+                    return Ok(ResolvedServerEndpoint {
+                        url: l.clone(),
+                        info,
+                        ping_ms,
+                        is_local: true,
+                    });
+                }
+                Err(e) => errors.push(format!("Local ({}): {}", l, e)),
+            }
+        }
+        if let Some(ref r) = remote {
+            let skip_dup = local
+                .as_deref()
+                .map(|l| crate::backend::normalizer::server_urls_equal(l, r))
+                .unwrap_or(false);
+            if !skip_dup {
+                match self
+                    .ping_server_with_timeout(r, Duration::from_secs(8))
+                    .await
+                {
+                    Ok((info, ping_ms)) => {
+                        return Ok(ResolvedServerEndpoint {
+                            url: r.clone(),
+                            info,
+                            ping_ms,
+                            is_local: crate::backend::normalizer::is_probable_local_url(r),
+                        });
+                    }
+                    Err(e) => errors.push(format!("Remote ({}): {}", r, e)),
+                }
+            }
+        }
+        if errors.is_empty() {
+            anyhow::bail!("No Local or Remote URL configured for server.");
+        }
+        anyhow::bail!("Unable to reach server — {}", errors.join(" | "));
+    }
+
+    /// Ping Jellyfin public info to verify server is reachable
+    pub async fn test_connection(&self, server_url: &str) -> Result<PublicServerInfo> {
+        let (res, _) = self
+            .ping_server_with_timeout(server_url, Duration::from_secs(10))
+            .await?;
+        Ok(res)
+    }
+
+    /// Ping server and measure round-trip latency in ms
+    pub async fn ping_server(&self, server_url: &str) -> Result<(PublicServerInfo, u64)> {
+        self.ping_server_with_timeout(server_url, Duration::from_secs(8))
+            .await
+    }
+
+    /// Best-effort logout to close the server session cleanly on sign-out
+    pub async fn logout_session(&self, server_url: &str, token: &str) -> Result<()> {
+        let clean = normalize_server_url(server_url);
+        let url = format!("{}/Sessions/Logout", clean);
+        let _ = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(4))
+            .headers(Self::auth_headers(&clean, Some(token)))
+            .send()
+            .await;
+        Ok(())
+    }
+
+    /// Revoke/delete a device session from the server
+    pub async fn revoke_device_session(
+        &self,
+        server_url: &str,
+        token: &str,
+        device_id: &str,
+    ) -> Result<()> {
+        let clean = normalize_server_url(server_url);
+        let url = format!("{}/Devices", clean);
+        let resp = self
+            .client
+            .delete(&url)
+            .query(&[("id", device_id)])
+            .timeout(Duration::from_secs(8))
+            .headers(Self::auth_headers(&clean, Some(token)))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_text = resp.text().await.unwrap_or_default();
+            anyhow::bail!("Failed to end session (HTTP {}): {}", status, err_text);
+        }
+        Ok(())
     }
 
     /// Validate active session token. Returns Ok(None) strictly on 401/403; Err on network error.
@@ -234,7 +349,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .timeout(Duration::from_secs(8))
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED
@@ -255,7 +370,7 @@ impl JellyfinService {
         let resp = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(None))
+            .headers(Self::auth_headers(server_url, None))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -293,7 +408,7 @@ impl JellyfinService {
         let resp = self
             .client
             .post(&url)
-            .headers(Self::auth_headers(None))
+            .headers(Self::auth_headers(server_url, None))
             .json(&body)
             .send()
             .await?;
@@ -325,7 +440,7 @@ impl JellyfinService {
         let res: JellyfinViewsResult = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?
             .json()
@@ -348,7 +463,7 @@ impl JellyfinService {
         let res: JellyfinItemsResult = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?
             .json()
@@ -371,7 +486,7 @@ impl JellyfinService {
         let res: JellyfinItemsResult = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?
             .json()
@@ -474,7 +589,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .query(&query_params)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?
             .json()
@@ -500,7 +615,7 @@ impl JellyfinService {
         let res: JellyfinItemsResult = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?
             .json()
@@ -528,7 +643,7 @@ impl JellyfinService {
         let res: serde_json::Value = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?
             .json()
@@ -554,7 +669,8 @@ impl JellyfinService {
         let resp = self
             .client
             .post(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .timeout(Duration::from_secs(60))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -580,7 +696,7 @@ impl JellyfinService {
         let resp = self
             .client
             .delete(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -606,7 +722,7 @@ impl JellyfinService {
         let resp = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -633,7 +749,7 @@ impl JellyfinService {
         let resp = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -663,7 +779,7 @@ impl JellyfinService {
         let resp = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -700,8 +816,9 @@ impl JellyfinService {
         let resp = self
             .client
             .get(&url)
+            .timeout(Duration::from_secs(45))
             .query(&query)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -730,13 +847,13 @@ impl JellyfinService {
         let resp = if is_favorite {
             self.client
                 .post(&url)
-                .headers(Self::auth_headers(Some(token)))
+                .headers(Self::auth_headers(server_url, Some(token)))
                 .send()
                 .await?
         } else {
             self.client
                 .delete(&url)
-                .headers(Self::auth_headers(Some(token)))
+                .headers(Self::auth_headers(server_url, Some(token)))
                 .send()
                 .await?
         };
@@ -757,7 +874,7 @@ impl JellyfinService {
         let resp = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -796,8 +913,9 @@ impl JellyfinService {
         let resp = self
             .client
             .get(&url)
+            .timeout(Duration::from_secs(45))
             .query(&query)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -858,8 +976,9 @@ impl JellyfinService {
         let resp = self
             .client
             .post(&url)
+            .timeout(Duration::from_secs(60))
             .query(&query)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -884,7 +1003,7 @@ impl JellyfinService {
         let resp = self
             .client
             .delete(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -909,7 +1028,7 @@ impl JellyfinService {
         let _ = self
             .client
             .post(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .json(&body)
             .send()
             .await;
@@ -935,7 +1054,7 @@ impl JellyfinService {
         let _ = self
             .client
             .post(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .json(&body)
             .send()
             .await;
@@ -958,24 +1077,25 @@ impl JellyfinService {
         let _ = self
             .client
             .post(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .json(&body)
             .send()
             .await;
         Ok(())
     }
 
-    /// Fetch active sessions on the server
+    /// Fetch connected sessions on the server (including idle connected clients whose tokens remain active)
     pub async fn get_server_sessions(
         &self,
         server_url: &str,
         token: &str,
     ) -> Result<Vec<serde_json::Value>> {
-        let url = format!("{}/Sessions", server_url.trim_end_matches('/'));
+        let clean = normalize_server_url(server_url);
+        let url = format!("{}/Sessions", clean);
         let resp = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(&clean, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -995,7 +1115,7 @@ impl JellyfinService {
         let resp = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -1016,7 +1136,8 @@ impl JellyfinService {
         let resp = self
             .client
             .post(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .timeout(Duration::from_secs(60))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -1036,7 +1157,7 @@ impl JellyfinService {
         let resp = self
             .client
             .delete(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -1057,7 +1178,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .query(&[("Limit", limit.to_string())])
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -1078,7 +1199,7 @@ impl JellyfinService {
         let resp = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -1098,7 +1219,7 @@ impl JellyfinService {
         let resp = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -1125,7 +1246,7 @@ impl JellyfinService {
                 ("ReplaceAllMetadata", "true"),
                 ("ReplaceAllImages", "true"),
             ])
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -1144,7 +1265,8 @@ impl JellyfinService {
         let resp = self
             .client
             .post(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .timeout(Duration::from_secs(60))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -1170,7 +1292,7 @@ impl JellyfinService {
         let res: serde_json::Value = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?
             .json()
@@ -1201,7 +1323,7 @@ impl JellyfinService {
         let res: serde_json::Value = self
             .client
             .get(&url)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?
             .json()
@@ -1304,7 +1426,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .query(&query_params)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?
             .json()
@@ -1344,8 +1466,9 @@ impl JellyfinService {
         let resp = self
             .client
             .get(&url)
+            .timeout(Duration::from_secs(45))
             .query(&query)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -1403,7 +1526,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .query(&query)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?
             .json()
@@ -1503,8 +1626,9 @@ impl JellyfinService {
         let resp = self
             .client
             .get(&url)
+            .timeout(Duration::from_secs(45))
             .query(&query)
-            .headers(Self::auth_headers(Some(token)))
+            .headers(Self::auth_headers(server_url, Some(token)))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -1652,7 +1776,7 @@ impl JellyfinService {
     ) -> Result<Vec<ServerSessionInfo>> {
         let clean = normalize_server_url(server_url);
         let raw = self.get_server_sessions(&clean, token).await?;
-        Ok(raw
+        let mut sessions: Vec<ServerSessionInfo> = raw
             .into_iter()
             .map(|v| {
                 let now_playing = if v["NowPlayingItem"].is_object() {
@@ -1706,6 +1830,7 @@ impl JellyfinService {
                     application_version: v["ApplicationVersion"].as_str().map(|s| s.to_string()),
                     remote_end_point: v["RemoteEndPoint"].as_str().map(|s| s.to_string()),
                     is_active: v["IsActive"].as_bool(),
+                    last_activity_date: v["LastActivityDate"].as_str().map(|s| s.to_string()),
                     now_playing_item: now_playing,
                     play_state,
                     transcoding_info,
@@ -1716,7 +1841,15 @@ impl JellyfinService {
                     }),
                 }
             })
-            .collect())
+            .filter(|s| s.now_playing_item.is_some() || s.is_active != Some(false))
+            .collect();
+        sessions.sort_by(|a, b| {
+            b.now_playing_item
+                .is_some()
+                .cmp(&a.now_playing_item.is_some())
+                .then_with(|| b.last_activity_date.cmp(&a.last_activity_date))
+        });
+        Ok(sessions)
     }
 
     pub async fn fetch_typed_scheduled_tasks(
@@ -1825,5 +1958,290 @@ impl JellyfinService {
                 primary_image_item_id: v["PrimaryImageItemId"].as_str().map(|s| s.to_string()),
             })
             .collect())
+    }
+
+    /// Fetch the raw BaseItemDto for editing all metadata fields & provider IDs.
+    pub async fn fetch_editable_metadata(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        item_id: &str,
+        token: &str,
+    ) -> Result<EditableItemMetadata> {
+        let clean = normalize_server_url(server_url);
+        let url = format!("{}/Users/{}/Items/{}", clean, user_id, item_id);
+        let resp = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(server_url, Some(token)))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!("HTTP {}: {}", status.as_u16(), body));
+        }
+        let dto: serde_json::Value = resp.json().await?;
+        Ok(EditableItemMetadata::from_dto(dto))
+    }
+
+    /// Persist edited metadata back to Jellyfin via `POST /Items/{itemId}`.
+    pub async fn save_item_metadata(
+        &self,
+        server_url: &str,
+        item_id: &str,
+        metadata: &EditableItemMetadata,
+        token: &str,
+    ) -> Result<()> {
+        let clean = normalize_server_url(server_url);
+        let patched = metadata
+            .into_patched_dto()
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let url = format!("{}/Items/{}", clean, item_id);
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(45))
+            .headers(Self::auth_headers(server_url, Some(token)))
+            .json(&patched)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!(
+                "Failed to save metadata (HTTP {}): {}",
+                status.as_u16(),
+                body
+            ));
+        }
+        Ok(())
+    }
+
+    /// Trigger a metadata refresh on an item with configurable replace flags.
+    pub async fn refresh_item_metadata_with_options(
+        &self,
+        server_url: &str,
+        item_id: &str,
+        replace_all_metadata: bool,
+        replace_all_images: bool,
+        token: &str,
+    ) -> Result<()> {
+        let clean = normalize_server_url(server_url);
+        let meta_mode = if replace_all_metadata {
+            "FullRefresh"
+        } else {
+            "Default"
+        };
+        let img_mode = if replace_all_images {
+            "FullRefresh"
+        } else {
+            "Default"
+        };
+        let url = format!(
+            "{}/Items/{}/Refresh?MetadataRefreshMode={}&ImageRefreshMode={}&ReplaceAllMetadata={}&ReplaceAllImages={}",
+            clean, item_id, meta_mode, img_mode, replace_all_metadata, replace_all_images
+        );
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(60))
+            .headers(Self::auth_headers(server_url, Some(token)))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!(
+                "Metadata refresh failed (HTTP {}): {}",
+                status.as_u16(),
+                body
+            ));
+        }
+        Ok(())
+    }
+
+    /// Query Jellyfin metadata providers (`/Items/RemoteSearch/{Type}`).
+    /// Returns `(target_item_id, targeting_parent_series, results)`.
+    pub async fn remote_search_metadata(
+        &self,
+        server_url: &str,
+        query: &RemoteMetadataSearchQuery,
+        token: &str,
+    ) -> Result<(String, bool, Vec<RemoteMetadataSearchResult>)> {
+        let clean = normalize_server_url(server_url);
+        let (endpoint, target_id, targeting_parent_series) =
+            remote_search_target(&query.item_id, &query.item_type, query.series_id.as_deref());
+
+        let mut provider_ids = serde_json::Map::new();
+        for (k, v) in [
+            ("Imdb", query.imdb_id.trim()),
+            ("Tmdb", query.tmdb_id.trim()),
+            ("Tvdb", query.tvdb_id.trim()),
+        ] {
+            if !v.is_empty() {
+                provider_ids.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+            }
+        }
+
+        let mut search_info = serde_json::Map::new();
+        let trimmed_name = query.name.trim();
+        if !trimmed_name.is_empty() {
+            search_info.insert(
+                "Name".to_string(),
+                serde_json::Value::String(trimmed_name.to_string()),
+            );
+        }
+        if let Some(y) = query.year {
+            search_info.insert("Year".to_string(), serde_json::Value::Number((y as i64).into()));
+        }
+        if !provider_ids.is_empty() {
+            search_info.insert(
+                "ProviderIds".to_string(),
+                serde_json::Value::Object(provider_ids),
+            );
+        }
+
+        let body = serde_json::json!({
+            "SearchInfo": serde_json::Value::Object(search_info),
+            "ItemId": target_id,
+            "IncludeDisabledProviders": false
+        });
+
+        let url = format!("{}/Items/RemoteSearch/{}", clean, endpoint);
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(45))
+            .headers(Self::auth_headers(server_url, Some(token)))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    anyhow::anyhow!("Remote metadata search timed out after 45s")
+                } else {
+                    anyhow::Error::new(e)
+                }
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!(
+                "Identify search failed (HTTP {}): {}",
+                status.as_u16(),
+                err_body
+            ));
+        }
+        let arr: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
+        Ok((
+            target_id.to_string(),
+            targeting_parent_series,
+            rank_and_filter_remote_search_results(parse_remote_search_results(&arr), query),
+        ))
+    }
+
+    /// Apply a chosen `RemoteSearchResult` via `POST /Items/RemoteSearch/Apply/{targetItemId}`.
+    pub async fn apply_remote_search_result(
+        &self,
+        server_url: &str,
+        target_item_id: &str,
+        result: &RemoteMetadataSearchResult,
+        replace_all_images: bool,
+        token: &str,
+    ) -> Result<()> {
+        let clean = normalize_server_url(server_url);
+        let url = format!(
+            "{}/Items/RemoteSearch/Apply/{}?replaceAllImages={}",
+            clean, target_item_id, replace_all_images
+        );
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(120))
+            .headers(Self::auth_headers(server_url, Some(token)))
+            .json(&result.raw_json)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    anyhow::anyhow!(
+                        "Timed out after 120s waiting for Jellyfin to finish applying metadata"
+                    )
+                } else {
+                    anyhow::Error::new(e)
+                }
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!(
+                "Failed to apply identification (HTTP {}): {}",
+                status.as_u16(),
+                err_body
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_info_server(name: &'static str, id: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = format!(
+                        r#"{{"ServerName":"{}","Version":"12.4.0","Id":"{}","LocalAddress":"http://{}"}}"#,
+                        name, id, addr
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        (format!("http://{}", addr), handle)
+    }
+
+    #[tokio::test]
+    async fn resolve_best_endpoint_prioritizes_local_and_fails_over_to_remote() {
+        let jf = JellyfinService::new();
+        let (local_url, h_loc) = spawn_mock_info_server("CreamPi", "srv-1").await;
+        let (remote_url, h_rem) = spawn_mock_info_server("CreamPi", "srv-1").await;
+
+        // 1. Both reachable -> prioritizes Local
+        let res_both = jf
+            .resolve_best_endpoint(Some(&local_url), Some(&remote_url))
+            .await
+            .expect("should pick local");
+        assert_eq!(res_both.url, local_url);
+        assert!(res_both.is_local);
+
+        // 2. Local closed/unreachable -> seamlessly fails over to Remote
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let dead_local = format!("http://{}", closed_addr);
+
+        let res_failover = jf
+            .resolve_best_endpoint(Some(&dead_local), Some(&remote_url))
+            .await
+            .expect("should fall back to remote");
+        assert_eq!(res_failover.url, remote_url);
+
+        h_loc.abort();
+        h_rem.abort();
     }
 }
