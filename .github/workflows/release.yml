@@ -31,12 +31,27 @@ jobs:
       - name: Build Windows release binary
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
-      - name: Package Windows artifact
+      - name: Download Windows MPV bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          New-Item -ItemType Directory -Path dist\mpv_win\extracted -Force | Out-Null
+          gh release download --repo mpv-player/mpv --pattern "mpv-v*-x86_64-pc-windows-msvc.zip" --dir dist\mpv_win --clobber
+          $zip = Get-ChildItem dist\mpv_win\*.zip | Where-Object { $_.Name -notmatch "pdb" } | Select-Object -First 1
+          if (-not $zip) { throw "Failed to locate Windows MPV archive" }
+          Expand-Archive -Path $zip.FullName -DestinationPath dist\mpv_win\extracted -Force
+
+      - name: Package Windows artifacts
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          New-Item -ItemType Directory -Path dist\win_pkg -Force | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\crustyfin.exe dist\CrustyFin.exe -Force
-          Compress-Archive -Path dist\CrustyFin.exe -DestinationPath dist\CrustyFin-windows-x86_64.zip -Force
+          Copy-Item dist\CrustyFin.exe dist\win_pkg\CrustyFin.exe -Force
+          Copy-Item dist\mpv_win\extracted\mpv.exe dist\win_pkg\mpv.exe -Force
+          if (Test-Path dist\mpv_win\extracted\vulkan-1.dll) {
+            Copy-Item dist\mpv_win\extracted\vulkan-1.dll dist\win_pkg\vulkan-1.dll -Force
+          }
+          Compress-Archive -Path dist\win_pkg\* -DestinationPath dist\CrustyFin-windows-x86_64.zip -Force
 
       - uses: actions/upload-artifact@v4
         with:
@@ -46,8 +61,18 @@ jobs:
             dist/CrustyFin-windows-x86_64.zip
 
   build-macos:
-    name: macOS Universal (Apple Silicon + Intel)
+    name: macOS (${{ matrix.arch_label }})
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rust_target: aarch64-apple-darwin
+            arch_label: arm64
+            mpv_pattern: "mpv-v*-macos-15-arm.zip"
+          - rust_target: x86_64-apple-darwin
+            arch_label: x64
+            mpv_pattern: "mpv-v*-macos-15-intel.zip"
     env:
       MACOSX_DEPLOYMENT_TARGET: '12.0'
     steps:
@@ -63,31 +88,39 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
+          targets: ${{ matrix.rust_target }}
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
+      - name: Run unit tests (Apple Silicon host)
+        if: matrix.arch_label == 'arm64'
         run: cargo test --locked
 
-      - name: Build Apple Silicon binary
-        run: cargo build --release --locked --target aarch64-apple-darwin
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.rust_target }}
 
-      - name: Build Intel binary
-        run: cargo build --release --locked --target x86_64-apple-darwin
+      - name: Download macOS MPV bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist/mpv_dl dist/mpv_extracted
+          gh release download --repo mpv-player/mpv --pattern "${{ matrix.mpv_pattern }}" --dir dist/mpv_dl --clobber
+          ZIP_FILE=$(ls dist/mpv_dl/*.zip | head -n 1)
+          unzip -q -o "$ZIP_FILE" -d dist/mpv_dl
+          tar -xzf dist/mpv_dl/mpv.tar.gz -C dist/mpv_extracted
+          test -d dist/mpv_extracted/mpv.app
 
-      - name: Create Universal .app bundle and .dmg
+      - name: Create .app bundle and .dmg
         run: |
           mkdir -p dist/CrustyFin.app/Contents/MacOS
           mkdir -p dist/CrustyFin.app/Contents/Resources
           mkdir -p dist/dmg_stage
           mkdir -p dist/CrustyFin.iconset
 
-          lipo -create \
-            target/aarch64-apple-darwin/release/crustyfin \
-            target/x86_64-apple-darwin/release/crustyfin \
-            -output dist/CrustyFin.app/Contents/MacOS/crustyfin
+          cp "target/${{ matrix.rust_target }}/release/crustyfin" dist/CrustyFin.app/Contents/MacOS/crustyfin
           chmod +x dist/CrustyFin.app/Contents/MacOS/crustyfin
+
+          cp -R dist/mpv_extracted/mpv.app dist/CrustyFin.app/Contents/Resources/mpv.app
 
           cp packaging/macos/Info.plist dist/CrustyFin.app/Contents/Info.plist
           if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
@@ -110,21 +143,23 @@ jobs:
 
           codesign --force --deep --sign - dist/CrustyFin.app
 
-          ditto -c -k --sequesterRsrc --keepParent dist/CrustyFin.app dist/CrustyFin-macos-universal.app.zip
+          APP_ZIP="dist/CrustyFin-macos-${{ matrix.arch_label }}.app.zip"
+          DMG_OUT="dist/CrustyFin-macos-${{ matrix.arch_label }}.dmg"
+          ditto -c -k --sequesterRsrc --keepParent dist/CrustyFin.app "$APP_ZIP"
           cp -R dist/CrustyFin.app dist/dmg_stage/CrustyFin.app
           ln -s /Applications dist/dmg_stage/Applications
           hdiutil create \
             -volname "CrustyFin" \
             -srcfolder dist/dmg_stage \
             -ov -format UDZO \
-            dist/CrustyFin-macos-universal.dmg
+            "$DMG_OUT"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: CrustyFin-macos-universal
+          name: CrustyFin-macos-${{ matrix.arch_label }}
           path: |
-            dist/CrustyFin-macos-universal.dmg
-            dist/CrustyFin-macos-universal.app.zip
+            dist/CrustyFin-macos-${{ matrix.arch_label }}.dmg
+            dist/CrustyFin-macos-${{ matrix.arch_label }}.app.zip
 
   publish-release:
     name: Publish GitHub Release
@@ -145,14 +180,16 @@ jobs:
             Native Jellyfin desktop client built with Rust + GPUI.
 
             ### Downloads
-            - **Windows (x86_64)**: `CrustyFin-windows-x86_64.zip` / `CrustyFin.exe`
-            - **macOS (Universal Apple Silicon + Intel)**: `CrustyFin-macos-universal.dmg` or `CrustyFin-macos-universal.app.zip`
+            - **Windows (x86_64)**: `CrustyFin-windows-x86_64.zip` *(includes bundled MPV)* or standalone `CrustyFin.exe` *(auto-installs MPV via Settings -> MPV Engine & Hardware)*
+            - **macOS (Apple Silicon M-series)**: `CrustyFin-macos-arm64.dmg` or `CrustyFin-macos-arm64.app.zip` *(includes bundled MPV)*
+            - **macOS (Intel)**: `CrustyFin-macos-x64.dmg` or `CrustyFin-macos-x64.app.zip` *(includes bundled MPV)*
 
             ### Notes
-            - Requires [MPV](https://mpv.io/) (`brew install mpv` on macOS, or `MPV Player` on Windows).
             - The macOS `.app` bundle uses ad-hoc signing; on first launch use Right-Click -> Open (or run `xattr -cr /Applications/CrustyFin.app`).
           files: |
             release-assets/CrustyFin.exe
             release-assets/CrustyFin-windows-x86_64.zip
-            release-assets/CrustyFin-macos-universal.dmg
-            release-assets/CrustyFin-macos-universal.app.zip
+            release-assets/CrustyFin-macos-arm64.dmg
+            release-assets/CrustyFin-macos-arm64.app.zip
+            release-assets/CrustyFin-macos-x64.dmg
+            release-assets/CrustyFin-macos-x64.app.zip

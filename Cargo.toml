@@ -25,6 +25,7 @@ raw-window-handle = "0.6"
 urlencoding = "2.1"
 image = { version = "0.25", default-features = false }
 smallvec = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61", features = [

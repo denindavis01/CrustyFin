@@ -1,3 +1,4 @@
+pub mod app_updater;
 pub mod audio_ranker;
 pub mod cache;
 pub mod jellyfin;

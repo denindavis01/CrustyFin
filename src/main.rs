@@ -28,6 +28,7 @@ actions!(
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    backend::app_updater::cleanup_old_updater_files();
 
     Application::new()
         .with_assets(EmbeddedAssets)

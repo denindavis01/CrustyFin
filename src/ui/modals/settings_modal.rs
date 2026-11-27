@@ -1,12 +1,14 @@
 use gpui::{
-    Animation, AnimationExt, AppContext, Context, CursorStyle, Entity, IntoElement, MouseButton,
-    SharedString, Subscription, Window, div, prelude::*, px,
+    Animation, AnimationExt, App, AppContext, Context, CursorStyle, Entity, IntoElement,
+    MouseButton, SharedString, Subscription, Window, div, prelude::*, px,
 };
 use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::backend::{
+    app_updater::{self, AppUpdateApplyResult, AppUpdateInfo, GITHUB_RELEASES_URL},
     models::{HomeSectionKind, JellyfinServer, JellyfinSession, UiScaleMode},
+    mpv_runner::{self, MpvInstallSource, MpvLocalStatus, MpvReleaseInfo},
     normalizer::{is_probable_local_url, normalize_server_url, server_urls_equal},
 };
 use crate::ui::app_state::{CrustyFinState, SettingsTab};
@@ -60,6 +62,17 @@ pub struct SettingsModal {
     is_connecting: bool,
     connect_error: Option<String>,
     ping_states: HashMap<String, SettingsPingState>,
+    mpv_status: MpvLocalStatus,
+    mpv_latest: Option<MpvReleaseInfo>,
+    mpv_checking: bool,
+    mpv_installing: bool,
+    mpv_msg: Option<(String, bool)>,
+    app_update: Option<AppUpdateInfo>,
+    app_checking: bool,
+    app_installing: bool,
+    app_msg: Option<(String, bool)>,
+    gh_token_input: Entity<TextInput>,
+    show_token_input: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -77,6 +90,23 @@ impl SettingsModal {
         });
         let conn_user = cx.new(|cx| TextInput::new(cx).with_placeholder("Username"));
         let conn_pass = cx.new(|cx| TextInput::new(cx).with_placeholder("Password").password(true));
+        let saved_tok = app_state
+            .read(cx)
+            .cache
+            .get_setting("github_update_token")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let gh_token_input = cx.new(|cx| {
+            let mut inp = TextInput::new(cx)
+                .with_placeholder("github_pat_... (optional token for private repo)")
+                .monospace(true)
+                .password(true);
+            if !saved_tok.is_empty() {
+                inp = inp.with_initial_value(saved_tok);
+            }
+            inp
+        });
 
         let sub_local = cx.subscribe(&conn_local_url, |this, _, ev: &TextInputEvent, cx| {
             if matches!(ev, TextInputEvent::Submit(_)) {
@@ -98,7 +128,13 @@ impl SettingsModal {
                 this.connect_server(cx);
             }
         });
+        let sub_tok = cx.subscribe(&gh_token_input, |this, _, ev: &TextInputEvent, cx| {
+            if matches!(ev, TextInputEvent::Submit(_)) {
+                this.save_github_token(cx);
+            }
+        });
 
+        let mpv_status = mpv_runner::detect_mpv_status();
         let mut this = Self {
             app_state,
             tab,
@@ -110,10 +146,23 @@ impl SettingsModal {
             is_connecting: false,
             connect_error: None,
             ping_states: HashMap::new(),
-            _subs: vec![sub_local, sub_remote, sub_user, sub_pass],
+            mpv_status,
+            mpv_latest: None,
+            mpv_checking: false,
+            mpv_installing: false,
+            mpv_msg: None,
+            app_update: None,
+            app_checking: false,
+            app_installing: false,
+            app_msg: None,
+            gh_token_input,
+            show_token_input: false,
+            _subs: vec![sub_local, sub_remote, sub_user, sub_pass, sub_tok],
         };
         if tab == SettingsTab::Servers {
             this.ping_all_servers(cx);
+        } else if tab == SettingsTab::Engine {
+            this.refresh_engine_and_app_checks(cx);
         }
         this
     }
@@ -280,6 +329,215 @@ impl SettingsModal {
             });
         })
         .detach();
+    }
+
+    fn saved_github_token(&self, cx: &App) -> Option<String> {
+        self.app_state
+            .read(cx)
+            .cache
+            .get_setting("github_update_token")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn refresh_engine_and_app_checks(&mut self, cx: &mut Context<Self>) {
+        self.mpv_status = mpv_runner::detect_mpv_status();
+        if self.mpv_latest.is_none() && !self.mpv_checking {
+            self.check_mpv_update(cx);
+        }
+        if self.app_update.is_none() && !self.app_checking {
+            self.check_app_update(cx);
+        }
+        cx.notify();
+    }
+
+    fn check_mpv_update(&mut self, cx: &mut Context<Self>) {
+        if self.mpv_checking {
+            return;
+        }
+        self.mpv_status = mpv_runner::detect_mpv_status();
+        self.mpv_checking = true;
+        self.mpv_msg = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = crate::tokio_rt::run_tokio(async move {
+                mpv_runner::check_latest_mpv_release().await
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.mpv_checking = false;
+                this.mpv_status = mpv_runner::detect_mpv_status();
+                match res {
+                    Ok(rel) => {
+                        let has_upd = mpv_runner::mpv_update_available(&this.mpv_status, &rel);
+                        let msg = if this.mpv_status.path.is_none() {
+                            format!("Ready to install MPV {}", rel.tag_name)
+                        } else if has_upd {
+                            format!("Update available: MPV {}", rel.tag_name)
+                        } else {
+                            format!("MPV is up to date ({})", rel.tag_name)
+                        };
+                        this.mpv_latest = Some(rel);
+                        this.mpv_msg = Some((msg, false));
+                    }
+                    Err(e) => {
+                        this.mpv_msg = Some((format!("{:#}", e), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_or_update_mpv(&mut self, cx: &mut Context<Self>) {
+        if self.mpv_installing {
+            return;
+        }
+        self.mpv_installing = true;
+        self.mpv_msg = Some(("Downloading & installing official MPV...".into(), false));
+        let cached_release = self.mpv_latest.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = crate::tokio_rt::run_tokio(async move {
+                let rel = match cached_release {
+                    Some(r) => r,
+                    None => mpv_runner::check_latest_mpv_release().await?,
+                };
+                let status = mpv_runner::install_or_update_mpv(&rel).await?;
+                anyhow::Ok((rel, status))
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.mpv_installing = false;
+                match res {
+                    Ok((rel, status)) => {
+                        this.mpv_status = status;
+                        this.mpv_latest = Some(rel.clone());
+                        this.mpv_msg = Some((
+                            format!("Installed MPV {} cleanly", rel.tag_name),
+                            false,
+                        ));
+                        this.flash_saved(cx);
+                    }
+                    Err(e) => {
+                        this.mpv_status = mpv_runner::detect_mpv_status();
+                        this.mpv_msg = Some((format!("{:#}", e), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn check_app_update(&mut self, cx: &mut Context<Self>) {
+        if self.app_checking {
+            return;
+        }
+        self.app_checking = true;
+        self.app_msg = None;
+        let saved_tok = self.saved_github_token(cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = crate::tokio_rt::run_tokio(async move {
+                app_updater::check_for_app_update(saved_tok.as_deref()).await
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.app_checking = false;
+                match res {
+                    Ok(info) => {
+                        if info.auth_required {
+                            this.show_token_input = true;
+                        }
+                        this.app_update = Some(info);
+                    }
+                    Err(e) => {
+                        this.app_msg = Some((format!("{:#}", e), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_app_update(&mut self, cx: &mut Context<Self>) {
+        if self.app_installing {
+            return;
+        }
+        let Some(info) = self.app_update.clone() else {
+            self.check_app_update(cx);
+            return;
+        };
+        let saved_tok = self.saved_github_token(cx);
+        self.app_installing = true;
+        self.app_msg = Some(("Downloading release update from GitHub...".into(), false));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = crate::tokio_rt::run_tokio(async move {
+                app_updater::download_and_install_app_update(&info, saved_tok.as_deref()).await
+            })
+            .await;
+
+            let mut should_quit = false;
+            let _ = this.update(cx, |this, cx| {
+                this.app_installing = false;
+                match res {
+                    Ok(AppUpdateApplyResult::Restarting) => {
+                        this.app_msg = Some(("Update installed — restarting CrustyFin...".into(), false));
+                        should_quit = true;
+                    }
+                    Ok(AppUpdateApplyResult::Revealed(path)) => {
+                        this.app_msg = Some((
+                            format!("Downloaded update to {} (close & launch new build)", path.display()),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        this.app_msg = Some((format!("{:#}", e), true));
+                    }
+                }
+                cx.notify();
+            });
+            if should_quit {
+                let _ = cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    }
+
+    fn save_github_token(&mut self, cx: &mut Context<Self>) {
+        let raw = self.gh_token_input.read(cx).text().trim().to_string();
+        self.app_state.update(cx, |s, _| {
+            if raw.is_empty() {
+                let _ = s.cache.delete_setting("github_update_token");
+            } else {
+                let _ = s.cache.set_setting("github_update_token", &raw);
+            }
+        });
+        self.show_token_input = false;
+        self.flash_saved(cx);
+        self.check_app_update(cx);
+    }
+
+    fn clear_github_token(&mut self, cx: &mut Context<Self>) {
+        self.gh_token_input.update(cx, |inp, cx| inp.set_text("", cx));
+        self.app_state.update(cx, |s, _| {
+            let _ = s.cache.delete_setting("github_update_token");
+        });
+        self.show_token_input = false;
+        self.check_app_update(cx);
     }
 }
 
@@ -460,7 +718,7 @@ impl Render for SettingsModal {
                             })))
                             .child(settings_tab_btn("st-t-eng", "MPV Engine & Hardware", IconName::Cpu, self.tab == SettingsTab::Engine, ui_scale, cx.listener(|this, _, _, cx| {
                                 this.tab = SettingsTab::Engine;
-                                cx.notify();
+                                this.refresh_engine_and_app_checks(cx);
                             }))),
                     )
                     // Scrollable Body
@@ -1684,7 +1942,840 @@ impl Render for SettingsModal {
                                                 ),
                                         )
                                 }
-                                SettingsTab::Engine => body
+                                SettingsTab::Engine => {
+                                    let mpv_status = self.mpv_status.clone();
+                                    let mpv_latest = self.mpv_latest.clone();
+                                    let mpv_has_update = mpv_latest
+                                        .as_ref()
+                                        .map(|r| mpv_runner::mpv_update_available(&mpv_status, r))
+                                        .unwrap_or(false);
+                                    let mpv_is_installed = mpv_status.path.is_some();
+                                    let mpv_checking = self.mpv_checking;
+                                    let mpv_installing = self.mpv_installing;
+                                    let mpv_msg = self.mpv_msg.clone();
+                                    let mpv_managed_dir = mpv_status.managed_dir.clone();
+
+                                    let app_update = self.app_update.clone();
+                                    let app_checking = self.app_checking;
+                                    let app_installing = self.app_installing;
+                                    let app_msg = self.app_msg.clone();
+                                    let show_token_input = self.show_token_input;
+                                    let has_saved_tok = self.saved_github_token(cx).is_some();
+                                    let release_url = app_update
+                                        .as_ref()
+                                        .map(|u| u.release_url.clone())
+                                        .unwrap_or_else(|| GITHUB_RELEASES_URL.to_string());
+                                    let can_install_app = app_update
+                                        .as_ref()
+                                        .map(|u| {
+                                            u.update_available
+                                                && (u.asset_download_url.is_some()
+                                                    || u.asset_api_url.is_some())
+                                        })
+                                        .unwrap_or(false);
+                                    let app_update_tag = app_update
+                                        .as_ref()
+                                        .and_then(|u| u.latest_tag.clone())
+                                        .unwrap_or_default();
+
+                                    body
+                                    // Managed MPV Engine Installer & Updater
+                                    .child(
+                                        div()
+                                            .p(px(metrics.s(16.)))
+                                            .rounded(radii::control())
+                                            .bg(colors::modal_wizard())
+                                            .border_1()
+                                            .border_color(if mpv_is_installed {
+                                                colors::border_subtle()
+                                            } else {
+                                                colors::amber_border()
+                                            })
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(metrics.s(10.)))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(metrics.s(10.)))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(metrics.s(8.)))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(metrics.s(12.)))
+                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                    .text_color(colors::text_muted())
+                                                                    .child("MPV PLAYBACK ENGINE"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px(px(metrics.s(8.)))
+                                                                    .py(px(metrics.s(2.)))
+                                                                    .rounded(radii::pill())
+                                                                    .bg(match mpv_status.source {
+                                                                        MpvInstallSource::Managed
+                                                                        | MpvInstallSource::Bundled => {
+                                                                            colors::emerald_tint()
+                                                                        }
+                                                                        MpvInstallSource::System => {
+                                                                            colors::pill_surface()
+                                                                        }
+                                                                        MpvInstallSource::NotFound => {
+                                                                            colors::amber_tint()
+                                                                        }
+                                                                    })
+                                                                    .border_1()
+                                                                    .border_color(match mpv_status.source {
+                                                                        MpvInstallSource::Managed
+                                                                        | MpvInstallSource::Bundled => {
+                                                                            colors::emerald_border()
+                                                                        }
+                                                                        MpvInstallSource::System => {
+                                                                            colors::border_subtle()
+                                                                        }
+                                                                        MpvInstallSource::NotFound => {
+                                                                            colors::amber_border()
+                                                                        }
+                                                                    })
+                                                                    .text_size(px(metrics.s(10.)))
+                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                    .text_color(match mpv_status.source {
+                                                                        MpvInstallSource::Managed
+                                                                        | MpvInstallSource::Bundled => {
+                                                                            colors::emerald_light()
+                                                                        }
+                                                                        MpvInstallSource::System => {
+                                                                            colors::text_secondary()
+                                                                        }
+                                                                        MpvInstallSource::NotFound => {
+                                                                            colors::amber_light()
+                                                                        }
+                                                                    })
+                                                                    .child(mpv_status.source.label()),
+                                                            )
+                                                            .when_some(mpv_status.version.clone(), |r, ver| {
+                                                                r.child(
+                                                                    div()
+                                                                        .font_family(theme::FONT_MONO)
+                                                                        .text_size(px(metrics.s(11.)))
+                                                                        .text_color(colors::white())
+                                                                        .child(ver),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(metrics.s(8.)))
+                                                            .child({
+                                                                let primary_cta = !mpv_is_installed || mpv_has_update;
+                                                                let inst_t = transitions::is_hover_animated("st-mpv-install");
+                                                                let btn_label = if mpv_installing {
+                                                                    "Installing..."
+                                                                } else if !mpv_is_installed {
+                                                                    "Install MPV"
+                                                                } else if mpv_has_update {
+                                                                    "Update MPV"
+                                                                } else {
+                                                                    "Reinstall Managed"
+                                                                };
+                                                                div()
+                                                                    .id("st-mpv-install")
+                                                                    .relative()
+                                                                    .cursor(CursorStyle::PointingHand)
+                                                                    .px(px(metrics.s(12.)))
+                                                                    .py(px(metrics.s(5.)))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(metrics.s(6.)))
+                                                                    .text_size(px(metrics.s(11.)))
+                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                    .text_color(if primary_cta {
+                                                                        colors::black()
+                                                                    } else {
+                                                                        lerp_hsla(
+                                                                            colors::text_secondary(),
+                                                                            colors::white(),
+                                                                            inst_t,
+                                                                        )
+                                                                    })
+                                                                    .on_hover(|hovered, window, cx| {
+                                                                        transitions::set_target(
+                                                                            "st-mpv-install",
+                                                                            if *hovered { 1.0 } else { 0.0 },
+                                                                            170,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.install_or_update_mpv(cx);
+                                                                    }))
+                                                                    .child(hover_pill_layer(
+                                                                        inst_t,
+                                                                        1.5 * ui_scale,
+                                                                        radii::pill(),
+                                                                        if primary_cta {
+                                                                            lerp_hsla(
+                                                                                colors::white(),
+                                                                                gpui::rgb(0xF4F4F5).into(),
+                                                                                inst_t,
+                                                                            )
+                                                                        } else {
+                                                                            lerp_hsla(
+                                                                                colors::pill_surface(),
+                                                                                colors::pill_hover(),
+                                                                                inst_t,
+                                                                            )
+                                                                        },
+                                                                        if primary_cta {
+                                                                            colors::white()
+                                                                        } else {
+                                                                            lerp_hsla(
+                                                                                colors::border_subtle(),
+                                                                                colors::border_strong(),
+                                                                                inst_t,
+                                                                            )
+                                                                        },
+                                                                        colors::white(),
+                                                                        if primary_cta { 0.30 } else { 0.20 },
+                                                                    ))
+                                                                    .child(icon(
+                                                                        IconName::CloudDownload,
+                                                                        metrics.s(12.),
+                                                                        if primary_cta {
+                                                                            colors::black()
+                                                                        } else {
+                                                                            lerp_hsla(
+                                                                                colors::text_muted(),
+                                                                                colors::white(),
+                                                                                inst_t,
+                                                                            )
+                                                                        },
+                                                                    ))
+                                                                    .child(btn_label)
+                                                            })
+                                                            .child({
+                                                                let chk_t = transitions::is_hover_animated("st-mpv-check");
+                                                                div()
+                                                                    .id("st-mpv-check")
+                                                                    .relative()
+                                                                    .cursor(CursorStyle::PointingHand)
+                                                                    .px(px(metrics.s(10.)))
+                                                                    .py(px(metrics.s(5.)))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(metrics.s(5.)))
+                                                                    .text_size(px(metrics.s(11.)))
+                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                    .text_color(lerp_hsla(
+                                                                        colors::text_secondary(),
+                                                                        colors::white(),
+                                                                        chk_t,
+                                                                    ))
+                                                                    .on_hover(|hovered, window, cx| {
+                                                                        transitions::set_target(
+                                                                            "st-mpv-check",
+                                                                            if *hovered { 1.0 } else { 0.0 },
+                                                                            170,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.check_mpv_update(cx);
+                                                                    }))
+                                                                    .child(hover_pill_layer(
+                                                                        chk_t,
+                                                                        1.5 * ui_scale,
+                                                                        radii::pill(),
+                                                                        lerp_hsla(
+                                                                            colors::pill_surface(),
+                                                                            colors::pill_hover(),
+                                                                            chk_t,
+                                                                        ),
+                                                                        lerp_hsla(
+                                                                            colors::border_subtle(),
+                                                                            colors::border_strong(),
+                                                                            chk_t,
+                                                                        ),
+                                                                        colors::white(),
+                                                                        0.20,
+                                                                    ))
+                                                                    .child(icon(
+                                                                        IconName::RefreshCw,
+                                                                        metrics.s(11.),
+                                                                        lerp_hsla(
+                                                                            colors::text_muted(),
+                                                                            colors::white(),
+                                                                            chk_t,
+                                                                        ),
+                                                                    ))
+                                                                    .child(if mpv_checking { "Checking..." } else { "Check" })
+                                                            })
+                                                            .child({
+                                                                let fld_t = transitions::is_hover_animated("st-mpv-folder");
+                                                                let dir_open = mpv_managed_dir.clone();
+                                                                div()
+                                                                    .id("st-mpv-folder")
+                                                                    .relative()
+                                                                    .cursor(CursorStyle::PointingHand)
+                                                                    .size(px(metrics.s(26.)))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .on_hover(|hovered, window, cx| {
+                                                                        transitions::set_target(
+                                                                            "st-mpv-folder",
+                                                                            if *hovered { 1.0 } else { 0.0 },
+                                                                            165,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .on_click(move |_, _, _| {
+                                                                        let _ = app_updater::open_directory(&dir_open);
+                                                                    })
+                                                                    .child(hover_pill_layer(
+                                                                        fld_t,
+                                                                        1.3 * ui_scale,
+                                                                        radii::pill(),
+                                                                        lerp_hsla(
+                                                                            colors::pill_surface(),
+                                                                            colors::pill_hover(),
+                                                                            fld_t,
+                                                                        ),
+                                                                        lerp_hsla(
+                                                                            colors::border_subtle(),
+                                                                            colors::border_strong(),
+                                                                            fld_t,
+                                                                        ),
+                                                                        colors::white(),
+                                                                        0.18,
+                                                                    ))
+                                                                    .child(icon(
+                                                                        IconName::FolderTree,
+                                                                        metrics.s(12.),
+                                                                        lerp_hsla(
+                                                                            colors::text_muted(),
+                                                                            colors::white(),
+                                                                            fld_t,
+                                                                        ),
+                                                                    ))
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(theme::FONT_MONO)
+                                                    .text_size(px(metrics.s(11.)))
+                                                    .text_color(colors::text_muted())
+                                                    .truncate()
+                                                    .child(match &mpv_status.path {
+                                                        Some(p) => format!("Binary: {}", p),
+                                                        None => format!(
+                                                            "Not installed — will install to {}",
+                                                            mpv_status.managed_dir.display()
+                                                        ),
+                                                    }),
+                                            )
+                                            .when_some(mpv_msg.or_else(|| {
+                                                mpv_latest.as_ref().map(|rel| {
+                                                    let sz = rel
+                                                        .size_bytes
+                                                        .map(|b| format!(" ({:.1} MB)", b as f64 / 1_048_576.0))
+                                                        .unwrap_or_default();
+                                                    (
+                                                        format!(
+                                                            "Latest official build: {} — {}{}",
+                                                            rel.tag_name, rel.asset_name, sz
+                                                        ),
+                                                        false,
+                                                    )
+                                                })
+                                            }), |c, (msg, is_err)| {
+                                                c.child(
+                                                    div()
+                                                        .text_size(px(metrics.s(11.)))
+                                                        .text_color(if is_err {
+                                                            colors::red_light()
+                                                        } else if mpv_has_update {
+                                                            colors::amber_light()
+                                                        } else {
+                                                            colors::emerald_light()
+                                                        })
+                                                        .child(msg),
+                                                )
+                                            }),
+                                    )
+                                    // CrustyFin App Updater calling back to GitHub
+                                    .child(
+                                        div()
+                                            .p(px(metrics.s(16.)))
+                                            .rounded(radii::control())
+                                            .bg(colors::modal_wizard())
+                                            .border_1()
+                                            .border_color(if can_install_app {
+                                                colors::emerald_border()
+                                            } else {
+                                                colors::border_subtle()
+                                            })
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(metrics.s(10.)))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(metrics.s(10.)))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(metrics.s(8.)))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(metrics.s(12.)))
+                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                    .text_color(colors::text_muted())
+                                                                    .child("CRUSTYFIN APP UPDATES"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px(px(metrics.s(8.)))
+                                                                    .py(px(metrics.s(2.)))
+                                                                    .rounded(radii::pill())
+                                                                    .bg(colors::pill_surface())
+                                                                    .border_1()
+                                                                    .border_color(colors::border_subtle())
+                                                                    .font_family(theme::FONT_MONO)
+                                                                    .text_size(px(metrics.s(10.)))
+                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                    .text_color(colors::white())
+                                                                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                                                            )
+                                                            .when_some(app_update.as_ref().and_then(|u| u.auth_source), |r, src| {
+                                                                r.child(
+                                                                    div()
+                                                                        .font_family(theme::FONT_MONO)
+                                                                        .text_size(px(metrics.s(10.)))
+                                                                        .text_color(colors::text_muted())
+                                                                        .child(src),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .gap(px(metrics.s(8.)))
+                                                            .when(can_install_app, |r| {
+                                                                let inst_t = transitions::is_hover_animated("st-app-install");
+                                                                let tag = app_update_tag.clone();
+                                                                r.child(
+                                                                    div()
+                                                                        .id("st-app-install")
+                                                                        .relative()
+                                                                        .cursor(CursorStyle::PointingHand)
+                                                                        .px(px(metrics.s(12.)))
+                                                                        .py(px(metrics.s(5.)))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(metrics.s(6.)))
+                                                                        .text_size(px(metrics.s(11.)))
+                                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                                        .text_color(colors::black())
+                                                                        .on_hover(|hovered, window, cx| {
+                                                                            transitions::set_target(
+                                                                                "st-app-install",
+                                                                                if *hovered { 1.0 } else { 0.0 },
+                                                                                170,
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        })
+                                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                                            this.install_app_update(cx);
+                                                                        }))
+                                                                        .child(hover_pill_layer(
+                                                                            inst_t,
+                                                                            1.5 * ui_scale,
+                                                                            radii::pill(),
+                                                                            lerp_hsla(
+                                                                                colors::white(),
+                                                                                gpui::rgb(0xF4F4F5).into(),
+                                                                                inst_t,
+                                                                            ),
+                                                                            colors::white(),
+                                                                            colors::white(),
+                                                                            0.30,
+                                                                        ))
+                                                                        .child(icon(IconName::CloudDownload, metrics.s(12.), colors::black()))
+                                                                        .child(if app_installing {
+                                                                            "Updating...".to_string()
+                                                                        } else {
+                                                                            format!("Update to {}", tag)
+                                                                        }),
+                                                                )
+                                                            })
+                                                            .child({
+                                                                let chk_t = transitions::is_hover_animated("st-app-check");
+                                                                div()
+                                                                    .id("st-app-check")
+                                                                    .relative()
+                                                                    .cursor(CursorStyle::PointingHand)
+                                                                    .px(px(metrics.s(10.)))
+                                                                    .py(px(metrics.s(5.)))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(metrics.s(5.)))
+                                                                    .text_size(px(metrics.s(11.)))
+                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                    .text_color(lerp_hsla(
+                                                                        colors::text_secondary(),
+                                                                        colors::white(),
+                                                                        chk_t,
+                                                                    ))
+                                                                    .on_hover(|hovered, window, cx| {
+                                                                        transitions::set_target(
+                                                                            "st-app-check",
+                                                                            if *hovered { 1.0 } else { 0.0 },
+                                                                            170,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.check_app_update(cx);
+                                                                    }))
+                                                                    .child(hover_pill_layer(
+                                                                        chk_t,
+                                                                        1.5 * ui_scale,
+                                                                        radii::pill(),
+                                                                        lerp_hsla(
+                                                                            colors::pill_surface(),
+                                                                            colors::pill_hover(),
+                                                                            chk_t,
+                                                                        ),
+                                                                        lerp_hsla(
+                                                                            colors::border_subtle(),
+                                                                            colors::border_strong(),
+                                                                            chk_t,
+                                                                        ),
+                                                                        colors::white(),
+                                                                        0.20,
+                                                                    ))
+                                                                    .child(icon(
+                                                                        IconName::RefreshCw,
+                                                                        metrics.s(11.),
+                                                                        lerp_hsla(
+                                                                            colors::text_muted(),
+                                                                            colors::white(),
+                                                                            chk_t,
+                                                                        ),
+                                                                    ))
+                                                                    .child(if app_checking {
+                                                                        "Checking..."
+                                                                    } else {
+                                                                        "Check GitHub"
+                                                                    })
+                                                            })
+                                                            .child({
+                                                                let lnk_t = transitions::is_hover_animated("st-app-gh-link");
+                                                                let url_open = release_url.clone();
+                                                                div()
+                                                                    .id("st-app-gh-link")
+                                                                    .relative()
+                                                                    .cursor(CursorStyle::PointingHand)
+                                                                    .px(px(metrics.s(10.)))
+                                                                    .py(px(metrics.s(5.)))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(metrics.s(5.)))
+                                                                    .text_size(px(metrics.s(11.)))
+                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                    .text_color(colors::white())
+                                                                    .on_hover(|hovered, window, cx| {
+                                                                        transitions::set_target(
+                                                                            "st-app-gh-link",
+                                                                            if *hovered { 1.0 } else { 0.0 },
+                                                                            170,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .on_click(move |_, _, _| {
+                                                                        let _ = app_updater::open_external_url(&url_open);
+                                                                    })
+                                                                    .child(hover_pill_layer(
+                                                                        lnk_t,
+                                                                        1.5 * ui_scale,
+                                                                        radii::pill(),
+                                                                        lerp_hsla(
+                                                                            colors::pill_surface(),
+                                                                            colors::pill_hover(),
+                                                                            lnk_t,
+                                                                        ),
+                                                                        lerp_hsla(
+                                                                            colors::border_subtle(),
+                                                                            colors::border_strong(),
+                                                                            lnk_t,
+                                                                        ),
+                                                                        colors::white(),
+                                                                        0.20,
+                                                                    ))
+                                                                    .child("GitHub Releases ↗")
+                                                            })
+                                                            .child({
+                                                                let tok_t = transitions::is_hover_animated("st-app-tok-toggle");
+                                                                div()
+                                                                    .id("st-app-tok-toggle")
+                                                                    .relative()
+                                                                    .cursor(CursorStyle::PointingHand)
+                                                                    .px(px(metrics.s(10.)))
+                                                                    .py(px(metrics.s(5.)))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(metrics.s(5.)))
+                                                                    .text_size(px(metrics.s(11.)))
+                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                    .text_color(if has_saved_tok {
+                                                                        colors::emerald_light()
+                                                                    } else {
+                                                                        lerp_hsla(
+                                                                            colors::text_secondary(),
+                                                                            colors::white(),
+                                                                            tok_t,
+                                                                        )
+                                                                    })
+                                                                    .on_hover(|hovered, window, cx| {
+                                                                        transitions::set_target(
+                                                                            "st-app-tok-toggle",
+                                                                            if *hovered { 1.0 } else { 0.0 },
+                                                                            165,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.show_token_input = !this.show_token_input;
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .child(hover_pill_layer(
+                                                                        tok_t,
+                                                                        1.5 * ui_scale,
+                                                                        radii::pill(),
+                                                                        if has_saved_tok {
+                                                                            colors::emerald_tint()
+                                                                        } else {
+                                                                            lerp_hsla(
+                                                                                colors::pill_surface(),
+                                                                                colors::pill_hover(),
+                                                                                tok_t,
+                                                                            )
+                                                                        },
+                                                                        if has_saved_tok {
+                                                                            colors::emerald_border()
+                                                                        } else {
+                                                                            lerp_hsla(
+                                                                                colors::border_subtle(),
+                                                                                colors::border_strong(),
+                                                                                tok_t,
+                                                                            )
+                                                                        },
+                                                                        if has_saved_tok {
+                                                                            colors::emerald_light()
+                                                                        } else {
+                                                                            colors::white()
+                                                                        },
+                                                                        0.18,
+                                                                    ))
+                                                                    .child(icon(
+                                                                        IconName::KeyRound,
+                                                                        metrics.s(11.),
+                                                                        if has_saved_tok {
+                                                                            colors::emerald_light()
+                                                                        } else {
+                                                                            colors::text_muted()
+                                                                        },
+                                                                    ))
+                                                                    .child(if has_saved_tok { "Token" } else { "Auth" })
+                                                            }),
+                                                    ),
+                                            )
+                                            .child({
+                                                let (status_txt, status_col) = if let Some((msg, is_err)) = app_msg {
+                                                    (
+                                                        msg,
+                                                        if is_err {
+                                                            colors::red_light()
+                                                        } else {
+                                                            colors::emerald_light()
+                                                        },
+                                                    )
+                                                } else if app_checking {
+                                                    (
+                                                        "Checking GitHub Releases (github.com/denindavis01/CrustyFin)...".into(),
+                                                        colors::text_muted(),
+                                                    )
+                                                } else if let Some(u) = &app_update {
+                                                    if u.auth_required {
+                                                        (
+                                                            "Private GitHub repo — use the Releases link above, `gh auth login`, or save a read-only GitHub token for 1-click updates.".into(),
+                                                            colors::amber_light(),
+                                                        )
+                                                    } else if let Some(tag) = &u.latest_tag {
+                                                        let date_s = u
+                                                            .published_at
+                                                            .as_deref()
+                                                            .map(|d| format!(" • {}", d))
+                                                            .unwrap_or_default();
+                                                        let asset_s = match (&u.asset_name, u.asset_size_bytes) {
+                                                            (Some(n), Some(b)) => format!(" • {} ({:.1} MB)", n, b as f64 / 1_048_576.0),
+                                                            (Some(n), None) => format!(" • {}", n),
+                                                            _ => String::new(),
+                                                        };
+                                                        if u.update_available {
+                                                            (
+                                                                format!(
+                                                                    "New release {} available (current v{}){}{}",
+                                                                    tag, u.current_version, date_s, asset_s
+                                                                ),
+                                                                colors::emerald_light(),
+                                                            )
+                                                        } else {
+                                                            (
+                                                                format!(
+                                                                    "Up to date — GitHub latest is {}{}",
+                                                                    tag, date_s
+                                                                ),
+                                                                colors::emerald_light(),
+                                                            )
+                                                        }
+                                                    } else {
+                                                        (
+                                                            "No GitHub releases found yet.".into(),
+                                                            colors::text_muted(),
+                                                        )
+                                                    }
+                                                } else {
+                                                    (
+                                                        format!("Checks {} on GitHub for new releases.", GITHUB_RELEASES_URL),
+                                                        colors::text_muted(),
+                                                    )
+                                                };
+                                                div()
+                                                    .text_size(px(metrics.s(11.)))
+                                                    .text_color(status_col)
+                                                    .child(status_txt)
+                                            })
+                                            .when(show_token_input, |card| {
+                                                card.child(
+                                                    div()
+                                                        .pt(px(metrics.s(4.)))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(metrics.s(8.)))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .h(px(metrics.s(34.)))
+                                                                .px(px(metrics.s(10.)))
+                                                                .rounded(radii::control())
+                                                                .bg(colors::surface())
+                                                                .border_1()
+                                                                .border_color(colors::border_medium())
+                                                                .flex()
+                                                                .items_center()
+                                                                .child(div().flex_1().h(px(metrics.s(20.))).child(self.gh_token_input.clone())),
+                                                        )
+                                                        .child({
+                                                            let sv_t = transitions::is_hover_animated("st-app-tok-save");
+                                                            div()
+                                                                .id("st-app-tok-save")
+                                                                .relative()
+                                                                .cursor(CursorStyle::PointingHand)
+                                                                .px(px(metrics.s(12.)))
+                                                                .py(px(metrics.s(6.)))
+                                                                .flex()
+                                                                .items_center()
+                                                                .text_size(px(metrics.s(11.)))
+                                                                .font_weight(gpui::FontWeight::BOLD)
+                                                                .text_color(colors::black())
+                                                                .on_hover(|hovered, window, cx| {
+                                                                    transitions::set_target(
+                                                                        "st-app-tok-save",
+                                                                        if *hovered { 1.0 } else { 0.0 },
+                                                                        165,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                })
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.save_github_token(cx);
+                                                                }))
+                                                                .child(hover_pill_layer(
+                                                                    sv_t,
+                                                                    1.3 * ui_scale,
+                                                                    radii::pill(),
+                                                                    colors::white(),
+                                                                    colors::white(),
+                                                                    colors::white(),
+                                                                    0.24,
+                                                                ))
+                                                                .child("Save Token")
+                                                        })
+                                                        .when(has_saved_tok, |row| {
+                                                            let clr_t = transitions::is_hover_animated("st-app-tok-clear");
+                                                            row.child(
+                                                                div()
+                                                                    .id("st-app-tok-clear")
+                                                                    .relative()
+                                                                    .cursor(CursorStyle::PointingHand)
+                                                                    .px(px(metrics.s(10.)))
+                                                                    .py(px(metrics.s(6.)))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .text_size(px(metrics.s(11.)))
+                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                    .text_color(colors::red_light())
+                                                                    .on_hover(|hovered, window, cx| {
+                                                                        transitions::set_target(
+                                                                            "st-app-tok-clear",
+                                                                            if *hovered { 1.0 } else { 0.0 },
+                                                                            165,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.clear_github_token(cx);
+                                                                    }))
+                                                                    .child(hover_pill_layer(
+                                                                        clr_t,
+                                                                        1.3 * ui_scale,
+                                                                        radii::pill(),
+                                                                        colors::pill_surface(),
+                                                                        colors::border_subtle(),
+                                                                        colors::red_light(),
+                                                                        0.18,
+                                                                    ))
+                                                                    .child("Clear"),
+                                                            )
+                                                        }),
+                                                )
+                                            }),
+                                    )
                                     .child(
                                         div()
                                             .flex()
@@ -1849,7 +2940,8 @@ impl Render for SettingsModal {
                                                     })
                                                     .child(if mpv.audio_passthrough { "ENABLED" } else { "DISABLED" }),
                                             ),
-                                    ),
+                                    )
+                                }
                             }),
                     )
                     .with_animation(

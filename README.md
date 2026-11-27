@@ -65,8 +65,10 @@ The native release binary is written to `target/release/crustyfin`.
 ### Automated CI & Releases
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) automatically runs tests and builds release artifacts on every push to `main` or manual **workflow_dispatch**:
-- **Windows (`x86_64`)**: `CrustyFin.exe` and `CrustyFin-windows-x86_64.zip`
-- **macOS Universal (`arm64` + `x86_64`)**: `CrustyFin-macos-universal.dmg` and `CrustyFin-macos-universal.app.zip`
+- **Windows (`x86_64`)**: `CrustyFin-windows-x86_64.zip` *(with bundled MPV)* and standalone `CrustyFin.exe`
+- **macOS (`arm64` & `x86_64`)**: `CrustyFin-macos-arm64.dmg` / `.app.zip` and `CrustyFin-macos-x64.dmg` / `.app.zip` *(each with bundled `mpv.app`)*
+
+Both **MPV Engine Updates** and **CrustyFin App Updates (GitHub)** can also be managed directly in **Settings → MPV Engine & Hardware**.
 
 Pushing a version tag (e.g. `git tag v0.2.0 && git push origin v0.2.0`) automatically publishes a GitHub Release with all Windows and macOS downloads attached.
 

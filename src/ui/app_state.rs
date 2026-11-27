@@ -2054,6 +2054,16 @@ impl CrustyFinState {
             item.title.clone()
         };
 
+        if mpv_runner::find_mpv_binary().is_none() {
+            self.active_modal = Some(ActiveModal::Settings(SettingsTab::Engine));
+            self.show_toast(
+                "MPV engine not installed — install it in Engine & Updates",
+                true,
+                cx,
+            );
+            return;
+        }
+
         let jf = self.jellyfin.clone();
         let url = sess.server_url;
         let tok = sess.token.clone();
