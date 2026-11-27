@@ -61,6 +61,45 @@ pub fn set_client_device_id(device_id: &str) {
     }
 }
 
+pub fn client_device_name() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macOS Desktop"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Windows Desktop"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "Desktop"
+    }
+}
+
+pub fn client_device_prefix() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "crustyfin-mac"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "crustyfin-win"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "crustyfin-desktop"
+    }
+}
+
+pub fn client_host_label() -> Option<String> {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .or_else(|_| std::env::var("USER"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Return a single stable DeviceId for this CrustyFin installation across all
 /// server URLs (LAN and remote HTTPS) so switching endpoints reuses one session
 /// instead of registering duplicate Jellyfin devices.
@@ -70,14 +109,12 @@ pub fn client_device_id(fallback_server_url: &str) -> String {
             return id.clone();
         }
     }
-    if let Ok(computer) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
-        let trimmed = computer.trim();
-        if !trimmed.is_empty() {
-            return format!(
-                "crustyfin-win-{}",
-                fnv1a64_hex(trimmed.to_ascii_lowercase().as_bytes())
-            );
-        }
+    if let Some(host) = client_host_label() {
+        return format!(
+            "{}-{}",
+            client_device_prefix(),
+            fnv1a64_hex(host.to_ascii_lowercase().as_bytes())
+        );
     }
     device_id_for_server(fallback_server_url)
 }
@@ -729,6 +766,6 @@ mod tests {
         let dev_a = client_device_id("http://192.168.2.104:8096");
         let dev_b = client_device_id("https://jelly.denindavis.com");
         assert_eq!(dev_a, dev_b);
-        assert!(dev_a.starts_with("crustyfin-win-"));
+        assert!(dev_a.starts_with(&format!("{}-", client_device_prefix())));
     }
 }

@@ -330,8 +330,15 @@ pub struct MpvEngineSettings {
 
 impl Default for MpvEngineSettings {
     fn default() -> Self {
+        #[cfg(target_os = "macos")]
+        let hwdec = "videotoolbox".to_string();
+        #[cfg(target_os = "windows")]
+        let hwdec = "nvdec".to_string();
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let hwdec = "auto-safe".to_string();
+
         Self {
-            hwdec: "nvdec".to_string(),
+            hwdec,
             cache_size: "2048".to_string(),
             audio_passthrough: true,
         }

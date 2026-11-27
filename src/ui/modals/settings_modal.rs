@@ -1702,33 +1702,49 @@ impl Render for SettingsModal {
                                                     .flex()
                                                     .flex_wrap()
                                                     .gap(px(8.))
-                                                    .children(
-                                                        [
+                                                    .children({
+                                                        #[cfg(target_os = "macos")]
+                                                        let hw_opts = [
+                                                            ("videotoolbox", "VideoToolbox (macOS)"),
+                                                            ("auto-safe", "Auto Safe"),
+                                                        ];
+                                                        #[cfg(target_os = "windows")]
+                                                        let hw_opts = [
                                                             ("nvdec", "NVDEC (NVIDIA CUDA)"),
                                                             ("d3d11va", "D3D11VA (DirectX 11)"),
                                                             ("vulkan", "Vulkan"),
                                                             ("auto-safe", "Auto Safe"),
-                                                        ]
-                                                        .into_iter()
-                                                        .map(|(val, label)| {
-                                                            let active = mpv.hwdec == val;
-                                                            let v = val.to_string();
-                                                            option_pill(
-                                                                SharedString::from(format!("st-hw-{}", val)),
-                                                                label,
-                                                                active,
-                                                                ui_scale,
-                                                                cx.listener(move |this, _, _, cx| {
-                                                                    this.app_state.update(cx, |s, cx| {
-                                                                        s.mpv_settings.hwdec = v.clone();
-                                                                        let _ = s.cache.set_mpv_settings(&s.mpv_settings);
-                                                                        cx.notify();
-                                                                    });
-                                                                    this.flash_saved(cx);
-                                                                }),
-                                                            )
-                                                        }),
-                                                    ),
+                                                        ];
+                                                        #[cfg(not(any(
+                                                            target_os = "windows",
+                                                            target_os = "macos"
+                                                        )))]
+                                                        let hw_opts = [
+                                                            ("vaapi", "VAAPI"),
+                                                            ("vulkan", "Vulkan"),
+                                                            ("auto-safe", "Auto Safe"),
+                                                        ];
+                                                        hw_opts
+                                                            .into_iter()
+                                                            .map(|(val, label)| {
+                                                                let active = mpv.hwdec == val;
+                                                                let v = val.to_string();
+                                                                option_pill(
+                                                                    SharedString::from(format!("st-hw-{}", val)),
+                                                                    label,
+                                                                    active,
+                                                                    ui_scale,
+                                                                    cx.listener(move |this, _, _, cx| {
+                                                                        this.app_state.update(cx, |s, cx| {
+                                                                            s.mpv_settings.hwdec = v.clone();
+                                                                            let _ = s.cache.set_mpv_settings(&s.mpv_settings);
+                                                                            cx.notify();
+                                                                        });
+                                                                        this.flash_saved(cx);
+                                                                    }),
+                                                                )
+                                                            })
+                                                    }),
                                             ),
                                     )
                                     .child(

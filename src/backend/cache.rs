@@ -68,10 +68,31 @@ fn resolve_endpoints_for_write(server: &JellyfinServer, clean_active_url: &str) 
 }
 
 pub fn default_cache_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(std::env::temp_dir);
+
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|home| home.join("Library").join("Application Support"))
+        .unwrap_or_else(std::env::temp_dir);
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|home| home.join(".local").join("share"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+
     base.join("CrustyFin")
 }
 
@@ -179,17 +200,16 @@ impl CacheManager {
                 return migrated;
             }
         }
-        let host = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| "desktop".to_string());
+        let host = super::normalizer::client_host_label()
+            .unwrap_or_else(|| "desktop".to_string());
         let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        let seed = format!("{}:{}:{}", host.trim(), std::process::id(), nanos);
+        let seed = format!("{}:{}:{}", host, std::process::id(), nanos);
         let mut hash: u64 = 0xcbf29ce484222325;
         for b in seed.as_bytes() {
             hash ^= *b as u64;
             hash = hash.wrapping_mul(0x100000001b3);
         }
-        let generated = format!("crustyfin-win-{:016x}", hash);
+        let generated = format!("{}-{:016x}", super::normalizer::client_device_prefix(), hash);
         let _ = self.set_setting("client_device_id", &generated);
         generated
     }

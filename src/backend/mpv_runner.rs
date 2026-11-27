@@ -2,12 +2,34 @@ use std::path::Path;
 use std::process::Command;
 
 pub fn find_mpv_binary() -> Option<String> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            #[cfg(target_os = "windows")]
+            let sidecar = dir.join("mpv.exe");
+            #[cfg(not(target_os = "windows"))]
+            let sidecar = dir.join("mpv");
+            if sidecar.exists() {
+                return Some(sidecar.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
     let candidates = [
         r"C:\Program Files\MPV Player\mpv.exe",
         r"C:\Program Files (x86)\mpv-x86_64-pc-windows-msvc\mpv.exe",
         r"C:\Program Files\mpv\mpv.exe",
         r"C:\mpv\mpv.exe",
     ];
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        "/opt/homebrew/bin/mpv",
+        "/usr/local/bin/mpv",
+        "/Applications/mpv.app/Contents/MacOS/mpv",
+        "/opt/local/bin/mpv",
+    ];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let candidates = ["/usr/bin/mpv", "/usr/local/bin/mpv"];
 
     for c in candidates {
         if Path::new(c).exists() {
@@ -39,7 +61,18 @@ pub fn spawn_mpv(
     passthrough: Option<bool>,
 ) -> Result<String, String> {
     let mpv_path = find_mpv_binary().ok_or_else(|| {
-        "MPV executable not found. Checked 'C:\\Program Files\\MPV Player\\mpv.exe' and PATH.".to_string()
+        #[cfg(target_os = "macos")]
+        {
+            "MPV executable not found. Install via Homebrew (`brew install mpv`) or place mpv.app in /Applications.".to_string()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            "MPV executable not found. Checked 'C:\\Program Files\\MPV Player\\mpv.exe' and PATH.".to_string()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            "MPV executable not found. Install `mpv` and ensure it is in your PATH.".to_string()
+        }
     })?;
 
     let mut cmd = Command::new(&mpv_path);
@@ -47,7 +80,15 @@ pub fn spawn_mpv(
     cmd.arg(format!("--title=CrustyFin - {}", title));
     cmd.arg("--force-window=immediate");
     cmd.arg(format!("--hwdec={}", hwdec.unwrap_or("auto-safe")));
+    #[cfg(target_os = "windows")]
     cmd.arg(r"--input-ipc-server=\\.\pipe\crustyfin-mpv");
+    #[cfg(not(target_os = "windows"))]
+    cmd.arg(format!(
+        "--input-ipc-server={}",
+        std::env::temp_dir()
+            .join("crustyfin-mpv.sock")
+            .to_string_lossy()
+    ));
     cmd.arg("--cache=yes");
 
     // Dynamic cache size configuration from user settings
@@ -92,9 +133,10 @@ pub fn spawn_mpv(
 
     if let Some(t) = token {
         let dev_id = crate::backend::normalizer::device_id_for_server(stream_url);
+        let dev_name = crate::backend::normalizer::client_device_name();
         cmd.arg(format!(
-            "--http-header-fields=X-Emby-Token: {0},Authorization: MediaBrowser Client=\"CrustyFin\", Device=\"Windows Desktop\", DeviceId=\"{1}\", Version=\"0.1.0\", Token=\"{0}\"",
-            t, dev_id
+            "--http-header-fields=X-Emby-Token: {0},Authorization: MediaBrowser Client=\"CrustyFin\", Device=\"{1}\", DeviceId=\"{2}\", Version=\"0.1.0\", Token=\"{0}\"",
+            t, dev_name, dev_id
         ));
     }
 
