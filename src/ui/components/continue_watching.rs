@@ -1,6 +1,6 @@
 use gpui::{
     CursorStyle, Entity, IntoElement, IsZero, MouseButton, ScrollHandle, SharedString, div,
-    linear_color_stop, linear_gradient, point, prelude::*, px,
+    linear_color_stop, linear_gradient, prelude::*, px,
 };
 
 use crate::ui::app_state::{ContextMenuState, CrustyFinState};
@@ -8,6 +8,7 @@ use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{DisplayMetrics, colors, hover_glow, hover_pill_layer, lerp_f32, lerp_hsla, radii};
 use crate::ui::transitions;
 use crate::ui::widgets::cover_image::cover_img;
+use crate::ui::widgets::scroll_controls::horizontal_scroll_arrows;
 
 pub fn render_continue_watching(
     state: &CrustyFinState,
@@ -19,8 +20,6 @@ pub fn render_continue_watching(
         return div().into_any_element();
     }
 
-    let sh_prev = scroll_handle.clone();
-    let sh_next = scroll_handle.clone();
     let sh_track = scroll_handle.clone();
     let card_w = metrics.cw_card_w;
     let card_h = metrics.cw_card_h;
@@ -33,8 +32,6 @@ pub fn render_continue_watching(
     let circle_icon_sz = metrics.s(12.0);
     let base_play = metrics.s(48.0);
     let play_icon_sz = metrics.s(17.0);
-    let prev_t = transitions::is_hover_animated("cw-scroll-prev");
-    let next_t = transitions::is_hover_animated("cw-scroll-next");
     let track_pad = metrics.s(8.0);
     let outer_pad_x = (pad_x - track_pad).max(12.0);
     let header_pad_x = pad_x - outer_pad_x;
@@ -60,80 +57,16 @@ pub fn render_continue_watching(
                         .text_color(colors::white())
                         .child("Continue Watching"),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(metrics.s(8.)))
-                        .child(
-                            div()
-                                .id("cw-scroll-prev")
-                                .cursor(CursorStyle::PointingHand)
-                                .relative()
-                                .size(px(arrow_sz))
-                                .on_hover(|hovered, window, cx| {
-                                    transitions::set_target(
-                                        "cw-scroll-prev",
-                                        if *hovered { 1.0 } else { 0.0 },
-                                        175,
-                                        window,
-                                        cx,
-                                    );
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(move |_, _, _| {
-                                    let cur = sh_prev.offset();
-                                    let next_x = (cur.x + px(step)).min(px(0.));
-                                    sh_prev.set_offset(point(next_x, cur.y));
-                                })
-                                .child(hover_pill_layer(
-                                    prev_t,
-                                    1.5 * metrics.scale,
-                                    radii::pill(),
-                                    lerp_hsla(colors::pill_surface(), colors::pill_hover(), prev_t),
-                                    lerp_hsla(colors::border_subtle(), colors::white(), prev_t * 0.7),
-                                    colors::white(),
-                                    0.85,
-                                ))
-                                .child(icon(IconName::ChevronLeft, arrow_icon_sz, colors::text_secondary())),
-                        )
-                        .child(
-                            div()
-                                .id("cw-scroll-next")
-                                .cursor(CursorStyle::PointingHand)
-                                .relative()
-                                .size(px(arrow_sz))
-                                .on_hover(|hovered, window, cx| {
-                                    transitions::set_target(
-                                        "cw-scroll-next",
-                                        if *hovered { 1.0 } else { 0.0 },
-                                        175,
-                                        window,
-                                        cx,
-                                    );
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(move |_, _, _| {
-                                    let cur = sh_next.offset();
-                                    let next_x = cur.x - px(step);
-                                    sh_next.set_offset(point(next_x, cur.y));
-                                })
-                                .child(hover_pill_layer(
-                                    next_t,
-                                    1.5 * metrics.scale,
-                                    radii::pill(),
-                                    lerp_hsla(colors::pill_surface(), colors::pill_hover(), next_t),
-                                    lerp_hsla(colors::border_subtle(), colors::white(), next_t * 0.7),
-                                    colors::white(),
-                                    0.85,
-                                ))
-                                .child(icon(IconName::ChevronRight, arrow_icon_sz, colors::text_secondary())),
-                        ),
-                ),
+                .child(horizontal_scroll_arrows(
+                    "cw-scroll".into(),
+                    "cw-scroll-prev".into(),
+                    "cw-scroll-next".into(),
+                    scroll_handle.clone(),
+                    step,
+                    arrow_sz,
+                    arrow_icon_sz,
+                    metrics.scale,
+                )),
         )
         // Horizontal 16:9 card strip (extra pt/pb/px prevents card grow & glow clipping)
         .child(
@@ -148,6 +81,7 @@ pub fn render_continue_watching(
                 .on_scroll_wheel(|ev, _, cx| {
                     let delta = ev.delta.pixel_delta(px(20.));
                     if !delta.x.is_zero() || ev.modifiers.shift {
+                        transitions::cancel_horizontal_scroll("cw-scroll");
                         cx.stop_propagation();
                     }
                 })

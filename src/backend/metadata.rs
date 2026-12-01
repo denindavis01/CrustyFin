@@ -106,7 +106,7 @@ fn provider_id_ci(v: &Value, target_key: &str) -> String {
         .unwrap_or_default()
 }
 
-fn format_date_ymd(raw: Option<&str>) -> String {
+pub(crate) fn format_date_ymd(raw: Option<&str>) -> String {
     let Some(s) = raw.map(|x| x.trim()).filter(|x| !x.is_empty()) else {
         return String::new();
     };
@@ -800,6 +800,7 @@ pub fn season_to_media_item(season: &SeasonItem, series: &MediaItem) -> MediaIte
         official_rating: series.official_rating.clone(),
         production_locations: None,
         date_created: None,
+        premiere_date: None,
         album: None,
         album_id: None,
         artists: None,
@@ -848,6 +849,7 @@ pub fn artist_to_media_item(artist: &MusicArtist) -> MediaItem {
         official_rating: None,
         production_locations: None,
         date_created: None,
+        premiere_date: None,
         album: None,
         album_id: None,
         artists: None,

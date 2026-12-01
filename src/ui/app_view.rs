@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AppContext, Context, CursorStyle, Entity, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, ScrollHandle, Subscription, Window, div, image_cache, point,
-    prelude::*, px, retain_all,
+    IntoElement, KeyDownEvent, Resource, RetainAllImageCache, ScrollHandle, SharedUri,
+    Subscription, Window, div, image_cache, point, prelude::*, px,
 };
 
 use crate::backend::models::HomeSectionKind;
@@ -13,7 +13,7 @@ use crate::ui::components::{
     catalog_music::render_music_catalog,
     catalog_shows::render_shows_catalog,
     catalog_youtube::render_youtube_catalog,
-    context_menu::render_context_menu,
+    context_menu::{render_context_menu, render_text_input_context_menu},
     continue_watching::render_continue_watching,
     details_page::render_details_page,
     hero_banner::{render_hero_backdrop, render_hero_banner, render_hero_foreground_sized},
@@ -31,10 +31,12 @@ use crate::ui::modals::{
     settings_modal::SettingsModal,
     wizard_modal::StartupWizardModal,
 };
-use crate::ui::theme::{self, DisplayMetrics, colors, hover_pill_layer, lerp_hsla, radii};
+use crate::ui::theme::{
+    self, AmbientPagePalette, DisplayMetrics, colors, hover_pill_layer, lerp_hsla, radii,
+};
 use crate::ui::transitions;
 use crate::ui::widgets::media_card::render_poster_card_scaled;
-use crate::ui::widgets::text_input::{TextInput, TextInputEvent};
+use crate::ui::widgets::text_input::{self, TextInput, TextInputEvent};
 
 enum MountedModal {
     StartupWizard(Entity<StartupWizardModal>),
@@ -50,17 +52,20 @@ enum MountedModal {
 pub struct CrustyFinApp {
     state: Entity<CrustyFinState>,
     focus_handle: FocusHandle,
+    main_image_cache: Entity<RetainAllImageCache>,
     main_scroll: ScrollHandle,
     cw_scroll: ScrollHandle,
     rec_all_scroll: ScrollHandle,
     rec_mov_scroll: ScrollHandle,
     rec_shw_scroll: ScrollHandle,
     rec_nextup_scroll: ScrollHandle,
+    cast_scroll: ScrollHandle,
 
     movies_search_input: Entity<TextInput>,
     shows_search_input: Entity<TextInput>,
     youtube_search_input: Entity<TextInput>,
     music_search_input: Entity<TextInput>,
+    details_episode_search_input: Entity<TextInput>,
 
     mounted_modal_key: Option<ActiveModal>,
     mounted_modal: Option<MountedModal>,
@@ -68,12 +73,24 @@ pub struct CrustyFinApp {
     needs_root_focus: bool,
     last_nav_key: (String, Option<String>),
     last_content_generation: u64,
+    last_season_scroll_epoch: u64,
+    last_details_season_key: (Option<String>, Option<String>),
+    smooth_scroll_token: u64,
     _subs: Vec<Subscription>,
 }
 
 impl CrustyFinApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let state = cx.new(CrustyFinState::new);
+
+        let st_ctx = state.clone();
+        text_input::register_menu_broker(cx, move |req, app| {
+            st_ctx.update(app, |s, cx| {
+                s.context_menu = None;
+                s.text_input_menu = Some(req);
+                cx.notify();
+            });
+        });
 
         let movies_search_input = cx.new(|cx| {
             TextInput::new(cx)
@@ -95,16 +112,46 @@ impl CrustyFinApp {
                 .with_placeholder("Search music...")
                 .text_size(px(12.))
         });
+        let details_episode_search_input = cx.new(|cx| {
+            TextInput::new(cx)
+                .with_placeholder("Find episode...")
+                .text_size(px(11.5))
+        });
 
         let sub_state = cx.observe(&state, |this, state_entity, cx| {
-            let cur_gen = state_entity.read(cx).content_generation;
+            let (cur_gen, s_epoch, eps_loading, in_details, ui_scale, d_item, d_season, ep_search_empty) = {
+                let r = state_entity.read(cx);
+                (
+                    r.content_generation,
+                    r.season_scroll_epoch,
+                    r.details_episodes_loading,
+                    r.selected_media_for_details.is_some(),
+                    r.home_prefs.ui_scale.factor(1440.0),
+                    r.selected_media_for_details.as_ref().map(|m| m.id.clone()),
+                    r.selected_season_id.clone(),
+                    r.details_episode_search.is_empty(),
+                )
+            };
             if cur_gen != this.last_content_generation {
                 this.last_content_generation = cur_gen;
                 this.movies_search_input.update(cx, |i, cx| i.clear(cx));
                 this.shows_search_input.update(cx, |i, cx| i.clear(cx));
                 this.youtube_search_input.update(cx, |i, cx| i.clear(cx));
                 this.music_search_input.update(cx, |i, cx| i.clear(cx));
+                this.details_episode_search_input.update(cx, |i, cx| i.clear(cx));
+                this.smooth_scroll_token = this.smooth_scroll_token.wrapping_add(1);
                 this.main_scroll.set_offset(point(px(0.), px(0.)));
+            }
+            let d_key = (d_item, d_season);
+            if d_key != this.last_details_season_key {
+                this.last_details_season_key = d_key;
+                this.details_episode_search_input.update(cx, |i, cx| i.clear(cx));
+            } else if ep_search_empty && !this.details_episode_search_input.read(cx).is_empty() {
+                this.details_episode_search_input.update(cx, |i, cx| i.clear(cx));
+            }
+            if s_epoch != this.last_season_scroll_epoch && !eps_loading && in_details {
+                this.last_season_scroll_epoch = s_epoch;
+                this.start_season_smooth_scroll(ui_scale, cx);
             }
             this.sync_modal(cx);
             cx.notify();
@@ -154,29 +201,97 @@ impl CrustyFinApp {
             }
         });
 
+        let st_ep = state.clone();
+        let sub_ep = cx.subscribe(&details_episode_search_input, move |_, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Change(q) = ev {
+                let q = q.clone();
+                st_ep.update(cx, |s, cx| {
+                    s.details_episode_search = q;
+                    cx.notify();
+                });
+            }
+        });
+
+        let main_image_cache = RetainAllImageCache::new(cx);
+
         let mut app = Self {
             state,
             focus_handle: cx.focus_handle(),
+            main_image_cache,
             main_scroll: ScrollHandle::new(),
             cw_scroll: ScrollHandle::new(),
             rec_all_scroll: ScrollHandle::new(),
             rec_mov_scroll: ScrollHandle::new(),
             rec_shw_scroll: ScrollHandle::new(),
             rec_nextup_scroll: ScrollHandle::new(),
+            cast_scroll: ScrollHandle::new(),
             movies_search_input,
             shows_search_input,
             youtube_search_input,
             music_search_input,
+            details_episode_search_input,
             mounted_modal_key: None,
             mounted_modal: None,
             pending_modal_focus: false,
             needs_root_focus: true,
             last_nav_key: ("home".into(), None),
             last_content_generation: 0,
-            _subs: vec![sub_state, sub_m, sub_s, sub_y, sub_mu],
+            last_season_scroll_epoch: 0,
+            last_details_season_key: (None, None),
+            smooth_scroll_token: 0,
+            _subs: vec![sub_state, sub_m, sub_s, sub_y, sub_mu, sub_ep],
         };
         app.sync_modal(cx);
         app
+    }
+
+    fn start_season_smooth_scroll(&mut self, ui_scale: f32, cx: &mut Context<Self>) {
+        self.smooth_scroll_token = self.smooth_scroll_token.wrapping_add(1);
+        let tok = self.smooth_scroll_token;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(24)).await;
+            let mut init_pos: Option<(f32, f32)> = None;
+            let start_time = std::time::Instant::now();
+            let duration = Duration::from_millis(320);
+
+            loop {
+                let mut keep_going = true;
+                let _ = this.update(cx, |this, cx| {
+                    if this.smooth_scroll_token != tok {
+                        keep_going = false;
+                        return;
+                    }
+                    let max_y = f32::from(this.main_scroll.max_offset().height).max(0.0);
+                    let (start_y, target_y) = match init_pos {
+                        Some(pair) => (pair.0, pair.1.min(max_y)),
+                        None => {
+                            let cur = (-f32::from(this.main_scroll.offset().y)).max(0.0);
+                            let tgt = (cur + 230.0 * ui_scale).min(max_y);
+                            init_pos = Some((cur, tgt));
+                            (cur, tgt)
+                        }
+                    };
+                    if (target_y - start_y).abs() < 2.0 {
+                        keep_going = false;
+                        return;
+                    }
+                    let elapsed = start_time.elapsed().as_secs_f32() / duration.as_secs_f32();
+                    let t = elapsed.clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - t).powi(3);
+                    let next_y = start_y + (target_y - start_y) * eased;
+                    this.main_scroll.set_offset(point(px(0.), px(-next_y)));
+                    cx.notify();
+                    if t >= 1.0 {
+                        keep_going = false;
+                    }
+                });
+                if !keep_going {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(12)).await;
+            }
+        })
+        .detach();
     }
 
     fn sync_modal(&mut self, cx: &mut Context<Self>) {
@@ -238,6 +353,7 @@ impl CrustyFinApp {
             || self.shows_search_input.read(cx).focus_handle(cx).is_focused(window)
             || self.youtube_search_input.read(cx).focus_handle(cx).is_focused(window)
             || self.music_search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.details_episode_search_input.read(cx).focus_handle(cx).is_focused(window)
     }
 
     fn on_quick_search(
@@ -310,12 +426,22 @@ impl CrustyFinApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(player) = self.state.read(cx).active_inbuilt_player.clone() {
+            player.update(cx, |v, cx| v.handle_escape(window, cx));
+            return;
+        }
         if self.is_any_text_input_focused(window, cx) && self.mounted_modal.is_none() {
             self.focus_handle.focus(window);
             return;
         }
         let mut closed_something = false;
         self.state.update(cx, |s, cx| {
+            if s.text_input_menu.is_some() {
+                s.text_input_menu = None;
+                closed_something = true;
+                cx.notify();
+                return;
+            }
             if s.context_menu.is_some() {
                 s.context_menu = None;
                 closed_something = true;
@@ -324,6 +450,12 @@ impl CrustyFinApp {
             }
             if s.details_more_menu_open {
                 s.details_more_menu_open = false;
+                closed_something = true;
+                cx.notify();
+                return;
+            }
+            if s.details_season_dropdown_open {
+                s.details_season_dropdown_open = false;
                 closed_something = true;
                 cx.notify();
                 return;
@@ -425,11 +557,15 @@ impl CrustyFinApp {
             }
             "i" => {
                 if let Some(it) = self.state.read(cx).current_details_or_hero_item() {
-                    self.state.update(cx, |s, cx| {
-                        s.active_modal = Some(ActiveModal::MediaInfo(it.id));
-                        cx.notify();
-                    });
-                    cx.stop_propagation();
+                    if crate::ui::components::context_menu::supports_media_info(
+                        it.media_type.as_deref(),
+                    ) {
+                        self.state.update(cx, |s, cx| {
+                            s.active_modal = Some(ActiveModal::MediaInfo(it.id));
+                            cx.notify();
+                        });
+                        cx.stop_propagation();
+                    }
                 }
             }
             "[" | "," => {
@@ -500,11 +636,49 @@ impl Render for CrustyFinApp {
         };
         if nav_key != self.last_nav_key {
             self.last_nav_key = nav_key;
+            self.smooth_scroll_token = self.smooth_scroll_token.wrapping_add(1);
             self.main_scroll.set_offset(point(px(0.), px(0.)));
+            self.cast_scroll.set_offset(point(px(0.), px(0.)));
+            transitions::cancel_horizontal_scroll("det-cast-scroll");
             self.needs_root_focus = true;
             self.focus_handle.focus(window);
         }
 
+        let details_ambient_source = {
+            let st = self.state.read(cx);
+            st.selected_media_for_details.as_ref().map(|item| {
+                let primary = if !item.backdrop_url.is_empty() {
+                    item.backdrop_url.clone()
+                } else {
+                    item.poster_url.clone()
+                };
+                (item.id.clone(), primary, item.poster_url.clone())
+            })
+        };
+
+        let details_ambient = details_ambient_source.map(|(item_id, bg_uri, fb_uri)| {
+            let raw_pal = resolve_backdrop_ambient(
+                &self.main_image_cache,
+                &bg_uri,
+                &fb_uri,
+                window,
+                cx,
+            );
+            let target_t = if raw_pal.is_tinted { 1.0 } else { 0.0 };
+            let anim_key = format!("det-ambient-{}", item_id);
+            transitions::set_target(&anim_key, target_t, 280, window, cx);
+            let t = transitions::get_or_init(&anim_key, target_t);
+            raw_pal.blend_from_neutral(t)
+        });
+
+        let state = self.state.read(cx);
+        let win_handle = window.window_handle();
+        let need_win_handle = state.main_window_handle != Some(win_handle);
+        if need_win_handle {
+            self.state.update(cx, |s, _| {
+                s.main_window_handle = Some(win_handle);
+            });
+        }
         let state = self.state.read(cx);
         let vp = window.viewport_size();
         let metrics = DisplayMetrics::compute(
@@ -535,16 +709,24 @@ impl Render for CrustyFinApp {
         let auth_failed = state.session_auth_failed;
         let toast = state.toast.clone();
         let ctx_menu = state.context_menu.clone();
+        let txt_menu = state.text_input_menu.clone();
+        let inbuilt_player = state.active_inbuilt_player.clone();
         let entity = self.state.clone();
 
-        image_cache(retain_all("crusty-main-img-cache"))
+        let root_bg = details_ambient
+            .as_ref()
+            .filter(|p| p.is_tinted)
+            .map(|p| p.page_deep)
+            .unwrap_or_else(colors::canvas);
+
+        image_cache(self.main_image_cache.clone())
             .size_full()
             .child(
                 div()
                     .id("crustyfin-root")
                     .relative()
                     .size_full()
-                    .bg(colors::canvas())
+                    .bg(root_bg)
                     .font_family(theme::FONT_SANS)
                     .text_color(colors::text_primary())
                     .track_focus(&self.focus_handle)
@@ -560,6 +742,10 @@ impl Render for CrustyFinApp {
                             let mut changed = false;
                             if s.details_more_menu_open {
                                 s.details_more_menu_open = false;
+                                changed = true;
+                            }
+                            if s.details_season_dropdown_open {
+                                s.details_season_dropdown_open = false;
                                 changed = true;
                             }
                             if s.music_view_popover_open {
@@ -579,8 +765,12 @@ impl Render for CrustyFinApp {
                             .overflow_y_scroll()
                             .track_scroll(&self.main_scroll)
                             .on_scroll_wheel(cx.listener(|this, _, window, cx| {
+                                this.smooth_scroll_token = this.smooth_scroll_token.wrapping_add(1);
+                                let st_read = this.state.read(cx);
                                 if this.mounted_modal.is_some()
-                                    || this.state.read(cx).context_menu.is_some()
+                                    || st_read.context_menu.is_some()
+                                    || st_read.text_input_menu.is_some()
+                                    || st_read.active_inbuilt_player.is_some()
                                 {
                                     cx.stop_propagation();
                                     return;
@@ -615,10 +805,14 @@ impl Render for CrustyFinApp {
                                     .flex_col()
                                     .map(|scroll_body| {
                         if show_details {
+                            let pal = details_ambient.unwrap_or_else(AmbientPagePalette::neutral);
                             return scroll_body.child(render_details_page(
                                 state,
                                 entity.clone(),
                                 &metrics,
+                                &pal,
+                                &self.details_episode_search_input,
+                                &self.cast_scroll,
                             ));
                         }
                         if auth_failed {
@@ -693,8 +887,31 @@ impl Render for CrustyFinApp {
                             );
                         }
 
+                        if state.active_session.is_none() && state.is_initializing {
+                            return scroll_body.child(
+                                crate::ui::components::loading_skeleton::render_home_loading_screen(
+                                    state,
+                                    &metrics,
+                                ),
+                            );
+                        }
+
                         match active_cat {
                             ViewCategory::Home => {
+                                if (state.is_initializing || state.is_loading_content)
+                                    && state.hero_items.is_empty()
+                                    && state.continue_watching.is_empty()
+                                    && state.recently_added.is_empty()
+                                    && state.recently_added_movies.is_empty()
+                                    && state.recently_added_shows.is_empty()
+                                {
+                                    return scroll_body.child(
+                                        crate::ui::components::loading_skeleton::render_home_loading_screen(
+                                            state,
+                                            &metrics,
+                                        ),
+                                    );
+                                }
                                 let fg_h = (metrics.hero_height - metrics.s(28.0)).max(metrics.s(460.0));
                                 let next_blend_tail = if !state.continue_watching.is_empty() {
                                     metrics.cw_card_h + metrics.s(104.0)
@@ -857,12 +1074,28 @@ impl Render for CrustyFinApp {
                         .top_0()
                         .left_0()
                         .right_0()
-                        .child(render_top_nav(state, entity.clone(), &metrics, nav_alpha)),
+                        .child(render_top_nav(
+                            state,
+                            entity.clone(),
+                            &metrics,
+                            nav_alpha,
+                            details_ambient.as_ref(),
+                        )),
                 )
             })
             // Floating Context Menu
             .when_some(ctx_menu, |root, menu| {
-                root.child(render_context_menu(&menu, state, entity.clone(), window))
+                root.child(render_context_menu(
+                    &menu,
+                    state,
+                    entity.clone(),
+                    details_ambient.as_ref(),
+                    window,
+                ))
+            })
+            // Inbuilt MPV Player Viewport (covers main browsing UI inside the same app window)
+            .when_some(inbuilt_player, |root, player_view| {
+                root.child(player_view)
             })
             // Active Modal Stack
             .when_some(self.mounted_modal.as_ref(), |root, mounted| {
@@ -876,6 +1109,10 @@ impl Render for CrustyFinApp {
                     MountedModal::EditMetadata(m) => m.clone().into_any_element(),
                     MountedModal::MediaInfo(m) => m.clone().into_any_element(),
                 })
+            })
+            // TextInput Right-Click Menu (floats above modals and main canvas)
+            .when_some(txt_menu, |root, req| {
+                root.child(render_text_input_context_menu(&req, entity.clone(), cx, window))
             })
             // Bottom-right Toast Banner
             .when_some(toast, |root, t| {
@@ -928,6 +1165,33 @@ impl Render for CrustyFinApp {
             }),
             )
     }
+}
+
+fn resolve_backdrop_ambient(
+    cache: &Entity<RetainAllImageCache>,
+    primary_uri: &str,
+    fallback_uri: &str,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> AmbientPagePalette {
+    for uri in [primary_uri, fallback_uri] {
+        if uri.is_empty() {
+            continue;
+        }
+        if let Some(hit) = theme::get_cached_ambient_palette(uri) {
+            return hit;
+        }
+        let res = Resource::Uri(SharedUri::from(uri.to_string()));
+        let loaded = cache.update(cx, |c, cx| c.load(&res, window, cx));
+        match loaded {
+            Some(Ok(img)) => {
+                return theme::extract_and_cache_ambient_palette(uri, &img);
+            }
+            Some(Err(_)) => continue,
+            None => return AmbientPagePalette::neutral(),
+        }
+    }
+    AmbientPagePalette::neutral()
 }
 
 fn render_playlists_view(
@@ -1027,15 +1291,23 @@ fn render_playlists_view(
             if state.playlists_loading {
                 col.child(
                     div()
-                        .py(px(72.))
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(10.))
-                        .text_size(px(14.))
-                        .text_color(colors::text_muted())
-                        .child(icon(IconName::Loader2, 18., colors::text_muted()))
-                        .child("Loading Playlists..."),
+                        .flex_col()
+                        .gap(px(16.0 * metrics.scale))
+                        .child(
+                            div().flex().items_center().child(
+                                crate::ui::components::loading_skeleton::status_loading_pill(
+                                    "pl-sync-pill",
+                                    "Loading Playlists...".to_string(),
+                                    metrics.scale,
+                                ),
+                            ),
+                        )
+                        .child(
+                            crate::ui::components::loading_skeleton::render_poster_grid_skeleton(
+                                "pl-skel", metrics, 2,
+                            ),
+                        ),
                 )
             } else if state.playlists_catalog.is_empty() {
                 col.child(

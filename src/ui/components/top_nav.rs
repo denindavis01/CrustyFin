@@ -5,7 +5,10 @@ use gpui::{
 use crate::backend::normalizer::build_user_avatar_url;
 use crate::ui::app_state::{ActiveModal, CrustyFinState, ViewCategory, classify_library};
 use crate::ui::icons::{IconName, icon};
-use crate::ui::theme::{self, DisplayMetrics, colors, hover_pill_layer, lerp_hsla, radii};
+use crate::ui::theme::{
+    self, AmbientPagePalette, DisplayMetrics, colors, hover_pill_layer, lerp_hsla, radii,
+    with_alpha,
+};
 use crate::ui::transitions;
 use crate::ui::widgets::cover_image::circle_avatar_img;
 
@@ -14,6 +17,7 @@ pub fn render_top_nav(
     entity: Entity<CrustyFinState>,
     metrics: &DisplayMetrics,
     nav_alpha: f32,
+    ambient: Option<&AmbientPagePalette>,
 ) -> impl IntoElement {
     let show_back = state.selected_media_for_details.is_some();
     let active_view_id = state.active_view_id.clone();
@@ -23,11 +27,15 @@ pub fn render_top_nav(
     let pad_x = metrics.page_pad_x;
     let font_sz = metrics.s(13.0);
 
-    let header_bg: Hsla = lerp_hsla(
-        gpui::rgba(0x0D0D0F00).into(),
-        gpui::rgba(0x0D0D0FEC).into(),
-        nav_alpha,
-    );
+    let header_bg: Hsla = if let Some(pal) = ambient.filter(|p| p.is_tinted) {
+        lerp_hsla(with_alpha(pal.nav_scrolled, 0.0), pal.nav_scrolled, nav_alpha)
+    } else {
+        lerp_hsla(
+            gpui::rgba(0x0D0D0F00).into(),
+            gpui::rgba(0x0D0D0FEC).into(),
+            nav_alpha,
+        )
+    };
     let border_col: Hsla = lerp_hsla(
         gpui::rgba(0xFFFFFF00).into(),
         colors::border_faint(),
@@ -177,6 +185,54 @@ pub fn render_top_nav(
                 .flex()
                 .items_center()
                 .gap(px(metrics.s(10.)))
+                .when_some(state.active_pip_session.clone(), |row, pip_sess| {
+                    let st = entity.clone();
+                    let pip_t = transitions::is_hover_animated("nav-pip-restore-btn");
+                    row.child(
+                        div()
+                            .id("nav-pip-restore-btn")
+                            .relative()
+                            .cursor(CursorStyle::PointingHand)
+                            .h(px(pill_h))
+                            .px(px(metrics.s(13.)))
+                            .flex()
+                            .items_center()
+                            .gap(px(metrics.s(7.)))
+                            .text_size(px(metrics.s(12.)))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(colors::white())
+                            .on_hover(|hovered, window, cx| {
+                                transitions::set_target(
+                                    "nav-pip-restore-btn",
+                                    if *hovered { 1.0 } else { 0.0 },
+                                    175,
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .on_click(move |_, _, cx| {
+                                st.update(cx, |s, cx| {
+                                    s.activate_inbuilt_session(pip_sess.clone(), cx);
+                                });
+                            })
+                            .child(hover_pill_layer(
+                                pip_t,
+                                1.5 * scale,
+                                radii::pill(),
+                                lerp_hsla(colors::nav_pill_bg(), colors::pill_hover(), pip_t),
+                                lerp_hsla(colors::border_medium(), colors::border_strong(), pip_t),
+                                colors::white(),
+                                0.22,
+                            ))
+                            .child(icon(IconName::Pip, metrics.s(13.), colors::white()))
+                            .child(
+                                div()
+                                    .max_w(px(metrics.s(150.)))
+                                    .truncate()
+                                    .child("Resume Full Player"),
+                            ),
+                    )
+                })
                 .child({
                     let st = entity.clone();
                     let s_hover = transitions::is_hover_animated("nav-search-btn");

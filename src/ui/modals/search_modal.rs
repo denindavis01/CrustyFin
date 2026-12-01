@@ -159,7 +159,7 @@ impl Render for QuickSearchModal {
                             .items_center()
                             .gap(px(12.))
                             .child(icon(IconName::Search, 18., colors::text_muted()))
-                            .child(div().flex_1().h(px(24.)).child(self.input.clone()))
+                            .child(div().flex_1().h_full().flex().items_center().child(self.input.clone()))
                             .child(
                                 div()
                                     .px(px(8.))

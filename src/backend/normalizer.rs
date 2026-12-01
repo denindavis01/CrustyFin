@@ -252,13 +252,18 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
     let series_name = item["SeriesName"].as_str().or(item["series_name"].as_str()).map(|s| s.to_string());
     let series_id = item["SeriesId"].as_str().or(item["series_id"].as_str()).map(|s| s.to_string());
     let season_id = item["SeasonId"].as_str().map(|s| s.to_string());
-    let season_number = item["SeasonNumber"].as_i64().or(item["season_number"].as_i64()).map(|n| n as i32);
+    let season_number = item["SeasonNumber"]
+        .as_i64()
+        .or(item["season_number"].as_i64())
+        .or(item["ParentIndexNumber"].as_i64())
+        .map(|n| n as i32);
     let episode_number = item["IndexNumber"].as_i64().or(item["episode_number"].as_i64()).map(|n| n as i32);
     let album_artist = item["AlbumArtist"].as_str().or(item["album_artist"].as_str()).map(|s| s.to_string());
     let year = item["ProductionYear"].as_i64().or(item["year"].as_i64()).unwrap_or(0) as i32;
     let overview = item["Overview"].as_str().or(item["overview"].as_str()).unwrap_or_default().to_string();
     let original_title = item["OriginalTitle"].as_str().or(item["original_title"].as_str()).map(|s| s.to_string());
     let date_created = item["DateCreated"].as_str().or(item["date_created"].as_str()).map(|s| s.to_string());
+    let premiere_date = item["PremiereDate"].as_str().or(item["premiere_date"].as_str()).map(|s| s.to_string());
     let community_rating = item["CommunityRating"].as_f64().map(|f| f as f32);
     let official_rating = item["OfficialRating"].as_str().map(|s| s.to_string());
 
@@ -680,6 +685,7 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
         official_rating,
         production_locations: if production_locations.is_empty() { None } else { Some(production_locations) },
         date_created,
+        premiere_date,
         album: item["Album"].as_str().map(|s| s.to_string()),
         album_id: item["AlbumId"].as_str().map(|s| s.to_string()),
         artists: item["Artists"].as_array().map(|arr| {

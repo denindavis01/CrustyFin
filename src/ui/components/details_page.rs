@@ -9,16 +9,99 @@ use crate::backend::metadata::{season_to_media_item, truncate_text_at_word};
 use crate::ui::app_state::{ActiveModal, ContextMenuState, CrustyFinState};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{
-    self, DisplayMetrics, colors, format_duration_colon, format_end_time, format_runtime_hm,
-    hover_glow, hover_pill_layer, lerp_f32, lerp_hsla, radii,
+    self, AmbientPagePalette, DisplayMetrics, colors, format_duration_colon, format_end_time,
+    format_runtime_hm, hover_glow, hover_pill_layer, lerp_f32, lerp_hsla, radii, with_alpha,
 };
 use crate::ui::transitions;
 use crate::ui::widgets::cover_image::{circle_avatar_img, cover_img};
+use crate::ui::widgets::text_input::TextInput;
+
+const EPISODE_CHUNK_SIZE: usize = 12;
+const AUTO_DROPDOWN_MAX_PILLS: usize = 7;
+
+/// Decide automatically whether season pills would overflow the controls row and
+/// should collapse into a compact season selector dropdown.
+pub fn should_use_season_dropdown(
+    seasons: &[crate::backend::models::SeasonItem],
+    usable_w: f32,
+    ui_scale: f32,
+) -> bool {
+    if seasons.len() <= 1 {
+        return false;
+    }
+    if seasons.len() > AUTO_DROPDOWN_MAX_PILLS {
+        return true;
+    }
+    let scale = ui_scale.max(0.75);
+    let reserved_right_w = 400.0 * scale;
+    let available_pills_w = (usable_w - reserved_right_w).max(160.0);
+    let gap_w = 6.0 * scale;
+    let mut total_w = 0.0f32;
+    for (idx, season) in seasons.iter().enumerate() {
+        if idx > 0 {
+            total_w += gap_w;
+        }
+        let chars = season.name.chars().count().min(32) as f32;
+        let count_badge_w = if season.episode_count.is_some() {
+            24.0 * scale
+        } else {
+            0.0
+        };
+        let pill_w = chars * 6.3 * scale + count_badge_w + 22.0 * scale;
+        total_w += pill_w;
+    }
+    total_w > available_pills_w
+}
+
+/// Partition `total` episodes into 1-based inclusive display ranges (e.g. `1..=12`, `13..=24`).
+pub fn episode_chunk_ranges(total: usize, chunk_size: usize) -> Vec<(usize, usize)> {
+    if total == 0 || chunk_size == 0 {
+        return Vec::new();
+    }
+    let mut ranges = Vec::with_capacity(total.div_ceil(chunk_size));
+    let mut start = 0usize;
+    while start < total {
+        let end = (start + chunk_size).min(total);
+        ranges.push((start + 1, end));
+        start = end;
+    }
+    ranges
+}
+
+/// Case-insensitive match against episode title, overview, or shorthand number (`12`, `e12`, `s01e12`).
+pub fn episode_matches_query(ep: &crate::backend::models::MediaItem, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if ep.title.to_lowercase().contains(&q) || ep.overview.to_lowercase().contains(&q) {
+        return true;
+    }
+    if let Some(ep_num) = ep.episode_number {
+        let ep_plain = ep_num.to_string();
+        let ep_short = format!("e{ep_num}");
+        let ep_padded = format!("e{ep_num:02}");
+        if ep_plain == q || ep_short.contains(&q) || ep_padded.contains(&q) {
+            return true;
+        }
+        if let Some(s_num) = ep.season_number {
+            let full_code = format!("s{s_num:02}e{ep_num:02}");
+            let full_short = format!("s{s_num}e{ep_num}");
+            if full_code.contains(&q) || full_short.contains(&q) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 pub fn render_details_page(
     state: &CrustyFinState,
     entity: Entity<CrustyFinState>,
     metrics: &DisplayMetrics,
+    ambient: &AmbientPagePalette,
+    episode_search_input: &Entity<TextInput>,
+    cast_scroll: &gpui::ScrollHandle,
 ) -> impl IntoElement {
     let Some(item) = state.selected_media_for_details.as_ref() else {
         return div().into_any_element();
@@ -28,9 +111,6 @@ pub fn render_details_page(
     let item_watch = item.clone();
     let item_fav = item.clone();
     let item_meta = item.clone();
-    let item_edit_id = item.id.clone();
-    let item_edit_name = item.title.clone();
-    let item_edit_type = item.media_type.clone();
     let item_info_id = item.id.clone();
 
     let is_series = item
@@ -43,6 +123,8 @@ pub fn render_details_page(
         .as_deref()
         .map(|t| t.eq_ignore_ascii_case("Episode"))
         .unwrap_or(false);
+    let show_media_info = !is_series
+        && crate::ui::components::context_menu::supports_media_info(item.media_type.as_deref());
 
     let sources = item.media_sources.as_deref().unwrap_or(&[]);
     let active_source = state
@@ -105,10 +187,10 @@ pub fn render_details_page(
     let pad_x = metrics.page_pad_x;
     let gap = metrics.s(16.0);
     let usable_w = (metrics.vw - pad_x * 2.0).max(720.0);
-    let cols_seasons = metrics.poster_cols;
+    let cols_seasons = (metrics.poster_cols + 2).min(8);
     let cols_episodes = metrics.wide_cols;
-    let season_h = ((usable_w - (cols_seasons as f32 - 1.0) * gap) / cols_seasons as f32)
-        .max(120.0)
+    let season_h = ((usable_w - (cols_seasons as f32 - 1.0) * metrics.s(12.0)) / cols_seasons as f32)
+        .max(100.0)
         * 1.5;
     let season_h = season_h.round();
     let ep_h = ((usable_w - (cols_episodes as f32 - 1.0) * gap) / cols_episodes as f32)
@@ -116,9 +198,9 @@ pub fn render_details_page(
         * (9.0 / 16.0);
     let ep_h = ep_h.round();
     let ui_scale = metrics.scale;
-    let play_h = metrics.btn_h;
-    let play_px = metrics.btn_px;
-    let circle_sz = metrics.circle_btn;
+    let play_h = metrics.s(48.0);
+    let play_px = metrics.s(32.0);
+    let circle_sz = metrics.s(46.0);
     let sec_title_px = metrics.section_title_px;
     let card_title_px = metrics.card_title_px;
     let card_sub_px = metrics.card_sub_px;
@@ -133,7 +215,6 @@ pub fn render_details_page(
     let st_play = entity.clone();
     let st_watch = entity.clone();
     let st_fav = entity.clone();
-    let st_edit = entity.clone();
     let st_info = entity.clone();
     let st_refresh = entity.clone();
     let st_more = entity.clone();
@@ -150,9 +231,9 @@ pub fn render_details_page(
     div()
         .w_full()
         .flex_shrink_0()
+        .bg(ambient.page_deep)
         .flex()
         .flex_col()
-        .pb(px(64.))
         // HERO SECTION
         .child(
             div()
@@ -162,6 +243,7 @@ pub fn render_details_page(
                 .min_h(px(hero_h))
                 .flex_shrink_0()
                 .overflow_hidden()
+                .bg(ambient.hero_base)
                 .flex()
                 .flex_col()
                 .justify_end()
@@ -176,7 +258,7 @@ pub fn render_details_page(
                         cx.notify();
                     });
                 })
-                // Explicit-height backdrop container so Taffy resolves cover bounds reliably
+                // Explicit-height backdrop container + scrims bound directly to image bounds
                 .child(
                     div()
                         .absolute()
@@ -198,49 +280,46 @@ pub fn render_details_page(
                                         .object_fit(ObjectFit::Cover)
                                         .into_any_element()
                                 }),
+                        )
+                        // Top scrim melting seamlessly under transparent Top Nav
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(195.))
+                                .bg(linear_gradient(
+                                    180.0,
+                                    linear_color_stop(with_alpha(ambient.hero_base, 0.68), 0.0),
+                                    linear_color_stop(with_alpha(ambient.hero_base, 0.0), 1.0),
+                                )),
+                        )
+                        // Left scrim for text readability
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(linear_gradient(
+                                    90.0,
+                                    linear_color_stop(with_alpha(ambient.hero_base, 0.86), 0.0),
+                                    linear_color_stop(with_alpha(ambient.hero_base, 0.0), 0.68),
+                                )),
+                        )
+                        // Tall bottom gradient melting smoothly into ambient.hero_base before hero edge
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px((hero_h * 0.72).max(460.0)))
+                                .bg(linear_gradient(
+                                    0.0,
+                                    linear_color_stop(ambient.hero_base, 0.14),
+                                    linear_color_stop(with_alpha(ambient.hero_base, 0.0), 1.0),
+                                )),
                         ),
-                )
-                // Top scrim melting seamlessly under transparent Top Nav
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(195.))
-                        .bg(linear_gradient(
-                            180.0,
-                            linear_color_stop(gpui::rgba(0x0D0D0FB0), 0.0),
-                            linear_color_stop(gpui::rgba(0x0D0D0F00), 1.0),
-                        )),
-                )
-                // Left scrim for text readability
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(hero_h))
-                        .bg(linear_gradient(
-                            90.0,
-                            linear_color_stop(gpui::rgba(0x0D0D0FD9), 0.0),
-                            linear_color_stop(gpui::rgba(0x0D0D0F00), 0.72),
-                        )),
-                )
-                // Bottom gradient blending cleanly into #0D0D0F
-                .child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(460.))
-                        .bg(linear_gradient(
-                            0.0,
-                            linear_color_stop(gpui::rgba(0x0D0D0FFF), 0.0),
-                            linear_color_stop(gpui::rgba(0x0D0D0F00), 1.0),
-                        )),
                 )
                 // Foreground Hero Metadata Stack
                 .child(
@@ -268,13 +347,20 @@ pub fn render_details_page(
                         // Logo PNG or Massive Title
                         .child({
                             let upper = item.title.to_uppercase();
+                            let title_max_w = metrics.s(860.0);
+                            let title_sz = metrics.s(54.0);
+                            let title_lh = metrics.s(58.0);
+                            let logo_max_w = metrics.s(640.0);
+                            let logo_box_h = metrics.s(152.0);
+                            let logo_img_h = metrics.s(150.0);
+                            let logo_img_w = metrics.s(620.0);
                             let title_elem = {
                                 let t = upper.clone();
                                 move || {
                                     div()
-                                        .max_w(px(820.))
-                                        .text_size(px(44.))
-                                        .line_height(px(48.))
+                                        .max_w(px(title_max_w))
+                                        .text_size(px(title_sz))
+                                        .line_height(px(title_lh))
                                         .font_weight(gpui::FontWeight::BLACK)
                                         .text_color(colors::white())
                                         .child(t.clone())
@@ -285,8 +371,8 @@ pub fn render_details_page(
                                 let loading_t = title_elem.clone();
                                 let fallback_t = title_elem;
                                 div()
-                                    .max_w(px(520.))
-                                    .h(px(110.))
+                                    .max_w(px(logo_max_w))
+                                    .h(px(logo_box_h))
                                     .flex()
                                     .items_end()
                                     .justify_start()
@@ -294,8 +380,8 @@ pub fn render_details_page(
                                     .child(
                                         img(SharedUri::from(logo))
                                             .id(SharedString::from(format!("det-logo-{}", item.id)))
-                                            .h(px(108.))
-                                            .max_w(px(500.))
+                                            .h(px(logo_img_h))
+                                            .max_w(px(logo_img_w))
                                             .object_fit(ObjectFit::Contain)
                                             .with_loading(loading_t)
                                             .with_fallback(fallback_t),
@@ -386,11 +472,11 @@ pub fn render_details_page(
                         .child(
                             div()
                                 .relative()
-                                .pt(px(metrics.s(4.)))
-                                .h(px(play_h.max(circle_sz) + metrics.s(4.)))
+                                .pt(px(metrics.s(6.)))
+                                .h(px(play_h.max(circle_sz) + metrics.s(6.)))
                                 .flex()
                                 .items_center()
-                                .gap(px(metrics.s(10.)))
+                                .gap(px(metrics.s(11.)))
                                 .child(
                                     div()
                                         .id("details-play-btn")
@@ -402,7 +488,7 @@ pub fn render_details_page(
                                         .items_center()
                                         .justify_center()
                                         .gap(px(metrics.s(10.)))
-                                        .text_size(px(metrics.s(14.)))
+                                        .text_size(px(metrics.s(15.5)))
                                         .font_weight(gpui::FontWeight::EXTRA_BOLD)
                                         .text_color(colors::black())
                                         .on_hover(|hovered, window, cx| {
@@ -439,7 +525,7 @@ pub fn render_details_page(
                                             colors::white(),
                                             1.15,
                                         ))
-                                        .child(icon(IconName::PlayFilled, metrics.s(15.), colors::black()))
+                                        .child(icon(IconName::PlayFilled, metrics.s(17.5), colors::black()))
                                         .child(if pos_secs > 15 { "Resume" } else { "Play" }),
                                 )
                                 // Mark Watched circle
@@ -500,97 +586,26 @@ pub fn render_details_page(
                                         });
                                     },
                                 ))
-                                // Edit images circle
-                                .child(circle_action_btn(
-                                    "det-edit-img-btn",
-                                    circle_sz,
-                                    ui_scale,
-                                    IconName::Image,
-                                    colors::white(),
-                                    gpui::rgba(0xFFFFFF12).into(),
-                                    colors::border_medium(),
-                                    move |cx| {
-                                        st_edit.update(cx, |s, cx| {
-                                            s.active_modal = Some(ActiveModal::EditImages {
-                                                item_id: item_edit_id.clone(),
-                                                item_name: item_edit_name.clone(),
-                                                item_type: item_edit_type.clone(),
-                                            });
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                // Edit metadata circle
-                                .child({
-                                    let st_em = entity.clone();
-                                    let iid = item.id.clone();
-                                    let iname = item.title.clone();
-                                    let itype = item.media_type.clone();
-                                    circle_action_btn(
-                                        "det-edit-meta-btn",
+                                // Media Info circle (only for playable video items like movies/episodes, not shows)
+                                .when(show_media_info, |row| {
+                                    row.child(circle_action_btn(
+                                        "det-info-btn",
                                         circle_sz,
                                         ui_scale,
-                                        IconName::Edit3,
+                                        IconName::Info,
                                         colors::white(),
                                         gpui::rgba(0xFFFFFF12).into(),
                                         colors::border_medium(),
                                         move |cx| {
-                                            st_em.update(cx, |s, cx| {
-                                                s.active_modal = Some(ActiveModal::EditMetadata {
-                                                    item_id: iid.clone(),
-                                                    item_name: iname.clone(),
-                                                    item_type: itype.clone(),
-                                                    initial_identify: false,
-                                                });
+                                            st_info.update(cx, |s, cx| {
+                                                s.active_modal = Some(ActiveModal::MediaInfo(
+                                                    item_info_id.clone(),
+                                                ));
                                                 cx.notify();
                                             });
                                         },
-                                    )
+                                    ))
                                 })
-                                // Identify circle
-                                .child({
-                                    let st_id = entity.clone();
-                                    let iid = item.id.clone();
-                                    let iname = item.title.clone();
-                                    let itype = item.media_type.clone();
-                                    circle_action_btn(
-                                        "det-identify-btn",
-                                        circle_sz,
-                                        ui_scale,
-                                        IconName::Search,
-                                        colors::white(),
-                                        gpui::rgba(0xFFFFFF12).into(),
-                                        colors::border_medium(),
-                                        move |cx| {
-                                            st_id.update(cx, |s, cx| {
-                                                s.active_modal = Some(ActiveModal::EditMetadata {
-                                                    item_id: iid.clone(),
-                                                    item_name: iname.clone(),
-                                                    item_type: itype.clone(),
-                                                    initial_identify: true,
-                                                });
-                                                cx.notify();
-                                            });
-                                        },
-                                    )
-                                })
-                                // Media Info circle
-                                .child(circle_action_btn(
-                                    "det-info-btn",
-                                    circle_sz,
-                                    ui_scale,
-                                    IconName::Info,
-                                    colors::white(),
-                                    gpui::rgba(0xFFFFFF12).into(),
-                                    colors::border_medium(),
-                                    move |cx| {
-                                        st_info.update(cx, |s, cx| {
-                                            s.active_modal =
-                                                Some(ActiveModal::MediaInfo(item_info_id.clone()));
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
                                 // Refresh Metadata circle
                                 .child(circle_action_btn(
                                     "det-refresh-btn",
@@ -651,14 +666,14 @@ pub fn render_details_page(
                                                         .id("det-more-popover")
                                                         .occlude()
                                                         .absolute()
-                                                        .top(px(50.))
+                                                        .top(px(circle_sz + metrics.s(6.)))
                                                         .left_0()
                                                         .w(px(214.))
                                                         .p(px(6.))
                                                         .rounded(radii::control())
-                                                        .bg(gpui::rgb(0x181822))
+                                                        .bg(ambient.popover_bg())
                                                         .border_1()
-                                                        .border_color(colors::border_strong())
+                                                        .border_color(ambient.popover_border())
                                                         .shadow_2xl()
                                                         .flex()
                                                         .flex_col()
@@ -716,22 +731,25 @@ pub fn render_details_page(
                                                                 });
                                                             },
                                                         ))
-                                                        .child(more_menu_row(
-                                                            "more-info",
-                                                            IconName::Info,
-                                                            "Media Info",
-                                                            move |cx| {
-                                                                st_more_info.update(cx, |s, cx| {
-                                                                    s.details_more_menu_open = false;
-                                                                    s.active_modal = Some(
-                                                                        ActiveModal::MediaInfo(
-                                                                            iid.clone(),
-                                                                        ),
-                                                                    );
-                                                                    cx.notify();
-                                                                });
-                                                            },
-                                                        ))
+                                                        .when(show_media_info, |menu| {
+                                                            menu.child(more_menu_row(
+                                                                "more-info",
+                                                                IconName::Info,
+                                                                "Media Info",
+                                                                move |cx| {
+                                                                    st_more_info.update(cx, |s, cx| {
+                                                                        s.details_more_menu_open =
+                                                                            false;
+                                                                        s.active_modal = Some(
+                                                                            ActiveModal::MediaInfo(
+                                                                                iid.clone(),
+                                                                            ),
+                                                                        );
+                                                                        cx.notify();
+                                                                    });
+                                                                },
+                                                            ))
+                                                        })
                                                         .child(more_menu_row(
                                                             "more-refresh",
                                                             IconName::RefreshCw,
@@ -804,8 +822,20 @@ pub fn render_details_page(
                         }),
                 ),
         )
-        // VERSION / AUDIO / SUBTITLE TRACK PANEL
-        .when(
+        // LOWER BODY CONTAINER: starts at exact ambient.hero_base so zero seam occurs at hero edge
+        .child(
+            div()
+                .w_full()
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(ambient.hero_base, 0.0),
+                    linear_color_stop(ambient.page_deep, 1.0),
+                ))
+                .flex()
+                .flex_col()
+                .pb(px(64.))
+                // VERSION / AUDIO / SUBTITLE TRACK PANEL
+                .when(
             !sources.is_empty() || !ranked_audio.is_empty() || !sub_tracks.is_empty(),
             |col| {
                 col.child(
@@ -816,7 +846,7 @@ pub fn render_details_page(
                             div()
                                 .p(px(22.))
                                 .rounded(radii::details_card())
-                                .bg(colors::details_card_bg())
+                                .bg(ambient.card_bg)
                                 .border_1()
                                 .border_color(colors::border_subtle())
                                 .grid()
@@ -1002,28 +1032,630 @@ pub fn render_details_page(
                 )
             },
         )
-        // SEASONS GRID (for Series)
-        .when(!state.details_seasons.is_empty(), |col| {
-            col.child(
-                div()
-                    .px(px(pad_x))
-                    .mt(px(32.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                            .text_color(colors::text_muted())
-                            .child("SEASONS"),
-                    )
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(cols_seasons)
-                            .gap(px(gap))
-                            .children(state.details_seasons.iter().map(|season| {
+        // OPTION C: COMPACT SEASON PILLS / AUTO DROPDOWN + EPISODE FILTER CONTROLS
+        .when(
+            !state.details_seasons.is_empty()
+                || !state.details_episodes.is_empty()
+                || state.details_episodes_loading,
+            |col| {
+                let ui_scale = metrics.s(1.0);
+                let use_dropdown =
+                    should_use_season_dropdown(&state.details_seasons, usable_w, ui_scale);
+                let active_season = state
+                    .selected_season_id
+                    .as_deref()
+                    .and_then(|sid| state.details_seasons.iter().find(|s| s.id == sid))
+                    .or_else(|| state.details_seasons.first());
+                let unwatched_total = state
+                    .details_episodes
+                    .iter()
+                    .filter(|ep| !ep.is_played.unwrap_or(false))
+                    .count();
+
+                col.child(
+                    div()
+                        .px(px(pad_x))
+                        .mt(px(metrics.s(26.0)))
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(metrics.s(12.0)))
+                        // Left: Season Pills (default), Automatic Dropdown, or Poster Mode Heading
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(metrics.s(220.0)))
+                                .flex()
+                                .items_center()
+                                .when(!state.details_seasons.is_empty(), |left| {
+                                    if state.details_show_season_posters {
+                                        let active_label = active_season
+                                            .map(|s| s.name.clone())
+                                            .unwrap_or_default();
+                                        left.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(metrics.s(10.0)))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(metrics.s(13.0)))
+                                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                        .text_color(colors::text_muted())
+                                                        .child(format!(
+                                                            "SEASONS ({})",
+                                                            state.details_seasons.len()
+                                                        )),
+                                                )
+                                                .when(!active_label.is_empty(), |b| {
+                                                    b.child(
+                                                        div()
+                                                            .px(px(metrics.s(9.0)))
+                                                            .h(px(metrics.s(22.0)))
+                                                            .rounded(px(999.))
+                                                            .bg(with_alpha(colors::white(), 0.08))
+                                                            .border_1()
+                                                            .border_color(with_alpha(
+                                                                colors::white(),
+                                                                0.14,
+                                                            ))
+                                                            .flex()
+                                                            .items_center()
+                                                            .text_size(px(metrics.s(11.0)))
+                                                            .font_weight(
+                                                                gpui::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(colors::white())
+                                                            .child(active_label),
+                                                    )
+                                                }),
+                                        )
+                                    } else if use_dropdown {
+                                        let trigger_label = active_season
+                                            .map(|s| match s.episode_count {
+                                                Some(c) if c > 0 => format!("{} ({c})", s.name),
+                                                _ => s.name.clone(),
+                                            })
+                                            .unwrap_or_else(|| "Select Season".to_string());
+                                        let st_trig = entity.clone();
+                                        let dropdown_open = state.details_season_dropdown_open;
+                                        left.child(
+                                            div()
+                                                .relative()
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .id("det-season-dropdown-trigger")
+                                                        .cursor_pointer()
+                                                        .h(px(metrics.s(28.0)))
+                                                        .px(px(metrics.s(12.0)))
+                                                        .rounded(px(999.))
+                                                        .bg(with_alpha(
+                                                            colors::white(),
+                                                            if dropdown_open { 0.14 } else { 0.08 },
+                                                        ))
+                                                        .border_1()
+                                                        .border_color(with_alpha(
+                                                            colors::white(),
+                                                            if dropdown_open { 0.32 } else { 0.14 },
+                                                        ))
+                                                        .hover(|st| {
+                                                            st.bg(with_alpha(colors::white(), 0.14))
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(metrics.s(8.0)))
+                                                        .on_mouse_down(
+                                                            gpui::MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            st_trig.update(cx, |s, cx| {
+                                                                s.details_season_dropdown_open =
+                                                                    !s.details_season_dropdown_open;
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(metrics.s(11.5)))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(colors::white())
+                                                                .child(trigger_label),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(metrics.s(10.5)))
+                                                                .text_color(colors::text_muted())
+                                                                .child(format!(
+                                                                    "· {} seasons",
+                                                                    state.details_seasons.len()
+                                                                )),
+                                                        )
+                                                        .child(crate::ui::icons::icon(
+                                                            crate::ui::icons::IconName::ChevronDown,
+                                                            metrics.s(12.0),
+                                                            colors::text_muted(),
+                                                        )),
+                                                )
+                                                .when(dropdown_open, |wrap| {
+                                                    wrap.child(
+                                                        gpui::deferred(
+                                                            div()
+                                                                .id("det-season-dropdown-menu")
+                                                                .occlude()
+                                                                .absolute()
+                                                                .top(px(metrics.s(34.0)))
+                                                                .left_0()
+                                                                .w(px(metrics.s(264.0)))
+                                                                .max_h(px(metrics.s(290.0)))
+                                                                .overflow_y_scroll()
+                                                                .p(px(metrics.s(6.0)))
+                                                                .rounded(px(metrics.s(12.0)))
+                                                                .bg(ambient.popover_bg())
+                                                                .border_1()
+                                                                .border_color(ambient.popover_border())
+                                                                .shadow_lg()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(metrics.s(2.0)))
+                                                                .on_mouse_down(
+                                                                    gpui::MouseButton::Left,
+                                                                    |_, _, cx| cx.stop_propagation(),
+                                                                )
+                                                                .children(
+                                                                    state.details_seasons.iter().map(
+                                                                        |season| {
+                                                                            let sid =
+                                                                                season.id.clone();
+                                                                            let is_sel = state
+                                                                                .selected_season_id
+                                                                                .as_deref()
+                                                                                == Some(
+                                                                                    season
+                                                                                        .id
+                                                                                        .as_str(),
+                                                                                )
+                                                                                || (state
+                                                                                    .selected_season_id
+                                                                                    .is_none()
+                                                                                    && active_season
+                                                                                        .map(|a| {
+                                                                                            a.id == season.id
+                                                                                        })
+                                                                                        .unwrap_or(false));
+                                                                            let st_pick =
+                                                                                entity.clone();
+                                                                            div()
+                                                                                .id(gpui::SharedString::from(format!(
+                                                                                    "det-season-opt-{}",
+                                                                                    season.id
+                                                                                )))
+                                                                                .cursor_pointer()
+                                                                                .h(px(metrics.s(30.0)))
+                                                                                .px(px(metrics.s(10.0)))
+                                                                                .rounded(px(metrics.s(7.0)))
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_between()
+                                                                                .gap(px(metrics.s(8.0)))
+                                                                                .bg(if is_sel {
+                                                                                    with_alpha(
+                                                                                        colors::white(),
+                                                                                        0.14,
+                                                                                    )
+                                                                                } else {
+                                                                                    with_alpha(
+                                                                                        colors::white(),
+                                                                                        0.0,
+                                                                                    )
+                                                                                })
+                                                                                .hover(|st| {
+                                                                                    st.bg(with_alpha(
+                                                                                        colors::white(),
+                                                                                        0.10,
+                                                                                    ))
+                                                                                })
+                                                                                .on_click(move |_, _, cx| {
+                                                                                    st_pick.update(cx, |s, cx| {
+                                                                                        s.details_season_dropdown_open = false;
+                                                                                        let show_id = s
+                                                                                            .selected_media_for_details
+                                                                                            .as_ref()
+                                                                                            .map(|m| m.id.clone())
+                                                                                            .unwrap_or_default();
+                                                                                        s.select_season(show_id, sid.clone(), cx);
+                                                                                    });
+                                                                                })
+                                                                                .child(
+                                                                                    div()
+                                                                                        .flex_1()
+                                                                                        .min_w_0()
+                                                                                        .truncate()
+                                                                                        .text_size(px(metrics.s(11.5)))
+                                                                                        .font_weight(if is_sel {
+                                                                                            gpui::FontWeight::BOLD
+                                                                                        } else {
+                                                                                            gpui::FontWeight::MEDIUM
+                                                                                        })
+                                                                                        .text_color(if is_sel {
+                                                                                            colors::white()
+                                                                                        } else {
+                                                                                            with_alpha(colors::white(), 0.85)
+                                                                                        })
+                                                                                        .child(season.name.clone()),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .flex()
+                                                                                        .items_center()
+                                                                                        .gap(px(metrics.s(6.0)))
+                                                                                        .when_some(season.episode_count, |r, cnt| {
+                                                                                            r.child(
+                                                                                                div()
+                                                                                                    .text_size(px(metrics.s(10.5)))
+                                                                                                    .text_color(colors::text_subtle())
+                                                                                                    .child(format!("{cnt}")),
+                                                                                            )
+                                                                                        })
+                                                                                        .when(is_sel, |r| {
+                                                                                            r.child(crate::ui::icons::icon(
+                                                                                                crate::ui::icons::IconName::Check,
+                                                                                                metrics.s(11.5),
+                                                                                                colors::white(),
+                                                                                            ))
+                                                                                        }),
+                                                                                )
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                        )
+                                                        .with_priority(10),
+                                                    )
+                                                }),
+                                        )
+                                    } else {
+                                        left.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(metrics.s(6.0)))
+                                                .children(state.details_seasons.iter().map(|season| {
+                                                    let sid = season.id.clone();
+                                                    let is_sel = state.selected_season_id.as_deref()
+                                                        == Some(season.id.as_str())
+                                                        || (state.selected_season_id.is_none()
+                                                            && active_season
+                                                                .map(|a| a.id == season.id)
+                                                                .unwrap_or(false));
+                                                    let is_played =
+                                                        season.is_played.unwrap_or(false);
+                                                    let st_pill = entity.clone();
+
+                                                    div()
+                                                        .id(gpui::SharedString::from(format!(
+                                                            "det-season-pill-{}",
+                                                            season.id
+                                                        )))
+                                                        .cursor_pointer()
+                                                        .h(px(metrics.s(26.0)))
+                                                        .px(px(metrics.s(10.0)))
+                                                        .rounded(px(999.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(metrics.s(5.0)))
+                                                        .bg(if is_sel {
+                                                            colors::white()
+                                                        } else {
+                                                            with_alpha(colors::white(), 0.055)
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_sel {
+                                                            colors::white()
+                                                        } else {
+                                                            with_alpha(colors::white(), 0.12)
+                                                        })
+                                                        .hover(|st| {
+                                                            if is_sel {
+                                                                st.bg(colors::white())
+                                                            } else {
+                                                                st.bg(with_alpha(
+                                                                    colors::white(),
+                                                                    0.11,
+                                                                ))
+                                                            }
+                                                        })
+                                                        .on_click(move |_, _, cx| {
+                                                            st_pill.update(cx, |s, cx| {
+                                                                let show_id = s
+                                                                    .selected_media_for_details
+                                                                    .as_ref()
+                                                                    .map(|m| m.id.clone())
+                                                                    .unwrap_or_default();
+                                                                s.select_season(show_id, sid.clone(), cx);
+                                                            });
+                                                        })
+                                                        .when(is_played, |p| {
+                                                            p.child(crate::ui::icons::icon(
+                                                                crate::ui::icons::IconName::Check,
+                                                                metrics.s(10.0),
+                                                                if is_sel {
+                                                                    gpui::rgb(0x11151d).into()
+                                                                } else {
+                                                                    with_alpha(colors::white(), 0.65)
+                                                                },
+                                                            ))
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(metrics.s(11.0)))
+                                                                .font_weight(if is_sel {
+                                                                    gpui::FontWeight::BOLD
+                                                                } else {
+                                                                    gpui::FontWeight::SEMIBOLD
+                                                                })
+                                                                .text_color(if is_sel {
+                                                                    gpui::rgb(0x11151d).into()
+                                                                } else {
+                                                                    with_alpha(colors::white(), 0.86)
+                                                                })
+                                                                .child(season.name.clone()),
+                                                        )
+                                                        .when_some(
+                                                            season.episode_count.filter(|&c| c > 0),
+                                                            |p, cnt| {
+                                                                p.child(
+                                                                    div()
+                                                                        .text_size(px(metrics.s(10.0)))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(if is_sel {
+                                                                            with_alpha(
+                                                                                gpui::rgb(0x11151d)
+                                                                                    .into(),
+                                                                                0.7,
+                                                                            )
+                                                                        } else {
+                                                                            colors::text_subtle()
+                                                                        })
+                                                                        .child(format!("{cnt}")),
+                                                                )
+                                                            },
+                                                        )
+                                                })),
+                                        )
+                                    }
+                                }),
+                        )
+                        // Right: Find Episode Input, Unwatched Filter Pill, and Toggleable Posters Pill
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(metrics.s(8.0)))
+                                .flex_shrink_0()
+                                .when(!state.details_episodes.is_empty(), |right| {
+                                    let has_query = !state.details_episode_search.is_empty();
+                                    let ep_inp_clear = episode_search_input.clone();
+                                    let st_clear = entity.clone();
+                                    let unwatched_on = state.details_episodes_unwatched_only;
+                                    let st_unwatched = entity.clone();
+
+                                    right
+                                        .child(
+                                            div()
+                                                .id("det-ep-search-box")
+                                                .w(px(metrics.s(184.0)))
+                                                .h(px(metrics.s(28.0)))
+                                                .px(px(metrics.s(10.0)))
+                                                .rounded(px(999.))
+                                                .bg(with_alpha(colors::white(), 0.055))
+                                                .border_1()
+                                                .border_color(with_alpha(
+                                                    colors::white(),
+                                                    if has_query { 0.28 } else { 0.12 },
+                                                ))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(metrics.s(6.0)))
+                                                .child(crate::ui::icons::icon(
+                                                    crate::ui::icons::IconName::Search,
+                                                    metrics.s(12.0),
+                                                    colors::text_subtle(),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .h_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(episode_search_input.clone()),
+                                                )
+                                                .when(has_query, |box_div| {
+                                                    box_div.child(
+                                                        div()
+                                                            .id("det-ep-search-clear")
+                                                            .cursor_pointer()
+                                                            .p(px(metrics.s(2.0)))
+                                                            .rounded(px(999.))
+                                                            .hover(|st| {
+                                                                st.bg(with_alpha(
+                                                                    colors::white(),
+                                                                    0.12,
+                                                                ))
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                ep_inp_clear.update(cx, |inp, cx| {
+                                                                    inp.perform_clear(cx);
+                                                                });
+                                                                st_clear.update(cx, |s, cx| {
+                                                                    s.details_episode_search.clear();
+                                                                    s.details_episode_chunk = CrustyFinState::default_episode_chunk(&s.details_episodes);
+                                                                    cx.notify();
+                                                                });
+                                                            })
+                                                            .child(crate::ui::icons::icon(
+                                                                crate::ui::icons::IconName::X,
+                                                                metrics.s(11.0),
+                                                                colors::text_muted(),
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("det-ep-unwatched-toggle")
+                                                .cursor_pointer()
+                                                .h(px(metrics.s(28.0)))
+                                                .px(px(metrics.s(10.0)))
+                                                .rounded(px(999.))
+                                                .bg(if unwatched_on {
+                                                    colors::white()
+                                                } else {
+                                                    with_alpha(colors::white(), 0.055)
+                                                })
+                                                .border_1()
+                                                .border_color(if unwatched_on {
+                                                    colors::white()
+                                                } else {
+                                                    with_alpha(colors::white(), 0.12)
+                                                })
+                                                .hover(|st| {
+                                                    if unwatched_on {
+                                                        st.bg(colors::white())
+                                                    } else {
+                                                        st.bg(with_alpha(colors::white(), 0.11))
+                                                    }
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(metrics.s(5.0)))
+                                                .on_click(move |_, _, cx| {
+                                                    st_unwatched.update(cx, |s, cx| {
+                                                        s.details_episodes_unwatched_only =
+                                                            !s.details_episodes_unwatched_only;
+                                                        s.details_episode_chunk = Some(0);
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(px(metrics.s(11.0)))
+                                                        .font_weight(if unwatched_on {
+                                                            gpui::FontWeight::BOLD
+                                                        } else {
+                                                            gpui::FontWeight::SEMIBOLD
+                                                        })
+                                                        .text_color(if unwatched_on {
+                                                            gpui::rgb(0x11151d).into()
+                                                        } else {
+                                                            with_alpha(colors::white(), 0.85)
+                                                        })
+                                                        .child(if unwatched_total > 0 {
+                                                            format!(
+                                                                "Unwatched ({unwatched_total})"
+                                                            )
+                                                        } else {
+                                                            "Unwatched".to_string()
+                                                        }),
+                                                ),
+                                        )
+                                })
+                                .when(!state.details_seasons.is_empty(), |right| {
+                                    let posters_on = state.details_show_season_posters;
+                                    let st_posters = entity.clone();
+                                    right.child(
+                                        div()
+                                            .id("det-season-posters-toggle")
+                                            .cursor_pointer()
+                                            .h(px(metrics.s(28.0)))
+                                            .px(px(metrics.s(10.0)))
+                                            .rounded(px(999.))
+                                            .bg(if posters_on {
+                                                colors::white()
+                                            } else {
+                                                with_alpha(colors::white(), 0.055)
+                                            })
+                                            .border_1()
+                                            .border_color(if posters_on {
+                                                colors::white()
+                                            } else {
+                                                with_alpha(colors::white(), 0.12)
+                                            })
+                                            .hover(|st| {
+                                                if posters_on {
+                                                    st.bg(colors::white())
+                                                } else {
+                                                    st.bg(with_alpha(colors::white(), 0.11))
+                                                }
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(metrics.s(5.0)))
+                                            .on_click(move |_, _, cx| {
+                                                st_posters.update(cx, |s, cx| {
+                                                    s.details_show_season_posters =
+                                                        !s.details_show_season_posters;
+                                                    s.details_season_dropdown_open = false;
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(crate::ui::icons::icon(
+                                                crate::ui::icons::IconName::Image,
+                                                metrics.s(12.0),
+                                                if posters_on {
+                                                    gpui::rgb(0x11151d).into()
+                                                } else {
+                                                    colors::text_muted()
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(metrics.s(11.0)))
+                                                    .font_weight(if posters_on {
+                                                        gpui::FontWeight::BOLD
+                                                    } else {
+                                                        gpui::FontWeight::SEMIBOLD
+                                                    })
+                                                    .text_color(if posters_on {
+                                                        gpui::rgb(0x11151d).into()
+                                                    } else {
+                                                        with_alpha(colors::white(), 0.85)
+                                                    })
+                                                    .child("Posters"),
+                                            ),
+                                    )
+                                }),
+                        ),
+                )
+            },
+        )
+        // TOGGLEABLE COMPACT SEASON POSTERS GRID (shown when "Posters" toggle is active)
+        .when(
+            state.details_show_season_posters && !state.details_seasons.is_empty(),
+            |col| {
+                col.child(
+                    div()
+                        .px(px(pad_x))
+                        .mt(px(metrics.s(14.0)))
+                        .flex()
+                        .flex_col()
+                        .gap(px(metrics.s(12.0)))
+                        .child(
+                            div()
+                                .grid()
+                                .grid_cols(cols_seasons)
+                                .gap(px(metrics.s(12.0)))
+                                .children(state.details_seasons.iter().map(|season| {
                                 let selected = state
                                     .selected_season_id
                                     .as_deref()
@@ -1071,7 +1703,7 @@ pub fn render_details_page(
                                     })
                                     .on_click(move |_, _, cx| {
                                         st_sel.update(cx, |s, cx| {
-                                            s.select_season(ser_id.clone(), sid.clone(), cx);
+                                            s.select_season_and_scroll(ser_id.clone(), sid.clone(), cx);
                                         });
                                     })
                                     .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
@@ -1098,7 +1730,7 @@ pub fn render_details_page(
                                                     .left(px(-season_grow))
                                                     .right(px(-season_grow))
                                                     .rounded(radii::media_card())
-                                                    .bg(colors::card_placeholder())
+                                                    .bg(ambient.card_placeholder)
                                                     .shadow(hover_glow(
                                                         colors::white(),
                                                         season_hover_t,
@@ -1267,28 +1899,353 @@ pub fn render_details_page(
                     ),
             )
         })
-        // EPISODES GRID
-        .when(!state.details_episodes.is_empty(), |col| {
+        // EPISODES GRID (with Jump List 1-12, 13-24, ... + Search & Unwatched Filter)
+        .when(!state.details_episodes.is_empty() || state.details_episodes_loading, |col| {
+            let total_episodes = state.details_episodes.len();
+            let filtered_episodes: Vec<&crate::backend::models::MediaItem> = state
+                .details_episodes
+                .iter()
+                .filter(|ep| {
+                    (!state.details_episodes_unwatched_only || !ep.is_played.unwrap_or(false))
+                        && episode_matches_query(ep, &state.details_episode_search)
+                })
+                .collect();
+            let search_active = !state.details_episode_search.trim().is_empty();
+            let chunk_ranges = if !search_active && filtered_episodes.len() > EPISODE_CHUNK_SIZE {
+                episode_chunk_ranges(filtered_episodes.len(), EPISODE_CHUNK_SIZE)
+            } else {
+                Vec::new()
+            };
+            let effective_chunk = if chunk_ranges.is_empty() {
+                None
+            } else {
+                state
+                    .details_episode_chunk
+                    .filter(|&idx| idx < chunk_ranges.len())
+            };
+            let visible_episodes: Vec<&crate::backend::models::MediaItem> =
+                if let Some(chunk_idx) = effective_chunk {
+                    let start = chunk_idx * EPISODE_CHUNK_SIZE;
+                    let end = (start + EPISODE_CHUNK_SIZE).min(filtered_episodes.len());
+                    filtered_episodes[start..end].to_vec()
+                } else {
+                    filtered_episodes.clone()
+                };
+            let next_up_ep: Option<&crate::backend::models::MediaItem> = state
+                .details_episodes
+                .iter()
+                .find(|ep| {
+                    ep.playback_position_seconds.unwrap_or(0) > 0 && !ep.is_played.unwrap_or(false)
+                })
+                .or_else(|| {
+                    state
+                        .details_episodes
+                        .iter()
+                        .find(|ep| !ep.is_played.unwrap_or(false))
+                });
+            let active_season_name = state
+                .selected_season_id
+                .as_deref()
+                .and_then(|sid| state.details_seasons.iter().find(|s| s.id == sid))
+                .or_else(|| state.details_seasons.first())
+                .map(|s| s.name.clone());
+            let show_filtered_empty =
+                !state.details_episodes.is_empty() && visible_episodes.is_empty();
+            let has_episodes = !visible_episodes.is_empty();
+            let ep_inp_reset = episode_search_input.clone();
+            let st_reset = entity.clone();
+
             col.child(
                 div()
                     .px(px(pad_x))
-                    .mt(px(28.))
+                    .mt(px(metrics.s(22.0)))
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
+                    .gap(px(metrics.s(12.0)))
                     .child(
                         div()
-                            .text_size(px(sec_title_px))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(colors::white())
-                            .child("Episodes"),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(metrics.s(10.0)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(metrics.s(10.0)))
+                                    .child(
+                                        div()
+                                            .text_size(px(sec_title_px))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(colors::white())
+                                            .child("Episodes"),
+                                    )
+                                    .when_some(active_season_name, |row, sname| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(metrics.s(12.5)))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(colors::text_muted())
+                                                .child(if filtered_episodes.len() != total_episodes {
+                                                    format!(
+                                                        "{sname} · {} of {total_episodes}",
+                                                        filtered_episodes.len()
+                                                    )
+                                                } else if total_episodes > 0 {
+                                                    format!("{sname} · {total_episodes}")
+                                                } else {
+                                                    sname
+                                                }),
+                                        )
+                                    }),
+                            )
+                            .when_some(next_up_ep.cloned(), |row, ep| {
+                                let in_progress = ep.playback_position_seconds.unwrap_or(0) > 0;
+                                let label = match ep.episode_number {
+                                    Some(n) if in_progress => format!("Continue E{:02}", n),
+                                    Some(n) => format!("Next Up: E{:02}", n),
+                                    None if in_progress => "Continue Episode".to_string(),
+                                    None => "Next Episode".to_string(),
+                                };
+                                let st_next = entity.clone();
+                                row.child(
+                                    div()
+                                        .id("det-ep-next-up")
+                                        .cursor_pointer()
+                                        .h(px(metrics.s(26.0)))
+                                        .px(px(metrics.s(11.0)))
+                                        .rounded(px(999.))
+                                        .bg(with_alpha(colors::white(), 0.08))
+                                        .border_1()
+                                        .border_color(with_alpha(colors::white(), 0.16))
+                                        .hover(|st| st.bg(with_alpha(colors::white(), 0.15)))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(metrics.s(6.0)))
+                                        .on_click(move |_, _, cx| {
+                                            st_next.update(cx, |s, cx| {
+                                                s.play_item(
+                                                    ep.clone(),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    true,
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .child(crate::ui::icons::icon(
+                                            crate::ui::icons::IconName::PlayFilled,
+                                            metrics.s(10.0),
+                                            colors::white(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(metrics.s(11.0)))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(colors::white())
+                                                .child(label),
+                                        ),
+                                )
+                            }),
                     )
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(cols_episodes)
-                            .gap(px(gap))
-                            .children(state.details_episodes.iter().map(|ep| {
+                    // Jump List (1-12, 13-24, ...) when season/filtered list exceeds 12 episodes
+                    .when(!chunk_ranges.is_empty(), |wrap| {
+                        let st_all = entity.clone();
+                        let all_active = effective_chunk.is_none();
+                        wrap.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(metrics.s(6.0)))
+                                .child(
+                                    div()
+                                        .text_size(px(metrics.s(10.0)))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(colors::text_subtle())
+                                        .mr(px(metrics.s(2.0)))
+                                        .child("JUMP"),
+                                )
+                                .child(
+                                    div()
+                                        .id("det-ep-chunk-all")
+                                        .cursor_pointer()
+                                        .h(px(metrics.s(22.0)))
+                                        .px(px(metrics.s(9.0)))
+                                        .rounded(px(999.))
+                                        .bg(if all_active {
+                                            colors::white()
+                                        } else {
+                                            with_alpha(colors::white(), 0.055)
+                                        })
+                                        .border_1()
+                                        .border_color(if all_active {
+                                            colors::white()
+                                        } else {
+                                            with_alpha(colors::white(), 0.12)
+                                        })
+                                        .hover(|st| {
+                                            if all_active {
+                                                st.bg(colors::white())
+                                            } else {
+                                                st.bg(with_alpha(colors::white(), 0.11))
+                                            }
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .on_click(move |_, _, cx| {
+                                            st_all.update(cx, |s, cx| {
+                                                s.details_episode_chunk = None;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(metrics.s(10.5)))
+                                                .font_weight(if all_active {
+                                                    gpui::FontWeight::BOLD
+                                                } else {
+                                                    gpui::FontWeight::MEDIUM
+                                                })
+                                                .text_color(if all_active {
+                                                    gpui::rgb(0x11151d).into()
+                                                } else {
+                                                    with_alpha(colors::white(), 0.8)
+                                                })
+                                                .child("All"),
+                                        ),
+                                )
+                                .children(chunk_ranges.iter().enumerate().map(
+                                    |(idx, (start_ep, end_ep))| {
+                                        let is_active = effective_chunk == Some(idx);
+                                        let st_chunk = entity.clone();
+                                        div()
+                                            .id(gpui::SharedString::from(format!(
+                                                "det-ep-chunk-{idx}"
+                                            )))
+                                            .cursor_pointer()
+                                            .h(px(metrics.s(22.0)))
+                                            .px(px(metrics.s(9.0)))
+                                            .rounded(px(999.))
+                                            .bg(if is_active {
+                                                colors::white()
+                                            } else {
+                                                with_alpha(colors::white(), 0.055)
+                                            })
+                                            .border_1()
+                                            .border_color(if is_active {
+                                                colors::white()
+                                            } else {
+                                                with_alpha(colors::white(), 0.12)
+                                            })
+                                            .hover(|st| {
+                                                if is_active {
+                                                    st.bg(colors::white())
+                                                } else {
+                                                    st.bg(with_alpha(colors::white(), 0.11))
+                                                }
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .on_click(move |_, _, cx| {
+                                                st_chunk.update(cx, |s, cx| {
+                                                    s.details_episode_chunk = Some(idx);
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(metrics.s(10.5)))
+                                                    .font_weight(if is_active {
+                                                        gpui::FontWeight::BOLD
+                                                    } else {
+                                                        gpui::FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if is_active {
+                                                        gpui::rgb(0x11151d).into()
+                                                    } else {
+                                                        with_alpha(colors::white(), 0.8)
+                                                    })
+                                                    .child(format!("{start_ep}–{end_ep}")),
+                                            )
+                                    },
+                                )),
+                        )
+                    })
+                    .when(
+                        state.details_episodes_loading && state.details_episodes.is_empty(),
+                        |wrap| {
+                            wrap.child(
+                                crate::ui::components::loading_skeleton::render_wide_grid_skeleton(
+                                    "det-ep-skel",
+                                    metrics,
+                                    1,
+                                ),
+                            )
+                        },
+                    )
+                    .when(show_filtered_empty, |wrap| {
+                        wrap.child(
+                            div()
+                                .py(px(metrics.s(24.0)))
+                                .px(px(metrics.s(18.0)))
+                                .rounded(px(metrics.s(12.0)))
+                                .bg(with_alpha(colors::white(), 0.04))
+                                .border_1()
+                                .border_color(with_alpha(colors::white(), 0.08))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(metrics.s(12.0)))
+                                .child(
+                                    div()
+                                        .text_size(px(metrics.s(12.5)))
+                                        .text_color(colors::text_muted())
+                                        .child("No episodes match your current search or unwatched filter."),
+                                )
+                                .child(
+                                    div()
+                                        .id("det-ep-reset-filter")
+                                        .cursor_pointer()
+                                        .h(px(metrics.s(28.0)))
+                                        .px(px(metrics.s(12.0)))
+                                        .rounded(px(999.))
+                                        .bg(with_alpha(colors::white(), 0.1))
+                                        .border_1()
+                                        .border_color(with_alpha(colors::white(), 0.16))
+                                        .hover(|st| st.bg(with_alpha(colors::white(), 0.16)))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(metrics.s(11.0)))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(colors::white())
+                                        .on_click(move |_, _, cx| {
+                                            ep_inp_reset.update(cx, |inp, cx| {
+                                                inp.perform_clear(cx);
+                                            });
+                                            st_reset.update(cx, |s, cx| {
+                                                s.details_episode_search.clear();
+                                                s.details_episodes_unwatched_only = false;
+                                                s.details_episode_chunk =
+                                                    CrustyFinState::default_episode_chunk(
+                                                        &s.details_episodes,
+                                                    );
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child("Reset filter"),
+                                ),
+                        )
+                    })
+                    .when(has_episodes, |ep_wrap| {
+                        ep_wrap.child(
+                            div()
+                                .grid()
+                                .grid_cols(cols_episodes)
+                                .gap(px(gap))
+                                .children(visible_episodes.into_iter().map(|ep| {
                                 let ep_play = ep.clone();
                                 let ep_watch = ep.clone();
                                 let ep_ctx = ep.clone();
@@ -1339,7 +2296,7 @@ pub fn render_details_page(
                                                     .left(px(-ep_grow))
                                                     .right(px(-ep_grow))
                                                     .rounded(radii::media_card())
-                                                    .bg(colors::card_placeholder())
+                                                    .bg(ambient.card_placeholder)
                                                     .shadow(hover_glow(
                                                         colors::white(),
                                                         ep_hover_t,
@@ -1609,11 +2566,13 @@ pub fn render_details_page(
                                             }),
                                     )
                             })),
-                    ),
+                        )
+                    }),
             )
         })
         // CAST & CREW HORIZONTAL SCROLLER
         .when_some(item.people.as_ref().filter(|p| !p.is_empty()), |col, people| {
+            let cast_track = cast_scroll.clone();
             col.child(
                 div()
                     .px(px(pad_x))
@@ -1623,10 +2582,28 @@ pub fn render_details_page(
                     .gap(px(14.))
                     .child(
                         div()
-                            .text_size(px(sec_title_px))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(colors::white())
-                            .child("Cast & Crew"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(sec_title_px))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(colors::white())
+                                    .child("Cast & Crew"),
+                            )
+                            .child(
+                                crate::ui::widgets::scroll_controls::horizontal_scroll_arrows(
+                                    "det-cast-scroll".into(),
+                                    "det-cast-prev".into(),
+                                    "det-cast-next".into(),
+                                    cast_scroll.clone(),
+                                    (150.0 + 14.0) * 3.0,
+                                    metrics.s(30.0),
+                                    metrics.s(14.0),
+                                    ui_scale,
+                                ),
+                            ),
                     )
                     .child(
                         {
@@ -1634,8 +2611,10 @@ pub fn render_details_page(
                                 .id("det-cast-scroll")
                                 .w_full()
                                 .overflow_x_scroll()
+                                .track_scroll(&cast_track)
                                 .on_scroll_wheel(|ev, _, cx| {
                                     if !ev.delta.pixel_delta(px(20.)).x.is_zero() || ev.modifiers.shift {
+                                        transitions::cancel_horizontal_scroll("det-cast-scroll");
                                         cx.stop_propagation();
                                     }
                                 })
@@ -1665,7 +2644,7 @@ pub fn render_details_page(
                                     .flex_shrink_0()
                                     .p(px(14.))
                                     .rounded(radii::details_card())
-                                    .bg(colors::cast_card_bg())
+                                    .bg(ambient.card_bg)
                                     .border_1()
                                     .border_color(colors::border_subtle())
                                     .flex()
@@ -1676,7 +2655,7 @@ pub fn render_details_page(
                                         div()
                                             .size(px(96.))
                                             .rounded(radii::pill())
-                                            .bg(colors::card_placeholder())
+                                            .bg(ambient.card_placeholder)
                                             .border_1()
                                             .border_color(colors::border_subtle())
                                             .overflow_hidden()
@@ -1732,6 +2711,7 @@ pub fn render_details_page(
                     ),
             )
         })
+        )
         .with_animation(
             SharedString::from(format!("details-fade-{}", item.id)),
             Animation::new(Duration::from_millis(200)).with_easing(gpui::ease_out_quint()),
@@ -1786,7 +2766,7 @@ fn circle_action_btn(
             glow_col,
             1.0,
         ))
-        .child(icon(ic, (size_px * 0.36).clamp(15., 20.), icon_color))
+        .child(icon(ic, (size_px * 0.42).clamp(17., 25.), icon_color))
 }
 
 fn mini_badge_btn(
@@ -1981,4 +2961,135 @@ fn track_select_row(
                     .child(btxt),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::models::{MediaItem, SeasonItem};
+
+    fn make_season(id: &str, name: &str, count: Option<i32>) -> SeasonItem {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": name,
+            "seriesId": "series-1",
+            "seriesName": "Example Show",
+            "seasonNumber": 1,
+            "overview": "",
+            "posterUrl": "",
+            "backdropUrl": "",
+            "isPlayed": false,
+            "episodeCount": count,
+            "primaryImageTag": null
+        }))
+        .expect("valid SeasonItem test fixture")
+    }
+
+    fn make_episode(id: &str, title: &str, overview: &str, s_num: i32, e_num: i32) -> MediaItem {
+        MediaItem {
+            id: id.to_string(),
+            title: title.to_string(),
+            series_title: Some("Example Show".to_string()),
+            series_id: Some("series-1".to_string()),
+            season_id: Some("season-1".to_string()),
+            season_number: Some(s_num),
+            episode_number: Some(e_num),
+            album_artist: None,
+            year: 2024,
+            rating: String::new(),
+            resolution: String::new(),
+            audio_codec: String::new(),
+            duration_minutes: 42,
+            playback_position_seconds: None,
+            total_duration_seconds: Some(2520),
+            overview: overview.to_string(),
+            tagline: None,
+            original_title: None,
+            genres: Vec::new(),
+            backdrop_url: String::new(),
+            poster_url: String::new(),
+            thumb_url: None,
+            logo_url: None,
+            parent_thumb_item_id: None,
+            parent_thumb_image_tag: None,
+            is_played: Some(false),
+            is_favorite: Some(false),
+            direct_play_supported: true,
+            media_type: Some("Episode".to_string()),
+            stream_url: None,
+            media_sources: None,
+            media_streams: None,
+            people: None,
+            community_rating: None,
+            official_rating: None,
+            production_locations: None,
+            date_created: None,
+            premiere_date: None,
+            album: None,
+            album_id: None,
+            artists: None,
+            child_count: None,
+        }
+    }
+
+    #[test]
+    fn episode_chunk_ranges_splits_into_12_episode_pages() {
+        assert_eq!(episode_chunk_ranges(0, 12), Vec::<(usize, usize)>::new());
+        assert_eq!(episode_chunk_ranges(6, 12), vec![(1, 6)]);
+        assert_eq!(episode_chunk_ranges(12, 12), vec![(1, 12)]);
+        assert_eq!(
+            episode_chunk_ranges(25, 12),
+            vec![(1, 12), (13, 24), (25, 25)]
+        );
+        assert_eq!(
+            episode_chunk_ranges(36, 12),
+            vec![(1, 12), (13, 24), (25, 36)]
+        );
+    }
+
+    #[test]
+    fn should_use_season_dropdown_adapts_to_count_and_width() {
+        let single = vec![make_season("s1", "Limited Series", Some(6))];
+        assert!(!should_use_season_dropdown(&single, 720.0, 1.0));
+
+        let few = (1..=4)
+            .map(|i| make_season(&format!("s{i}"), &format!("Season {i}"), Some(10)))
+            .collect::<Vec<_>>();
+        assert!(!should_use_season_dropdown(&few, 1168.0, 1.0));
+
+        let long_names = (1..=5)
+            .map(|i| {
+                make_season(
+                    &format!("s{i}"),
+                    &format!("Season {i}: Extended Chronicle Part {i}"),
+                    Some(24),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(should_use_season_dropdown(&long_names, 720.0, 1.0));
+
+        let many = (1..=8)
+            .map(|i| make_season(&format!("s{i}"), &format!("S{i}"), Some(12)))
+            .collect::<Vec<_>>();
+        assert!(should_use_season_dropdown(&many, 1800.0, 1.0));
+    }
+
+    #[test]
+    fn episode_matches_query_checks_title_overview_and_numbers() {
+        let ep = make_episode(
+            "ep-5",
+            "The Train Job",
+            "Serenity crew takes a suspicious heist in Paradiso.",
+            2,
+            5,
+        );
+        assert!(episode_matches_query(&ep, ""));
+        assert!(episode_matches_query(&ep, "   "));
+        assert!(episode_matches_query(&ep, "train"));
+        assert!(episode_matches_query(&ep, "PARADISO"));
+        assert!(episode_matches_query(&ep, "5"));
+        assert!(episode_matches_query(&ep, "e05"));
+        assert!(episode_matches_query(&ep, "s02e05"));
+        assert!(!episode_matches_query(&ep, "season finale"));
+    }
 }

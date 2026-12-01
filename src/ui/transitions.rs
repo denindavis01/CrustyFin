@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::{App, Window};
+use gpui::{App, ScrollHandle, Window, point, px};
 
 #[derive(Debug, Clone)]
 struct TransitionEntry {
@@ -153,9 +153,141 @@ pub fn is_hover_animated(key: &str) -> f32 {
     get_or_init(key, 0.0)
 }
 
+#[derive(Debug, Clone)]
+struct HorizontalScrollAnim {
+    target: f32,
+    started_at: Instant,
+    duration_ms: u64,
+    generation: u64,
+}
+
+static HSCROLL_STORE: LazyLock<Mutex<HashMap<String, HorizontalScrollAnim>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Pure target calculation for horizontal smooth scroll animations.
+/// Accumulates `delta_x` onto any active in-flight target and clamps cleanly to `[0.0, max_scroll]`.
+pub fn compute_horizontal_scroll_target(
+    cur_pos: f32,
+    active_target: Option<f32>,
+    delta_x: f32,
+    max_scroll: f32,
+) -> Option<f32> {
+    let max_scroll = max_scroll.max(0.0);
+    if max_scroll <= 1.0 {
+        return None;
+    }
+    let clamped_cur = cur_pos.clamp(0.0, max_scroll);
+    let base = active_target.unwrap_or(clamped_cur).clamp(0.0, max_scroll);
+    let next = (base + delta_x).clamp(0.0, max_scroll);
+    if (next - clamped_cur).abs() < 1.0 {
+        return None;
+    }
+    Some(next)
+}
+
+/// Immediately cancels any active button-triggered horizontal scroll animation for `key`
+/// so manual wheel/trackpad scrolling takes over smoothly without contention.
+pub fn cancel_horizontal_scroll(key: &str) {
+    let mut store = HSCROLL_STORE.lock().unwrap();
+    if let Some(entry) = store.get_mut(key) {
+        entry.generation = entry.generation.wrapping_add(1);
+        entry.duration_ms = 0;
+    }
+}
+
+/// Smoothly animates a `ScrollHandle` horizontally by `delta_x` (`+` right, `-` left)
+/// using a 120fps `ease_out_quint` curve, accumulating targets across rapid clicks.
+pub fn animate_horizontal_scroll(
+    key: &str,
+    scroll_handle: ScrollHandle,
+    delta_x: f32,
+    duration_ms: u64,
+    window: &mut Window,
+    cx: &App,
+) {
+    let max_scroll = f32::from(scroll_handle.max_offset().width).max(0.0);
+    let cur_pos = (-f32::from(scroll_handle.offset().x)).max(0.0);
+    let now = Instant::now();
+
+    let (start_pos, target_pos, my_gen) = {
+        let mut store = HSCROLL_STORE.lock().unwrap();
+        let active_target = store.get(key).and_then(|e| {
+            let dur = Duration::from_millis(e.duration_ms);
+            if e.duration_ms > 0 && e.started_at.elapsed() < dur {
+                Some(e.target)
+            } else {
+                None
+            }
+        });
+        let Some(next_target) =
+            compute_horizontal_scroll_target(cur_pos, active_target, delta_x, max_scroll)
+        else {
+            return;
+        };
+        let prev_gen = store.get(key).map(|e| e.generation).unwrap_or(0);
+        let next_gen = prev_gen.wrapping_add(1);
+        store.insert(
+            key.to_string(),
+            HorizontalScrollAnim {
+                target: next_target,
+                started_at: now,
+                duration_ms: duration_ms.max(16),
+                generation: next_gen,
+            },
+        );
+        (cur_pos.clamp(0.0, max_scroll), next_target, next_gen)
+    };
+
+    let key_owned = key.to_string();
+    let dur_ms = duration_ms.max(16) as f32;
+
+    window
+        .spawn(cx, async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+
+                let active_check = {
+                    let store = HSCROLL_STORE.lock().unwrap();
+                    store
+                        .get(&key_owned)
+                        .map(|e| e.generation == my_gen)
+                        .unwrap_or(false)
+                };
+                if !active_check {
+                    break;
+                }
+
+                let elapsed = now.elapsed().as_secs_f32() * 1000.0;
+                let raw_t = (elapsed / dur_ms).clamp(0.0, 1.0);
+                let eased = ease_out_quint(raw_t);
+                let next_pos = start_pos + (target_pos - start_pos) * eased;
+                let cur_y = scroll_handle.offset().y;
+                scroll_handle.set_offset(point(px(-next_pos), cur_y));
+
+                if raw_t >= 1.0 {
+                    let mut store = HSCROLL_STORE.lock().unwrap();
+                    if let Some(e) = store.get_mut(&key_owned) {
+                        if e.generation == my_gen {
+                            e.duration_ms = 0;
+                        }
+                    }
+                    let _ = cx.update(|w, _| w.refresh());
+                    break;
+                }
+
+                if cx.update(|w, _| w.refresh()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ease_out_quint;
+    use super::{compute_horizontal_scroll_target, ease_out_quint};
 
     #[test]
     fn ease_out_quint_is_monotonic_and_clamped() {
@@ -165,5 +297,36 @@ mod tests {
         assert!(ease_out_quint(0.5) > ease_out_quint(0.25));
         assert_eq!(ease_out_quint(1.0), 1.0);
         assert_eq!(ease_out_quint(2.0), 1.0);
+    }
+
+    #[test]
+    fn horizontal_scroll_target_clamps_and_accumulates() {
+        // Nothing scrollable
+        assert_eq!(compute_horizontal_scroll_target(0.0, None, 400.0, 0.0), None);
+        // At start scrolling left -> no-op
+        assert_eq!(
+            compute_horizontal_scroll_target(0.0, None, -400.0, 1200.0),
+            None
+        );
+        // Normal scroll right
+        assert_eq!(
+            compute_horizontal_scroll_target(0.0, None, 450.0, 1200.0),
+            Some(450.0)
+        );
+        // Rapid double click mid-flight accumulates from active_target (450 -> 900)
+        assert_eq!(
+            compute_horizontal_scroll_target(180.0, Some(450.0), 450.0, 1200.0),
+            Some(900.0)
+        );
+        // Near end clamps to max_scroll
+        assert_eq!(
+            compute_horizontal_scroll_target(900.0, None, 500.0, 1200.0),
+            Some(1200.0)
+        );
+        // Already at end -> no-op
+        assert_eq!(
+            compute_horizontal_scroll_target(1200.0, None, 400.0, 1200.0),
+            None
+        );
     }
 }

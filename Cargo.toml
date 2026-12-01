@@ -1,6 +1,6 @@
 [package]
 name = "crustyfin"
-version = "0.2.1"
+version = "0.9.0"
 description = "CrustyFin — Fast Native Jellyfin Desktop Client with GPUI & MPV Engine"
 edition = "2024"
 
@@ -26,11 +26,16 @@ urlencoding = "2.1"
 image = { version = "0.25", default-features = false }
 smallvec = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+libloading = "0.8"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

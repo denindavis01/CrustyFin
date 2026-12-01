@@ -6,17 +6,38 @@ use gpui::{
 use crate::backend::normalizer::build_stream_url;
 use crate::ui::app_state::{ActiveModal, ContextMenuState, CrustyFinState};
 use crate::ui::icons::{IconName, icon};
-use crate::ui::theme::{colors, hover_pill_layer, lerp_hsla, radii};
+use crate::ui::theme::{AmbientPagePalette, colors, hover_pill_layer, lerp_hsla, radii};
 use crate::ui::transitions;
+use crate::ui::widgets::text_input::TextInputMenuRequest;
+
+/// Returns `true` for item types that represent concrete playable media streams
+/// (movies, episodes, videos, audio) and `false` for containers/collections such
+/// as Series, Seasons, Artists, Albums, Playlists, BoxSets, or People.
+pub fn supports_media_info(media_type: Option<&str>) -> bool {
+    let Some(t) = media_type.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !(t.eq_ignore_ascii_case("Series")
+        || t.eq_ignore_ascii_case("Season")
+        || t.eq_ignore_ascii_case("MusicArtist")
+        || t.eq_ignore_ascii_case("MusicAlbum")
+        || t.eq_ignore_ascii_case("Playlist")
+        || t.eq_ignore_ascii_case("BoxSet")
+        || t.eq_ignore_ascii_case("Person")
+        || t.eq_ignore_ascii_case("Folder")
+        || t.eq_ignore_ascii_case("CollectionFolder"))
+}
 
 pub fn render_context_menu(
     menu: &ContextMenuState,
     state: &CrustyFinState,
     entity: Entity<CrustyFinState>,
+    ambient: Option<&AmbientPagePalette>,
     window: &Window,
 ) -> impl IntoElement {
     let vp = window.viewport_size();
     let item = menu.item.clone();
+    let show_media_info = supports_media_info(item.media_type.as_deref());
     let hide_copy_url = item
         .media_type
         .as_deref()
@@ -27,7 +48,14 @@ pub fn render_context_menu(
         })
         .unwrap_or(false);
     let menu_w = px(224.);
-    let menu_h = if hide_copy_url { px(208.) } else { px(248.) };
+    let optional_rows = (show_media_info as u8) + (!hide_copy_url as u8);
+    let menu_h = px(168. + f32::from(optional_rows) * 40.);
+    let panel_bg = ambient
+        .map(|a| a.popover_bg())
+        .unwrap_or_else(|| gpui::rgb(0x16161B).into());
+    let panel_border = ambient
+        .map(|a| a.popover_border())
+        .unwrap_or_else(colors::border_medium);
     let left = menu.position.x.min((vp.width - menu_w - px(12.)).max(px(12.)));
     let top = menu.position.y.min((vp.height - menu_h - px(12.)).max(px(12.)));
     let stream_url = state.active_session.as_ref().map(|sess| {
@@ -75,11 +103,12 @@ pub fn render_context_menu(
                 .w(menu_w)
                 .p(px(6.))
                 .rounded(radii::control())
-                .bg(gpui::rgb(0x16161B))
+                .bg(panel_bg)
                 .border_1()
-                .border_color(colors::border_medium())
+                .border_color(panel_border)
                 .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .flex()
                 .flex_col()
                 .gap(px(2.))
@@ -151,22 +180,22 @@ pub fn render_context_menu(
                         }
                     },
                 ))
-                .child(ctx_row(
-                    "ctx-media-info",
-                    IconName::Info,
-                    "Media Info",
-                    {
-                        let st = entity.clone();
-                        let item_id = item.id.clone();
+                .when(show_media_info, |col| {
+                    let st = entity.clone();
+                    let item_id = item.id.clone();
+                    col.child(ctx_row(
+                        "ctx-media-info",
+                        IconName::Info,
+                        "Media Info",
                         move |cx| {
                             st.update(cx, |s, cx| {
                                 s.context_menu = None;
                                 s.active_modal = Some(ActiveModal::MediaInfo(item_id.clone()));
                                 cx.notify();
                             });
-                        }
-                    },
-                ))
+                        },
+                    ))
+                })
                 .child(ctx_row(
                     "ctx-refresh-meta",
                     IconName::RefreshCw,
@@ -218,11 +247,39 @@ fn ctx_row(
     label: &'static str,
     on_click: impl Fn(&mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    let row_t = transitions::is_hover_animated(id);
+    ctx_row_inner(id, ic, label, false, move |_, _, cx| on_click(cx))
+}
+
+fn ctx_row_window(
+    id: &'static str,
+    ic: IconName,
+    label: &'static str,
+    disabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    ctx_row_inner(id, ic, label, disabled, on_click)
+}
+
+fn ctx_row_inner(
+    id: &'static str,
+    ic: IconName,
+    label: &'static str,
+    disabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let row_t = if disabled {
+        0.0
+    } else {
+        transitions::is_hover_animated(id)
+    };
     div()
         .id(id)
         .relative()
-        .cursor(CursorStyle::PointingHand)
+        .cursor(if disabled {
+            CursorStyle::Arrow
+        } else {
+            CursorStyle::PointingHand
+        })
         .w_full()
         .px(px(10.))
         .py(px(8.))
@@ -231,11 +288,17 @@ fn ctx_row(
         .gap(px(10.))
         .text_size(px(13.))
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(lerp_hsla(colors::text_secondary(), colors::white(), row_t))
-        .on_hover(move |hovered, window, cx| {
-            transitions::set_target(id, if *hovered { 1.0 } else { 0.0 }, 160, window, cx);
+        .text_color(if disabled {
+            colors::text_subtle()
+        } else {
+            lerp_hsla(colors::text_secondary(), colors::white(), row_t)
         })
-        .on_click(move |_, _, cx| on_click(cx))
+        .when(!disabled, |el| {
+            el.on_hover(move |hovered, window, cx| {
+                transitions::set_target(id, if *hovered { 1.0 } else { 0.0 }, 160, window, cx);
+            })
+            .on_click(move |ev, win, cx| on_click(ev, win, cx))
+        })
         .child(hover_pill_layer(
             row_t,
             1.0,
@@ -251,12 +314,209 @@ fn ctx_row(
                 row_t,
             ),
             colors::white(),
-            0.16,
+            if disabled { 0.0 } else { 0.16 },
         ))
         .child(icon(
             ic,
             14.,
-            lerp_hsla(colors::text_muted(), colors::white(), row_t),
+            if disabled {
+                colors::text_subtle()
+            } else {
+                lerp_hsla(colors::text_muted(), colors::white(), row_t)
+            },
         ))
         .child(label)
+}
+
+pub fn render_text_input_context_menu(
+    req: &TextInputMenuRequest,
+    entity: Entity<CrustyFinState>,
+    cx_app: &gpui::App,
+    window: &Window,
+) -> impl IntoElement {
+    let vp = window.viewport_size();
+    let menu_w = px(196.);
+    let menu_h = px(208.);
+    let left = req
+        .position
+        .x
+        .min((vp.width - menu_w - px(12.)).max(px(12.)));
+    let top = req
+        .position
+        .y
+        .min((vp.height - menu_h - px(12.)).max(px(12.)));
+
+    let input_read = req.entity.read(cx_app);
+    let has_sel = input_read.has_selection();
+    let is_empty = input_read.is_empty();
+    let is_pw = input_read.is_password_field();
+    let has_clip = cx_app
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+
+    let inp_cut = req.entity.clone();
+    let inp_copy = req.entity.clone();
+    let inp_paste = req.entity.clone();
+    let inp_sel = req.entity.clone();
+    let inp_clr = req.entity.clone();
+
+    let st_cut = entity.clone();
+    let st_copy = entity.clone();
+    let st_paste = entity.clone();
+    let st_sel = entity.clone();
+    let st_clr = entity.clone();
+
+    div()
+        .id("txt-ctx-backdrop")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, {
+            let st = entity.clone();
+            move |_, _, cx| {
+                st.update(cx, |s, cx| {
+                    s.text_input_menu = None;
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            }
+        })
+        .on_mouse_down(MouseButton::Right, {
+            let st = entity.clone();
+            move |_, _, cx| {
+                st.update(cx, |s, cx| {
+                    s.text_input_menu = None;
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            }
+        })
+        .child(
+            div()
+                .id("txt-ctx-panel")
+                .absolute()
+                .left(left)
+                .top(top)
+                .w(menu_w)
+                .p(px(6.))
+                .rounded(radii::control())
+                .bg(gpui::rgb(0x16161B))
+                .border_1()
+                .border_color(colors::border_medium())
+                .shadow_2xl()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(ctx_row_window(
+                    "txt-ctx-cut",
+                    IconName::Trash2,
+                    "Cut",
+                    !has_sel || is_pw,
+                    move |_, window, cx| {
+                        inp_cut.update(cx, |i, cx| {
+                            i.focus(window);
+                            i.perform_cut(window, cx);
+                        });
+                        st_cut.update(cx, |s, cx| {
+                            s.text_input_menu = None;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(ctx_row_window(
+                    "txt-ctx-copy",
+                    IconName::Copy,
+                    "Copy",
+                    !has_sel || is_pw,
+                    move |_, _, cx| {
+                        inp_copy.update(cx, |i, cx| {
+                            i.perform_copy(cx);
+                        });
+                        st_copy.update(cx, |s, cx| {
+                            s.text_input_menu = None;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(ctx_row_window(
+                    "txt-ctx-paste",
+                    IconName::Edit3,
+                    "Paste",
+                    !has_clip,
+                    move |_, window, cx| {
+                        inp_paste.update(cx, |i, cx| {
+                            i.focus(window);
+                            i.perform_paste(window, cx);
+                        });
+                        st_paste.update(cx, |s, cx| {
+                            s.text_input_menu = None;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(div().h(px(1.)).my(px(3.)).bg(colors::border_subtle()))
+                .child(ctx_row_window(
+                    "txt-ctx-select-all",
+                    IconName::CheckCircle2,
+                    "Select All",
+                    is_empty,
+                    move |_, window, cx| {
+                        inp_sel.update(cx, |i, cx| {
+                            i.focus(window);
+                            i.perform_select_all(cx);
+                        });
+                        st_sel.update(cx, |s, cx| {
+                            s.text_input_menu = None;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(ctx_row_window(
+                    "txt-ctx-clear",
+                    IconName::X,
+                    "Clear",
+                    is_empty,
+                    move |_, window, cx| {
+                        inp_clr.update(cx, |i, cx| {
+                            i.focus(window);
+                            i.perform_clear(cx);
+                        });
+                        st_clr.update(cx, |s, cx| {
+                            s.text_input_menu = None;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .with_animation(
+                    "txt-ctx-fade",
+                    gpui::Animation::new(std::time::Duration::from_millis(110))
+                        .with_easing(gpui::ease_out_quint()),
+                    |el, delta| el.opacity(0.15 + delta * 0.85),
+                ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_info_is_only_offered_for_playable_items_not_series_or_seasons() {
+        assert!(supports_media_info(Some("Movie")));
+        assert!(supports_media_info(Some("Episode")));
+        assert!(supports_media_info(Some("Video")));
+        assert!(supports_media_info(None));
+        assert!(!supports_media_info(Some("Series")));
+        assert!(!supports_media_info(Some("series")));
+        assert!(!supports_media_info(Some("Season")));
+        assert!(!supports_media_info(Some("MusicArtist")));
+        assert!(!supports_media_info(Some("MusicAlbum")));
+        assert!(!supports_media_info(Some("Playlist")));
+        assert!(!supports_media_info(Some("Person")));
+    }
 }

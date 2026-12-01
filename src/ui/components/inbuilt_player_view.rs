@@ -1,0 +1,4150 @@
+#![allow(dead_code)]
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    Animation, AnimationExt, AnyWindowHandle, App, Bounds, ClipboardItem, Context, Corners,
+    CursorStyle, Element, ElementId, Entity, FocusHandle, Focusable, GlobalElementId, Hitbox,
+    InspectorElementId, IntoElement, IsZero, KeyDownEvent, LayoutId, MouseButton, ObjectFit, Pixels, Render,
+    RenderImage, ScrollHandle, SharedString, SharedUri, Style, Window, WindowBounds,
+    WindowControlArea, WindowKind, WindowOptions, div, img, linear_color_stop, linear_gradient,
+    point, prelude::*, px, size,
+};
+use image::{Frame, ImageBuffer, Rgba};
+use smallvec::SmallVec;
+
+use crate::backend::inbuilt_player::{
+    InbuiltMpvPlayer, PlayerSnapshot, PlayerTrack, RawVideoFrame,
+};
+use crate::backend::metadata::{format_date_ymd, truncate_text_at_word};
+use crate::backend::models::{
+    MediaItem, SeasonItem, SubtitleBgStyle, SubtitleColorPreset, SubtitleSizePreset,
+    SubtitleStyleSettings,
+};
+use crate::backend::normalizer::build_image_url;
+use crate::ui::app_state::CrustyFinState;
+use crate::ui::icons::{IconName, icon};
+use crate::ui::theme::{
+    self, colors, format_bytes, format_kbps, format_runtime_hm, hover_pill_layer, lerp_hsla,
+    radii,
+};
+use crate::ui::transitions;
+
+const SEEK_BAR_IDLE_H: f32 = 4.0;
+const SEEK_BAR_HOVER_H: f32 = 6.0;
+const IDLE_HUD_TIMEOUT_MS: u64 = 2600;
+const PAUSE_SHOWCASE_DELAY_MS: u64 = 2000;
+const PIP_WIDTH_PX: f32 = 464.0;
+const PIP_HEIGHT_PX: f32 = 261.0;
+
+#[derive(Debug, Default)]
+pub struct PlaybackReportTracker {
+    pub reported_start: bool,
+    pub reported_stop: bool,
+}
+
+#[derive(Clone)]
+pub struct InbuiltPlaybackSession {
+    pub player: Arc<InbuiltMpvPlayer>,
+    pub item: MediaItem,
+    pub source_id: Option<String>,
+    pub stream_url: String,
+    pub stream_method_label: String,
+    pub server_is_local: bool,
+    pub title: String,
+    pub report_tracker: Arc<Mutex<PlaybackReportTracker>>,
+}
+
+pub struct InbuiltPlayerView {
+    app_state: Entity<CrustyFinState>,
+    focus_handle: FocusHandle,
+    session: Option<InbuiltPlaybackSession>,
+    current_frame: Option<Arc<RenderImage>>,
+    last_frame_seq: u64,
+    snapshot: PlayerSnapshot,
+    viewport_px: Rc<Cell<(u32, u32)>>,
+    seek_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
+    volume_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
+    dragging_seek: bool,
+    dragging_volume: bool,
+    seek_hovered: bool,
+    hover_seek_secs: Option<f64>,
+    subtitles_menu_open: bool,
+    audio_menu_open: bool,
+    info_panel_open: bool,
+    episodes_drawer_open: bool,
+    season_dropdown_open: bool,
+    seasons: Vec<SeasonItem>,
+    drawer_season_id: Option<String>,
+    episodes_by_season: HashMap<String, Vec<MediaItem>>,
+    episodes_loading: bool,
+    episodes_scroll: ScrollHandle,
+    last_activity: Instant,
+    paused_since: Option<Instant>,
+    pre_dblclick_paused: Option<bool>,
+    transferred_to_pip: bool,
+    is_closed: bool,
+    session_token: u64,
+}
+
+impl InbuiltPlayerView {
+    pub fn open(
+        app_state: Entity<CrustyFinState>,
+        session: InbuiltPlaybackSession,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let snapshot = session.player.snapshot();
+        let focus_handle = cx.focus_handle();
+        let initial_paused = if snapshot.paused {
+            Some(Instant::now())
+        } else {
+            None
+        };
+
+        let mut view = Self {
+            app_state,
+            focus_handle,
+            session: Some(session),
+            current_frame: None,
+            last_frame_seq: 0,
+            snapshot,
+            viewport_px: Rc::new(Cell::new((1280, 720))),
+            seek_bar_bounds: Rc::new(Cell::new(Bounds::default())),
+            volume_bar_bounds: Rc::new(Cell::new(Bounds::default())),
+            dragging_seek: false,
+            dragging_volume: false,
+            seek_hovered: false,
+            hover_seek_secs: None,
+            subtitles_menu_open: false,
+            audio_menu_open: false,
+            info_panel_open: false,
+            episodes_drawer_open: false,
+            season_dropdown_open: false,
+            seasons: Vec::new(),
+            drawer_season_id: None,
+            episodes_by_season: HashMap::new(),
+            episodes_loading: false,
+            episodes_scroll: ScrollHandle::new(),
+            last_activity: Instant::now(),
+            paused_since: initial_paused,
+            pre_dblclick_paused: None,
+            transferred_to_pip: false,
+            is_closed: false,
+            session_token: 1,
+        };
+
+        view.start_poll_loop(cx);
+        // Defer episode fetching past open() so we never re-entrantly read app_state
+        // while CrustyFinState::activate_inbuilt_session holds an exclusive lease.
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.fetch_series_episodes_if_needed(cx);
+            });
+        })
+        .detach();
+        view
+    }
+
+    fn start_poll_loop(&mut self, cx: &mut Context<Self>) {
+        self.session_token = self.session_token.wrapping_add(1);
+        let token = self.session_token;
+
+        cx.spawn(async move |this, cx| {
+            let mut ticks: u64 = 0;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                ticks += 1;
+                let mut should_stop = false;
+                let _ = this.update(cx, |this, cx| {
+                    if this.is_closed || this.transferred_to_pip || this.session_token != token {
+                        should_stop = true;
+                        return;
+                    }
+                    let Some(sess) = this.session.clone() else {
+                        should_stop = true;
+                        return;
+                    };
+
+                    let new_seq = sess.player.frame_seq();
+                    let snap = sess.player.snapshot();
+
+                    if snap.paused {
+                        if this.paused_since.is_none() {
+                            this.paused_since = Some(Instant::now());
+                        }
+                    } else {
+                        this.paused_since = None;
+                    }
+
+                    let pos_changed = (snap.position_secs - this.snapshot.position_secs).abs()
+                        >= 0.2
+                        || (snap.cache_end_secs - this.snapshot.cache_end_secs).abs() >= 0.4
+                        || snap.paused != this.snapshot.paused
+                        || snap.buffering != this.snapshot.buffering
+                        || snap.file_loaded != this.snapshot.file_loaded
+                        || snap.eof_reached != this.snapshot.eof_reached
+                        || snap.tracks.len() != this.snapshot.tracks.len()
+                        || snap.aid != this.snapshot.aid
+                        || snap.sid != this.snapshot.sid;
+
+                    this.snapshot = snap.clone();
+
+                    if snap.file_loaded {
+                        this.maybe_report_jellyfin_start(&sess, cx);
+                    }
+
+                    if ticks % 312 == 0 && !snap.eof_reached {
+                        this.report_jellyfin_progress(&sess, snap.position_secs, snap.paused, cx);
+                    }
+
+                    if snap.eof_reached {
+                        let dur_pos = snap.duration_secs.max(snap.position_secs);
+                        this.report_jellyfin_stopped(&sess, dur_pos, cx);
+                        this.close_player(None, cx);
+                        should_stop = true;
+                        return;
+                    }
+
+                    if new_seq != this.last_frame_seq || pos_changed || ticks % 15 == 0 {
+                        cx.notify();
+                    }
+                });
+                if should_stop {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn fetch_series_episodes_if_needed(&mut self, cx: &mut Context<Self>) {
+        let Some(sess_item) = self.session.as_ref().map(|s| s.item.clone()) else {
+            return;
+        };
+        let Some(series_id) = sess_item.series_id.clone().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Some(jelly_sess) = self.app_state.read(cx).active_session.clone() else {
+            return;
+        };
+        let jf = self.app_state.read(cx).jellyfin.clone();
+        let initial_season_id = sess_item.season_id.clone();
+        let initial_season_num = sess_item.season_number;
+
+        self.episodes_loading = true;
+        cx.spawn(async move |this, cx| {
+            let res = crate::tokio_rt::run_tokio(async move {
+                let seasons = jf
+                    .fetch_typed_show_seasons(
+                        &jelly_sess.server_url,
+                        &jelly_sess.user_id,
+                        &series_id,
+                        &jelly_sess.token,
+                    )
+                    .await
+                    .unwrap_or_default();
+
+                let target_sid = initial_season_id
+                    .clone()
+                    .filter(|sid| seasons.iter().any(|s| &s.id == sid))
+                    .or_else(|| {
+                        initial_season_num.and_then(|sn| {
+                            seasons
+                                .iter()
+                                .find(|s| s.season_number == sn)
+                                .map(|s| s.id.clone())
+                        })
+                    })
+                    .or_else(|| seasons.first().map(|s| s.id.clone()));
+
+                let eps = if let Some(sid) = target_sid.as_deref() {
+                    jf.fetch_typed_season_episodes(
+                        &jelly_sess.server_url,
+                        &jelly_sess.user_id,
+                        &series_id,
+                        sid,
+                        &jelly_sess.token,
+                    )
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                anyhow::Ok((seasons, target_sid, eps))
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.episodes_loading = false;
+                if let Ok((seasons, sid, eps)) = res {
+                    this.seasons = seasons;
+                    this.drawer_season_id = sid.clone();
+                    if let Some(sid) = sid {
+                        this.episodes_by_season.insert(sid, eps);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn load_drawer_season(&mut self, season_id: String, cx: &mut Context<Self>) {
+        self.drawer_season_id = Some(season_id.clone());
+        self.season_dropdown_open = false;
+        self.episodes_scroll.set_offset(point(px(0.), px(0.)));
+        transitions::cancel_horizontal_scroll("ip-ep-scroll");
+
+        if self.episodes_by_season.contains_key(&season_id) {
+            cx.notify();
+            return;
+        }
+
+        let Some(series_id) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.item.series_id.clone())
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(jelly_sess) = self.app_state.read(cx).active_session.clone() else {
+            return;
+        };
+        let jf = self.app_state.read(cx).jellyfin.clone();
+        self.episodes_loading = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let sid_c = season_id.clone();
+            let res = crate::tokio_rt::run_tokio(async move {
+                jf.fetch_typed_season_episodes(
+                    &jelly_sess.server_url,
+                    &jelly_sess.user_id,
+                    &series_id,
+                    &sid_c,
+                    &jelly_sess.token,
+                )
+                .await
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.episodes_loading = false;
+                if let Ok(list) = res {
+                    this.episodes_by_season.insert(season_id, list);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn switch_to_episode(
+        &mut self,
+        ep: MediaItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.touch_activity();
+        if let Some(cur) = self.session.as_ref() {
+            if cur.item.id == ep.id {
+                return;
+            }
+        }
+
+        let prev_sess = self.session.take();
+        if let Some(ref prev) = prev_sess {
+            let pos = self.snapshot.position_secs;
+            self.report_jellyfin_stopped(prev, pos, cx);
+            prev.player.shutdown();
+        }
+
+        let req_opt = self.app_state.read(cx).build_inbuilt_playback_request(
+            &ep,
+            None,
+            None,
+            None,
+            true,
+        );
+        let Some((req, source_id, is_local, method_label)) = req_opt else {
+            self.session = prev_sess;
+            return;
+        };
+        let stream_url = req.stream_url.clone();
+        let title = req.title.clone();
+
+        match InbuiltMpvPlayer::start(req) {
+            Ok(player) => {
+                let next_sess = InbuiltPlaybackSession {
+                    player: Arc::new(player),
+                    item: ep,
+                    source_id,
+                    stream_url,
+                    stream_method_label: method_label,
+                    server_is_local: is_local,
+                    title,
+                    report_tracker: Arc::new(Mutex::new(PlaybackReportTracker::default())),
+                };
+                self.snapshot = next_sess.player.snapshot();
+                self.session = Some(next_sess);
+                self.last_frame_seq = 0;
+                if let Some(prev_img) = self.current_frame.take() {
+                    cx.drop_image(prev_img, Some(window));
+                }
+                self.paused_since = None;
+                self.episodes_drawer_open = false;
+                self.season_dropdown_open = false;
+                self.start_poll_loop(cx);
+                cx.notify();
+            }
+            Err(e) => {
+                self.app_state.update(cx, |s, cx| {
+                    s.show_toast(format!("Failed switching episode: {:#}", e), true, cx);
+                });
+                self.close_player(Some(window), cx);
+            }
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window) {
+        self.focus_handle.focus(window);
+    }
+
+    fn maybe_report_jellyfin_start(
+        &self,
+        sess_info: &InbuiltPlaybackSession,
+        cx: &mut Context<Self>,
+    ) {
+        let should_report = sess_info
+            .report_tracker
+            .lock()
+            .map(|mut t| {
+                if t.reported_start {
+                    false
+                } else {
+                    t.reported_start = true;
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if !should_report {
+            return;
+        }
+        let item_id = sess_info.item.id.clone();
+        self.app_state.update(cx, |state, _| {
+            let Some(sess) = state.active_session.clone() else {
+                return;
+            };
+            let jf = state.jellyfin.clone();
+            tokio_spawn_fire(async move {
+                let _ = jf
+                    .report_playback_start(&sess.server_url, &item_id, &sess.token)
+                    .await;
+            });
+        });
+    }
+
+    fn report_jellyfin_progress(
+        &self,
+        sess_info: &InbuiltPlaybackSession,
+        pos_secs: f64,
+        paused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let ticks = (pos_secs.max(0.0) * 10_000_000.0).round() as i64;
+        let item_id = sess_info.item.id.clone();
+        self.app_state.update(cx, |state, _| {
+            state.update_local_playback_position(&item_id, pos_secs.round() as i64);
+            let Some(sess) = state.active_session.clone() else {
+                return;
+            };
+            let jf = state.jellyfin.clone();
+            tokio_spawn_fire(async move {
+                let _ = jf
+                    .report_playback_progress(&sess.server_url, &item_id, ticks, paused, &sess.token)
+                    .await;
+            });
+        });
+    }
+
+    fn report_jellyfin_stopped(
+        &self,
+        sess_info: &InbuiltPlaybackSession,
+        pos_secs: f64,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_state.update(cx, |state, _| {
+            state.report_session_stopped(sess_info, pos_secs);
+        });
+    }
+
+    pub fn enter_pip_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_closed || self.transferred_to_pip {
+            return;
+        }
+        let Some(sess) = self.session.take() else {
+            return;
+        };
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        self.transferred_to_pip = true;
+        self.is_closed = true;
+        if let Some(img) = self.current_frame.take() {
+            cx.drop_image(img, Some(window));
+        }
+
+        let state_entity = self.app_state.clone();
+        let main_handle = window.window_handle();
+
+        self.app_state.update(cx, |state, cx| {
+            state.active_inbuilt_player = None;
+            state.main_window_handle = Some(main_handle);
+            cx.notify();
+        });
+
+        window.defer(cx, move |_win, app| {
+            if let Err(err) = open_pip_window(state_entity.clone(), sess.clone(), main_handle, app)
+            {
+                state_entity.update(app, |s, cx| {
+                    s.show_toast(format!("Failed opening PiP: {:#}", err), true, cx);
+                    s.activate_inbuilt_session(sess, cx);
+                });
+            }
+        });
+    }
+
+    /// Closes and shuts down the player when called synchronously from inside
+    /// `CrustyFinState` so we never re-entrantly lease `app_state`. Returns any
+    /// stopped session + position for `CrustyFinState` to report directly.
+    pub fn close_from_state(&mut self, cx: &mut Context<Self>) -> Option<(InbuiltPlaybackSession, f64)> {
+        if self.is_closed {
+            return None;
+        }
+        self.is_closed = true;
+        let stopped = if !self.transferred_to_pip {
+            self.session.take().map(|sess| {
+                let pos = self.snapshot.position_secs;
+                sess.player.shutdown();
+                (sess, pos)
+            })
+        } else {
+            None
+        };
+        if let Some(img) = self.current_frame.take() {
+            cx.drop_image(img, None);
+        }
+        cx.notify();
+        stopped
+    }
+
+    pub fn close_player(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.is_closed {
+            return;
+        }
+        self.is_closed = true;
+        if !self.transferred_to_pip {
+            if let Some(sess) = self.session.take() {
+                let pos = self.snapshot.position_secs;
+                self.report_jellyfin_stopped(&sess, pos, cx);
+                sess.player.shutdown();
+            }
+        }
+        if let Some(img) = self.current_frame.take() {
+            cx.drop_image(img, window);
+        }
+        self.app_state.update(cx, |state, cx| {
+            state.active_inbuilt_player = None;
+            state.load_content(cx);
+            cx.notify();
+        });
+    }
+
+    fn touch_activity(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    fn close_all_popups(&mut self) {
+        self.subtitles_menu_open = false;
+        self.audio_menu_open = false;
+        self.info_panel_open = false;
+        self.season_dropdown_open = false;
+    }
+
+    fn pull_pending_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vp = window.viewport_size();
+        let scale = window.scale_factor();
+        let vp_w = (f32::from(vp.width) * scale).round().max(320.0) as u32;
+        let vp_h = (f32::from(vp.height) * scale).round().max(180.0) as u32;
+        self.viewport_px.set((vp_w, vp_h));
+        if let Some(sess) = self.session.as_ref() {
+            sess.player.set_target_size(vp_w, vp_h);
+            let seq = sess.player.frame_seq();
+            if seq != self.last_frame_seq {
+                if let Some(RawVideoFrame {
+                    width,
+                    height,
+                    bgra,
+                }) = sess.player.take_latest_frame()
+                {
+                    if let Some(buf) =
+                        ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, bgra)
+                    {
+                        let next_img =
+                            Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
+                        if let Some(prev) = self.current_frame.replace(next_img) {
+                            cx.drop_image(prev, Some(window));
+                        }
+                        self.last_frame_seq = seq;
+                    }
+                }
+            }
+        }
+    }
+
+    fn seek_at_mouse_x(&mut self, mouse_x: Pixels) {
+        let bounds = self.seek_bar_bounds.get();
+        let w = f32::from(bounds.size.width).max(1.0);
+        let rel = ((f32::from(mouse_x - bounds.origin.x)) / w).clamp(0.0, 1.0) as f64;
+        let dur = self.snapshot.duration_secs.max(0.0);
+        if dur > 0.1 {
+            if let Some(sess) = self.session.as_ref() {
+                sess.player.seek_absolute(rel * dur);
+            }
+        }
+    }
+
+    fn hover_time_at_mouse_x(&self, mouse_x: Pixels) -> Option<f64> {
+        let bounds = self.seek_bar_bounds.get();
+        let w = f32::from(bounds.size.width);
+        let dur = self.snapshot.duration_secs;
+        if w <= 1.0 || dur <= 0.1 {
+            return None;
+        }
+        let rel = ((f32::from(mouse_x - bounds.origin.x)) / w).clamp(0.0, 1.0) as f64;
+        Some(rel * dur)
+    }
+
+    fn volume_at_mouse_x(&mut self, mouse_x: Pixels) {
+        let bounds = self.volume_bar_bounds.get();
+        let w = f32::from(bounds.size.width).max(1.0);
+        let rel = ((f32::from(mouse_x - bounds.origin.x)) / w).clamp(0.0, 1.0) as f64;
+        if let Some(sess) = self.session.as_ref() {
+            sess.player.set_volume(rel * 100.0);
+        }
+    }
+
+    pub fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.touch_activity();
+        if self.season_dropdown_open
+            || self.subtitles_menu_open
+            || self.audio_menu_open
+            || self.info_panel_open
+        {
+            self.close_all_popups();
+            cx.notify();
+        } else if self.episodes_drawer_open {
+            self.episodes_drawer_open = false;
+            cx.notify();
+        } else if window.is_fullscreen() {
+            window.toggle_fullscreen();
+        } else {
+            self.close_player(Some(window), cx);
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.touch_activity();
+        let key = event.keystroke.key.as_str();
+        match key {
+            "space" | "k" => {
+                if let Some(sess) = self.session.as_ref() {
+                    sess.player.toggle_pause();
+                }
+                cx.stop_propagation();
+            }
+            "left" => {
+                if let Some(sess) = self.session.as_ref() {
+                    let delta = if event.keystroke.modifiers.shift {
+                        -30.0
+                    } else {
+                        -10.0
+                    };
+                    sess.player.seek_relative(delta);
+                }
+                cx.stop_propagation();
+            }
+            "right" => {
+                if let Some(sess) = self.session.as_ref() {
+                    let delta = if event.keystroke.modifiers.shift {
+                        30.0
+                    } else {
+                        10.0
+                    };
+                    sess.player.seek_relative(delta);
+                }
+                cx.stop_propagation();
+            }
+            "up" => {
+                if let Some(sess) = self.session.as_ref() {
+                    sess.player.set_volume(self.snapshot.volume + 5.0);
+                }
+                cx.stop_propagation();
+            }
+            "down" => {
+                if let Some(sess) = self.session.as_ref() {
+                    sess.player.set_volume(self.snapshot.volume - 5.0);
+                }
+                cx.stop_propagation();
+            }
+            "m" => {
+                if let Some(sess) = self.session.as_ref() {
+                    sess.player.toggle_mute();
+                }
+                cx.stop_propagation();
+            }
+            "i" => {
+                self.info_panel_open = !self.info_panel_open;
+                if self.info_panel_open {
+                    self.subtitles_menu_open = false;
+                    self.audio_menu_open = false;
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "c" => {
+                self.subtitles_menu_open = !self.subtitles_menu_open;
+                if self.subtitles_menu_open {
+                    self.audio_menu_open = false;
+                    self.info_panel_open = false;
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "e" => {
+                if self.has_series_episodes() {
+                    self.episodes_drawer_open = !self.episodes_drawer_open;
+                    self.season_dropdown_open = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+            "p" => {
+                self.enter_pip_mode(window, cx);
+                cx.stop_propagation();
+            }
+            "f" | "f11" => {
+                window.toggle_fullscreen();
+                cx.stop_propagation();
+            }
+            "escape" => {
+                self.handle_escape(window, cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    fn has_series_episodes(&self) -> bool {
+        self.session
+            .as_ref()
+            .map(|s| s.item.series_id.is_some())
+            .unwrap_or(false)
+            || !self.seasons.is_empty()
+    }
+
+    fn update_sub_style(
+        &mut self,
+        mutate: impl FnOnce(&mut SubtitleStyleSettings),
+        cx: &mut Context<Self>,
+    ) {
+        let mut style = self.app_state.read(cx).subtitle_settings;
+        mutate(&mut style);
+        self.app_state.update(cx, |s, cx| {
+            s.update_subtitle_settings(style, cx);
+        });
+        if let Some(sess) = self.session.as_ref() {
+            sess.player.apply_subtitle_style(style);
+        }
+        cx.notify();
+    }
+}
+
+impl Focusable for InbuiltPlayerView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for InbuiltPlayerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focus_handle.is_focused(window) {
+            self.focus_handle.focus(window);
+        }
+
+        self.pull_pending_frame(window, cx);
+
+        let snap = self.snapshot.clone();
+        let has_popover_open = self.subtitles_menu_open
+            || self.audio_menu_open
+            || self.info_panel_open
+            || self.episodes_drawer_open;
+        let hud_visible = snap.paused
+            || has_popover_open
+            || self.dragging_seek
+            || self.dragging_volume
+            || self.last_activity.elapsed() < Duration::from_millis(IDLE_HUD_TIMEOUT_MS);
+
+        let show_pause_showcase = snap.paused
+            && self
+                .paused_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(PAUSE_SHOWCASE_DELAY_MS))
+            && self.last_activity.elapsed() >= Duration::from_millis(PAUSE_SHOWCASE_DELAY_MS)
+            && !has_popover_open
+            && !self.dragging_seek
+            && !snap.buffering
+            && snap.error.is_none();
+
+        let (progress_frac, cached_frac) =
+            compute_seek_fractions(snap.position_secs, snap.cache_end_secs, snap.cache_duration_secs, snap.duration_secs);
+        let vol_frac = if snap.muted {
+            0.0
+        } else {
+            (snap.volume / 100.0).clamp(0.0, 1.0) as f32
+        };
+
+        let is_fullscreen = window.is_fullscreen();
+        let vp = window.viewport_size();
+        let (sub_style, active_session, mpv_cfg_cache_mb, ui_scale) = {
+            let s = self.app_state.read(cx);
+            (
+                s.subtitle_settings,
+                s.active_session.clone(),
+                s.mpv_settings.cache_size.clone(),
+                s.home_prefs.ui_scale,
+            )
+        };
+        let metrics =
+            theme::DisplayMetrics::compute(f32::from(vp.width), f32::from(vp.height), ui_scale);
+        let session_info = self.session.clone();
+
+        let (top_title, top_subtitle) = session_info
+            .as_ref()
+            .map(|s| format_top_header_titles(&s.item, &s.title))
+            .unwrap_or_else(|| (snap.title.clone(), None));
+
+        let can_show_episodes = self.has_series_episodes();
+        let seek_track_h = if self.seek_hovered || self.dragging_seek {
+            metrics.s(7.5)
+        } else {
+            metrics.s(5.0)
+        };
+        let btn_sz = metrics.s(42.0);
+        let top_btn_sz = metrics.s(42.0);
+        let hud_pad_x = metrics.s(28.0);
+
+        div()
+            .id("inbuilt-player-root")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(gpui::black())
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                this.touch_activity();
+                if this.dragging_seek {
+                    this.seek_at_mouse_x(ev.position.x);
+                    this.hover_seek_secs = this.hover_time_at_mouse_x(ev.position.x);
+                    cx.notify();
+                } else if this.dragging_volume {
+                    this.volume_at_mouse_x(ev.position.x);
+                    cx.notify();
+                } else if this.seek_hovered {
+                    this.hover_seek_secs = this.hover_time_at_mouse_x(ev.position.x);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.dragging_seek || this.dragging_volume {
+                    this.dragging_seek = false;
+                    this.dragging_volume = false;
+                    cx.notify();
+                }
+            }))
+            // Video frame surface
+            .child(
+                div()
+                    .id("inbuilt-video-surface")
+                    .absolute()
+                    .inset_0()
+                    .cursor(if hud_visible {
+                        CursorStyle::PointingHand
+                    } else {
+                        CursorStyle::Arrow
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                            this.touch_activity();
+                            this.focus_handle.focus(window);
+                            if ev.click_count >= 2 {
+                                if let Some(was_paused) = this.pre_dblclick_paused.take() {
+                                    if let Some(sess) = this.session.as_ref() {
+                                        sess.player.set_paused(was_paused);
+                                    }
+                                }
+                                window.toggle_fullscreen();
+                            } else if this.subtitles_menu_open
+                                || this.audio_menu_open
+                                || this.info_panel_open
+                                || this.season_dropdown_open
+                                || this.episodes_drawer_open
+                            {
+                                this.pre_dblclick_paused = None;
+                                this.close_all_popups();
+                                this.episodes_drawer_open = false;
+                            } else if let Some(sess) = this.session.as_ref() {
+                                this.pre_dblclick_paused = Some(this.snapshot.paused);
+                                sess.player.toggle_pause();
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(VideoFrameElement {
+                        frame: self.current_frame.clone(),
+                        viewport_px: self.viewport_px.clone(),
+                    }),
+            )
+            // Initial loading / buffering spinner overlay
+            .when(snap.buffering || !snap.file_loaded, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(metrics.s(22.)))
+                                .py(px(metrics.s(13.)))
+                                .rounded(radii::pill())
+                                .bg(gpui::rgba(0x0B0B0ED8))
+                                .border_1()
+                                .border_color(colors::border_medium())
+                                .flex()
+                                .items_center()
+                                .gap(px(metrics.s(12.)))
+                                .text_size(px(metrics.s(14.5)))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(colors::white())
+                                .child(icon(IconName::Loader2, metrics.s(18.), colors::white()))
+                                .child(if snap.file_loaded {
+                                    "Buffering..."
+                                } else {
+                                    "Opening stream in MPV..."
+                                }),
+                        ),
+                )
+            })
+            // Error banner if stream failed
+            .when_some(snap.error.clone(), |root, err| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w(px(520.))
+                                .p(px(22.))
+                                .rounded(radii::control())
+                                .bg(colors::surface())
+                                .border_1()
+                                .border_color(colors::red_border())
+                                .flex()
+                                .flex_col()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .text_size(px(15.))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(colors::red_light())
+                                        .child(icon(IconName::AlertCircle, 18., colors::red_light()))
+                                        .child("Inbuilt Playback Error"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(colors::text_secondary())
+                                        .child(err),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_end()
+                                        .child(
+                                            div()
+                                                .id("inbuilt-err-back")
+                                                .cursor(CursorStyle::PointingHand)
+                                                .px(px(16.))
+                                                .py(px(8.))
+                                                .rounded(radii::pill())
+                                                .bg(colors::white())
+                                                .text_size(px(12.))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(colors::black())
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.close_player(Some(window), cx);
+                                                }))
+                                                .child("Back"),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            // Smooth non-blocking top gradient fade when HUD is visible
+            .when(hud_visible, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(metrics.s(156.)))
+                        .bg(linear_gradient(
+                            180.0,
+                            linear_color_stop(gpui::rgba(0x000000D9), 0.0),
+                            linear_color_stop(gpui::rgba(0x00000000), 1.0),
+                        )),
+                )
+            })
+            // Smooth non-blocking bottom gradient fade (grows softly when Episodes drawer is open)
+            .when(hud_visible, |root| {
+                let bot_h = metrics.s(if self.episodes_drawer_open { 450.0 } else { 220.0 });
+                root.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(bot_h))
+                        .bg(linear_gradient(
+                            0.0,
+                            linear_color_stop(gpui::rgba(0x000000EB), 0.0),
+                            linear_color_stop(gpui::rgba(0x00000000), 1.0),
+                        )),
+                )
+            })
+            // Idle Paused Showcase Overlay (Logo, Episode Title, Year/Rating/Badge/S:E, Overview)
+            .when(show_pause_showcase, |root| {
+                if let Some(ref s_info) = session_info {
+                    root.child(render_paused_showcase(
+                        &s_info.item,
+                        active_session.as_ref(),
+                        &metrics,
+                    ))
+                } else {
+                    root
+                }
+            })
+            // Top OSD Header Bar (Left Back arrow, Centered Title + Subtitle, Right Stream Info)
+            .when(hud_visible, |root| {
+                root.child(
+                    div()
+                        .id("inbuilt-top-hud")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .px(px(hud_pad_x))
+                        .pt(px(metrics.s(20.)))
+                        .pb(px(metrics.s(14.)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(metrics.s(16.)))
+                        // Left: Back button
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_start()
+                                .child(
+                                    div()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .child(player_icon_button(
+                                            "ip-back-btn",
+                                            IconName::ArrowLeft,
+                                            top_btn_sz,
+                                            metrics.s(20.5),
+                                            false,
+                                            colors::white(),
+                                            cx.listener(|this, _, window, cx| {
+                                                this.close_player(Some(window), cx);
+                                            }),
+                                        )),
+                                ),
+                        )
+                        // Center: Show/Movie Title + S1 E8 / subtitle
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .max_w(px(metrics.s(680.)))
+                                .gap(px(metrics.s(3.)))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(metrics.s(19.)))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(colors::white())
+                                        .child(top_title),
+                                )
+                                .when_some(top_subtitle, |col, sub| {
+                                    col.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(metrics.s(14.5)))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(gpui::rgba(0xFFFFFFB8))
+                                            .child(sub),
+                                    )
+                                }),
+                        )
+                        // Right: DirectPlay/Stream Info inspector button
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(metrics.s(8.)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(player_icon_button(
+                                    "ip-info-btn",
+                                    IconName::Info,
+                                    top_btn_sz,
+                                    metrics.s(19.5),
+                                    self.info_panel_open,
+                                    colors::white(),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.touch_activity();
+                                        this.info_panel_open = !this.info_panel_open;
+                                        if this.info_panel_open {
+                                            this.subtitles_menu_open = false;
+                                            this.audio_menu_open = false;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+            })
+            // Stream & File Info Inspector Popover (Top-right)
+            .when(self.info_panel_open && hud_visible, |root| {
+                if let Some(ref s_info) = session_info {
+                    root.child(render_stream_info_popover(
+                        s_info,
+                        &snap,
+                        &mpv_cfg_cache_mb,
+                        &metrics,
+                        cx,
+                    ))
+                } else {
+                    root
+                }
+            })
+            // Separate Subtitles Popover (Bottom-right above Subtitles button)
+            .when(self.subtitles_menu_open && hud_visible, |root| {
+                root.child(self.render_subtitles_popover(&snap.tracks, sub_style, &metrics, cx))
+            })
+            // Audio Track & Playback Speed Popover (Bottom-right)
+            .when(self.audio_menu_open && hud_visible, |root| {
+                root.child(self.render_audio_speed_popover(&snap, &metrics, cx))
+            })
+            // Episodes Drawer Overlay (Bottom above seeker)
+            .when(self.episodes_drawer_open && hud_visible && can_show_episodes, |root| {
+                root.child(self.render_episodes_drawer(&metrics, cx))
+            })
+            // Bottom Seeker + Transport Row
+            .when(hud_visible, |root| {
+                root.child(
+                    div()
+                        .id("inbuilt-bottom-hud")
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .px(px(hud_pad_x))
+                        .pt(px(metrics.s(10.)))
+                        .pb(px(metrics.s(22.)))
+                        .flex()
+                        .flex_col()
+                        .gap(px(metrics.s(10.)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        // Hover Timestamp Readout above Seek Thumb
+                        .when_some(
+                            self.hover_seek_secs
+                                .filter(|_| (self.seek_hovered || self.dragging_seek) && snap.duration_secs > 0.1),
+                            |col, hover_sec| {
+                                let rel = (hover_sec / snap.duration_secs).clamp(0.02, 0.98) as f32;
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .h(px(metrics.s(24.)))
+                                        .relative()
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .flex()
+                                                .items_center()
+                                                .child(div().w(gpui::relative(rel)).h(px(1.)))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .ml(px(-metrics.s(24.)))
+                                                        .px(px(metrics.s(8.)))
+                                                        .py(px(metrics.s(3.)))
+                                                        .rounded(px(6.))
+                                                        .bg(gpui::rgba(0x141418EC))
+                                                        .border_1()
+                                                        .border_color(colors::border_medium())
+                                                        .font_family(theme::FONT_MONO)
+                                                        .text_size(px(metrics.s(12.)))
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(colors::white())
+                                                        .child(format_hms(hover_sec)),
+                                                ),
+                                        ),
+                                )
+                            },
+                        )
+                        // Seeker Bar (Dark base + Gray Cache Buffer + White Active Progress + Thumb)
+                        .child(
+                            div()
+                                .id("ip-seek-hit")
+                                .cursor(CursorStyle::PointingHand)
+                                .w_full()
+                                .h(px(metrics.s(24.)))
+                                .flex()
+                                .items_center()
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    this.seek_hovered = *hovered;
+                                    if !*hovered && !this.dragging_seek {
+                                        this.hover_seek_secs = None;
+                                    }
+                                    cx.notify();
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        this.touch_activity();
+                                        this.dragging_seek = true;
+                                        this.seek_at_mouse_x(ev.position.x);
+                                        this.hover_seek_secs =
+                                            this.hover_time_at_mouse_x(ev.position.x);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(seek_track_h))
+                                        .rounded(radii::pill())
+                                        .bg(gpui::rgba(0xFFFFFF2E))
+                                        .child(BoundsTracker {
+                                            slot: self.seek_bar_bounds.clone(),
+                                        })
+                                        // Cached / Buffered Ahead Segment
+                                        .when(cached_frac > 0.001, |track| {
+                                            track.child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .left_0()
+                                                    .w(gpui::relative(cached_frac))
+                                                    .rounded(radii::pill())
+                                                    .bg(gpui::rgba(0xFFFFFF5A)),
+                                            )
+                                        })
+                                        // Current Playback Fill (White)
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left_0()
+                                                .w(gpui::relative(progress_frac))
+                                                .rounded(radii::pill())
+                                                .bg(colors::white()),
+                                        )
+                                        // Thumb on hover / drag
+                                        .when(self.seek_hovered || self.dragging_seek, |track| {
+                                            let thumb_sz = metrics.s(15.);
+                                            track.child(
+                                                div()
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .w(gpui::relative(progress_frac))
+                                                            .h(px(1.)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .ml(px(-thumb_sz * 0.5))
+                                                            .size(px(thumb_sz))
+                                                            .rounded(radii::pill())
+                                                            .bg(colors::white())
+                                                            .shadow_md(),
+                                                    ),
+                                            )
+                                        }),
+                                ),
+                        )
+                        // Transport Controls Row
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(metrics.s(14.)))
+                                // Left Cluster: Play/Pause, -10s, +10s, Volume, Timecode
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(metrics.s(8.)))
+                                        .child(
+                                            div()
+                                                .id("ip-play-toggle")
+                                                .relative()
+                                                .cursor(CursorStyle::PointingHand)
+                                                .size(px(metrics.s(44.)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_hover(|h, w, cx| {
+                                                    transitions::set_target(
+                                                        "ip-play-toggle",
+                                                        if *h { 1.0 } else { 0.0 },
+                                                        140,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.touch_activity();
+                                                    if let Some(sess) = this.session.as_ref() {
+                                                        sess.player.toggle_pause();
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(hover_pill_layer(
+                                                    transitions::is_hover_animated("ip-play-toggle"),
+                                                    1.0,
+                                                    radii::pill(),
+                                                    lerp_hsla(
+                                                        gpui::rgba(0xFFFFFF00).into(),
+                                                        gpui::rgba(0xFFFFFF22).into(),
+                                                        transitions::is_hover_animated("ip-play-toggle"),
+                                                    ),
+                                                    lerp_hsla(
+                                                        gpui::rgba(0xFFFFFF00).into(),
+                                                        gpui::rgba(0xFFFFFF2A).into(),
+                                                        transitions::is_hover_animated("ip-play-toggle"),
+                                                    ),
+                                                    colors::white(),
+                                                    0.15,
+                                                ))
+                                                .child(if snap.paused {
+                                                    icon(IconName::PlayFilled, metrics.s(20.), colors::white())
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(metrics.s(4.)))
+                                                        .child(
+                                                            div()
+                                                                .w(px(metrics.s(4.5)))
+                                                                .h(px(metrics.s(16.5)))
+                                                                .rounded(px(1.5))
+                                                                .bg(colors::white()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(metrics.s(4.5)))
+                                                                .h(px(metrics.s(16.5)))
+                                                                .rounded(px(1.5))
+                                                                .bg(colors::white()),
+                                                        )
+                                                        .into_any_element()
+                                                }),
+                                        )
+                                        .child(player_icon_button(
+                                            "ip-seek-back",
+                                            IconName::Rewind10,
+                                            btn_sz,
+                                            metrics.s(24.5),
+                                            false,
+                                            colors::white(),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.touch_activity();
+                                                if let Some(sess) = this.session.as_ref() {
+                                                    sess.player.seek_relative(-10.0);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(player_icon_button(
+                                            "ip-seek-fwd",
+                                            IconName::Forward10,
+                                            btn_sz,
+                                            metrics.s(24.5),
+                                            false,
+                                            colors::white(),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.touch_activity();
+                                                if let Some(sess) = this.session.as_ref() {
+                                                    sess.player.seek_relative(10.0);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(player_icon_button(
+                                            "ip-mute-btn",
+                                            if snap.muted || snap.volume <= 0.5 {
+                                                IconName::VolumeX
+                                            } else {
+                                                IconName::Volume2
+                                            },
+                                            btn_sz,
+                                            metrics.s(20.),
+                                            false,
+                                            if snap.muted || snap.volume <= 0.5 {
+                                                gpui::rgba(0xFFFFFF99).into()
+                                            } else {
+                                                colors::white()
+                                            },
+                                            cx.listener(|this, _, _, cx| {
+                                                this.touch_activity();
+                                                if let Some(sess) = this.session.as_ref() {
+                                                    sess.player.toggle_mute();
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .id("ip-vol-hit")
+                                                .cursor(CursorStyle::PointingHand)
+                                                .w(px(metrics.s(92.)))
+                                                .h(px(metrics.s(22.)))
+                                                .pr(px(metrics.s(6.)))
+                                                .flex()
+                                                .items_center()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                        this.touch_activity();
+                                                        this.dragging_volume = true;
+                                                        this.volume_at_mouse_x(ev.position.x);
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .relative()
+                                                        .w_full()
+                                                        .h(px(metrics.s(5.)))
+                                                        .rounded(radii::pill())
+                                                        .bg(gpui::rgba(0xFFFFFF2E))
+                                                        .child(BoundsTracker {
+                                                            slot: self.volume_bar_bounds.clone(),
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .h_full()
+                                                                .w(gpui::relative(vol_frac))
+                                                                .rounded(radii::pill())
+                                                                .bg(colors::white()),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .pl(px(metrics.s(6.)))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(metrics.s(5.)))
+                                                .font_family(theme::FONT_MONO)
+                                                .text_size(px(metrics.s(13.5)))
+                                                .child(
+                                                    div()
+                                                        .text_color(colors::white())
+                                                        .child(format_hms(snap.position_secs)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(gpui::rgba(0xFFFFFF66))
+                                                        .child("/"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(gpui::rgba(0xFFFFFF99))
+                                                        .child(format_hms(snap.duration_secs)),
+                                                ),
+                                        ),
+                                )
+                                // Right Cluster: Episodes, PiP, Subtitles, Audio/Speed, Fullscreen
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(metrics.s(8.)))
+                                        .when(can_show_episodes, |row| {
+                                            row.child(player_icon_button(
+                                                "ip-episodes-btn",
+                                                IconName::ListVideo,
+                                                btn_sz,
+                                                metrics.s(20.5),
+                                                self.episodes_drawer_open,
+                                                colors::white(),
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.touch_activity();
+                                                    this.episodes_drawer_open =
+                                                        !this.episodes_drawer_open;
+                                                    this.season_dropdown_open = false;
+                                                    if this.episodes_drawer_open {
+                                                        this.subtitles_menu_open = false;
+                                                        this.audio_menu_open = false;
+                                                        this.info_panel_open = false;
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        })
+                                        .child(player_icon_button(
+                                            "ip-pip-btn",
+                                            IconName::Pip,
+                                            btn_sz,
+                                            metrics.s(20.5),
+                                            false,
+                                            colors::white(),
+                                            cx.listener(|this, _, window, cx| {
+                                                this.touch_activity();
+                                                this.enter_pip_mode(window, cx);
+                                            }),
+                                        ))
+                                        .child(player_icon_button(
+                                            "ip-subtitles-btn",
+                                            IconName::Subtitles,
+                                            btn_sz,
+                                            metrics.s(20.5),
+                                            self.subtitles_menu_open,
+                                            colors::white(),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.touch_activity();
+                                                this.subtitles_menu_open =
+                                                    !this.subtitles_menu_open;
+                                                if this.subtitles_menu_open {
+                                                    this.audio_menu_open = false;
+                                                    this.info_panel_open = false;
+                                                    this.episodes_drawer_open = false;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(player_icon_button(
+                                            "ip-audio-btn",
+                                            IconName::Settings,
+                                            btn_sz,
+                                            metrics.s(20.),
+                                            self.audio_menu_open,
+                                            colors::white(),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.touch_activity();
+                                                this.audio_menu_open = !this.audio_menu_open;
+                                                if this.audio_menu_open {
+                                                    this.subtitles_menu_open = false;
+                                                    this.info_panel_open = false;
+                                                    this.episodes_drawer_open = false;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(player_icon_button(
+                                            "ip-fs-btn",
+                                            if is_fullscreen {
+                                                IconName::Minimize2
+                                            } else {
+                                                IconName::Maximize2
+                                            },
+                                            btn_sz,
+                                            metrics.s(20.),
+                                            false,
+                                            colors::white(),
+                                            cx.listener(|this, _, window, _| {
+                                                this.touch_activity();
+                                                window.toggle_fullscreen();
+                                            }),
+                                        )),
+                                ),
+                        ),
+                )
+            })
+    }
+}
+
+impl InbuiltPlayerView {
+    fn render_subtitles_popover(
+        &self,
+        tracks: &[PlayerTrack],
+        sub_style: SubtitleStyleSettings,
+        metrics: &theme::DisplayMetrics,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let sub_tracks: Vec<PlayerTrack> = tracks
+            .iter()
+            .filter(|t| t.track_type == "sub")
+            .cloned()
+            .collect();
+        let sub_off = sub_tracks.iter().all(|t| !t.selected);
+        let (_, _, _, _) = sub_style.background.mpv_params();
+        let preview_bg = match sub_style.background {
+            SubtitleBgStyle::Outline => gpui::rgba(0x00000000),
+            SubtitleBgStyle::Shadow => gpui::rgba(0x00000055),
+            SubtitleBgStyle::SoftBox => gpui::rgba(0x08080BA6),
+            SubtitleBgStyle::DarkBox => gpui::rgba(0x060608EB),
+        };
+        let preview_text_col = gpui::rgb(sub_style.color.preview_rgb());
+        let preview_sz = match sub_style.size {
+            SubtitleSizePreset::Small => metrics.s(12.5),
+            SubtitleSizePreset::Medium => metrics.s(14.0),
+            SubtitleSizePreset::Large => metrics.s(16.0),
+            SubtitleSizePreset::XLarge => metrics.s(18.0),
+        };
+
+        div()
+            .id("ip-subtitles-popover")
+            .absolute()
+            .bottom(px(metrics.s(102.)))
+            .right(px(metrics.s(28.)))
+            .w(px(metrics.s(376.)))
+            .max_h(px(metrics.s(540.)))
+            .overflow_y_scroll()
+            .p(px(16.))
+            .rounded(radii::modal())
+            .bg(gpui::rgba(0x131317F2))
+            .border_1()
+            .border_color(colors::border_medium())
+            .shadow_2xl()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            // Header
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(13.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(colors::white())
+                            .child(icon(IconName::Subtitles, 15., colors::white()))
+                            .child("Subtitles & Style"),
+                    )
+                    .child(
+                        div()
+                            .id("ip-sub-pop-close")
+                            .cursor(CursorStyle::PointingHand)
+                            .size(px(26.))
+                            .rounded(radii::pill())
+                            .bg(colors::pill_surface())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.subtitles_menu_open = false;
+                                cx.notify();
+                            }))
+                            .child(icon(IconName::X, 13., colors::text_muted())),
+                    ),
+            )
+            // Tracks section
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(section_label("SUBTITLE TRACK"))
+                    .child(
+                        div()
+                            .id("ip-sid-no")
+                            .cursor(CursorStyle::PointingHand)
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .bg(if sub_off {
+                                gpui::rgba(0xFFFFFF1E).into()
+                            } else {
+                                colors::pill_surface()
+                            })
+                            .border_1()
+                            .border_color(if sub_off {
+                                gpui::rgba(0xFFFFFF44).into()
+                            } else {
+                                colors::border_faint()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(12.))
+                            .font_weight(if sub_off {
+                                gpui::FontWeight::BOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(if sub_off {
+                                colors::white()
+                            } else {
+                                colors::text_secondary()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.touch_activity();
+                                if let Some(sess) = this.session.as_ref() {
+                                    sess.player.set_subtitle_track("no");
+                                }
+                                cx.notify();
+                            }))
+                            .child("Off (Disabled)")
+                            .when(sub_off, |d| {
+                                d.child(icon(IconName::Check, 13., colors::white()))
+                            }),
+                    )
+                    .children(sub_tracks.into_iter().map(|t| {
+                        let active = t.selected;
+                        let tid = t.id.to_string();
+                        let label = format_track_label("Subtitle", &t);
+                        div()
+                            .id(SharedString::from(format!("ip-sid-{}", t.id)))
+                            .cursor(CursorStyle::PointingHand)
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .bg(if active {
+                                gpui::rgba(0xFFFFFF1E).into()
+                            } else {
+                                colors::pill_surface()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                gpui::rgba(0xFFFFFF44).into()
+                            } else {
+                                colors::border_faint()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .text_size(px(12.))
+                            .font_weight(if active {
+                                gpui::FontWeight::BOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                colors::white()
+                            } else {
+                                colors::text_secondary()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.touch_activity();
+                                if let Some(sess) = this.session.as_ref() {
+                                    sess.player.set_subtitle_track(&tid);
+                                }
+                                cx.notify();
+                            }))
+                            .child(div().min_w_0().truncate().child(label))
+                            .when(active, |d| {
+                                d.child(icon(IconName::Check, 13., colors::white()))
+                            })
+                    })),
+            )
+            // Divider
+            .child(div().h(px(1.)).bg(colors::border_faint()))
+            // Size preset
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(section_label("TEXT SIZE"))
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(4)
+                            .gap(px(6.))
+                            .children(SubtitleSizePreset::all().into_iter().map(|sz| {
+                                let active = sub_style.size == sz;
+                                div()
+                                    .id(SharedString::from(format!("ip-sub-sz-{}", sz.label())))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .py(px(6.))
+                                    .rounded(px(8.))
+                                    .bg(if active {
+                                        colors::white()
+                                    } else {
+                                        colors::pill_surface()
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        colors::white()
+                                    } else {
+                                        colors::border_faint()
+                                    })
+                                    .text_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(if active {
+                                        colors::black()
+                                    } else {
+                                        colors::text_secondary()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.touch_activity();
+                                        this.update_sub_style(|s| s.size = sz, cx);
+                                    }))
+                                    .child(sz.label())
+                            })),
+                    ),
+            )
+            // Background preset
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(section_label("BACKGROUND"))
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(2)
+                            .gap(px(6.))
+                            .children(SubtitleBgStyle::all().into_iter().map(|bg_mode| {
+                                let active = sub_style.background == bg_mode;
+                                div()
+                                    .id(SharedString::from(format!("ip-sub-bg-{}", bg_mode.label())))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .py(px(6.))
+                                    .px(px(8.))
+                                    .rounded(px(8.))
+                                    .bg(if active {
+                                        colors::white()
+                                    } else {
+                                        colors::pill_surface()
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        colors::white()
+                                    } else {
+                                        colors::border_faint()
+                                    })
+                                    .text_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(if active {
+                                        colors::black()
+                                    } else {
+                                        colors::text_secondary()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.touch_activity();
+                                        this.update_sub_style(|s| s.background = bg_mode, cx);
+                                    }))
+                                    .child(bg_mode.label())
+                            })),
+                    ),
+            )
+            // Color swatches
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(section_label("TEXT COLOR"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .children(SubtitleColorPreset::all().into_iter().map(|col| {
+                                let active = sub_style.color == col;
+                                div()
+                                    .id(SharedString::from(format!("ip-sub-col-{}", col.label())))
+                                    .flex_1()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .py(px(6.))
+                                    .rounded(px(8.))
+                                    .bg(if active {
+                                        gpui::rgba(0xFFFFFF22).into()
+                                    } else {
+                                        colors::pill_surface()
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        colors::white()
+                                    } else {
+                                        colors::border_faint()
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.touch_activity();
+                                        this.update_sub_style(|s| s.color = col, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(14.))
+                                            .rounded(radii::pill())
+                                            .bg(gpui::rgb(col.preview_rgb()))
+                                            .border_1()
+                                            .border_color(gpui::rgba(0xFFFFFF44)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(if active {
+                                                colors::white()
+                                            } else {
+                                                colors::text_muted()
+                                            })
+                                            .child(col.label()),
+                                    )
+                            })),
+                    ),
+            )
+            // Visual mini preview
+            .child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(10.))
+                    .bg(gpui::rgba(0x09090CB8))
+                    .border_1()
+                    .border_color(colors::border_faint())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .bg(preview_bg)
+                            .text_size(px(preview_sz))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(preview_text_col)
+                            .child("Sample subtitle preview"),
+                    ),
+            )
+    }
+
+    fn render_audio_speed_popover(
+        &self,
+        snap: &PlayerSnapshot,
+        metrics: &theme::DisplayMetrics,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let audio_tracks: Vec<PlayerTrack> = snap
+            .tracks
+            .iter()
+            .filter(|t| t.track_type == "audio")
+            .cloned()
+            .collect();
+
+        div()
+            .id("ip-audio-popover")
+            .absolute()
+            .bottom(px(metrics.s(102.)))
+            .right(px(metrics.s(28.)))
+            .w(px(metrics.s(352.)))
+            .max_h(px(metrics.s(480.)))
+            .overflow_y_scroll()
+            .p(px(16.))
+            .rounded(radii::modal())
+            .bg(gpui::rgba(0x131317F2))
+            .border_1()
+            .border_color(colors::border_medium())
+            .shadow_2xl()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(13.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(colors::white())
+                            .child(icon(IconName::Settings, 15., colors::white()))
+                            .child("Audio & Playback"),
+                    )
+                    .child(
+                        div()
+                            .id("ip-aud-pop-close")
+                            .cursor(CursorStyle::PointingHand)
+                            .size(px(26.))
+                            .rounded(radii::pill())
+                            .bg(colors::pill_surface())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.audio_menu_open = false;
+                                cx.notify();
+                            }))
+                            .child(icon(IconName::X, 13., colors::text_muted())),
+                    ),
+            )
+            // Playback Speed
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(section_label("PLAYBACK SPEED"))
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(5)
+                            .gap(px(5.))
+                            .children([0.75_f64, 1.0, 1.25, 1.5, 2.0].into_iter().map(|spd| {
+                                let active = (snap.speed - spd).abs() < 0.05;
+                                let label = if (spd - 1.0).abs() < 0.01 {
+                                    "1x".to_string()
+                                } else {
+                                    format!("{}x", spd)
+                                };
+                                div()
+                                    .id(SharedString::from(format!("ip-spd-{}", label)))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .py(px(6.))
+                                    .rounded(px(8.))
+                                    .bg(if active {
+                                        colors::white()
+                                    } else {
+                                        colors::pill_surface()
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        colors::white()
+                                    } else {
+                                        colors::border_faint()
+                                    })
+                                    .text_center()
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(px(11.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(if active {
+                                        colors::black()
+                                    } else {
+                                        colors::text_secondary()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.touch_activity();
+                                        if let Some(sess) = this.session.as_ref() {
+                                            sess.player.set_speed(spd);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(label)
+                            })),
+                    ),
+            )
+            // Audio Tracks
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(section_label("AUDIO TRACK"))
+                    .when(audio_tracks.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(colors::text_muted())
+                                .child("Default audio track"),
+                        )
+                    })
+                    .children(audio_tracks.into_iter().map(|t| {
+                        let active = t.selected;
+                        let tid = t.id.to_string();
+                        let label = format_track_label("Audio", &t);
+                        div()
+                            .id(SharedString::from(format!("ip-aid-{}", t.id)))
+                            .cursor(CursorStyle::PointingHand)
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .bg(if active {
+                                gpui::rgba(0xFFFFFF1E).into()
+                            } else {
+                                colors::pill_surface()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                gpui::rgba(0xFFFFFF44).into()
+                            } else {
+                                colors::border_faint()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .text_size(px(12.))
+                            .font_weight(if active {
+                                gpui::FontWeight::BOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                colors::white()
+                            } else {
+                                colors::text_secondary()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.touch_activity();
+                                if let Some(sess) = this.session.as_ref() {
+                                    sess.player.set_audio_track(&tid);
+                                }
+                                cx.notify();
+                            }))
+                            .child(div().min_w_0().truncate().child(label))
+                            .when(active, |d| {
+                                d.child(icon(IconName::Check, 13., colors::white()))
+                            })
+                    })),
+            )
+            // Quick Stream Info trigger
+            .child(
+                div()
+                    .id("ip-aud-open-info")
+                    .cursor(CursorStyle::PointingHand)
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(colors::pill_surface())
+                    .border_1()
+                    .border_color(colors::border_subtle())
+                    .hover(|s| s.bg(colors::pill_hover()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(colors::white())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.touch_activity();
+                        this.audio_menu_open = false;
+                        this.info_panel_open = true;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon(IconName::Info, 14., colors::text_secondary()))
+                            .child("Stream & File Info (I)"),
+                    )
+                    .child(icon(IconName::ChevronRight, 13., colors::text_muted())),
+            )
+    }
+
+    fn render_episodes_drawer(
+        &self,
+        metrics: &theme::DisplayMetrics,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let current_ep_id = self
+            .session
+            .as_ref()
+            .map(|s| s.item.id.clone())
+            .unwrap_or_default();
+        let active_season = self
+            .drawer_season_id
+            .as_ref()
+            .and_then(|sid| self.seasons.iter().find(|s| &s.id == sid))
+            .or_else(|| self.seasons.first());
+        let active_sid = active_season
+            .map(|s| s.id.clone())
+            .or_else(|| self.drawer_season_id.clone())
+            .unwrap_or_default();
+        let season_label = active_season
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Season 1".to_string());
+
+        let episodes = self
+            .episodes_by_season
+            .get(&active_sid)
+            .cloned()
+            .unwrap_or_default();
+
+        let sh = self.episodes_scroll.clone();
+        let cur_x = f32::from(sh.offset().x);
+        let max_w = f32::from(sh.max_offset().width).max(0.0);
+        let at_start = cur_x >= -2.0;
+        let at_end = max_w <= 2.0 || -cur_x >= max_w - 2.0;
+
+        let card_w = metrics.s(236.);
+        let card_h = metrics.s(133.);
+        let chev_sz = metrics.s(34.);
+
+        div()
+            .id("ip-episodes-drawer")
+            .absolute()
+            .bottom(px(metrics.s(102.)))
+            .left(px(metrics.s(28.)))
+            .right(px(metrics.s(28.)))
+            .p(px(metrics.s(16.)))
+            .rounded(radii::modal())
+            .bg(gpui::rgba(0x111115E6))
+            .border_1()
+            .border_color(gpui::rgba(0xFFFFFF18))
+            .shadow_2xl()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .gap(px(metrics.s(12.)))
+            // Header: Season dropdown + episode count
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .id("ip-ep-season-trigger")
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .rounded(px(8.))
+                                    .bg(gpui::rgba(0xFFFFFF12))
+                                    .border_1()
+                                    .border_color(colors::border_subtle())
+                                    .hover(|s| s.bg(gpui::rgba(0xFFFFFF1E)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(colors::white())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.touch_activity();
+                                        this.season_dropdown_open = !this.season_dropdown_open;
+                                        cx.notify();
+                                    }))
+                                    .child(season_label)
+                                    .when(self.seasons.len() > 1, |d| {
+                                        d.child(icon(
+                                            IconName::ChevronDown,
+                                            13.,
+                                            colors::text_muted(),
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(colors::text_muted())
+                                    .child(if self.episodes_loading {
+                                        "Loading episodes...".to_string()
+                                    } else {
+                                        format!("{} episodes", episodes.len())
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ip-ep-drawer-close")
+                            .cursor(CursorStyle::PointingHand)
+                            .size(px(28.))
+                            .rounded(radii::pill())
+                            .bg(colors::pill_surface())
+                            .hover(|s| s.bg(colors::pill_hover()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.episodes_drawer_open = false;
+                                this.season_dropdown_open = false;
+                                cx.notify();
+                            }))
+                            .child(icon(IconName::X, 13., colors::text_muted())),
+                    )
+                    // Season picker popover
+                    .when(self.season_dropdown_open && !self.seasons.is_empty(), |hdr| {
+                        hdr.child(
+                            div()
+                                .id("ip-ep-season-menu")
+                                .absolute()
+                                .top(px(34.))
+                                .left_0()
+                                .w(px(210.))
+                                .max_h(px(210.))
+                                .overflow_y_scroll()
+                                .p(px(6.))
+                                .rounded(px(10.))
+                                .bg(gpui::rgba(0x16161CF8))
+                                .border_1()
+                                .border_color(colors::border_medium())
+                                .shadow_2xl()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .children(self.seasons.iter().map(|s| {
+                                    let is_cur = s.id == active_sid;
+                                    let sid = s.id.clone();
+                                    div()
+                                        .id(SharedString::from(format!("ip-ep-s-{}", s.id)))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .rounded(px(7.))
+                                        .bg(if is_cur {
+                                            gpui::rgba(0xFFFFFF1F)
+                                        } else {
+                                            gpui::rgba(0xFFFFFF00)
+                                        })
+                                        .hover(|st| st.bg(gpui::rgba(0xFFFFFF16)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_size(px(12.))
+                                        .font_weight(if is_cur {
+                                            gpui::FontWeight::BOLD
+                                        } else {
+                                            gpui::FontWeight::MEDIUM
+                                        })
+                                        .text_color(colors::white())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.touch_activity();
+                                            this.load_drawer_season(sid.clone(), cx);
+                                        }))
+                                        .child(div().truncate().child(s.name.clone()))
+                                        .when(is_cur, |d| {
+                                            d.child(icon(IconName::Check, 12., colors::white()))
+                                        })
+                                })),
+                        )
+                    }),
+            )
+            // Episode Horizontal Carousel Strip with smooth < / > chevrons & zero scrollbar
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    // Left smooth scroll chevron
+                    .child({
+                        let sh_prev = sh.clone();
+                        div()
+                            .id("ip-ep-scroll-prev")
+                            .cursor(if at_start {
+                                CursorStyle::Arrow
+                            } else {
+                                CursorStyle::PointingHand
+                            })
+                            .size(px(chev_sz))
+                            .rounded(radii::pill())
+                            .bg(gpui::rgba(0xFFFFFF12))
+                            .hover(|s| s.bg(gpui::rgba(0xFFFFFF22)))
+                            .opacity(if at_start { 0.35 } else { 1.0 })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .on_click(move |_, window, cx| {
+                                transitions::animate_horizontal_scroll(
+                                    "ip-ep-scroll",
+                                    sh_prev.clone(),
+                                    -680.0,
+                                    380,
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .child(icon(IconName::ChevronLeft, metrics.s(18.), colors::white()))
+                    })
+                    // Scrollable cards row
+                    .child(
+                        div()
+                            .id("ip-ep-cards-track")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .map(|mut d| {
+                                d.style().restrict_scroll_to_axis = Some(true);
+                                d
+                            })
+                            .track_scroll(&self.episodes_scroll)
+                            .on_scroll_wheel(|ev, _, cx| {
+                                let delta = ev.delta.pixel_delta(px(20.));
+                                if !delta.x.is_zero() || ev.modifiers.shift {
+                                    transitions::cancel_horizontal_scroll("ip-ep-scroll");
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .flex()
+                            .flex_row()
+                            .gap(px(12.))
+                            .when(episodes.is_empty() && !self.episodes_loading, |row| {
+                                row.child(
+                                    div()
+                                        .py(px(36.))
+                                        .px(px(16.))
+                                        .text_size(px(12.5))
+                                        .text_color(colors::text_muted())
+                                        .child("No episodes found for this season."),
+                                )
+                            })
+                            .children(episodes.into_iter().map(|ep| {
+                                let is_now = ep.id == current_ep_id;
+                                let sn = ep.season_number.unwrap_or(1);
+                                let en = ep.episode_number.unwrap_or(1);
+                                let badge_txt = if is_now {
+                                    format!("S{}E{} • Now Playing", sn, en)
+                                } else {
+                                    format!("S{}E{}", sn, en)
+                                };
+                                let thumb = ep
+                                    .thumb_url
+                                    .clone()
+                                    .filter(|u| !u.is_empty())
+                                    .unwrap_or_else(|| {
+                                        if !ep.backdrop_url.is_empty() {
+                                            ep.backdrop_url.clone()
+                                        } else {
+                                            ep.poster_url.clone()
+                                        }
+                                    });
+                                let snippet = if ep.overview.trim().is_empty() {
+                                    "Click to watch episode".to_string()
+                                } else {
+                                    truncate_text_at_word(&ep.overview, 82)
+                                };
+                                let prog_pct = match (
+                                    ep.playback_position_seconds,
+                                    ep.total_duration_seconds,
+                                ) {
+                                    (Some(p), Some(tot)) if tot > 10 && p > 5 => {
+                                        Some((p as f32 / tot as f32).clamp(0.03, 1.0))
+                                    }
+                                    _ => None,
+                                };
+                                let ep_switch = ep.clone();
+                                let card_id = format!("ip-ep-card-{}", ep.id);
+
+                                div()
+                                    .id(SharedString::from(card_id))
+                                    .w(px(card_w))
+                                    .flex_shrink_0()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(metrics.s(7.)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.switch_to_episode(ep_switch.clone(), window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(card_w))
+                                            .h(px(card_h))
+                                            .rounded(px(10.))
+                                            .overflow_hidden()
+                                            .bg(colors::card_placeholder())
+                                            .border_1()
+                                            .border_color(if is_now {
+                                                colors::white()
+                                            } else {
+                                                colors::border_subtle()
+                                            })
+                                            .child(
+                                                img(SharedUri::from(thumb))
+                                                    .id(SharedString::from(format!(
+                                                        "ip-ep-thumb-{}",
+                                                        ep.id
+                                                    )))
+                                                    .size_full()
+                                                    .object_fit(ObjectFit::Cover),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(8.))
+                                                    .left(px(8.))
+                                                    .px(px(8.))
+                                                    .py(px(2.5))
+                                                    .rounded(px(5.))
+                                                    .bg(if is_now {
+                                                        colors::white()
+                                                    } else {
+                                                        gpui::rgba(0x000000B8).into()
+                                                    })
+                                                    .text_size(px(metrics.s(11.)))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(if is_now {
+                                                        colors::black()
+                                                    } else {
+                                                        colors::white()
+                                                    })
+                                                    .child(badge_txt),
+                                            )
+                                            .when_some(prog_pct, |box_d, pct| {
+                                                box_d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .bottom_0()
+                                                        .left_0()
+                                                        .right_0()
+                                                        .h(px(3.5))
+                                                        .bg(gpui::rgba(0xFFFFFF2E))
+                                                        .child(
+                                                            div()
+                                                                .h_full()
+                                                                .w(gpui::relative(pct))
+                                                                .bg(colors::white()),
+                                                        ),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(metrics.s(13.)))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(colors::white())
+                                            .child(ep.title),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(metrics.s(32.)))
+                                            .overflow_hidden()
+                                            .text_size(px(metrics.s(11.5)))
+                                            .line_height(px(metrics.s(15.5)))
+                                            .text_color(colors::text_muted())
+                                            .child(snippet),
+                                    )
+                            })),
+                    )
+                    // Right smooth scroll chevron
+                    .child({
+                        let sh_next = sh;
+                        div()
+                            .id("ip-ep-scroll-next")
+                            .cursor(if at_end {
+                                CursorStyle::Arrow
+                            } else {
+                                CursorStyle::PointingHand
+                            })
+                            .size(px(chev_sz))
+                            .rounded(radii::pill())
+                            .bg(gpui::rgba(0xFFFFFF12))
+                            .hover(|s| s.bg(gpui::rgba(0xFFFFFF22)))
+                            .opacity(if at_end { 0.35 } else { 1.0 })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .on_click(move |_, window, cx| {
+                                transitions::animate_horizontal_scroll(
+                                    "ip-ep-scroll",
+                                    sh_next.clone(),
+                                    680.0,
+                                    380,
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .child(icon(IconName::ChevronRight, metrics.s(18.), colors::white()))
+                    }),
+            )
+            .with_animation(
+                "ip-ep-drawer-fade",
+                Animation::new(Duration::from_millis(180)).with_easing(gpui::ease_out_quint()),
+                |el, delta| el.opacity(delta),
+            )
+    }
+}
+
+fn render_paused_showcase(
+    item: &MediaItem,
+    jelly_sess: Option<&crate::backend::models::JellyfinSession>,
+    metrics: &theme::DisplayMetrics,
+) -> impl IntoElement {
+    let is_episode = item
+        .media_type
+        .as_deref()
+        .map(|t| t.eq_ignore_ascii_case("Episode"))
+        .unwrap_or(false)
+        || (item.series_title.is_some() && item.episode_number.is_some());
+
+    let display_brand = if is_episode {
+        item.series_title
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item.title.clone())
+    } else {
+        item.title.clone()
+    };
+
+    let candidate_logo = item
+        .logo_url
+        .clone()
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            if is_episode {
+                let sid = item.series_id.as_deref()?;
+                let sess = jelly_sess?;
+                Some(build_image_url(
+                    &sess.server_url,
+                    sid,
+                    "Logo",
+                    None,
+                    Some(900),
+                    Some(92),
+                    Some(&sess.token),
+                ))
+            } else {
+                None
+            }
+        });
+
+    let year_opt = if item.year > 0 {
+        Some(item.year.to_string())
+    } else {
+        item.premiere_date
+            .as_deref()
+            .and_then(|d| d.get(..4))
+            .map(|y| y.to_string())
+    };
+    let ep_tag = if is_episode {
+        Some(format!(
+            "S{} E{}",
+            item.season_number.unwrap_or(1),
+            item.episode_number.unwrap_or(1)
+        ))
+    } else if item.duration_minutes > 0 {
+        Some(format_runtime_hm(item.duration_minutes))
+    } else {
+        None
+    };
+    let official_badge = item
+        .official_rating
+        .clone()
+        .filter(|r| !r.trim().is_empty());
+    let overview = if item.overview.trim().is_empty() {
+        None
+    } else {
+        Some(truncate_text_at_word(&item.overview, 230))
+    };
+
+    let upper_brand = display_brand.to_uppercase();
+    let fb_max_w = metrics.s(620.);
+    let fb_text_sz = metrics.s(54.);
+    let fb_line_h = metrics.s(58.);
+    let brand_fallback = {
+        let txt = upper_brand.clone();
+        move || {
+            div()
+                .max_w(px(fb_max_w))
+                .text_size(px(fb_text_sz))
+                .line_height(px(fb_line_h))
+                .font_weight(gpui::FontWeight::BLACK)
+                .text_color(colors::white())
+                .child(txt.clone())
+                .into_any_element()
+        }
+    };
+
+    let logo_max_w = metrics.s(540.);
+    let logo_box_h = metrics.s(142.);
+    let logo_img_h = metrics.s(138.);
+
+    div()
+        .id("ip-pause-showcase")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        // Left soft cinematic scrim for readability over paused frame
+        .bg(linear_gradient(
+            90.0,
+            linear_color_stop(gpui::rgba(0x000000D8), 0.0),
+            linear_color_stop(gpui::rgba(0x00000000), 0.65),
+        ))
+        .child(
+            div()
+                .pl(px(metrics.s(64.)))
+                .pr(px(metrics.s(32.)))
+                .max_w(px(metrics.s(720.)))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(metrics.s(14.)))
+                // Brand ClearLogo or Bold Display Title
+                .child(match candidate_logo {
+                    Some(logo_uri) => {
+                        let loading_fb = brand_fallback.clone();
+                        let err_fb = brand_fallback;
+                        div()
+                            .max_w(px(metrics.s(560.)))
+                            .h(px(logo_box_h))
+                            .flex()
+                            .items_end()
+                            .justify_start()
+                            .overflow_hidden()
+                            .child(
+                                img(SharedUri::from(logo_uri))
+                                    .id(SharedString::from(format!("ip-pause-logo-{}", item.id)))
+                                    .h(px(logo_img_h))
+                                    .max_w(px(logo_max_w))
+                                    .object_fit(ObjectFit::Contain)
+                                    .with_loading(loading_fb)
+                                    .with_fallback(err_fb),
+                            )
+                            .into_any_element()
+                    }
+                    None => brand_fallback(),
+                })
+                // Episode title (or secondary line)
+                .when(is_episode, |col| {
+                    col.child(
+                        div()
+                            .text_size(px(metrics.s(26.)))
+                            .line_height(px(metrics.s(30.)))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(colors::white())
+                            .child(item.title.clone()),
+                    )
+                })
+                // Metadata row (Year · ★ Rating · [OfficialRating] · S1 E8)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(metrics.s(10.)))
+                        .text_size(px(metrics.s(16.)))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(colors::text_secondary())
+                        .when_some(year_opt, |row, y| row.child(y))
+                        .when_some(item.community_rating, |row, score| {
+                            row.child("•").child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(metrics.s(5.)))
+                                    .text_color(colors::white())
+                                    .child(icon(
+                                        IconName::StarFilled,
+                                        metrics.s(15.),
+                                        colors::amber_light(),
+                                    ))
+                                    .child(format!("{:.1}", score)),
+                            )
+                        })
+                        .when_some(official_badge, |row, rating| {
+                            row.child(
+                                div()
+                                    .px(px(metrics.s(8.)))
+                                    .py(px(metrics.s(2.5)))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(colors::border_medium())
+                                    .text_size(px(metrics.s(13.5)))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(colors::white())
+                                    .child(rating),
+                            )
+                        })
+                        .when_some(ep_tag, |row, tag| {
+                            row.child("•").child(
+                                div()
+                                    .text_color(colors::text_secondary())
+                                    .child(tag),
+                            )
+                        }),
+                )
+                // Synopsis
+                .when_some(overview, |col, ov| {
+                    col.child(
+                        div()
+                            .pt(px(metrics.s(4.)))
+                            .max_w(px(metrics.s(640.)))
+                            .text_size(px(metrics.s(16.5)))
+                            .line_height(px(metrics.s(24.)))
+                            .text_color(gpui::rgba(0xFFFFFFCC))
+                            .child(ov),
+                    )
+                }),
+        )
+        .with_animation(
+            "ip-pause-showcase-anim",
+            Animation::new(Duration::from_millis(320)).with_easing(gpui::ease_out_quint()),
+            |el, delta| el.opacity(delta),
+        )
+}
+
+fn render_stream_info_popover(
+    s_info: &InbuiltPlaybackSession,
+    snap: &PlayerSnapshot,
+    cache_mb: &str,
+    metrics: &theme::DisplayMetrics,
+    cx: &mut Context<InbuiltPlayerView>,
+) -> impl IntoElement {
+    let item = &s_info.item;
+    let src = item
+        .media_sources
+        .as_ref()
+        .and_then(|list| {
+            s_info
+                .source_id
+                .as_deref()
+                .and_then(|sid| list.iter().find(|m| m.id == sid))
+                .or_else(|| list.first())
+        });
+    let tracks = src
+        .map(|s| s.media_streams.as_slice())
+        .or(item.media_streams.as_deref())
+        .unwrap_or(&[]);
+    let vid_track = tracks
+        .iter()
+        .find(|t| t.stream_type.eq_ignore_ascii_case("Video"));
+    let aud_track = tracks
+        .iter()
+        .find(|t| t.stream_type.eq_ignore_ascii_case("Audio"));
+
+    let st = &snap.stats;
+    let container = st
+        .file_format
+        .as_deref()
+        .map(|f| f.split(',').next().unwrap_or(f).to_uppercase())
+        .or_else(|| src.and_then(|s| s.container.as_ref()).map(|c| c.to_uppercase()))
+        .unwrap_or_else(|| "—".into());
+    let video_codec = st
+        .video_codec
+        .as_deref()
+        .map(|c| c.to_uppercase())
+        .or_else(|| vid_track.map(|v| v.codec.to_uppercase()))
+        .unwrap_or_else(|| "—".into());
+    let resolution = match (
+        st.video_width.or_else(|| vid_track.and_then(|v| v.width.map(|w| w as i64))),
+        st.video_height.or_else(|| vid_track.and_then(|v| v.height.map(|h| h as i64))),
+    ) {
+        (Some(w), Some(h)) => format!("{}×{}", w, h),
+        _ if !item.resolution.is_empty() => item.resolution.clone(),
+        _ => "—".into(),
+    };
+    let fps_str = st
+        .video_fps
+        .filter(|f| *f > 1.0)
+        .map(|f| format!("{:.3} fps", f))
+        .unwrap_or_else(|| "—".into());
+    let hdr_str = match (st.video_primaries.as_deref(), st.video_gamma.as_deref()) {
+        (Some(p), Some(g)) => {
+            if p.contains("2020") || g.contains("pq") || g.contains("hlg") {
+                format!("HDR ({} / {})", p.to_uppercase(), g.to_uppercase())
+            } else {
+                format!("SDR ({} / {})", p.to_uppercase(), g.to_uppercase())
+            }
+        }
+        _ if item.resolution.contains("HDR") => "HDR -> sRGB".into(),
+        _ => "SDR".into(),
+    };
+    let hwdec = st
+        .hwdec_current
+        .as_deref()
+        .map(|h| if h == "no" { "Software CPU".to_string() } else { h.to_uppercase() })
+        .unwrap_or_else(|| "Auto".into());
+    let audio_codec = st
+        .audio_codec
+        .as_deref()
+        .map(|c| c.to_uppercase())
+        .or_else(|| aud_track.map(|a| a.codec.to_uppercase()))
+        .unwrap_or_else(|| item.audio_codec.clone());
+    let audio_detail = match (st.audio_channels, st.audio_samplerate) {
+        (Some(ch), Some(sr)) => format!("{} • {}ch • {} Hz", audio_codec, ch, sr),
+        (Some(ch), None) => format!("{} • {}ch", audio_codec, ch),
+        _ => audio_codec,
+    };
+    let file_size_str = format_bytes(st.file_size_bytes.or_else(|| src.and_then(|s| s.size)));
+    let bitrate_str = format_kbps(
+        st.video_bitrate
+            .or_else(|| src.and_then(|s| s.bitrate))
+            .or_else(|| vid_track.and_then(|v| v.bit_rate)),
+    );
+    let cache_ahead = format!("{:.1}s buffered", snap.cache_duration_secs);
+    let cache_mem = st
+        .cache_fw_bytes
+        .filter(|&b| b > 0)
+        .map(|b| format!("{} / {} MB max", format_bytes(Some(b)), cache_mb))
+        .unwrap_or_else(|| format!("{} MB max", cache_mb));
+    let premiere = item
+        .premiere_date
+        .as_deref()
+        .map(|date| format_date_ymd(Some(date)))
+        .filter(|date| !date.is_empty())
+        .unwrap_or_else(|| {
+            if item.year > 0 {
+                item.year.to_string()
+            } else {
+                "—".into()
+            }
+        });
+    let date_added = item
+        .date_created
+        .as_deref()
+        .map(|date| format_date_ymd(Some(date)))
+        .filter(|date| !date.is_empty())
+        .unwrap_or_else(|| "—".into());
+    let drops = match (st.dropped_frames, st.decoder_dropped_frames) {
+        (Some(vo), Some(dec)) => format!("{} vo / {} dec", vo, dec),
+        (Some(vo), None) => format!("{} frames", vo),
+        _ => "0 frames".into(),
+    };
+    let network_tag = if s_info.server_is_local {
+        "Local LAN"
+    } else {
+        "Remote HTTPS"
+    };
+    let file_path = src
+        .and_then(|s| s.path.clone())
+        .unwrap_or_else(|| s_info.stream_url.clone());
+    let path_copy = file_path.clone();
+
+    div()
+        .id("ip-info-popover")
+        .absolute()
+        .top(px(metrics.s(78.)))
+        .right(px(metrics.s(28.)))
+        .w(px(metrics.s(430.)))
+        .max_h(px(metrics.s(560.)))
+        .overflow_y_scroll()
+        .p(px(16.))
+        .rounded(radii::modal())
+        .bg(gpui::rgba(0x111116F2))
+        .border_1()
+        .border_color(colors::border_medium())
+        .shadow_2xl()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        // Header + DirectPlay badge
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon(IconName::Activity, 15., colors::white()))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(colors::white())
+                                .child("Playback & File Info"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .px(px(8.))
+                                .py(px(2.5))
+                                .rounded(radii::pill())
+                                .bg(colors::emerald_tint())
+                                .border_1()
+                                .border_color(colors::emerald_border())
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(colors::emerald_light())
+                                .child(s_info.stream_method_label.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("ip-info-close")
+                                .cursor(CursorStyle::PointingHand)
+                                .size(px(26.))
+                                .rounded(radii::pill())
+                                .bg(colors::pill_surface())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.info_panel_open = false;
+                                    cx.notify();
+                                }))
+                                .child(icon(IconName::X, 13., colors::text_muted())),
+                        ),
+                ),
+        )
+        // Specs Grid
+        .child(
+            div()
+                .p(px(12.))
+                .rounded(px(10.))
+                .bg(colors::surface())
+                .border_1()
+                .border_color(colors::border_faint())
+                .grid()
+                .grid_cols(2)
+                .gap(px(10.))
+                .child(info_cell("PLAYBACK METHOD", s_info.stream_method_label.clone()))
+                .child(info_cell("ENDPOINT", network_tag.to_string()))
+                .child(info_cell("CONTAINER", container))
+                .child(info_cell("RESOLUTION", resolution))
+                .child(info_cell("VIDEO CODEC", video_codec))
+                .child(info_cell("FRAME RATE", fps_str))
+                .child(info_cell("COLOR & RANGE", hdr_str))
+                .child(info_cell("HW DECODER", hwdec))
+                .child(info_cell("AUDIO STREAM", audio_detail))
+                .child(info_cell("VIDEO BITRATE", bitrate_str))
+                .child(info_cell("CACHE AHEAD", cache_ahead))
+                .child(info_cell("BUFFER MEMORY", cache_mem))
+                .child(info_cell("FILE SIZE", file_size_str))
+                .child(info_cell("DROPPED FRAMES", drops))
+                .child(info_cell("RELEASE / AIRED", premiere))
+                .child(info_cell("ADDED TO SERVER", date_added)),
+        )
+        // Media File Path + Copy button
+        .child(
+            div()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(gpui::rgba(0x09090CE0))
+                .border_1()
+                .border_color(colors::border_faint())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(10.5))
+                        .text_color(colors::text_muted())
+                        .truncate()
+                        .child(file_path),
+                )
+                .child(
+                    div()
+                        .id("ip-info-copy-path")
+                        .cursor(CursorStyle::PointingHand)
+                        .size(px(26.))
+                        .rounded(px(6.))
+                        .bg(colors::pill_surface())
+                        .hover(|s| s.bg(colors::pill_hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
+                            this.app_state.update(cx, |s, cx| {
+                                s.show_toast("Copied stream file path", false, cx);
+                            });
+                        }))
+                        .child(icon(IconName::Copy, 12., colors::text_secondary())),
+                ),
+        )
+}
+
+// ── Floating Always-On-Top Picture-in-Picture Window ────────────────────────────
+
+pub struct InbuiltPipView {
+    app_state: Entity<CrustyFinState>,
+    focus_handle: FocusHandle,
+    session: Option<InbuiltPlaybackSession>,
+    main_win_handle: AnyWindowHandle,
+    current_frame: Option<Arc<RenderImage>>,
+    last_frame_seq: u64,
+    snapshot: PlayerSnapshot,
+    viewport_px: Rc<Cell<(u32, u32)>>,
+    seek_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
+    dragging_seek: bool,
+    transferred_back: bool,
+    is_closed: bool,
+}
+
+impl InbuiltPipView {
+    fn new(
+        app_state: Entity<CrustyFinState>,
+        session: InbuiltPlaybackSession,
+        main_win_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let snapshot = session.player.snapshot();
+        let focus_handle = cx.focus_handle();
+
+        cx.spawn(async move |this, cx| {
+            let mut ticks: u64 = 0;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                ticks += 1;
+                let mut should_stop = false;
+                let _ = this.update(cx, |this, cx| {
+                    if this.is_closed || this.transferred_back {
+                        should_stop = true;
+                        return;
+                    }
+                    let Some(sess) = this.session.clone() else {
+                        should_stop = true;
+                        return;
+                    };
+                    if sess.player.is_stopped() {
+                        should_stop = true;
+                        return;
+                    }
+                    let new_seq = sess.player.frame_seq();
+                    let snap = sess.player.snapshot();
+                    let pos_changed = (snap.position_secs - this.snapshot.position_secs).abs()
+                        >= 0.25
+                        || snap.paused != this.snapshot.paused
+                        || snap.muted != this.snapshot.muted
+                        || snap.eof_reached != this.snapshot.eof_reached;
+                    this.snapshot = snap.clone();
+
+                    if ticks % 312 == 0 && !snap.eof_reached {
+                        let ticks_val = (snap.position_secs.max(0.0) * 10_000_000.0).round() as i64;
+                        let item_id = sess.item.id.clone();
+                        this.app_state.update(cx, |state, _| {
+                            state.update_local_playback_position(
+                                &item_id,
+                                snap.position_secs.round() as i64,
+                            );
+                            if let Some(srv) = state.active_session.clone() {
+                                let jf = state.jellyfin.clone();
+                                tokio_spawn_fire(async move {
+                                    let _ = jf
+                                        .report_playback_progress(
+                                            &srv.server_url,
+                                            &item_id,
+                                            ticks_val,
+                                            snap.paused,
+                                            &srv.token,
+                                        )
+                                        .await;
+                                });
+                            }
+                        });
+                    }
+
+                    if snap.eof_reached {
+                        this.close_pip(None, cx);
+                        should_stop = true;
+                        return;
+                    }
+
+                    if new_seq != this.last_frame_seq || pos_changed || ticks % 20 == 0 {
+                        cx.notify();
+                    }
+                });
+                if should_stop {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            app_state,
+            focus_handle,
+            session: Some(session),
+            main_win_handle,
+            current_frame: None,
+            last_frame_seq: 0,
+            snapshot,
+            viewport_px: Rc::new(Cell::new((464, 261))),
+            seek_bar_bounds: Rc::new(Cell::new(Bounds::default())),
+            dragging_seek: false,
+            transferred_back: false,
+            is_closed: false,
+        }
+    }
+
+    fn pull_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vp = window.viewport_size();
+        let scale = window.scale_factor();
+        let vp_w = (f32::from(vp.width) * scale).round().max(320.0) as u32;
+        let vp_h = (f32::from(vp.height) * scale).round().max(180.0) as u32;
+        self.viewport_px.set((vp_w, vp_h));
+        if let Some(sess) = self.session.as_ref() {
+            sess.player.set_target_size(vp_w, vp_h);
+            let seq = sess.player.frame_seq();
+            if seq != self.last_frame_seq {
+                if let Some(RawVideoFrame {
+                    width,
+                    height,
+                    bgra,
+                }) = sess.player.take_latest_frame()
+                {
+                    if let Some(buf) =
+                        ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, bgra)
+                    {
+                        let next_img =
+                            Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
+                        if let Some(prev) = self.current_frame.replace(next_img) {
+                            cx.drop_image(prev, Some(window));
+                        }
+                        self.last_frame_seq = seq;
+                    }
+                }
+            }
+        }
+    }
+
+    fn expand_to_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.transferred_back || self.is_closed {
+            return;
+        }
+        let Some(sess) = self.session.take() else {
+            return;
+        };
+        self.transferred_back = true;
+        self.is_closed = true;
+        if let Some(img) = self.current_frame.take() {
+            cx.drop_image(img, Some(window));
+        }
+        self.app_state.update(cx, |state, cx| {
+            state.activate_inbuilt_session(sess, cx);
+        });
+        window.remove_window();
+    }
+
+    fn close_pip(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.is_closed {
+            return;
+        }
+        self.is_closed = true;
+        let has_win = window.is_some();
+        if let Some(img) = self.current_frame.take() {
+            cx.drop_image(img, window);
+        }
+        if !self.transferred_back {
+            if let Some(sess) = self.session.take() {
+                let pos = self.snapshot.position_secs;
+                self.app_state.update(cx, |state, cx| {
+                    state.report_session_stopped(&sess, pos);
+                    state.active_pip_session = None;
+                    state.active_pip_window = None;
+                    state.pip_release_sub = None;
+                    sess.player.shutdown();
+                    state.load_content(cx);
+                    cx.notify();
+                });
+            }
+        }
+        if !has_win {
+            let win_opt = self.app_state.read(cx).active_pip_window;
+            if let Some(h) = win_opt {
+                cx.defer(move |app| {
+                    let _ = h.update(app, |_, win, _| win.remove_window());
+                });
+            }
+        }
+    }
+
+    pub fn on_external_window_release(&mut self, state: &mut CrustyFinState, cx: &mut Context<CrustyFinState>) {
+        if self.transferred_back || self.is_closed {
+            return;
+        }
+        self.is_closed = true;
+        if let Some(sess) = self.session.take() {
+            let pos = self.snapshot.position_secs;
+            state.report_session_stopped(&sess, pos);
+            sess.player.shutdown();
+            state.active_pip_session = None;
+            state.active_pip_window = None;
+            state.pip_release_sub = None;
+            state.load_content(cx);
+            cx.notify();
+        }
+    }
+
+    fn seek_at_mouse_x(&mut self, mouse_x: Pixels) {
+        let bounds = self.seek_bar_bounds.get();
+        let w = f32::from(bounds.size.width).max(1.0);
+        let rel = ((f32::from(mouse_x - bounds.origin.x)) / w).clamp(0.0, 1.0) as f64;
+        let dur = self.snapshot.duration_secs.max(0.0);
+        if dur > 0.1 {
+            if let Some(sess) = self.session.as_ref() {
+                sess.player.seek_absolute(rel * dur);
+            }
+        }
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev.keystroke.key.as_str() {
+            "space" | "k" => {
+                if let Some(sess) = self.session.as_ref() {
+                    sess.player.toggle_pause();
+                }
+                cx.stop_propagation();
+            }
+            "left" => {
+                if let Some(sess) = self.session.as_ref() {
+                    sess.player.seek_relative(-10.0);
+                }
+                cx.stop_propagation();
+            }
+            "right" => {
+                if let Some(sess) = self.session.as_ref() {
+                    sess.player.seek_relative(10.0);
+                }
+                cx.stop_propagation();
+            }
+            "m" => {
+                if let Some(sess) = self.session.as_ref() {
+                    sess.player.toggle_mute();
+                }
+                cx.stop_propagation();
+            }
+            "escape" | "f" => {
+                self.expand_to_full(window, cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Focusable for InbuiltPipView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for InbuiltPipView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.pull_frame(window, cx);
+        let snap = self.snapshot.clone();
+        let hovered = window.is_window_hovered() || snap.paused || self.dragging_seek;
+        let (progress_frac, cached_frac) = compute_seek_fractions(
+            snap.position_secs,
+            snap.cache_end_secs,
+            snap.cache_duration_secs,
+            snap.duration_secs,
+        );
+        let compact_title = self
+            .session
+            .as_ref()
+            .map(|s| s.item.title.clone())
+            .unwrap_or_else(|| snap.title.clone());
+
+        div()
+            .id("pip-root")
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(gpui::black())
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if this.dragging_seek {
+                    this.seek_at_mouse_x(ev.position.x);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.dragging_seek {
+                    this.dragging_seek = false;
+                    cx.notify();
+                }
+            }))
+            // Video frame surface (click toggles pause, double-click expands)
+            .child(
+                div()
+                    .id("pip-video-surface")
+                    .absolute()
+                    .inset_0()
+                    .cursor(CursorStyle::PointingHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                            this.focus_handle.focus(window);
+                            if ev.click_count >= 2 {
+                                this.expand_to_full(window, cx);
+                            } else if let Some(sess) = this.session.as_ref() {
+                                sess.player.toggle_pause();
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(VideoFrameElement {
+                        frame: self.current_frame.clone(),
+                        viewport_px: self.viewport_px.clone(),
+                    }),
+            )
+            // Always-present top drag grip + Expand / Close hover buttons
+            .child(
+                div()
+                    .id("pip-top-bar")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(40.))
+                    .px(px(10.))
+                    .pt(px(6.))
+                    .when(hovered, |bar| {
+                        bar.bg(linear_gradient(
+                            180.0,
+                            linear_color_stop(gpui::rgba(0x000000D0), 0.0),
+                            linear_color_stop(gpui::rgba(0x00000000), 1.0),
+                        ))
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .when(hovered, |w| w)
+                            .when(!hovered, |w| w.opacity(0.01))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(pip_mini_button(
+                                "pip-expand-btn",
+                                IconName::Maximize2,
+                                13.0,
+                                cx.listener(|this, _, window, cx| {
+                                    this.expand_to_full(window, cx);
+                                }),
+                            )),
+                    )
+                    // Dedicated OS Window Drag Strip (never overlaps clickable buttons)
+                    .child(
+                        div()
+                            .id("pip-drag-handle")
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(hovered, |g| {
+                                g.child(
+                                    div()
+                                        .max_w(px(220.))
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(gpui::rgba(0xFFFFFFD8))
+                                        .child(compact_title),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .when(!hovered, |w| w.opacity(0.01))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(pip_mini_button(
+                                "pip-close-btn",
+                                IconName::X,
+                                13.5,
+                                cx.listener(|this, _, window, cx| {
+                                    this.close_pip(Some(window), cx);
+                                    window.remove_window();
+                                }),
+                            )),
+                    ),
+            )
+            // Bottom hover controls + white/cache seek bar
+            .when(hovered, |root| {
+                root.child(
+                    div()
+                        .id("pip-bottom-hud")
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .px(px(12.))
+                        .pt(px(14.))
+                        .pb(px(10.))
+                        .bg(linear_gradient(
+                            0.0,
+                            linear_color_stop(gpui::rgba(0x000000E4), 0.0),
+                            linear_color_stop(gpui::rgba(0x00000000), 1.0),
+                        ))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        // Mini Seek Bar
+                        .child(
+                            div()
+                                .id("pip-seek-hit")
+                                .cursor(CursorStyle::PointingHand)
+                                .w_full()
+                                .h(px(14.))
+                                .flex()
+                                .items_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        this.dragging_seek = true;
+                                        this.seek_at_mouse_x(ev.position.x);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(3.5))
+                                        .rounded(radii::pill())
+                                        .bg(gpui::rgba(0xFFFFFF30))
+                                        .child(BoundsTracker {
+                                            slot: self.seek_bar_bounds.clone(),
+                                        })
+                                        .when(cached_frac > 0.001, |track| {
+                                            track.child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .left_0()
+                                                    .w(gpui::relative(cached_frac))
+                                                    .rounded(radii::pill())
+                                                    .bg(gpui::rgba(0xFFFFFF58)),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left_0()
+                                                .w(gpui::relative(progress_frac))
+                                                .rounded(radii::pill())
+                                                .bg(colors::white()),
+                                        ),
+                                ),
+                        )
+                        // Mini Transport Controls
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(pip_mini_button(
+                                            "pip-play-btn",
+                                            if snap.paused {
+                                                IconName::PlayFilled
+                                            } else {
+                                                IconName::SquareFilled
+                                            },
+                                            12.0,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(sess) = this.session.as_ref() {
+                                                    sess.player.toggle_pause();
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(pip_mini_button(
+                                            "pip-back10-btn",
+                                            IconName::Rewind10,
+                                            15.5,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(sess) = this.session.as_ref() {
+                                                    sess.player.seek_relative(-10.0);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(pip_mini_button(
+                                            "pip-fwd10-btn",
+                                            IconName::Forward10,
+                                            15.5,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(sess) = this.session.as_ref() {
+                                                    sess.player.seek_relative(10.0);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(pip_mini_button(
+                                            "pip-mute-btn",
+                                            if snap.muted || snap.volume <= 0.5 {
+                                                IconName::VolumeX
+                                            } else {
+                                                IconName::Volume2
+                                            },
+                                            13.0,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(sess) = this.session.as_ref() {
+                                                    sess.player.toggle_mute();
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::FONT_MONO)
+                                        .text_size(px(10.5))
+                                        .text_color(colors::text_secondary())
+                                        .child(format!(
+                                            "{} / {}",
+                                            format_hms(snap.position_secs),
+                                            format_hms(snap.duration_secs)
+                                        )),
+                                ),
+                        ),
+                )
+            })
+    }
+}
+
+fn open_pip_window(
+    app_state: Entity<CrustyFinState>,
+    session: InbuiltPlaybackSession,
+    main_win_handle: AnyWindowHandle,
+    app: &mut App,
+) -> anyhow::Result<()> {
+    let pip_w = px(PIP_WIDTH_PX);
+    let pip_h = px(PIP_HEIGHT_PX);
+    let bounds = if let Some(disp) = app.primary_display() {
+        let db = disp.bounds();
+        Bounds {
+            origin: point(
+                (db.origin.x + db.size.width - pip_w - px(28.)).max(db.origin.x + px(16.)),
+                (db.origin.y + db.size.height - pip_h - px(72.)).max(db.origin.y + px(16.)),
+            ),
+            size: size(pip_w, pip_h),
+        }
+    } else {
+        Bounds::centered(None, size(pip_w, pip_h), app)
+    };
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(320.), px(180.))),
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some(format!("{} — Picture-in-Picture", session.title).into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        focus: false,
+        show: true,
+        kind: WindowKind::Floating,
+        is_movable: true,
+        is_resizable: true,
+        is_minimizable: false,
+        app_id: Some("com.crustyfin.pip".into()),
+        ..Default::default()
+    };
+
+    let mut created_entity: Option<Entity<InbuiltPipView>> = None;
+    let st_clone = app_state.clone();
+    let handle = app.open_window(options, |win, app| {
+        configure_pip_window_topmost(win);
+        let ent = app.new(|cx| InbuiltPipView::new(st_clone, session.clone(), main_win_handle, cx));
+        created_entity = Some(ent.clone());
+        ent
+    })?;
+
+    let any_handle: AnyWindowHandle = handle.into();
+    app_state.update(app, |state, cx| {
+        state.active_pip_session = Some(session);
+        state.active_pip_window = Some(any_handle);
+        if let Some(ent) = created_entity {
+            let sub = cx.observe_release(&ent, |state, pip_view, cx| {
+                pip_view.on_external_window_release(state, cx);
+            });
+            state.pip_release_sub = Some(sub);
+        }
+        cx.notify();
+    });
+
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn configure_pip_window_topmost(window: &mut Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut core::ffi::c_void);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&corner) as u32,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn configure_pip_window_topmost(_window: &mut Window) {}
+
+// ── Shared Compact UI Widgets & Formatting Helpers ────────────────────────────
+
+fn player_icon_button(
+    id: &'static str,
+    ic: IconName,
+    btn_sz: f32,
+    icon_sz: f32,
+    active: bool,
+    color: gpui::Hsla,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let t = transitions::is_hover_animated(id);
+    let eff = if active { 1.0 } else { t };
+    div()
+        .id(id)
+        .relative()
+        .cursor(CursorStyle::PointingHand)
+        .size(px(btn_sz))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_hover(move |h, w, cx| {
+            transitions::set_target(id, if *h { 1.0 } else { 0.0 }, 140, w, cx);
+        })
+        .on_click(on_click)
+        .child(hover_pill_layer(
+            eff,
+            1.0,
+            radii::pill(),
+            lerp_hsla(
+                gpui::rgba(0xFFFFFF00).into(),
+                gpui::rgba(0xFFFFFF22).into(),
+                eff,
+            ),
+            lerp_hsla(
+                gpui::rgba(0xFFFFFF00).into(),
+                gpui::rgba(0xFFFFFF30).into(),
+                eff,
+            ),
+            colors::white(),
+            0.16,
+        ))
+        .child(icon(ic, icon_sz, color))
+}
+
+fn pip_mini_button(
+    id: &'static str,
+    ic: IconName,
+    icon_sz: f32,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .cursor(CursorStyle::PointingHand)
+        .size(px(26.))
+        .rounded(radii::pill())
+        .bg(gpui::rgba(0x00000088))
+        .hover(|s| s.bg(gpui::rgba(0xFFFFFF28)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(on_click)
+        .child(icon(ic, icon_sz, colors::white()))
+}
+
+fn section_label(txt: &'static str) -> impl IntoElement {
+    div()
+        .font_family(theme::FONT_MONO)
+        .text_size(px(10.))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(colors::text_muted())
+        .child(txt)
+}
+
+fn info_cell(label: &'static str, value: String) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .font_family(theme::FONT_MONO)
+                .text_size(px(9.5))
+                .text_color(colors::text_muted())
+                .child(label),
+        )
+        .child(
+            div()
+                .font_family(theme::FONT_MONO)
+                .text_size(px(11.5))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(colors::white())
+                .truncate()
+                .child(value),
+        )
+}
+
+fn tokio_spawn_fire<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    crate::tokio_rt::runtime().spawn(fut);
+}
+
+fn format_track_label(kind: &str, t: &PlayerTrack) -> String {
+    match (&t.title, &t.lang) {
+        (Some(title), Some(lang)) => format!("{} ({})", title, lang.to_uppercase()),
+        (Some(title), None) => title.clone(),
+        (None, Some(lang)) => format!("{} #{} ({})", kind, t.id, lang.to_uppercase()),
+        (None, None) => format!("{} Track #{}", kind, t.id),
+    }
+}
+
+pub fn format_top_header_titles(item: &MediaItem, fallback_title: &str) -> (String, Option<String>) {
+    let is_episode = item
+        .media_type
+        .as_deref()
+        .map(|t| t.eq_ignore_ascii_case("Episode"))
+        .unwrap_or(false)
+        || (item.series_title.is_some() && item.episode_number.is_some());
+
+    if is_episode {
+        let series = item
+            .series_title
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_title.to_string());
+        let sub = format!(
+            "S{} E{}",
+            item.season_number.unwrap_or(1),
+            item.episode_number.unwrap_or(1)
+        );
+        (series, Some(sub))
+    } else {
+        let sub = if item.year > 0 {
+            Some(item.year.to_string())
+        } else if !item.resolution.is_empty() {
+            Some(item.resolution.clone())
+        } else {
+            None
+        };
+        (item.title.clone(), sub)
+    }
+}
+
+pub fn compute_seek_fractions(
+    position_secs: f64,
+    cache_end_secs: f64,
+    cache_duration_secs: f64,
+    duration_secs: f64,
+) -> (f32, f32) {
+    if duration_secs <= 0.1 {
+        return (0.0, 0.0);
+    }
+    let progress = (position_secs / duration_secs).clamp(0.0, 1.0) as f32;
+    let buf_end = cache_end_secs.max(position_secs + cache_duration_secs.max(0.0));
+    let cached = (buf_end / duration_secs).clamp(progress as f64, 1.0) as f32;
+    (progress, cached)
+}
+
+fn format_hms(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{}:{:02}:{:02}", h, m, s)
+    } else {
+        format!("{:02}:{:02}", m, s)
+    }
+}
+
+struct VideoFrameElement {
+    frame: Option<Arc<RenderImage>>,
+    viewport_px: Rc<Cell<(u32, u32)>>,
+}
+
+impl IntoElement for VideoFrameElement {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for VideoFrameElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<Hitbox>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = gpui::relative(1.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        let scale = window.scale_factor();
+        let px_w = (f32::from(bounds.size.width) * scale).round().max(320.0) as u32;
+        let px_h = (f32::from(bounds.size.height) * scale).round().max(180.0) as u32;
+        self.viewport_px.set((px_w, px_h));
+        None
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        if let Some(img) = self.frame.clone() {
+            let sz = img.size(0);
+            let fit_bounds =
+                fit_image_contain_bounds(bounds, sz.width.0 as f32, sz.height.0 as f32);
+            let _ = window.paint_image(fit_bounds, Corners::default(), img, 0, false);
+        }
+    }
+}
+
+/// Preserves the rendered frame's true aspect ratio within `bounds` during transient
+/// resize/fullscreen frames before the next frame renders at the new viewport size.
+fn fit_image_contain_bounds(bounds: Bounds<Pixels>, img_w: f32, img_h: f32) -> Bounds<Pixels> {
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    if bw <= 0.0 || bh <= 0.0 || img_w <= 0.0 || img_h <= 0.0 {
+        return bounds;
+    }
+    let scale = (bw / img_w).min(bh / img_h);
+    let dw = (img_w * scale).round().max(1.0);
+    let dh = (img_h * scale).round().max(1.0);
+    let ox = f32::from(bounds.origin.x) + ((bw - dw) * 0.5).floor();
+    let oy = f32::from(bounds.origin.y) + ((bh - dh) * 0.5).floor();
+    Bounds {
+        origin: gpui::point(px(ox), px(oy)),
+        size: gpui::size(px(dw), px(dh)),
+    }
+}
+
+struct BoundsTracker {
+    slot: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl IntoElement for BoundsTracker {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for BoundsTracker {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.position = gpui::Position::Absolute;
+        style.inset.top = px(0.).into();
+        style.inset.bottom = px(0.).into();
+        style.inset.left = px(0.).into();
+        style.inset.right = px(0.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.slot.set(bounds);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_seek_fractions, fit_image_contain_bounds};
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn fit_image_contain_preserves_aspect_without_stretching() {
+        let bounds = Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(1920.), px(1080.)),
+        };
+        let exact = fit_image_contain_bounds(bounds, 1920.0, 1080.0);
+        assert_eq!(f32::from(exact.size.width), 1920.0);
+        assert_eq!(f32::from(exact.size.height), 1080.0);
+
+        let stale_windowed = fit_image_contain_bounds(bounds, 1920.0, 1042.0);
+        assert_eq!(f32::from(stale_windowed.size.width), 1920.0);
+        assert_eq!(f32::from(stale_windowed.size.height), 1042.0);
+        assert_eq!(f32::from(stale_windowed.origin.y), 19.0);
+    }
+
+    #[test]
+    fn seek_and_cache_fractions_clamp_monotonically() {
+        let (pos, buf) = compute_seek_fractions(50.0, 75.0, 10.0, 100.0);
+        assert!((pos - 0.5).abs() < 1e-4);
+        assert!((buf - 0.75).abs() < 1e-4);
+
+        let (pos2, buf2) = compute_seek_fractions(50.0, 0.0, 20.0, 100.0);
+        assert!((pos2 - 0.5).abs() < 1e-4);
+        assert!((buf2 - 0.7).abs() < 1e-4);
+
+        let (pos3, buf3) = compute_seek_fractions(95.0, 140.0, 30.0, 100.0);
+        assert!((pos3 - 0.95).abs() < 1e-4);
+        assert!((buf3 - 1.0).abs() < 1e-4);
+    }
+}

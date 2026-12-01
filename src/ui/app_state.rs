@@ -1,18 +1,19 @@
 #![allow(dead_code)]
 
-use gpui::{Context, Pixels, Point, WeakEntity};
+use gpui::{AppContext, Context, Entity, Pixels, Point, Subscription, WeakEntity};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{
     audio_ranker,
     cache::{CacheManager, default_cache_dir},
+    inbuilt_player::{InbuiltMpvPlayer, InbuiltPlaybackRequest},
     jellyfin::JellyfinService,
     models::{
         HomeSectionKind, JellyfinPublicUser, JellyfinServer, JellyfinSession, LibraryView,
-        MediaItem, MpvEngineSettings, MusicArtist, MusicGenreItem, SeasonItem, UiScaleMode,
-        UserHomePreferences, UserMediaPreferences,
+        MediaItem, MpvEngineSettings, MusicArtist, MusicGenreItem, PlaybackEngineMode,
+        SeasonItem, SubtitleStyleSettings, UiScaleMode, UserHomePreferences, UserMediaPreferences,
     },
     mpv_runner,
     normalizer::{
@@ -20,6 +21,10 @@ use crate::backend::{
         server_host_label, server_urls_equal, set_client_device_id,
     },
 };
+use crate::ui::components::inbuilt_player_view::{
+    InbuiltPlaybackSession, InbuiltPlayerView, PlaybackReportTracker,
+};
+use crate::ui::widgets::text_input::TextInputMenuRequest;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogFilterMode {
@@ -209,6 +214,7 @@ pub struct CrustyFinState {
     // Settings
     pub media_prefs: UserMediaPreferences,
     pub mpv_settings: MpvEngineSettings,
+    pub subtitle_settings: SubtitleStyleSettings,
     pub home_prefs: UserHomePreferences,
 
     // Navigation
@@ -224,6 +230,11 @@ pub struct CrustyFinState {
     pub selected_audio_stream_index: Option<i32>,
     pub selected_subtitle_stream_index: Option<Option<i32>>, // None = auto, Some(None) = off, Some(Some(idx)) = explicit
     pub details_more_menu_open: bool,
+    pub details_show_season_posters: bool,
+    pub details_season_dropdown_open: bool,
+    pub details_episode_search: String,
+    pub details_episodes_unwatched_only: bool,
+    pub details_episode_chunk: Option<usize>,
 
     // Home / Catalog state
     pub content_generation: u64,
@@ -279,9 +290,16 @@ pub struct CrustyFinState {
     pub music_drill_items: Vec<MediaItem>,
     pub music_view_popover_open: bool,
 
-    // Overlay / Modal / Toast state
+    // Overlay / Modal / Player / Toast state
     pub active_modal: Option<ActiveModal>,
     pub context_menu: Option<ContextMenuState>,
+    pub text_input_menu: Option<TextInputMenuRequest>,
+    pub active_inbuilt_player: Option<Entity<InbuiltPlayerView>>,
+    pub active_pip_window: Option<gpui::AnyWindowHandle>,
+    pub active_pip_session: Option<InbuiltPlaybackSession>,
+    pub pip_release_sub: Option<Subscription>,
+    pub main_window_handle: Option<gpui::AnyWindowHandle>,
+    pub season_scroll_epoch: u64,
     pub toast: Option<ToastMessage>,
     pub next_toast_id: u64,
     pub recent_scroll_offset: f32,
@@ -309,6 +327,7 @@ impl CrustyFinState {
             (cache.get_media_prefs(), UserHomePreferences::default())
         };
         let mpv_settings = cache.get_mpv_settings();
+        let subtitle_settings = cache.get_subtitle_settings();
 
         let launch_seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -340,6 +359,7 @@ impl CrustyFinState {
             server_version: None,
             media_prefs,
             mpv_settings,
+            subtitle_settings,
             home_prefs,
             library_views: Vec::new(),
             active_view_id: "home".to_string(),
@@ -353,6 +373,11 @@ impl CrustyFinState {
             selected_audio_stream_index: None,
             selected_subtitle_stream_index: None,
             details_more_menu_open: false,
+            details_show_season_posters: false,
+            details_season_dropdown_open: false,
+            details_episode_search: String::new(),
+            details_episodes_unwatched_only: false,
+            details_episode_chunk: None,
             content_generation: 0,
             launch_seed,
             is_loading_content: false,
@@ -403,6 +428,13 @@ impl CrustyFinState {
             music_view_popover_open: false,
             active_modal: initial_modal,
             context_menu: None,
+            text_input_menu: None,
+            active_inbuilt_player: None,
+            active_pip_window: None,
+            active_pip_session: None,
+            pip_release_sub: None,
+            main_window_handle: None,
+            season_scroll_epoch: 0,
             toast: None,
             next_toast_id: 1,
             recent_scroll_offset: 0.0,
@@ -1465,10 +1497,27 @@ impl CrustyFinState {
         }
     }
 
+    pub fn default_episode_chunk(episodes: &[MediaItem]) -> Option<usize> {
+        if episodes.len() <= 12 {
+            return None;
+        }
+        let target_idx = episodes
+            .iter()
+            .position(|e| e.playback_position_seconds.unwrap_or(0) > 15)
+            .or_else(|| episodes.iter().position(|e| !e.is_played.unwrap_or(false)))
+            .unwrap_or(0);
+        Some(target_idx / 12)
+    }
+
     pub fn open_details(&mut self, item: MediaItem, cx: &mut Context<Self>) {
         self.clear_hero_hover();
         self.context_menu = None;
         self.details_more_menu_open = false;
+        self.details_show_season_posters = false;
+        self.details_season_dropdown_open = false;
+        self.details_episode_search.clear();
+        self.details_episodes_unwatched_only = false;
+        self.details_episode_chunk = None;
         self.selected_media_source_id = item
             .media_sources
             .as_ref()
@@ -1549,6 +1598,7 @@ impl CrustyFinState {
                         state.selected_media_for_details = Some(details.clone());
                         state.details_seasons = seasons;
                         state.selected_season_id = first_sid;
+                        state.details_episode_chunk = Self::default_episode_chunk(&episodes);
                         state.details_episodes = episodes;
                         // Preselect ranked audio/subtitle for details UI
                         let tracks = details
@@ -1589,8 +1639,17 @@ impl CrustyFinState {
         .detach();
     }
 
+    pub fn select_season_and_scroll(&mut self, series_id: String, season_id: String, cx: &mut Context<Self>) {
+        self.season_scroll_epoch = self.season_scroll_epoch.wrapping_add(1);
+        self.select_season(series_id, season_id, cx);
+    }
+
     pub fn select_season(&mut self, series_id: String, season_id: String, cx: &mut Context<Self>) {
         self.selected_season_id = Some(season_id.clone());
+        self.details_season_dropdown_open = false;
+        self.details_episode_search.clear();
+        self.details_episodes_unwatched_only = false;
+        self.details_episode_chunk = None;
         self.details_episodes_loading = true;
         cx.notify();
 
@@ -1612,6 +1671,7 @@ impl CrustyFinState {
             let _ = this.update(cx, |state, cx| {
                 state.details_episodes_loading = false;
                 if let Ok(list) = eps {
+                    state.details_episode_chunk = Self::default_episode_chunk(&list);
                     state.details_episodes = list;
                 }
                 cx.notify();
@@ -1623,6 +1683,7 @@ impl CrustyFinState {
     pub fn close_details(&mut self, cx: &mut Context<Self>) {
         self.selected_media_for_details = None;
         self.details_more_menu_open = false;
+        self.details_season_dropdown_open = false;
         self.clear_hero_hover();
         cx.notify();
     }
@@ -1824,6 +1885,31 @@ impl CrustyFinState {
         }
     }
 
+    pub fn update_local_playback_position(&mut self, item_id: &str, secs: i64) {
+        let update_vec = |items: &mut Vec<MediaItem>| {
+            for m in items.iter_mut() {
+                if m.id == item_id {
+                    m.playback_position_seconds = Some(secs.max(0));
+                }
+            }
+        };
+        update_vec(&mut self.continue_watching);
+        update_vec(&mut self.next_up_shows);
+        update_vec(&mut self.recently_added);
+        update_vec(&mut self.recently_added_movies);
+        update_vec(&mut self.recently_added_shows);
+        update_vec(&mut self.movies_catalog);
+        update_vec(&mut self.shows_catalog);
+        update_vec(&mut self.youtube_catalog);
+        update_vec(&mut self.hero_items);
+        update_vec(&mut self.details_episodes);
+        if let Some(d) = self.selected_media_for_details.as_mut() {
+            if d.id == item_id {
+                d.playback_position_seconds = Some(secs.max(0));
+            }
+        }
+    }
+
     fn apply_favorite_locally(&mut self, item_id: &str, is_favorite: bool) {
         let update_vec = |items: &mut Vec<MediaItem>| {
             for m in items.iter_mut() {
@@ -1934,42 +2020,132 @@ impl CrustyFinState {
         );
     }
 
-    fn spawn_mpv_for_item(
+    pub fn update_subtitle_settings(
         &mut self,
-        item: MediaItem,
-        source_override: Option<String>,
+        settings: SubtitleStyleSettings,
+        cx: &mut Context<Self>,
+    ) {
+        self.subtitle_settings = settings;
+        let _ = self.cache.set_subtitle_settings(&settings);
+        cx.notify();
+    }
+
+    pub fn close_active_pip_window(&mut self, report_stop: bool, cx: &mut Context<Self>) {
+        self.pip_release_sub = None;
+        if let Some(sess) = self.active_pip_session.take() {
+            let pos = sess.player.snapshot().position_secs;
+            if report_stop {
+                self.report_session_stopped(&sess, pos);
+            }
+            sess.player.shutdown();
+        }
+        if let Some(handle) = self.active_pip_window.take() {
+            cx.defer(move |app| {
+                let _ = handle.update(app, |_, win, _| {
+                    win.remove_window();
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn report_session_stopped(&mut self, sess_info: &InbuiltPlaybackSession, pos_secs: f64) {
+        let should_report = sess_info
+            .report_tracker
+            .lock()
+            .map(|mut t| {
+                if t.reported_stop {
+                    false
+                } else {
+                    t.reported_stop = true;
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if !should_report {
+            return;
+        }
+        self.update_local_playback_position(&sess_info.item.id, pos_secs.round() as i64);
+        let Some(active_srv) = self.active_session.clone() else {
+            return;
+        };
+        let jf = self.jellyfin.clone();
+        let iid = sess_info.item.id.clone();
+        let ticks = (pos_secs.max(0.0) * 10_000_000.0).round() as i64;
+        crate::tokio_rt::runtime().spawn(async move {
+            let _ = jf
+                .report_playback_stopped(&active_srv.server_url, &iid, ticks, &active_srv.token)
+                .await;
+        });
+    }
+
+    pub fn activate_inbuilt_session(
+        &mut self,
+        session: InbuiltPlaybackSession,
+        cx: &mut Context<Self>,
+    ) {
+        self.pip_release_sub = None;
+        self.active_pip_session = None;
+        if let Some(prev_win) = self.active_pip_window.take() {
+            cx.defer(move |app| {
+                let _ = prev_win.update(app, |_, win, _| {
+                    win.remove_window();
+                });
+            });
+        }
+        if let Some(prev_player) = self.active_inbuilt_player.take() {
+            if let Some((prev_sess, pos)) = prev_player.update(cx, |v, cx| v.close_from_state(cx)) {
+                self.report_session_stopped(&prev_sess, pos);
+            }
+        }
+        let state_entity = cx.entity();
+        let view = cx.new(|p_cx| InbuiltPlayerView::open(state_entity, session, p_cx));
+        self.active_inbuilt_player = Some(view);
+        self.context_menu = None;
+        self.text_input_menu = None;
+        self.details_more_menu_open = false;
+        if let Some(main_win) = self.main_window_handle {
+            cx.defer(move |app| {
+                let _ = main_win.update(app, |_, win, _| {
+                    win.activate_window();
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn build_inbuilt_playback_request(
+        &self,
+        item: &MediaItem,
+        source_override: Option<&str>,
         audio_override: Option<i32>,
         subtitle_override: Option<Option<i32>>,
         resume: bool,
-        prefs: UserMediaPreferences,
-        mpv_cfg: MpvEngineSettings,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(sess) = self.active_session.clone() else {
-            return;
-        };
-
+    ) -> Option<(InbuiltPlaybackRequest, Option<String>, bool, String)> {
+        let sess = self.active_session.clone()?;
         let is_audio = item
             .media_type
             .as_deref()
             .map(|t| t.eq_ignore_ascii_case("Audio"))
             .unwrap_or(false);
 
-        let tracks: &[crate::backend::models::MediaStreamTrack] = item
-            .media_sources
-            .as_ref()
-            .and_then(|srcs| {
-                source_override
-                    .as_deref()
-                    .and_then(|sid| srcs.iter().find(|s| s.id == sid))
-                    .or_else(|| srcs.first())
-            })
+        let selected_src = item.media_sources.as_ref().and_then(|srcs| {
+            source_override
+                .and_then(|sid| srcs.iter().find(|s| s.id == sid))
+                .or_else(|| srcs.first())
+        });
+        let resolved_source_id = selected_src.map(|s| s.id.clone());
+
+        let tracks: &[crate::backend::models::MediaStreamTrack] = selected_src
             .map(|s| s.media_streams.as_slice())
             .or(item.media_streams.as_deref())
             .unwrap_or(&[]);
 
+        let prefs = &self.media_prefs;
+        let mpv_cfg = &self.mpv_settings;
+
         let chosen_audio_idx = audio_override.or_else(|| {
-            audio_ranker::score_and_rank_audio_tracks(&item, tracks, &prefs.preferred_audio_language)
+            audio_ranker::score_and_rank_audio_tracks(item, tracks, &prefs.preferred_audio_language)
                 .first()
                 .map(|r| r.track.index)
         });
@@ -1990,7 +2166,6 @@ impl CrustyFinState {
             ),
         };
 
-        // Map Jellyfin stream indices to MPV relative track IDs (1-based within type!)
         let aid_arg = chosen_audio_idx.map(|jf_idx| {
             let pos = tracks
                 .iter()
@@ -2035,7 +2210,7 @@ impl CrustyFinState {
             build_stream_url(
                 &sess.server_url,
                 &item.id,
-                source_override.as_deref(),
+                resolved_source_id.as_deref(),
                 &sess.token,
             )
         };
@@ -2054,15 +2229,115 @@ impl CrustyFinState {
             item.title.clone()
         };
 
-        if mpv_runner::find_mpv_binary().is_none() {
-            self.active_modal = Some(ActiveModal::Settings(SettingsTab::Engine));
-            self.show_toast(
-                "MPV engine not installed — install it in Engine & Updates",
-                true,
-                cx,
-            );
+        let method_label = if is_audio {
+            "DirectPlay (Audio Stream)".to_string()
+        } else {
+            "DirectPlay".to_string()
+        };
+
+        let req = InbuiltPlaybackRequest {
+            item_id: item.id.clone(),
+            stream_url,
+            title,
+            start_seconds: start_secs,
+            hwdec: mpv_cfg.hwdec.clone(),
+            cache_size: mpv_cfg.cache_size.clone(),
+            audio_passthrough: mpv_cfg.audio_passthrough,
+            token: Some(sess.token),
+            audio_id: aid_arg,
+            subtitle_id: sid_arg,
+            audio_lang: alang_arg,
+            subtitle_lang: Some(prefs.preferred_subtitle_language.clone()),
+            subtitle_style: self.subtitle_settings,
+        };
+        let is_local = is_probable_local_url(&sess.server_url);
+        Some((req, resolved_source_id, is_local, method_label))
+    }
+
+    fn spawn_mpv_for_item(
+        &mut self,
+        item: MediaItem,
+        source_override: Option<String>,
+        audio_override: Option<i32>,
+        subtitle_override: Option<Option<i32>>,
+        resume: bool,
+        prefs: UserMediaPreferences,
+        mpv_cfg: MpvEngineSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+
+        if mpv_cfg.playback_mode == PlaybackEngineMode::Inbuilt {
+            if mpv_runner::find_libmpv_library().is_none() {
+                self.active_modal = Some(ActiveModal::Settings(SettingsTab::Engine));
+                self.show_toast(
+                    "Inbuilt player engine (libmpv) not installed — install it or switch to System Player in Engine settings",
+                    true,
+                    cx,
+                );
+                return;
+            }
+            if let Some(prev_player) = self.active_inbuilt_player.take() {
+                if let Some((prev_sess, pos)) =
+                    prev_player.update(cx, |v, cx| v.close_from_state(cx))
+                {
+                    self.report_session_stopped(&prev_sess, pos);
+                }
+            }
+            if self.active_pip_session.is_some() || self.active_pip_window.is_some() {
+                self.close_active_pip_window(true, cx);
+            }
+            let Some((req, resolved_source_id, is_local, method_label)) = self
+                .build_inbuilt_playback_request(
+                    &item,
+                    source_override.as_deref(),
+                    audio_override,
+                    subtitle_override,
+                    resume,
+                )
+            else {
+                return;
+            };
+            let stream_url = req.stream_url.clone();
+            let title = req.title.clone();
+            match InbuiltMpvPlayer::start(req) {
+                Ok(player) => {
+                    let playback_sess = InbuiltPlaybackSession {
+                        player: Arc::new(player),
+                        item,
+                        source_id: resolved_source_id,
+                        stream_url,
+                        stream_method_label: method_label,
+                        server_is_local: is_local,
+                        title,
+                        report_tracker: Arc::new(Mutex::new(PlaybackReportTracker::default())),
+                    };
+                    self.activate_inbuilt_session(playback_sess, cx);
+                }
+                Err(e) => {
+                    self.show_toast(format!("Failed starting inbuilt player: {:#}", e), true, cx);
+                }
+            }
             return;
         }
+
+        let Some((req, _, _, _)) = self.build_inbuilt_playback_request(
+            &item,
+            source_override.as_deref(),
+            audio_override,
+            subtitle_override,
+            resume,
+        ) else {
+            return;
+        };
+        let stream_url = req.stream_url;
+        let title = req.title;
+        let start_secs = req.start_seconds;
+        let aid_arg = req.audio_id;
+        let sid_arg = req.subtitle_id;
+        let alang_arg = req.audio_lang;
 
         let jf = self.jellyfin.clone();
         let url = sess.server_url;
@@ -2070,7 +2345,7 @@ impl CrustyFinState {
         let tok_report = sess.token;
         let item_id = item.id.clone();
 
-        self.show_toast(format!("Launching MPV for \"{}\"", title), false, cx);
+        self.show_toast(format!("Launching external player for \"{}\"", title), false, cx);
 
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let spawn_res = cx
@@ -2078,18 +2353,16 @@ impl CrustyFinState {
                 .spawn({
                     let title = title.clone();
                     async move {
-                        mpv_runner::spawn_mpv(
+                        mpv_runner::spawn_external_player(
+                            &mpv_cfg,
                             &stream_url,
                             &title,
                             start_secs,
-                            Some(&mpv_cfg.hwdec),
                             Some(&tok),
                             aid_arg.as_deref(),
                             sid_arg.as_deref(),
                             alang_arg.as_deref(),
                             Some(&prefs.preferred_subtitle_language),
-                            Some(&mpv_cfg.cache_size),
-                            Some(mpv_cfg.audio_passthrough),
                         )
                     }
                 })
@@ -2103,7 +2376,12 @@ impl CrustyFinState {
                     .await;
                 }
                 Err(err) => {
+                    let needs_engine = err.contains("No system media player found")
+                        || err.contains("Custom external player path");
                     let _ = this.update(cx, |state, cx| {
+                        if needs_engine {
+                            state.active_modal = Some(ActiveModal::Settings(SettingsTab::Engine));
+                        }
                         state.show_toast(err, true, cx);
                     });
                 }
@@ -2128,16 +2406,24 @@ impl CrustyFinState {
                 jf.refresh_metadata(&url, &item_id, &tok).await
             })
             .await;
-            let _ = this.update(cx, |state, cx| {
-                match res {
-                    Ok(_) => state.show_toast(
-                        format!("Metadata refresh queued for \"{}\"", title),
-                        false,
-                        cx,
-                    ),
-                    Err(e) => state.show_toast(format!("Refresh failed: {}", e), true, cx),
-                }
+            let is_ok = res.is_ok();
+            let _ = this.update(cx, |state, cx| match res {
+                Ok(_) => state.show_toast(
+                    format!("Metadata refresh queued for \"{}\"", title),
+                    false,
+                    cx,
+                ),
+                Err(e) => state.show_toast(format!("Refresh failed: {}", e), true, cx),
             });
+            if is_ok {
+                crate::tokio_rt::run_tokio(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+                })
+                .await;
+                let _ = this.update(cx, |state, cx| {
+                    state.reload_active_item_after_edit(cx);
+                });
+            }
         })
         .detach();
     }
@@ -2352,6 +2638,7 @@ mod tests {
             official_rating: None,
             production_locations: None,
             date_created: None,
+            premiere_date: None,
             album: None,
             album_id: None,
             artists: None,

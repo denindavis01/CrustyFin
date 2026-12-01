@@ -138,6 +138,8 @@ pub struct JellyfinItem {
     pub official_rating: Option<String>,
     #[serde(rename = "DateCreated")]
     pub date_created: Option<String>,
+    #[serde(rename = "PremiereDate")]
+    pub premiere_date: Option<String>,
     #[serde(rename = "ParentBackdropItemId")]
     pub parent_backdrop_item_id: Option<String>,
     #[serde(rename = "ParentBackdropImageTags")]
@@ -610,7 +612,7 @@ impl JellyfinService {
         token: &str,
     ) -> Result<Vec<JellyfinItem>> {
         let url = format!(
-            "{}/Shows/{}/Episodes?userId={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags",
+            "{}/Shows/{}/Episodes?userId={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,DateCreated,PremiereDate,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags",
             server_url.trim_end_matches('/'),
             series_id,
             user_id
@@ -717,7 +719,7 @@ impl JellyfinService {
         token: &str,
     ) -> Result<serde_json::Value> {
         let url = format!(
-            "{}/Users/{}/Items/{}?Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,AlbumArtist,DateCreated,People,Studios,Taglines,Chapters,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags",
+            "{}/Users/{}/Items/{}?Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,AlbumArtist,DateCreated,PremiereDate,People,Studios,Taglines,Chapters,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags",
             server_url.trim_end_matches('/'),
             user_id,
             item_id
@@ -773,7 +775,7 @@ impl JellyfinService {
         token: &str,
     ) -> Result<Vec<serde_json::Value>> {
         let url = format!(
-            "{}/Shows/{}/Episodes?seasonId={}&userId={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags",
+            "{}/Shows/{}/Episodes?seasonId={}&userId={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,DateCreated,PremiereDate,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags",
             server_url.trim_end_matches('/'),
             series_id,
             season_id,
@@ -1232,30 +1234,23 @@ impl JellyfinService {
         Ok(data)
     }
 
-    /// Trigger metadata refresh
+    /// Trigger metadata refresh (searches/replaces metadata & pulls missing images cleanly).
     pub async fn refresh_metadata(
         &self,
         server_url: &str,
         item_id: &str,
         token: &str,
     ) -> Result<()> {
-        let url = format!("{}/Items/{}/Refresh", server_url.trim_end_matches('/'), item_id);
-        let resp = self
-            .client
-            .post(&url)
-            .query(&[
-                ("MetadataRefreshMode", "Full"),
-                ("ImageRefreshMode", "Full"),
-                ("ReplaceAllMetadata", "true"),
-                ("ReplaceAllImages", "true"),
-            ])
-            .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("Failed to refresh metadata: HTTP {}", resp.status());
-        }
-        Ok(())
+        self.send_refresh_metadata_request(
+            server_url,
+            item_id,
+            "FullRefresh",
+            "FullRefresh",
+            true,
+            false,
+            token,
+        )
+        .await
     }
 
     /// Trigger library refresh scan
@@ -2030,7 +2025,6 @@ impl JellyfinService {
         replace_all_images: bool,
         token: &str,
     ) -> Result<()> {
-        let clean = normalize_server_url(server_url);
         let meta_mode = if replace_all_metadata {
             "FullRefresh"
         } else {
@@ -2041,9 +2035,32 @@ impl JellyfinService {
         } else {
             "Default"
         };
+        self.send_refresh_metadata_request(
+            server_url,
+            item_id,
+            meta_mode,
+            img_mode,
+            replace_all_metadata,
+            replace_all_images,
+            token,
+        )
+        .await
+    }
+
+    async fn send_refresh_metadata_request(
+        &self,
+        server_url: &str,
+        item_id: &str,
+        metadata_mode: &str,
+        image_mode: &str,
+        replace_all_metadata: bool,
+        replace_all_images: bool,
+        token: &str,
+    ) -> Result<()> {
+        let clean = normalize_server_url(server_url);
         let url = format!(
             "{}/Items/{}/Refresh?MetadataRefreshMode={}&ImageRefreshMode={}&ReplaceAllMetadata={}&ReplaceAllImages={}",
-            clean, item_id, meta_mode, img_mode, replace_all_metadata, replace_all_images
+            clean, item_id, metadata_mode, image_mode, replace_all_metadata, replace_all_images
         );
         let resp = self
             .client
@@ -2056,7 +2073,7 @@ impl JellyfinService {
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             return Err(anyhow::anyhow!(
-                "Metadata refresh failed (HTTP {}): {}",
+                "Failed to refresh metadata (HTTP {}): {}",
                 status.as_u16(),
                 body
             ));
@@ -2246,5 +2263,40 @@ mod tests {
 
         h_loc.abort();
         h_rem.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_metadata_uses_full_refresh_enum_values_and_succeeds_on_204() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = tx.send(req);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let jf = JellyfinService::new();
+        let base_url = format!("http://{}/", addr);
+        jf.refresh_metadata(&base_url, "item-wire-1", "tok-123")
+            .await
+            .expect("refresh_metadata should accept 204 No Content");
+
+        let raw_req = rx.await.expect("mock server should receive request");
+        let first_line = raw_req.lines().next().unwrap_or("");
+        assert!(first_line.starts_with("POST /Items/item-wire-1/Refresh?"), "{first_line}");
+        assert!(first_line.contains("MetadataRefreshMode=FullRefresh"), "{first_line}");
+        assert!(first_line.contains("ImageRefreshMode=FullRefresh"), "{first_line}");
+        assert!(!first_line.contains("MetadataRefreshMode=Full&"), "{first_line}");
+        assert!(!first_line.contains("ImageRefreshMode=Full&"), "{first_line}");
+
+        srv.abort();
     }
 }

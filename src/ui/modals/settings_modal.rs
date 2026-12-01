@@ -7,8 +7,11 @@ use std::time::Duration;
 
 use crate::backend::{
     app_updater::{self, AppUpdateApplyResult, AppUpdateInfo, GITHUB_RELEASES_URL},
-    models::{HomeSectionKind, JellyfinServer, JellyfinSession, UiScaleMode},
-    mpv_runner::{self, MpvInstallSource, MpvLocalStatus, MpvReleaseInfo},
+    models::{HomeSectionKind, JellyfinServer, JellyfinSession, PlaybackEngineMode, UiScaleMode},
+    mpv_runner::{
+        self, DetectedSystemPlayer, InbuiltLibMpvStatus, MpvInstallSource, MpvLocalStatus,
+        MpvReleaseInfo,
+    },
     normalizer::{is_probable_local_url, normalize_server_url, server_urls_equal},
 };
 use crate::ui::app_state::{CrustyFinState, SettingsTab};
@@ -67,6 +70,13 @@ pub struct SettingsModal {
     mpv_checking: bool,
     mpv_installing: bool,
     mpv_msg: Option<(String, bool)>,
+    libmpv_status: InbuiltLibMpvStatus,
+    libmpv_latest: Option<MpvReleaseInfo>,
+    libmpv_checking: bool,
+    libmpv_installing: bool,
+    libmpv_msg: Option<(String, bool)>,
+    system_players: Vec<DetectedSystemPlayer>,
+    custom_player_input: Entity<TextInput>,
     app_update: Option<AppUpdateInfo>,
     app_checking: bool,
     app_installing: bool,
@@ -134,7 +144,29 @@ impl SettingsModal {
             }
         });
 
+        let custom_saved = app_state
+            .read(cx)
+            .mpv_settings
+            .custom_player_path
+            .clone();
+        let custom_player_input = cx.new(|cx| {
+            let mut inp = TextInput::new(cx)
+                .with_placeholder("Path to custom player binary (e.g. C:\\Program Files\\VideoLAN\\VLC\\vlc.exe)")
+                .monospace(true);
+            if !custom_saved.is_empty() {
+                inp = inp.with_initial_value(custom_saved);
+            }
+            inp
+        });
+        let sub_custom_player = cx.subscribe(&custom_player_input, |this, _, ev: &TextInputEvent, cx| {
+            if matches!(ev, TextInputEvent::Submit(_)) {
+                this.save_custom_player_path(cx);
+            }
+        });
+
         let mpv_status = mpv_runner::detect_mpv_status();
+        let libmpv_status = mpv_runner::detect_libmpv_status();
+        let system_players = mpv_runner::detect_system_players();
         let mut this = Self {
             app_state,
             tab,
@@ -151,13 +183,20 @@ impl SettingsModal {
             mpv_checking: false,
             mpv_installing: false,
             mpv_msg: None,
+            libmpv_status,
+            libmpv_latest: None,
+            libmpv_checking: false,
+            libmpv_installing: false,
+            libmpv_msg: None,
+            system_players,
+            custom_player_input,
             app_update: None,
             app_checking: false,
             app_installing: false,
             app_msg: None,
             gh_token_input,
             show_token_input: false,
-            _subs: vec![sub_local, sub_remote, sub_user, sub_pass, sub_tok],
+            _subs: vec![sub_local, sub_remote, sub_user, sub_pass, sub_tok, sub_custom_player],
         };
         if tab == SettingsTab::Servers {
             this.ping_all_servers(cx);
@@ -344,13 +383,123 @@ impl SettingsModal {
 
     fn refresh_engine_and_app_checks(&mut self, cx: &mut Context<Self>) {
         self.mpv_status = mpv_runner::detect_mpv_status();
+        self.libmpv_status = mpv_runner::detect_libmpv_status();
+        self.system_players = mpv_runner::detect_system_players();
         if self.mpv_latest.is_none() && !self.mpv_checking {
             self.check_mpv_update(cx);
+        }
+        if self.libmpv_latest.is_none() && !self.libmpv_checking {
+            self.check_libmpv_update(cx);
         }
         if self.app_update.is_none() && !self.app_checking {
             self.check_app_update(cx);
         }
         cx.notify();
+    }
+
+    fn rescan_system_players(&mut self, cx: &mut Context<Self>) {
+        self.system_players = mpv_runner::detect_system_players();
+        cx.notify();
+    }
+
+    fn save_custom_player_path(&mut self, cx: &mut Context<Self>) {
+        let path = self.custom_player_input.read(cx).text().trim().to_string();
+        self.app_state.update(cx, |s, cx| {
+            s.mpv_settings.custom_player_path = path;
+            s.mpv_settings.external_player_id = "custom".to_string();
+            let _ = s.cache.set_mpv_settings(&s.mpv_settings);
+            cx.notify();
+        });
+        self.flash_saved(cx);
+    }
+
+    fn check_libmpv_update(&mut self, cx: &mut Context<Self>) {
+        if self.libmpv_checking {
+            return;
+        }
+        self.libmpv_status = mpv_runner::detect_libmpv_status();
+        self.libmpv_checking = true;
+        self.libmpv_msg = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = crate::tokio_rt::run_tokio(async move {
+                mpv_runner::check_latest_libmpv_release().await
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.libmpv_checking = false;
+                this.libmpv_status = mpv_runner::detect_libmpv_status();
+                match res {
+                    Ok(rel) => {
+                        let msg = if !this.libmpv_status.available {
+                            format!("Ready to install inbuilt libmpv {}", rel.tag_name)
+                        } else if this
+                            .libmpv_status
+                            .version
+                            .as_deref()
+                            .map(|v| crate::backend::app_updater::is_newer_semver(&rel.tag_name, v))
+                            .unwrap_or(false)
+                        {
+                            format!("Inbuilt engine update available: {}", rel.tag_name)
+                        } else {
+                            format!("Inbuilt libmpv ready ({})", rel.tag_name)
+                        };
+                        this.libmpv_latest = Some(rel);
+                        this.libmpv_msg = Some((msg, false));
+                    }
+                    Err(e) => {
+                        this.libmpv_msg = Some((format!("{:#}", e), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_or_update_libmpv(&mut self, cx: &mut Context<Self>) {
+        if self.libmpv_installing {
+            return;
+        }
+        self.libmpv_installing = true;
+        self.libmpv_msg = Some(("Downloading & installing inbuilt libmpv engine...".into(), false));
+        let cached = self.libmpv_latest.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = crate::tokio_rt::run_tokio(async move {
+                let rel = match cached {
+                    Some(r) => r,
+                    None => mpv_runner::check_latest_libmpv_release().await?,
+                };
+                let status = mpv_runner::install_or_update_libmpv(&rel).await?;
+                anyhow::Ok((rel, status))
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.libmpv_installing = false;
+                match res {
+                    Ok((rel, status)) => {
+                        this.libmpv_status = status;
+                        this.libmpv_latest = Some(rel.clone());
+                        this.libmpv_msg = Some((
+                            format!("Inbuilt libmpv {} installed cleanly", rel.tag_name),
+                            false,
+                        ));
+                        this.flash_saved(cx);
+                    }
+                    Err(e) => {
+                        this.libmpv_status = mpv_runner::detect_libmpv_status();
+                        this.libmpv_msg = Some((format!("{:#}", e), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn check_mpv_update(&mut self, cx: &mut Context<Self>) {
@@ -1248,7 +1397,7 @@ impl Render for SettingsModal {
                                                     .border_color(colors::border_medium())
                                                     .flex()
                                                     .items_center()
-                                                    .child(div().flex_1().h(px(22.)).child(self.conn_local_url.clone())),
+                                                    .child(div().flex_1().h_full().flex().items_center().child(self.conn_local_url.clone())),
                                             )
                                             .child(
                                                 div()
@@ -1260,7 +1409,7 @@ impl Render for SettingsModal {
                                                     .border_color(colors::border_subtle())
                                                     .flex()
                                                     .items_center()
-                                                    .child(div().flex_1().h(px(22.)).child(self.conn_remote_url.clone())),
+                                                    .child(div().flex_1().h_full().flex().items_center().child(self.conn_remote_url.clone())),
                                             )
                                             .child(
                                                 div()
@@ -1277,7 +1426,7 @@ impl Render for SettingsModal {
                                                             .border_color(colors::border_medium())
                                                             .flex()
                                                             .items_center()
-                                                            .child(div().flex_1().h(px(22.)).child(self.conn_user.clone())),
+                                                            .child(div().flex_1().h_full().flex().items_center().child(self.conn_user.clone())),
                                                     )
                                                     .child(
                                                         div()
@@ -1289,7 +1438,7 @@ impl Render for SettingsModal {
                                                             .border_color(colors::border_medium())
                                                             .flex()
                                                             .items_center()
-                                                            .child(div().flex_1().h(px(22.)).child(self.conn_pass.clone())),
+                                                            .child(div().flex_1().h_full().flex().items_center().child(self.conn_pass.clone())),
                                                     ),
                                             )
                                             .child(
@@ -1978,9 +2127,461 @@ impl Render for SettingsModal {
                                         .and_then(|u| u.latest_tag.clone())
                                         .unwrap_or_default();
 
+                                    let libmpv_status = self.libmpv_status.clone();
+                                    let libmpv_latest = self.libmpv_latest.clone();
+                                    let libmpv_has_update = libmpv_latest
+                                        .as_ref()
+                                        .and_then(|r| {
+                                            libmpv_status.version.as_deref().map(|v| {
+                                                crate::backend::app_updater::is_newer_semver(&r.tag_name, v)
+                                            })
+                                        })
+                                        .unwrap_or(false);
+                                    let libmpv_ready = libmpv_status.available;
+                                    let libmpv_checking = self.libmpv_checking;
+                                    let libmpv_installing = self.libmpv_installing;
+                                    let libmpv_msg = self.libmpv_msg.clone();
+                                    let system_players = self.system_players.clone();
+                                    let is_inbuilt_mode = mpv.playback_mode == PlaybackEngineMode::Inbuilt;
+
                                     body
-                                    // Managed MPV Engine Installer & Updater
+                                    // Playback Mode Selector (Inbuilt Inside App vs Installed System Player)
                                     .child(
+                                        div()
+                                            .p(px(metrics.s(16.)))
+                                            .rounded(radii::control())
+                                            .bg(colors::modal_wizard())
+                                            .border_1()
+                                            .border_color(colors::border_subtle())
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(metrics.s(12.)))
+                                            .child(
+                                                div()
+                                                    .text_size(px(metrics.s(12.)))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(colors::text_muted())
+                                                    .child("PLAYBACK PLAYER MODE"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(metrics.s(8.)))
+                                                    .child(option_pill(
+                                                        "st-mode-inbuilt".into(),
+                                                        "Inbuilt Player (Inside Window)",
+                                                        is_inbuilt_mode,
+                                                        ui_scale,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.app_state.update(cx, |s, cx| {
+                                                                s.mpv_settings.playback_mode = PlaybackEngineMode::Inbuilt;
+                                                                let _ = s.cache.set_mpv_settings(&s.mpv_settings);
+                                                                cx.notify();
+                                                            });
+                                                            this.flash_saved(cx);
+                                                        }),
+                                                    ))
+                                                    .child(option_pill(
+                                                        "st-mode-external".into(),
+                                                        "System / External Player",
+                                                        !is_inbuilt_mode,
+                                                        ui_scale,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.system_players = mpv_runner::detect_system_players();
+                                                            this.app_state.update(cx, |s, cx| {
+                                                                s.mpv_settings.playback_mode = PlaybackEngineMode::External;
+                                                                let _ = s.cache.set_mpv_settings(&s.mpv_settings);
+                                                                cx.notify();
+                                                            });
+                                                            this.flash_saved(cx);
+                                                        }),
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(metrics.s(11.)))
+                                                    .text_color(colors::text_muted())
+                                                    .child(if is_inbuilt_mode {
+                                                        "Streams video directly inside the CrustyFin window using libmpv with integrated seek, audio, and subtitle controls."
+                                                    } else {
+                                                        "Launches an external player installed on your machine (MPV, VLC, MPC-HC, PotPlayer, IINA, or a custom binary)."
+                                                    }),
+                                            )
+                                            .when(!is_inbuilt_mode, |card| {
+                                                let ext_id = mpv.external_player_id.clone();
+                                                let custom_selected = ext_id.eq_ignore_ascii_case("custom");
+                                                card.child(
+                                                    div()
+                                                        .pt(px(metrics.s(4.)))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(metrics.s(8.)))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(metrics.s(11.)))
+                                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                                        .text_color(colors::text_muted())
+                                                                        .child(format!(
+                                                                            "INSTALLED SYSTEM PLAYERS ({} FOUND)",
+                                                                            system_players.len()
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("st-sys-rescan")
+                                                                        .cursor(CursorStyle::PointingHand)
+                                                                        .px(px(metrics.s(9.)))
+                                                                        .py(px(metrics.s(3.)))
+                                                                        .rounded(radii::pill())
+                                                                        .bg(colors::pill_surface())
+                                                                        .border_1()
+                                                                        .border_color(colors::border_subtle())
+                                                                        .text_size(px(metrics.s(10.5)))
+                                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                        .text_color(colors::text_secondary())
+                                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                                            this.rescan_system_players(cx);
+                                                                        }))
+                                                                        .child("Rescan"),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_wrap()
+                                                                .gap(px(metrics.s(8.)))
+                                                                .child(option_pill(
+                                                                    "st-ext-auto".into(),
+                                                                    "Auto (Prefer MPV)",
+                                                                    ext_id.eq_ignore_ascii_case("auto") || ext_id.is_empty(),
+                                                                    ui_scale,
+                                                                    cx.listener(|this, _, _, cx| {
+                                                                        this.app_state.update(cx, |s, cx| {
+                                                                            s.mpv_settings.external_player_id = "auto".into();
+                                                                            let _ = s.cache.set_mpv_settings(&s.mpv_settings);
+                                                                            cx.notify();
+                                                                        });
+                                                                        this.flash_saved(cx);
+                                                                    }),
+                                                                ))
+                                                                .children(system_players.into_iter().map(|p| {
+                                                                    let active = ext_id.eq_ignore_ascii_case(&p.id);
+                                                                    let pid = p.id.clone();
+                                                                    let label = p.name;
+                                                                    option_pill(
+                                                                        SharedString::from(format!("st-ext-{}", pid)),
+                                                                        label,
+                                                                        active,
+                                                                        ui_scale,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            let id_c = pid.clone();
+                                                                            this.app_state.update(cx, |s, cx| {
+                                                                                s.mpv_settings.external_player_id = id_c;
+                                                                                let _ = s.cache.set_mpv_settings(&s.mpv_settings);
+                                                                                cx.notify();
+                                                                            });
+                                                                            this.flash_saved(cx);
+                                                                        }),
+                                                                    )
+                                                                }))
+                                                                .child(option_pill(
+                                                                    "st-ext-custom".into(),
+                                                                    "Custom Executable",
+                                                                    custom_selected,
+                                                                    ui_scale,
+                                                                    cx.listener(|this, _, _, cx| {
+                                                                        this.app_state.update(cx, |s, cx| {
+                                                                            s.mpv_settings.external_player_id = "custom".into();
+                                                                            let _ = s.cache.set_mpv_settings(&s.mpv_settings);
+                                                                            cx.notify();
+                                                                        });
+                                                                        this.flash_saved(cx);
+                                                                    }),
+                                                                )),
+                                                        )
+                                                        .when(custom_selected, |col| {
+                                                            col.child(
+                                                                div()
+                                                                    .pt(px(metrics.s(4.)))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(metrics.s(8.)))
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .h(px(metrics.s(34.)))
+                                                                            .px(px(metrics.s(10.)))
+                                                                            .rounded(radii::control())
+                                                                            .bg(colors::surface())
+                                                                            .border_1()
+                                                                            .border_color(colors::border_medium())
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .h_full()
+                                                                                    .flex()
+                                                                                    .items_center()
+                                                                                    .child(self.custom_player_input.clone()),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .id("st-ext-custom-save")
+                                                                            .cursor(CursorStyle::PointingHand)
+                                                                            .px(px(metrics.s(12.)))
+                                                                            .py(px(metrics.s(7.)))
+                                                                            .rounded(radii::pill())
+                                                                            .bg(colors::white())
+                                                                            .text_size(px(metrics.s(11.)))
+                                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                                            .text_color(colors::black())
+                                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                                this.save_custom_player_path(cx);
+                                                                            }))
+                                                                            .child("Save Path"),
+                                                                    ),
+                                                            )
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                                    // Inbuilt libmpv Engine Installer & Updater (only when Inbuilt mode is active)
+                                    .when(is_inbuilt_mode, |body| {
+                                        body.child(
+                                        div()
+                                            .p(px(metrics.s(16.)))
+                                            .rounded(radii::control())
+                                            .bg(colors::modal_wizard())
+                                            .border_1()
+                                            .border_color(if libmpv_ready {
+                                                colors::border_subtle()
+                                            } else {
+                                                colors::amber_border()
+                                            })
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(metrics.s(10.)))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(metrics.s(10.)))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(metrics.s(8.)))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(metrics.s(12.)))
+                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                    .text_color(colors::text_muted())
+                                                                    .child("INBUILT ENGINE (LIBMPV)"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px(px(metrics.s(8.)))
+                                                                    .py(px(metrics.s(2.)))
+                                                                    .rounded(radii::pill())
+                                                                    .bg(if libmpv_ready {
+                                                                        colors::emerald_tint()
+                                                                    } else {
+                                                                        colors::amber_tint()
+                                                                    })
+                                                                    .border_1()
+                                                                    .border_color(if libmpv_ready {
+                                                                        colors::emerald_border()
+                                                                    } else {
+                                                                        colors::amber_border()
+                                                                    })
+                                                                    .text_size(px(metrics.s(10.)))
+                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                    .text_color(if libmpv_ready {
+                                                                        colors::emerald_light()
+                                                                    } else {
+                                                                        colors::amber_light()
+                                                                    })
+                                                                    .child(if libmpv_ready {
+                                                                        libmpv_status.source.label()
+                                                                    } else {
+                                                                        "Not Installed"
+                                                                    }),
+                                                            )
+                                                            .when_some(libmpv_status.version.clone(), |r, ver| {
+                                                                r.child(
+                                                                    div()
+                                                                        .font_family(theme::FONT_MONO)
+                                                                        .text_size(px(metrics.s(11.)))
+                                                                        .text_color(colors::white())
+                                                                        .child(ver),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(metrics.s(8.)))
+                                                            .child({
+                                                                let primary_cta = !libmpv_ready || libmpv_has_update;
+                                                                let lib_t = transitions::is_hover_animated("st-libmpv-install");
+                                                                let btn_label = if libmpv_installing {
+                                                                    "Installing..."
+                                                                } else if !libmpv_ready {
+                                                                    "Install Inbuilt Engine"
+                                                                } else if libmpv_has_update {
+                                                                    "Update Inbuilt"
+                                                                } else {
+                                                                    "Reinstall"
+                                                                };
+                                                                div()
+                                                                    .id("st-libmpv-install")
+                                                                    .relative()
+                                                                    .cursor(CursorStyle::PointingHand)
+                                                                    .px(px(metrics.s(12.)))
+                                                                    .py(px(metrics.s(5.)))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(metrics.s(6.)))
+                                                                    .text_size(px(metrics.s(11.)))
+                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                    .text_color(if primary_cta {
+                                                                        colors::black()
+                                                                    } else {
+                                                                        lerp_hsla(
+                                                                            colors::text_secondary(),
+                                                                            colors::white(),
+                                                                            lib_t,
+                                                                        )
+                                                                    })
+                                                                    .on_hover(|hovered, window, cx| {
+                                                                        transitions::set_target(
+                                                                            "st-libmpv-install",
+                                                                            if *hovered { 1.0 } else { 0.0 },
+                                                                            170,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.install_or_update_libmpv(cx);
+                                                                    }))
+                                                                    .child(hover_pill_layer(
+                                                                        lib_t,
+                                                                        1.5 * ui_scale,
+                                                                        radii::pill(),
+                                                                        if primary_cta {
+                                                                            colors::white()
+                                                                        } else {
+                                                                            lerp_hsla(colors::pill_surface(), colors::pill_hover(), lib_t)
+                                                                        },
+                                                                        if primary_cta {
+                                                                            colors::white()
+                                                                        } else {
+                                                                            lerp_hsla(colors::border_subtle(), colors::border_strong(), lib_t)
+                                                                        },
+                                                                        colors::white(),
+                                                                        if primary_cta { 0.30 } else { 0.20 },
+                                                                    ))
+                                                                    .child(icon(
+                                                                        IconName::CloudDownload,
+                                                                        metrics.s(12.),
+                                                                        if primary_cta {
+                                                                            colors::black()
+                                                                        } else {
+                                                                            colors::text_muted()
+                                                                        },
+                                                                    ))
+                                                                    .child(btn_label)
+                                                            })
+                                                            .child({
+                                                                let chk_t = transitions::is_hover_animated("st-libmpv-check");
+                                                                div()
+                                                                    .id("st-libmpv-check")
+                                                                    .relative()
+                                                                    .cursor(CursorStyle::PointingHand)
+                                                                    .px(px(metrics.s(10.)))
+                                                                    .py(px(metrics.s(5.)))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(metrics.s(5.)))
+                                                                    .text_size(px(metrics.s(11.)))
+                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                    .text_color(lerp_hsla(colors::text_secondary(), colors::white(), chk_t))
+                                                                    .on_hover(|hovered, window, cx| {
+                                                                        transitions::set_target(
+                                                                            "st-libmpv-check",
+                                                                            if *hovered { 1.0 } else { 0.0 },
+                                                                            170,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.check_libmpv_update(cx);
+                                                                    }))
+                                                                    .child(hover_pill_layer(
+                                                                        chk_t,
+                                                                        1.5 * ui_scale,
+                                                                        radii::pill(),
+                                                                        lerp_hsla(colors::pill_surface(), colors::pill_hover(), chk_t),
+                                                                        lerp_hsla(colors::border_subtle(), colors::border_strong(), chk_t),
+                                                                        colors::white(),
+                                                                        0.20,
+                                                                    ))
+                                                                    .child(icon(IconName::RefreshCw, metrics.s(11.), colors::text_muted()))
+                                                                    .child(if libmpv_checking { "Checking..." } else { "Check" })
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(theme::FONT_MONO)
+                                                    .text_size(px(metrics.s(11.)))
+                                                    .text_color(colors::text_muted())
+                                                    .truncate()
+                                                    .child(match &libmpv_status.path {
+                                                        Some(p) => format!("Library: {}", p),
+                                                        None => format!(
+                                                            "Not installed — installs to {}",
+                                                            libmpv_status.managed_dir.display()
+                                                        ),
+                                                    }),
+                                            )
+                                            .when_some(libmpv_msg.or_else(|| {
+                                                libmpv_latest.as_ref().map(|rel| {
+                                                    let sz = rel
+                                                        .size_bytes
+                                                        .map(|b| format!(" ({:.1} MB)", b as f64 / 1_048_576.0))
+                                                        .unwrap_or_default();
+                                                    (
+                                                        format!("Official build: {} — {}{}", rel.tag_name, rel.asset_name, sz),
+                                                        false,
+                                                    )
+                                                })
+                                            }), |c, (msg, is_err)| {
+                                                c.child(
+                                                    div()
+                                                        .text_size(px(metrics.s(11.)))
+                                                        .text_color(if is_err { colors::red_light() } else { colors::emerald_light() })
+                                                        .child(msg),
+                                                )
+                                            }),
+                                        )
+                                    })
+                                    // Managed MPV Engine Installer & Updater (only when External mode is active)
+                                    .when(!is_inbuilt_mode, |body| {
+                                        body.child(
                                         div()
                                             .p(px(metrics.s(16.)))
                                             .rounded(radii::control())
@@ -2011,7 +2612,7 @@ impl Render for SettingsModal {
                                                                     .text_size(px(metrics.s(12.)))
                                                                     .font_weight(gpui::FontWeight::BOLD)
                                                                     .text_color(colors::text_muted())
-                                                                    .child("MPV PLAYBACK ENGINE"),
+                                                                    .child("MPV CLI PLAYER (EXTERNAL)"),
                                                             )
                                                             .child(
                                                                 div()
@@ -2314,7 +2915,8 @@ impl Render for SettingsModal {
                                                         .child(msg),
                                                 )
                                             }),
-                                    )
+                                        )
+                                    })
                                     // CrustyFin App Updater calling back to GitHub
                                     .child(
                                         div()
@@ -2697,7 +3299,7 @@ impl Render for SettingsModal {
                                                                 .border_color(colors::border_medium())
                                                                 .flex()
                                                                 .items_center()
-                                                                .child(div().flex_1().h(px(metrics.s(20.))).child(self.gh_token_input.clone())),
+                                                                .child(div().flex_1().h_full().flex().items_center().child(self.gh_token_input.clone())),
                                                         )
                                                         .child({
                                                             let sv_t = transitions::is_hover_animated("st-app-tok-save");
@@ -3056,7 +3658,7 @@ fn settings_tab_btn(
 
 fn option_pill(
     id: SharedString,
-    label: &'static str,
+    label: impl AsRef<str>,
     active: bool,
     ui_scale: f32,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -3106,7 +3708,7 @@ fn option_pill(
             colors::white(),
             if active { 0.26 } else { 0.20 },
         ))
-        .child(label)
+        .child(label.as_ref().to_string())
 }
 
 fn sub_mode_card(

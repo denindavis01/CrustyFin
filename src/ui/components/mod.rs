@@ -6,5 +6,7 @@ pub mod context_menu;
 pub mod continue_watching;
 pub mod details_page;
 pub mod hero_banner;
+pub mod inbuilt_player_view;
+pub mod loading_skeleton;
 pub mod recently_added;
 pub mod top_nav;

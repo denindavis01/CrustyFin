@@ -55,3 +55,15 @@ pub fn load_bundled_fonts(cx: &mut gpui::App) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::EmbeddedAssets;
+    use crate::ui::icons::IconName;
+
+    #[test]
+    fn embeds_player_skip_icons() {
+        assert!(EmbeddedAssets::get(IconName::Rewind10.asset_path()).is_some());
+        assert!(EmbeddedAssets::get(IconName::Forward10.asset_path()).is_some());
+    }
+}

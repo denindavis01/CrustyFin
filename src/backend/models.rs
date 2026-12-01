@@ -279,6 +279,8 @@ pub struct MediaItem {
     pub production_locations: Option<Vec<String>>,
     pub date_created: Option<String>,
     #[serde(default)]
+    pub premiere_date: Option<String>,
+    #[serde(default)]
     pub album: Option<String>,
     #[serde(default)]
     pub album_id: Option<String>,
@@ -320,12 +322,30 @@ impl Default for UserMediaPreferences {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum PlaybackEngineMode {
+    #[default]
+    Inbuilt,
+    External,
+}
+
+fn default_external_player_id() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MpvEngineSettings {
     pub hwdec: String,
     pub cache_size: String,
     pub audio_passthrough: bool,
+    #[serde(default)]
+    pub playback_mode: PlaybackEngineMode,
+    #[serde(default = "default_external_player_id")]
+    pub external_player_id: String,
+    #[serde(default)]
+    pub custom_player_path: String,
 }
 
 impl Default for MpvEngineSettings {
@@ -340,7 +360,10 @@ impl Default for MpvEngineSettings {
         Self {
             hwdec,
             cache_size: "2048".to_string(),
-            audio_passthrough: true,
+            audio_passthrough: false,
+            playback_mode: PlaybackEngineMode::Inbuilt,
+            external_player_id: default_external_player_id(),
+            custom_player_path: String::new(),
         }
     }
 }
@@ -650,6 +673,133 @@ impl UserHomePreferences {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SubtitleSizePreset {
+    Small,
+    #[default]
+    Medium,
+    Large,
+    XLarge,
+}
+
+impl SubtitleSizePreset {
+    pub fn all() -> [Self; 4] {
+        [Self::Small, Self::Medium, Self::Large, Self::XLarge]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small",
+            Self::Medium => "Default",
+            Self::Large => "Large",
+            Self::XLarge => "XL",
+        }
+    }
+
+    pub fn scale(self) -> f64 {
+        match self {
+            Self::Small => 0.78,
+            Self::Medium => 1.0,
+            Self::Large => 1.28,
+            Self::XLarge => 1.56,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SubtitleBgStyle {
+    #[default]
+    Outline,
+    Shadow,
+    SoftBox,
+    DarkBox,
+}
+
+impl SubtitleBgStyle {
+    pub fn all() -> [Self; 4] {
+        [Self::Outline, Self::Shadow, Self::SoftBox, Self::DarkBox]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Outline => "Outline",
+            Self::Shadow => "Shadow",
+            Self::SoftBox => "Soft Box",
+            Self::DarkBox => "Dark Box",
+        }
+    }
+
+    /// Returns `(sub_border_style, sub_back_color, sub_border_size, sub_shadow_offset)` for libmpv.
+    pub fn mpv_params(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self {
+            Self::Outline => ("outline-and-shadow", "#00000000", "2.6", "0.0"),
+            Self::Shadow => ("outline-and-shadow", "#88000000", "2.2", "2.0"),
+            Self::SoftBox => ("background-box", "#9608080B", "0.0", "0.0"),
+            Self::DarkBox => ("background-box", "#E0060608", "0.0", "0.0"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SubtitleColorPreset {
+    #[default]
+    White,
+    Cream,
+    Yellow,
+    Cyan,
+    Green,
+}
+
+impl SubtitleColorPreset {
+    pub fn all() -> [Self; 5] {
+        [Self::White, Self::Cream, Self::Yellow, Self::Cyan, Self::Green]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::White => "White",
+            Self::Cream => "Warm",
+            Self::Yellow => "Yellow",
+            Self::Cyan => "Cyan",
+            Self::Green => "Mint",
+        }
+    }
+
+    pub fn mpv_hex(self) -> &'static str {
+        match self {
+            Self::White => "#FFFFFFFF",
+            Self::Cream => "#FFF4E3B2",
+            Self::Yellow => "#FFFFE04D",
+            Self::Cyan => "#FF7BE8FF",
+            Self::Green => "#FF86EFAC",
+        }
+    }
+
+    pub fn preview_rgb(self) -> u32 {
+        match self {
+            Self::White => 0xFFFFFF,
+            Self::Cream => 0xF4E3B2,
+            Self::Yellow => 0xFFE04D,
+            Self::Cyan => 0x7BE8FF,
+            Self::Green => 0x86EFAC,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleStyleSettings {
+    #[serde(default)]
+    pub size: SubtitleSizePreset,
+    #[serde(default)]
+    pub background: SubtitleBgStyle,
+    #[serde(default)]
+    pub color: SubtitleColorPreset,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,5 +873,17 @@ mod tests {
         assert!(srv.matches_url("https://jelly.denindavis.com"));
         assert!(srv.is_endpoint_local("http://192.168.2.104:8096"));
         assert!(!srv.is_endpoint_local("https://jelly.denindavis.com"));
+    }
+
+    #[test]
+    fn mpv_settings_backward_compatible_json_defaults() {
+        let old_json = r#"{"hwdec":"nvdec","cacheSize":"1024","audioPassthrough":false}"#;
+        let parsed: MpvEngineSettings = serde_json::from_str(old_json).unwrap();
+        assert_eq!(parsed.hwdec, "nvdec");
+        assert_eq!(parsed.cache_size, "1024");
+        assert!(!parsed.audio_passthrough);
+        assert_eq!(parsed.playback_mode, PlaybackEngineMode::Inbuilt);
+        assert_eq!(parsed.external_player_id, "auto");
+        assert!(parsed.custom_player_path.is_empty());
     }
 }

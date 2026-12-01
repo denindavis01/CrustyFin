@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
 use chrono::{DateTime, Local};
-use gpui::{BoxShadow, Div, Hsla, Pixels, Styled, div, point, px, rgb, rgba};
+use gpui::{BoxShadow, Div, Hsla, Pixels, RenderImage, Styled, div, point, px, rgb, rgba};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub mod colors {
     use super::*;
@@ -256,6 +258,313 @@ pub fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
     c_a.l = lerp_f32(c_a.l, c_b.l, t);
     c_a.a = lerp_f32(c_a.a, c_b.a, t);
     c_a
+}
+
+pub fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
+    c.a = a.clamp(0.0, 1.0);
+    c
+}
+
+/// Blends cleanly from a near-neutral dark color into `target` using `target`'s hue
+/// so fade-in transitions never swing through unrelated hues.
+pub fn blend_from_neutral(target: Hsla, neutral: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.001 {
+        return neutral;
+    }
+    Hsla {
+        h: target.h,
+        s: lerp_f32(0.0, target.s, t),
+        l: lerp_f32(neutral.l, target.l, t),
+        a: lerp_f32(neutral.a, target.a, t),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AmbientPagePalette {
+    pub hero_base: Hsla,
+    pub page_mid: Hsla,
+    pub page_deep: Hsla,
+    pub card_bg: Hsla,
+    pub card_placeholder: Hsla,
+    pub nav_scrolled: Hsla,
+    pub is_tinted: bool,
+}
+
+impl AmbientPagePalette {
+    pub fn neutral() -> Self {
+        Self {
+            hero_base: colors::canvas(),
+            page_mid: rgb(0x0B0B0D).into(),
+            page_deep: colors::canvas(),
+            card_bg: colors::details_card_bg(),
+            card_placeholder: colors::card_placeholder(),
+            nav_scrolled: rgba(0x0D0D0FEC).into(),
+            is_tinted: false,
+        }
+    }
+
+    pub fn blend_from_neutral(&self, t: f32) -> Self {
+        let base = Self::neutral();
+        if !self.is_tinted || t <= 0.001 {
+            return base;
+        }
+        if t >= 0.999 {
+            return *self;
+        }
+        Self {
+            hero_base: blend_from_neutral(self.hero_base, base.hero_base, t),
+            page_mid: blend_from_neutral(self.page_mid, base.page_mid, t),
+            page_deep: blend_from_neutral(self.page_deep, base.page_deep, t),
+            card_bg: blend_from_neutral(self.card_bg, base.card_bg, t),
+            card_placeholder: blend_from_neutral(self.card_placeholder, base.card_placeholder, t),
+            nav_scrolled: blend_from_neutral(self.nav_scrolled, base.nav_scrolled, t),
+            is_tinted: true,
+        }
+    }
+
+    /// Elevated floating popover / menu background following this page's ambient palette.
+    pub fn popover_bg(&self) -> Hsla {
+        if !self.is_tinted {
+            return rgb(0x16161B).into();
+        }
+        let mut c = lerp_hsla(self.hero_base, self.card_bg, 0.70);
+        c.l = (c.l + 0.024).clamp(0.11, 0.21);
+        c.a = 0.96;
+        c
+    }
+
+    /// Ambient-matched border for floating menus and dropdown panels.
+    pub fn popover_border(&self) -> Hsla {
+        if !self.is_tinted {
+            return colors::border_strong();
+        }
+        let mut b = lerp_hsla(self.card_placeholder, colors::white(), 0.20);
+        b.a = 0.42;
+        b
+    }
+}
+
+static AMBIENT_PALETTE_CACHE: LazyLock<Mutex<HashMap<String, AmbientPagePalette>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn get_cached_ambient_palette(uri: &str) -> Option<AmbientPagePalette> {
+    AMBIENT_PALETTE_CACHE
+        .lock()
+        .ok()
+        .and_then(|g| g.get(uri).copied())
+}
+
+pub fn extract_and_cache_ambient_palette(
+    uri: &str,
+    image: &Arc<RenderImage>,
+) -> AmbientPagePalette {
+    if let Some(hit) = get_cached_ambient_palette(uri) {
+        return hit;
+    }
+    let sz = image.size(0);
+    let pal = image
+        .as_bytes(0)
+        .map(|bgra| extract_ambient_palette_from_bgra(bgra, sz.width.0 as u32, sz.height.0 as u32))
+        .unwrap_or_else(AmbientPagePalette::neutral);
+    if let Ok(mut cache) = AMBIENT_PALETTE_CACHE.lock() {
+        if cache.len() >= 192 {
+            cache.clear();
+        }
+        cache.insert(uri.to_string(), pal);
+    }
+    pal
+}
+
+#[inline]
+fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d <= 1e-5 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let mut h = if (max - r).abs() < 1e-6 {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() < 1e-6 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h /= 6.0;
+    (h.clamp(0.0, 1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+#[derive(Clone, Copy, Default)]
+struct HueBucket {
+    weight: f32,
+    r_sum: f32,
+    g_sum: f32,
+    b_sum: f32,
+}
+
+/// Extracts a rich, dark cinematic ambient palette from a decoded GPUI BGRA image buffer.
+pub fn extract_ambient_palette_from_bgra(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+) -> AmbientPagePalette {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || bgra.len() < w * h * 4 {
+        return AmbientPagePalette::neutral();
+    }
+
+    const BUCKETS: usize = 24;
+    let mut bins = [HueBucket::default(); BUCKETS];
+    let mut chromatic_total = 0.0f32;
+    let mut total_weight = 0.0f32;
+
+    let step_x = (w / 48).max(1);
+    let step_y = (h / 27).max(1);
+
+    for y in (0..h).step_by(step_y) {
+        let y_frac = y as f32 / h as f32;
+        let row_w = if y_frac > 0.35 { 1.25 } else { 0.95 };
+        let row_off = y * w * 4;
+        for x in (0..w).step_by(step_x) {
+            let idx = row_off + x * 4;
+            let a = bgra[idx + 3];
+            if a < 128 {
+                continue;
+            }
+            let b = bgra[idx] as f32 / 255.0;
+            let g = bgra[idx + 1] as f32 / 255.0;
+            let r = bgra[idx + 2] as f32 / 255.0;
+
+            let (hue, sat, lum) = rgb_to_hsl(r, g, b);
+            // Ignore pure clipped highlights and near-black shadow floor
+            if lum < 0.035 || lum > 0.94 {
+                continue;
+            }
+
+            let lum_pref = 1.0 - ((lum - 0.36).abs() * 1.15).clamp(0.0, 0.72);
+            let sample_w = row_w * lum_pref;
+            total_weight += sample_w;
+
+            if sat >= 0.08 {
+                let chroma_boost = 0.35 + sat.powf(1.1) * 3.2;
+                let cw = sample_w * chroma_boost;
+                let bi = ((hue * BUCKETS as f32).floor() as usize).min(BUCKETS - 1);
+                bins[bi].weight += cw;
+                bins[bi].r_sum += r * cw;
+                bins[bi].g_sum += g * cw;
+                bins[bi].b_sum += b * cw;
+                chromatic_total += cw;
+            }
+        }
+    }
+
+    if total_weight <= 0.001 || chromatic_total < total_weight * 0.14 {
+        return AmbientPagePalette::neutral();
+    }
+
+    // Score each bucket with neighbor smoothing to avoid 360-deg wrap boundary jitter
+    let mut best_i = 0usize;
+    let mut best_score = -1.0f32;
+    for i in 0..BUCKETS {
+        let prev = (i + BUCKETS - 1) % BUCKETS;
+        let next = (i + 1) % BUCKETS;
+        let smoothed = bins[i].weight + 0.35 * (bins[prev].weight + bins[next].weight);
+        if smoothed > best_score {
+            best_score = smoothed;
+            best_i = i;
+        }
+    }
+
+    let prev = (best_i + BUCKETS - 1) % BUCKETS;
+    let next = (best_i + 1) % BUCKETS;
+    let mut w_sum = bins[best_i].weight;
+    let mut r_sum = bins[best_i].r_sum;
+    let mut g_sum = bins[best_i].g_sum;
+    let mut b_sum = bins[best_i].b_sum;
+    for nb in [prev, next] {
+        let nw = bins[nb].weight * 0.35;
+        if bins[nb].weight > 0.0 {
+            w_sum += nw;
+            r_sum += bins[nb].r_sum * 0.35;
+            g_sum += bins[nb].g_sum * 0.35;
+            b_sum += bins[nb].b_sum * 0.35;
+        }
+    }
+
+    if w_sum <= 1e-5 {
+        return AmbientPagePalette::neutral();
+    }
+
+    let (h_dom, s_dom, _) = rgb_to_hsl(
+        (r_sum / w_sum).clamp(0.0, 1.0),
+        (g_sum / w_sum).clamp(0.0, 1.0),
+        (b_sum / w_sum).clamp(0.0, 1.0),
+    );
+    if s_dom < 0.06 {
+        return AmbientPagePalette::neutral();
+    }
+
+    // Rich dark moody theater tones matching reference screenshots (never neon, high contrast for white text)
+    let s_ambient = (s_dom * 0.78).clamp(0.20, 0.58);
+    // Cool hues (blue/violet ~ 0.55..0.80) stay perceptually darker at same L than warm yellow/green
+    let cool_boost = if (0.55..=0.80).contains(&h_dom) {
+        0.022
+    } else if (0.14..=0.42).contains(&h_dom) {
+        -0.004
+    } else {
+        0.008
+    };
+    let hero_l = (0.095 + cool_boost + (s_ambient - 0.25).max(0.0) * 0.032).clamp(0.085, 0.132);
+    let mid_l = (hero_l * 0.76).clamp(0.060, 0.098);
+    let deep_l = (hero_l * 0.52).clamp(0.042, 0.068);
+
+    AmbientPagePalette {
+        hero_base: Hsla {
+            h: h_dom,
+            s: s_ambient,
+            l: hero_l,
+            a: 1.0,
+        },
+        page_mid: Hsla {
+            h: h_dom,
+            s: (s_ambient * 0.88).clamp(0.14, 0.52),
+            l: mid_l,
+            a: 1.0,
+        },
+        page_deep: Hsla {
+            h: h_dom,
+            s: (s_ambient * 0.74).clamp(0.10, 0.44),
+            l: deep_l,
+            a: 1.0,
+        },
+        card_bg: Hsla {
+            h: h_dom,
+            s: (s_ambient * 0.62).clamp(0.10, 0.38),
+            l: (hero_l + 0.046).clamp(0.11, 0.18),
+            a: 0.74,
+        },
+        card_placeholder: Hsla {
+            h: h_dom,
+            s: (s_ambient * 0.56).clamp(0.08, 0.34),
+            l: (hero_l + 0.056).clamp(0.12, 0.19),
+            a: 1.0,
+        },
+        nav_scrolled: Hsla {
+            h: h_dom,
+            s: (s_ambient * 0.90).clamp(0.15, 0.52),
+            l: (hero_l * 0.90).clamp(0.068, 0.115),
+            a: 0.93,
+        },
+        is_tinted: true,
+    }
 }
 
 /// Builds a layered outer luminous glow shadow scaled smoothly by `t` (`0.0..=1.0`).
@@ -552,5 +861,47 @@ mod tests {
         assert_eq!(full.len(), 2);
         assert!(f32::from(full[0].blur_radius) > f32::from(mid[0].blur_radius));
         assert!(full[0].color.a > mid[0].color.a);
+    }
+
+    #[test]
+    fn ambient_palette_extracts_warm_amber_olive_and_neutral() {
+        // Warm amber BGRA frame (Griselda style: R=215, G=120, B=24 -> [B, G, R, A])
+        let mut amber = vec![0u8; 48 * 27 * 4];
+        for px in amber.chunks_exact_mut(4) {
+            px.copy_from_slice(&[24, 120, 215, 255]);
+        }
+        let p_amber = extract_ambient_palette_from_bgra(&amber, 48, 27);
+        assert!(p_amber.is_tinted);
+        assert!(p_amber.hero_base.h < 0.14); // Orange/amber hue
+        assert!(p_amber.page_deep.l < p_amber.hero_base.l);
+        assert!(p_amber.hero_base.l <= 0.14);
+
+        // Dark forest olive BGRA frame (MobLand style: R=44, G=56, B=34)
+        let mut olive = vec![0u8; 48 * 27 * 4];
+        for px in olive.chunks_exact_mut(4) {
+            px.copy_from_slice(&[34, 56, 44, 255]);
+        }
+        let p_olive = extract_ambient_palette_from_bgra(&olive, 48, 27);
+        assert!(p_olive.is_tinted);
+        assert!(p_olive.hero_base.h > 0.18 && p_olive.hero_base.h < 0.42);
+        assert!(p_olive.hero_base.s >= 0.18 && p_olive.hero_base.s <= 0.58);
+
+        // Grayscale / monochrome frame -> neutral fallback
+        let mut gray = vec![0u8; 48 * 27 * 4];
+        for px in gray.chunks_exact_mut(4) {
+            px.copy_from_slice(&[90, 90, 90, 255]);
+        }
+        let p_gray = extract_ambient_palette_from_bgra(&gray, 48, 27);
+        assert!(!p_gray.is_tinted);
+
+        // Blending from neutral stays on target hue without green/purple swing
+        let mid = blend_from_neutral(p_amber.hero_base, colors::canvas(), 0.5);
+        assert!((mid.h - p_amber.hero_base.h).abs() < 1e-4);
+
+        // Popover background follows page hue and stays slightly lifted & opaque
+        let pop_olive = p_olive.popover_bg();
+        assert!((pop_olive.h - p_olive.hero_base.h).abs() < 1e-4);
+        assert!(pop_olive.l > p_olive.hero_base.l);
+        assert!(pop_olive.a >= 0.94);
     }
 }

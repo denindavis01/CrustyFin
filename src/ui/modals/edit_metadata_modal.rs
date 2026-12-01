@@ -1577,7 +1577,7 @@ fn labeled_field(label: &str, input: &Entity<TextInput>) -> impl IntoElement {
                 .border_color(colors::border_subtle())
                 .flex()
                 .items_center()
-                .child(div().flex_1().h(px(22.)).child(input.clone())),
+                .child(div().flex_1().h_full().flex().items_center().child(input.clone())),
         )
 }
 

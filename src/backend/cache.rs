@@ -986,6 +986,19 @@ impl CacheManager {
         let json = serde_json::to_string(settings)?;
         self.set_setting("mpv_settings", &json)
     }
+
+    pub fn get_subtitle_settings(&self) -> super::models::SubtitleStyleSettings {
+        self.get_setting("subtitle_appearance")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_subtitle_settings(&self, settings: &super::models::SubtitleStyleSettings) -> Result<()> {
+        let json = serde_json::to_string(settings)?;
+        self.set_setting("subtitle_appearance", &json)
+    }
 }
 
 #[cfg(test)]

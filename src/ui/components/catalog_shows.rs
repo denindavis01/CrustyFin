@@ -422,7 +422,7 @@ pub fn render_shows_catalog(
                                 .items_center()
                                 .gap(px(8.))
                                 .child(icon(IconName::Search, 14., colors::text_muted()))
-                                .child(div().flex_1().h(px(22.)).child(search_input.clone())),
+                                .child(div().flex_1().h_full().flex().items_center().child(search_input.clone())),
                         )
                         .child({
                             let sort_t = transitions::is_hover_animated("shows-sort-btn");
@@ -570,7 +570,16 @@ pub fn render_shows_catalog(
         })
         // Series poster grid
         .map(|col| {
-            if filtered.is_empty() {
+            if filtered.is_empty()
+                && state.shows_catalog.is_empty()
+                && (state.is_loading_content || state.is_initializing)
+            {
+                col.child(
+                    crate::ui::components::loading_skeleton::render_poster_grid_skeleton(
+                        "shw-skel", metrics, 2,
+                    ),
+                )
+            } else if filtered.is_empty() {
                 col.child(
                     div()
                         .py(px(72.))

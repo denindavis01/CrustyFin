@@ -1496,7 +1496,7 @@ impl ProfileSwitcherModal {
                     .border_color(colors::border_medium())
                     .flex()
                     .items_center()
-                    .child(div().flex_1().h(px(22.)).child(self.pass_input.clone())),
+                    .child(div().flex_1().h_full().flex().items_center().child(self.pass_input.clone())),
             )
             .child(
                 div()
@@ -1573,7 +1573,7 @@ impl ProfileSwitcherModal {
                     .items_center()
                     .gap(px(10.))
                     .child(icon(IconName::User, 14., colors::text_muted()))
-                    .child(div().flex_1().h(px(22.)).child(self.manual_user_input.clone())),
+                    .child(div().flex_1().h_full().flex().items_center().child(self.manual_user_input.clone())),
             )
             .child(
                 div()
@@ -1587,7 +1587,7 @@ impl ProfileSwitcherModal {
                     .items_center()
                     .gap(px(10.))
                     .child(icon(IconName::Lock, 14., colors::text_muted()))
-                    .child(div().flex_1().h(px(22.)).child(self.manual_pass_input.clone())),
+                    .child(div().flex_1().h_full().flex().items_center().child(self.manual_pass_input.clone())),
             )
             .child(
                 div()
@@ -1675,7 +1675,7 @@ impl ProfileSwitcherModal {
                             .border_color(colors::border_medium())
                             .flex()
                             .items_center()
-                            .child(div().flex_1().h(px(22.)).child(self.srv_name_input.clone())),
+                            .child(div().flex_1().h_full().flex().items_center().child(self.srv_name_input.clone())),
                     ),
             )
             .child(
@@ -1701,7 +1701,7 @@ impl ProfileSwitcherModal {
                             .border_color(colors::border_medium())
                             .flex()
                             .items_center()
-                            .child(div().flex_1().h(px(22.)).child(self.srv_local_url_input.clone())),
+                            .child(div().flex_1().h_full().flex().items_center().child(self.srv_local_url_input.clone())),
                     ),
             )
             .child(
@@ -1727,7 +1727,7 @@ impl ProfileSwitcherModal {
                             .border_color(colors::border_subtle())
                             .flex()
                             .items_center()
-                            .child(div().flex_1().h(px(22.)).child(self.srv_remote_url_input.clone())),
+                            .child(div().flex_1().h_full().flex().items_center().child(self.srv_remote_url_input.clone())),
                     ),
             )
             .child(

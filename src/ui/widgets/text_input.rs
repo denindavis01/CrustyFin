@@ -9,6 +9,7 @@ use gpui::{
     rgba, size,
 };
 use std::ops::Range;
+use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::super::theme;
@@ -18,10 +19,16 @@ actions!(
     [
         Backspace,
         Delete,
+        DeleteWordLeft,
+        DeleteWordRight,
         Left,
         Right,
+        MoveWordLeft,
+        MoveWordRight,
         SelectLeft,
         SelectRight,
+        SelectWordLeft,
+        SelectWordRight,
         SelectAll,
         Home,
         End,
@@ -31,19 +38,74 @@ actions!(
         Cut,
         Copy,
         Submit,
+        TabNext,
+        TabPrev,
+        ClearField,
     ]
 );
 
 pub const KEY_CONTEXT: &str = "CrustyTextInput";
 
+#[derive(Clone, Debug)]
+pub struct TextInputMenuRequest {
+    pub entity: Entity<TextInput>,
+    pub position: Point<Pixels>,
+}
+
+pub struct TextInputMenuBroker {
+    open_cb: Rc<dyn Fn(TextInputMenuRequest, &mut App)>,
+}
+
+impl gpui::Global for TextInputMenuBroker {}
+
+pub fn register_menu_broker(
+    cx: &mut App,
+    open_cb: impl Fn(TextInputMenuRequest, &mut App) + 'static,
+) {
+    cx.set_global(TextInputMenuBroker {
+        open_cb: Rc::new(open_cb),
+    });
+}
+
 pub fn register_key_bindings(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    let word_left = "alt-left";
+    #[cfg(not(target_os = "macos"))]
+    let word_left = "ctrl-left";
+    #[cfg(target_os = "macos")]
+    let word_right = "alt-right";
+    #[cfg(not(target_os = "macos"))]
+    let word_right = "ctrl-right";
+    #[cfg(target_os = "macos")]
+    let sel_word_left = "alt-shift-left";
+    #[cfg(not(target_os = "macos"))]
+    let sel_word_left = "ctrl-shift-left";
+    #[cfg(target_os = "macos")]
+    let sel_word_right = "alt-shift-right";
+    #[cfg(not(target_os = "macos"))]
+    let sel_word_right = "ctrl-shift-right";
+    #[cfg(target_os = "macos")]
+    let del_word_left = "alt-backspace";
+    #[cfg(not(target_os = "macos"))]
+    let del_word_left = "ctrl-backspace";
+    #[cfg(target_os = "macos")]
+    let del_word_right = "alt-delete";
+    #[cfg(not(target_os = "macos"))]
+    let del_word_right = "ctrl-delete";
+
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some(KEY_CONTEXT)),
         KeyBinding::new("delete", Delete, Some(KEY_CONTEXT)),
+        KeyBinding::new(del_word_left, DeleteWordLeft, Some(KEY_CONTEXT)),
+        KeyBinding::new(del_word_right, DeleteWordRight, Some(KEY_CONTEXT)),
         KeyBinding::new("left", Left, Some(KEY_CONTEXT)),
         KeyBinding::new("right", Right, Some(KEY_CONTEXT)),
+        KeyBinding::new(word_left, MoveWordLeft, Some(KEY_CONTEXT)),
+        KeyBinding::new(word_right, MoveWordRight, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-left", SelectLeft, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-right", SelectRight, Some(KEY_CONTEXT)),
+        KeyBinding::new(sel_word_left, SelectWordLeft, Some(KEY_CONTEXT)),
+        KeyBinding::new(sel_word_right, SelectWordRight, Some(KEY_CONTEXT)),
         KeyBinding::new("home", Home, Some(KEY_CONTEXT)),
         KeyBinding::new("end", End, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-home", SelectHome, Some(KEY_CONTEXT)),
@@ -53,6 +115,8 @@ pub fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("secondary-c", Copy, Some(KEY_CONTEXT)),
         KeyBinding::new("secondary-x", Cut, Some(KEY_CONTEXT)),
         KeyBinding::new("enter", Submit, Some(KEY_CONTEXT)),
+        KeyBinding::new("tab", TabNext, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", TabPrev, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -88,7 +152,7 @@ impl EventEmitter<TextInputEvent> for TextInput {}
 impl TextInput {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             content: String::new(),
             placeholder: SharedString::default(),
             selected_range: 0..0,
@@ -178,6 +242,57 @@ impl TextInput {
 
     pub fn focus(&self, window: &mut Window) {
         self.focus_handle.focus(window);
+    }
+
+    pub fn has_selection(&self) -> bool {
+        !self.selected_range.is_empty()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.content.is_empty()
+    }
+
+    pub fn is_password_field(&self) -> bool {
+        self.is_password
+    }
+
+    pub fn perform_cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() {
+            if !self.is_password {
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    self.content[self.selected_range.clone()].to_string(),
+                ));
+            }
+            self.replace_text_in_range(None, "", window, cx);
+        }
+    }
+
+    pub fn perform_copy(&mut self, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() && !self.is_password {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                self.content[self.selected_range.clone()].to_string(),
+            ));
+        }
+    }
+
+    pub fn perform_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let cleaned = text.replace(['\r', '\n'], "");
+            self.replace_text_in_range(None, &cleaned, window, cx);
+        }
+    }
+
+    pub fn perform_select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        cx.notify();
+    }
+
+    pub fn perform_clear(&mut self, cx: &mut Context<Self>) {
+        if !self.content.is_empty() {
+            self.set_text("", cx);
+            cx.emit(TextInputEvent::Change(String::new()));
+        }
     }
 
     fn cursor_offset(&self) -> usize {
@@ -275,10 +390,44 @@ impl TextInput {
         self.select_to(self.content.len(), cx);
     }
 
+    fn move_word_left(&mut self, _: &MoveWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let target = if self.is_password {
+            0
+        } else {
+            previous_word_boundary(&self.content, self.cursor_offset())
+        };
+        self.move_to(target, cx);
+    }
+
+    fn move_word_right(&mut self, _: &MoveWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        let target = if self.is_password {
+            self.content.len()
+        } else {
+            next_word_boundary(&self.content, self.cursor_offset())
+        };
+        self.move_to(target, cx);
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let target = if self.is_password {
+            0
+        } else {
+            previous_word_boundary(&self.content, self.cursor_offset())
+        };
+        self.select_to(target, cx);
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        let target = if self.is_password {
+            self.content.len()
+        } else {
+            next_word_boundary(&self.content, self.cursor_offset())
+        };
+        self.select_to(target, cx);
+    }
+
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        self.selected_range = 0..self.content.len();
-        self.selection_reversed = false;
-        cx.notify();
+        self.perform_select_all(cx);
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -295,30 +444,54 @@ impl TextInput {
         self.replace_text_in_range(None, "", window, cx);
     }
 
-    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let cleaned = text.replace(['\r', '\n'], "");
-            self.replace_text_in_range(None, &cleaned, window, cx);
+    fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let target = if self.is_password {
+                0
+            } else {
+                previous_word_boundary(&self.content, self.cursor_offset())
+            };
+            self.select_to(target, cx);
         }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn delete_word_right(&mut self, _: &DeleteWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let target = if self.is_password {
+                self.content.len()
+            } else {
+                next_word_boundary(&self.content, self.cursor_offset())
+            };
+            self.select_to(target, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        self.perform_paste(window, cx);
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() && !self.is_password {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
-        }
+        self.perform_copy(cx);
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            if !self.is_password {
-                cx.write_to_clipboard(ClipboardItem::new_string(
-                    self.content[self.selected_range.clone()].to_string(),
-                ));
-            }
-            self.replace_text_in_range(None, "", window, cx);
-        }
+        self.perform_cut(window, cx);
+    }
+
+    fn clear_field(&mut self, _: &ClearField, _: &mut Window, cx: &mut Context<Self>) {
+        self.perform_clear(cx);
+    }
+
+    fn tab_next(&mut self, _: &TabNext, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_next();
+        cx.stop_propagation();
+    }
+
+    fn tab_prev(&mut self, _: &TabPrev, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_prev();
+        cx.stop_propagation();
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
@@ -339,11 +512,43 @@ impl TextInput {
             cx.notify();
             return;
         }
-        if event.modifiers.shift {
-            self.select_to(self.index_for_mouse_position(event.position), cx);
-        } else {
-            self.move_to(self.index_for_mouse_position(event.position), cx);
+        let pos = self.index_for_mouse_position(event.position);
+        if event.click_count == 2 && !self.is_password {
+            self.selected_range = word_range_at(&self.content, pos);
+            self.selection_reversed = false;
+            cx.notify();
+            return;
         }
+        if event.modifiers.shift {
+            self.select_to(pos, cx);
+        } else {
+            self.move_to(pos, cx);
+        }
+    }
+
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window);
+        self.is_selecting = false;
+        if self.selected_range.is_empty() {
+            let pos = self.index_for_mouse_position(event.position);
+            self.move_to(pos, cx);
+        }
+        let req = TextInputMenuRequest {
+            entity: cx.entity(),
+            position: event.position,
+        };
+        if let Some(cb) = cx
+            .try_global::<TextInputMenuBroker>()
+            .map(|b| b.open_cb.clone())
+        {
+            cb(req, cx);
+        }
+        cx.stop_propagation();
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -573,10 +778,16 @@ impl Render for TextInput {
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_word_right))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::move_word_left))
+            .on_action(cx.listener(Self::move_word_right))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
@@ -585,8 +796,12 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::clear_field))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::tab_next))
+            .on_action(cx.listener(Self::tab_prev))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -894,6 +1109,129 @@ pub fn utf8_offset_to_utf16(content: &str, utf8_offset: usize) -> usize {
     utf16_count
 }
 
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+pub fn previous_word_boundary(content: &str, offset: usize) -> usize {
+    let mut idx = offset.min(content.len());
+    while idx > 0 && !content.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    let prefix = &content[..idx];
+    let mut iter = prefix.char_indices().rev().peekable();
+    // Skip any whitespace immediately left of the cursor
+    while let Some(&(_, ch)) = iter.peek() {
+        if ch.is_whitespace() {
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    let Some((last_idx, first_non_ws)) = iter.next() else {
+        return 0;
+    };
+    let word_class = is_word_char(first_non_ws);
+    let mut boundary = last_idx;
+    for (ci, ch) in iter {
+        if is_word_char(ch) != word_class || ch.is_whitespace() {
+            break;
+        }
+        boundary = ci;
+    }
+    boundary
+}
+
+pub fn next_word_boundary(content: &str, offset: usize) -> usize {
+    let mut idx = offset.min(content.len());
+    while idx < content.len() && !content.is_char_boundary(idx) {
+        idx += 1;
+    }
+    let suffix = &content[idx..];
+    let mut iter = suffix.char_indices().peekable();
+    while let Some(&(_, ch)) = iter.peek() {
+        if ch.is_whitespace() {
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    let Some(&(_, first_non_ws)) = iter.peek() else {
+        return content.len();
+    };
+    let word_class = is_word_char(first_non_ws);
+    for (ci, ch) in iter {
+        if is_word_char(ch) != word_class || ch.is_whitespace() {
+            return idx + ci;
+        }
+    }
+    content.len()
+}
+
+pub fn word_range_at(content: &str, offset: usize) -> Range<usize> {
+    if content.is_empty() {
+        return 0..0;
+    }
+    let idx = offset.min(content.len());
+    let anchor_idx = if idx < content.len() {
+        idx
+    } else {
+        content
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+    let mut ch_at = content[anchor_idx..].chars().next().unwrap_or(' ');
+    let mut start = anchor_idx;
+    if ch_at.is_whitespace() && anchor_idx > 0 {
+        if let Some((prev_i, prev_ch)) = content[..anchor_idx].char_indices().next_back() {
+            if !prev_ch.is_whitespace() {
+                start = prev_i;
+                ch_at = prev_ch;
+            }
+        }
+    }
+    if ch_at.is_whitespace() {
+        while start > 0 {
+            let Some((pi, pch)) = content[..start].char_indices().next_back() else {
+                break;
+            };
+            if !pch.is_whitespace() {
+                break;
+            }
+            start = pi;
+        }
+        let mut end = start;
+        for (ci, ch) in content[start..].char_indices() {
+            if !ch.is_whitespace() {
+                break;
+            }
+            end = start + ci + ch.len_utf8();
+        }
+        return start..end;
+    }
+
+    let word_class = is_word_char(ch_at);
+    while start > 0 {
+        let Some((pi, pch)) = content[..start].char_indices().next_back() else {
+            break;
+        };
+        if pch.is_whitespace() || is_word_char(pch) != word_class {
+            break;
+        }
+        start = pi;
+    }
+    let mut end = start;
+    for (ci, ch) in content[start..].char_indices() {
+        if ch.is_whitespace() || is_word_char(ch) != word_class {
+            break;
+        }
+        end = start + ci + ch.len_utf8();
+    }
+    start..end
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,5 +1255,16 @@ mod tests {
         assert_eq!(content_offset_to_display_offset(secret, 4, true), 4 * '•'.len_utf8());
         assert_eq!(display_offset_to_content_offset(secret, 4 * '•'.len_utf8(), true), 4);
         assert_eq!(display_offset_to_content_offset(secret, masked.len(), true), secret.len());
+    }
+
+    #[test]
+    fn word_boundaries_and_double_click_range() {
+        let sample = "http://192.168.1.50:8096 hello_world";
+        assert_eq!(previous_word_boundary(sample, sample.len()), 25);
+        assert_eq!(previous_word_boundary(sample, 25), 20);
+        assert_eq!(next_word_boundary(sample, 0), 4);
+        assert_eq!(next_word_boundary(sample, 4), 7);
+        assert_eq!(word_range_at(sample, 27), 25..36);
+        assert_eq!(&sample[word_range_at(sample, 1)], "http");
     }
 }

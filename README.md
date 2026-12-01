@@ -70,7 +70,7 @@ The native release binary is written to `target/release/crustyfin`.
 
 Both **MPV Engine Updates** and **CrustyFin App Updates (GitHub)** can also be managed directly in **Settings → MPV Engine & Hardware**.
 
-Pushing a version tag (e.g. `git tag v0.2.1 && git push origin v0.2.1`) automatically publishes a GitHub Release with all Windows and macOS downloads attached.
+Pushing a version tag (e.g. `git tag v0.9.0 && git push origin v0.9.0`) automatically publishes a GitHub Release with all Windows and macOS downloads attached.
 
 ## App Data Location
 

@@ -185,24 +185,31 @@ pub fn render_hero_foreground_sized(
 ) -> AnyElement {
     let items = &state.hero_items;
     if items.is_empty() {
+        if state.is_loading_content || state.is_initializing {
+            return crate::ui::components::loading_skeleton::render_hero_loading_skeleton(
+                state, metrics, hero_h,
+            );
+        }
         if state.active_session.is_none() {
             return div().into_any_element();
         }
         return div()
             .w_full()
-            .h(px(320.))
+            .h(px(260.))
             .flex()
             .items_center()
             .justify_center()
             .child(
                 div()
-                    .text_size(px(13.))
+                    .px(px(16.))
+                    .py(px(10.))
+                    .rounded(radii::pill())
+                    .bg(colors::surface())
+                    .border_1()
+                    .border_color(colors::border_subtle())
+                    .text_size(px(12.5))
                     .text_color(colors::text_muted())
-                    .child(if state.is_loading_content {
-                        "Loading featured showcase..."
-                    } else {
-                        "No spotlight titles available"
-                    }),
+                    .child("No spotlight titles available"),
             )
             .into_any_element();
     }

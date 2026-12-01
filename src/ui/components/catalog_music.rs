@@ -221,7 +221,7 @@ pub fn render_music_catalog(
                                 .items_center()
                                 .gap(px(8.))
                                 .child(icon(IconName::Search, 14., colors::text_muted()))
-                                .child(div().flex_1().h(px(22.)).child(search_input.clone())),
+                                .child(div().flex_1().h_full().flex().items_center().child(search_input.clone())),
                         )
                         .child({
                             let ref_t = transitions::is_hover_animated("music-refresh-btn");
@@ -337,15 +337,23 @@ pub fn render_music_catalog(
             if state.music_loading {
                 return col.child(
                     div()
-                        .py(px(72.))
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(10.))
-                        .text_size(px(14.))
-                        .text_color(colors::text_muted())
-                        .child(icon(IconName::Loader2, 18., colors::indigo_pill()))
-                        .child("Loading Music Library..."),
+                        .flex_col()
+                        .gap(px(16.0 * metrics.scale))
+                        .child(
+                            div().flex().items_center().child(
+                                crate::ui::components::loading_skeleton::status_loading_pill(
+                                    "music-sync-pill",
+                                    "Loading Music Library...".to_string(),
+                                    metrics.scale,
+                                ),
+                            ),
+                        )
+                        .child(
+                            crate::ui::components::loading_skeleton::render_poster_grid_skeleton(
+                                "mus-skel", metrics, 2,
+                            ),
+                        ),
                 );
             }
 

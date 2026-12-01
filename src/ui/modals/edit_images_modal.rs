@@ -451,7 +451,7 @@ impl Render for EditImagesModal {
                                         .border_color(colors::border_medium())
                                         .flex()
                                         .items_center()
-                                        .child(div().flex_1().h(px(22.)).child(self.url_input.clone())),
+                                        .child(div().flex_1().h_full().flex().items_center().child(self.url_input.clone())),
                                 )
                                 .child(
                                     div()

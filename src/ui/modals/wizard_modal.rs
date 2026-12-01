@@ -551,7 +551,7 @@ impl StartupWizardModal {
                                     .border_color(colors::border_medium())
                                     .flex()
                                     .items_center()
-                                    .child(div().flex_1().h(px(22.)).child(self.url_input.clone())),
+                                    .child(div().flex_1().h_full().flex().items_center().child(self.url_input.clone())),
                             )
                             .child(
                                 div()
@@ -608,7 +608,7 @@ impl StartupWizardModal {
                             .border_color(colors::border_subtle())
                             .flex()
                             .items_center()
-                            .child(div().flex_1().h(px(22.)).child(self.remote_url_input.clone())),
+                            .child(div().flex_1().h_full().flex().items_center().child(self.remote_url_input.clone())),
                     ),
             )
             // Live test feedback banner
@@ -687,7 +687,7 @@ impl StartupWizardModal {
                             .border_color(colors::border_subtle())
                             .flex()
                             .items_center()
-                            .child(div().flex_1().h(px(22.)).child(self.name_input.clone())),
+                            .child(div().flex_1().h_full().flex().items_center().child(self.name_input.clone())),
                     ),
             )
             // Quick Tips box
@@ -879,7 +879,7 @@ impl StartupWizardModal {
                                     .items_center()
                                     .gap(px(10.))
                                     .child(icon(IconName::User, 14., colors::text_muted()))
-                                    .child(div().flex_1().h(px(22.)).child(self.manual_user_input.clone())),
+                                    .child(div().flex_1().h_full().flex().items_center().child(self.manual_user_input.clone())),
                             )
                             .child(
                                 div()
@@ -893,7 +893,7 @@ impl StartupWizardModal {
                                     .items_center()
                                     .gap(px(10.))
                                     .child(icon(IconName::Lock, 14., colors::text_muted()))
-                                    .child(div().flex_1().h(px(22.)).child(self.manual_pass_input.clone())),
+                                    .child(div().flex_1().h_full().flex().items_center().child(self.manual_pass_input.clone())),
                             )
                             .child(
                                 div()
@@ -988,7 +988,7 @@ impl StartupWizardModal {
                                     .border_color(colors::border_medium())
                                     .flex()
                                     .items_center()
-                                    .child(div().flex_1().h(px(22.)).child(self.unlock_pass_input.clone())),
+                                    .child(div().flex_1().h_full().flex().items_center().child(self.unlock_pass_input.clone())),
                             )
                             .child(
                                 div()
