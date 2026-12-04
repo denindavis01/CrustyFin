@@ -47,3 +47,7 @@ windows = { version = "0.61", features = [
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winresource = "0.1"
+
+# gpui 0.2.2 -> zed-async-tar -> xattr 0.2.3 requires libc::ENOATTR, removed in libc 0.2.190.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = ">=0.2.183, <0.2.190"
