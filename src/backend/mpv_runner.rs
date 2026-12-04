@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
