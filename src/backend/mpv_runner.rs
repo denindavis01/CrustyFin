@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
+#[cfg(target_os = "windows")]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -780,7 +781,9 @@ pub async fn install_or_update_mpv(release: &MpvReleaseInfo) -> Result<MpvLocalS
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
-            bail!("Managed MPV installation is not configured for this OS; install `mpv` via your package manager.")
+            Err(anyhow::anyhow!(
+                "Managed MPV installation is not configured for this OS; install `mpv` via your package manager."
+            ))
         }
     };
 

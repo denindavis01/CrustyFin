@@ -474,6 +474,7 @@ pub async fn download_and_install_app_update(info: &AppUpdateInfo) -> Result<App
     }
 }
 
+#[cfg(target_os = "windows")]
 fn copy_zip_entry_capped<R: std::io::Read, W: std::io::Write>(
     reader: R,
     writer: &mut W,
@@ -619,25 +620,28 @@ fn apply_macos_update(updates_dir: &Path, archive_path: &Path) -> Result<AppUpda
 }
 
 pub fn cleanup_old_updater_files() {
-    let Ok(cur) = std::env::current_exe() else {
-        return;
-    };
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        let old = cur.with_extension("exe.old");
-        if old.exists() {
-            let _ = std::fs::remove_file(old);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(bundle) = cur
-            .ancestors()
-            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+        let Ok(cur) = std::env::current_exe() else {
+            return;
+        };
+        #[cfg(target_os = "windows")]
         {
-            let old = bundle.with_extension("app.old");
+            let old = cur.with_extension("exe.old");
             if old.exists() {
-                let _ = std::fs::remove_dir_all(old);
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(bundle) = cur
+                .ancestors()
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+            {
+                let old = bundle.with_extension("app.old");
+                if old.exists() {
+                    let _ = std::fs::remove_dir_all(old);
+                }
             }
         }
     }

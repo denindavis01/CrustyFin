@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use anyhow::Result;
+#[cfg(target_os = "windows")]
 use base64::Engine as _;
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
