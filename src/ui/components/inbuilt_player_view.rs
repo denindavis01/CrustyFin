@@ -358,13 +358,6 @@ impl InbuiltPlayerView {
             }
         }
 
-        let prev_sess = self.session.take();
-        if let Some(ref prev) = prev_sess {
-            let pos = self.snapshot.position_secs;
-            self.report_jellyfin_stopped(prev, pos, cx);
-            prev.player.shutdown();
-        }
-
         let req_opt = self.app_state.read(cx).build_inbuilt_playback_request(
             &ep,
             None,
@@ -373,9 +366,18 @@ impl InbuiltPlayerView {
             true,
         );
         let Some((req, source_id, is_local, method_label)) = req_opt else {
-            self.session = prev_sess;
+            self.app_state.update(cx, |s, cx| {
+                s.show_toast("Cannot build playback request for selected episode", true, cx);
+            });
             return;
         };
+
+        let prev_sess = self.session.take();
+        if let Some(ref prev) = prev_sess {
+            let pos = self.snapshot.position_secs;
+            self.report_jellyfin_stopped(prev, pos, cx);
+            prev.player.shutdown();
+        }
         let stream_url = req.stream_url.clone();
         let title = req.title.clone();
 
@@ -552,12 +554,37 @@ impl InbuiltPlayerView {
         if !self.transferred_to_pip {
             if let Some(sess) = self.session.take() {
                 let pos = self.snapshot.position_secs;
+                let eof = self.snapshot.eof_reached;
+                let eid = sess.item.id.clone();
                 self.report_jellyfin_stopped(&sess, pos, cx);
                 sess.player.shutdown();
+                if eof {
+                    self.app_state.update(cx, |s, _| {
+                        s.apply_watched_locally(&eid, true);
+                    });
+                }
             }
         }
-        if let Some(img) = self.current_frame.take() {
-            cx.drop_image(img, window);
+        if let Some(window) = window {
+            if let Some(img) = self.current_frame.take() {
+                cx.drop_image(img, Some(window));
+            }
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+        } else {
+            if let Some(img) = self.current_frame.take() {
+                cx.drop_image(img, None);
+            }
+            cx.defer(|app| {
+                for handle in app.windows() {
+                    let _ = handle.update(app, |_, win, _| {
+                        if win.is_fullscreen() {
+                            win.toggle_fullscreen();
+                        }
+                    });
+                }
+            });
         }
         self.app_state.update(cx, |state, cx| {
             state.active_inbuilt_player = None;
@@ -610,7 +637,10 @@ impl InbuiltPlayerView {
 
     fn seek_at_mouse_x(&mut self, mouse_x: Pixels) {
         let bounds = self.seek_bar_bounds.get();
-        let w = f32::from(bounds.size.width).max(1.0);
+        let w = f32::from(bounds.size.width);
+        if w <= 1.0 {
+            return;
+        }
         let rel = ((f32::from(mouse_x - bounds.origin.x)) / w).clamp(0.0, 1.0) as f64;
         let dur = self.snapshot.duration_secs.max(0.0);
         if dur > 0.1 {
@@ -633,9 +663,15 @@ impl InbuiltPlayerView {
 
     fn volume_at_mouse_x(&mut self, mouse_x: Pixels) {
         let bounds = self.volume_bar_bounds.get();
-        let w = f32::from(bounds.size.width).max(1.0);
+        let w = f32::from(bounds.size.width);
+        if w <= 1.0 {
+            return;
+        }
         let rel = ((f32::from(mouse_x - bounds.origin.x)) / w).clamp(0.0, 1.0) as f64;
         if let Some(sess) = self.session.as_ref() {
+            if rel > 0.0 && self.snapshot.muted {
+                sess.player.set_muted(false);
+            }
             sess.player.set_volume(rel * 100.0);
         }
     }
@@ -693,13 +729,16 @@ impl InbuiltPlayerView {
             }
             "up" => {
                 if let Some(sess) = self.session.as_ref() {
-                    sess.player.set_volume(self.snapshot.volume + 5.0);
+                    if self.snapshot.muted {
+                        sess.player.set_muted(false);
+                    }
+                    sess.player.set_volume((self.snapshot.volume + 5.0).clamp(0.0, 100.0));
                 }
                 cx.stop_propagation();
             }
             "down" => {
                 if let Some(sess) = self.session.as_ref() {
-                    sess.player.set_volume(self.snapshot.volume - 5.0);
+                    sess.player.set_volume((self.snapshot.volume - 5.0).clamp(0.0, 100.0));
                 }
                 cx.stop_propagation();
             }
@@ -714,6 +753,8 @@ impl InbuiltPlayerView {
                 if self.info_panel_open {
                     self.subtitles_menu_open = false;
                     self.audio_menu_open = false;
+                    self.episodes_drawer_open = false;
+                    self.season_dropdown_open = false;
                 }
                 cx.notify();
                 cx.stop_propagation();
@@ -723,6 +764,8 @@ impl InbuiltPlayerView {
                 if self.subtitles_menu_open {
                     self.audio_menu_open = false;
                     self.info_panel_open = false;
+                    self.episodes_drawer_open = false;
+                    self.season_dropdown_open = false;
                 }
                 cx.notify();
                 cx.stop_propagation();
@@ -731,6 +774,11 @@ impl InbuiltPlayerView {
                 if self.has_series_episodes() {
                     self.episodes_drawer_open = !self.episodes_drawer_open;
                     self.season_dropdown_open = false;
+                    if self.episodes_drawer_open {
+                        self.subtitles_menu_open = false;
+                        self.audio_menu_open = false;
+                        self.info_panel_open = false;
+                    }
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -785,7 +833,9 @@ impl Focusable for InbuiltPlayerView {
 impl Render for InbuiltPlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.focus_handle.is_focused(window) {
+            if self.app_state.read(cx).active_modal.is_none() {
             self.focus_handle.focus(window);
+        }
         }
 
         self.pull_pending_frame(window, cx);
@@ -879,6 +929,13 @@ impl Render for InbuiltPlayerView {
                     cx.notify();
                 }
             }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.dragging_seek || this.dragging_volume {
+                    this.dragging_seek = false;
+                    this.dragging_volume = false;
+                    cx.notify();
+                }
+            }))
             // Video frame surface
             .child(
                 div()
@@ -923,8 +980,8 @@ impl Render for InbuiltPlayerView {
                         viewport_px: self.viewport_px.clone(),
                     }),
             )
-            // Initial loading / buffering spinner overlay
-            .when(snap.buffering || !snap.file_loaded, |root| {
+            // Initial loading / buffering spinner overlay (suppressed on error)
+            .when(snap.error.is_none() && (snap.buffering || !snap.file_loaded), |root| {
                 root.child(
                     div()
                         .absolute()
@@ -1636,7 +1693,9 @@ impl InbuiltPlayerView {
             .cloned()
             .collect();
         let sub_off = sub_tracks.iter().all(|t| !t.selected);
-        let (_, _, _, _) = sub_style.background.mpv_params();
+        let sub_pop_max_h = (metrics.vh - metrics.s(102.) - metrics.s(76.))
+            .max(200.)
+            .min(metrics.s(540.));
         let preview_bg = match sub_style.background {
             SubtitleBgStyle::Outline => gpui::rgba(0x00000000),
             SubtitleBgStyle::Shadow => gpui::rgba(0x00000055),
@@ -1656,8 +1715,8 @@ impl InbuiltPlayerView {
             .absolute()
             .bottom(px(metrics.s(102.)))
             .right(px(metrics.s(28.)))
-            .w(px(metrics.s(376.)))
-            .max_h(px(metrics.s(540.)))
+            .w(px(metrics.s(376.).min((metrics.vw - metrics.s(56.)).max(260.))))
+            .max_h(px(sub_pop_max_h))
             .overflow_y_scroll()
             .p(px(16.))
             .rounded(radii::modal())
@@ -2333,61 +2392,64 @@ impl InbuiltPlayerView {
                             }))
                             .child(icon(IconName::X, 13., colors::text_muted())),
                     )
-                    // Season picker popover
+                    // Season picker popover (deferred so episode carousel doesn't paint over it)
                     .when(self.season_dropdown_open && !self.seasons.is_empty(), |hdr| {
                         hdr.child(
-                            div()
-                                .id("ip-ep-season-menu")
-                                .absolute()
-                                .top(px(34.))
-                                .left_0()
-                                .w(px(210.))
-                                .max_h(px(210.))
-                                .overflow_y_scroll()
-                                .p(px(6.))
-                                .rounded(px(10.))
-                                .bg(gpui::rgba(0x16161CF8))
-                                .border_1()
-                                .border_color(colors::border_medium())
-                                .shadow_2xl()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .children(self.seasons.iter().map(|s| {
-                                    let is_cur = s.id == active_sid;
-                                    let sid = s.id.clone();
-                                    div()
-                                        .id(SharedString::from(format!("ip-ep-s-{}", s.id)))
-                                        .cursor(CursorStyle::PointingHand)
-                                        .px(px(10.))
-                                        .py(px(6.))
-                                        .rounded(px(7.))
-                                        .bg(if is_cur {
-                                            gpui::rgba(0xFFFFFF1F)
-                                        } else {
-                                            gpui::rgba(0xFFFFFF00)
-                                        })
-                                        .hover(|st| st.bg(gpui::rgba(0xFFFFFF16)))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_size(px(12.))
-                                        .font_weight(if is_cur {
-                                            gpui::FontWeight::BOLD
-                                        } else {
-                                            gpui::FontWeight::MEDIUM
-                                        })
-                                        .text_color(colors::white())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.touch_activity();
-                                            this.load_drawer_season(sid.clone(), cx);
-                                        }))
-                                        .child(div().truncate().child(s.name.clone()))
-                                        .when(is_cur, |d| {
-                                            d.child(icon(IconName::Check, 12., colors::white()))
-                                        })
-                                })),
+                            gpui::deferred(
+                                div()
+                                    .id("ip-ep-season-menu")
+                                    .absolute()
+                                    .top(px(34.))
+                                    .left_0()
+                                    .w(px(210.))
+                                    .max_h(px(210.))
+                                    .overflow_y_scroll()
+                                    .p(px(6.))
+                                    .rounded(px(10.))
+                                    .bg(gpui::rgba(0x16161CF8))
+                                    .border_1()
+                                    .border_color(colors::border_medium())
+                                    .shadow_2xl()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .children(self.seasons.iter().map(|s| {
+                                        let is_cur = s.id == active_sid;
+                                        let sid = s.id.clone();
+                                        div()
+                                            .id(SharedString::from(format!("ip-ep-s-{}", s.id)))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .px(px(10.))
+                                            .py(px(6.))
+                                            .rounded(px(7.))
+                                            .bg(if is_cur {
+                                                gpui::rgba(0xFFFFFF1F)
+                                            } else {
+                                                gpui::rgba(0xFFFFFF00)
+                                            })
+                                            .hover(|st| st.bg(gpui::rgba(0xFFFFFF16)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_size(px(12.))
+                                            .font_weight(if is_cur {
+                                                gpui::FontWeight::BOLD
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            })
+                                            .text_color(colors::white())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.touch_activity();
+                                                this.load_drawer_season(sid.clone(), cx);
+                                            }))
+                                            .child(div().truncate().child(s.name.clone()))
+                                            .when(is_cur, |d| {
+                                                d.child(icon(IconName::Check, 12., colors::white()))
+                                            })
+                                    })),
+                            )
+                            .with_priority(3),
                         )
                     }),
             )
@@ -2975,16 +3037,19 @@ fn render_stream_info_popover(
     };
     let file_path = src
         .and_then(|s| s.path.clone())
-        .unwrap_or_else(|| s_info.stream_url.clone());
+        .unwrap_or_else(|| crate::backend::normalizer::redact_url_token(&s_info.stream_url));
     let path_copy = file_path.clone();
+    let max_pop_h = (metrics.vh - metrics.s(78.) - metrics.s(112.))
+        .max(200.)
+        .min(metrics.s(560.));
 
     div()
         .id("ip-info-popover")
         .absolute()
         .top(px(metrics.s(78.)))
         .right(px(metrics.s(28.)))
-        .w(px(metrics.s(430.)))
-        .max_h(px(metrics.s(560.)))
+        .w(px(metrics.s(430.).min((metrics.vw - metrics.s(56.)).max(280.))))
+        .max_h(px(max_pop_h))
         .overflow_y_scroll()
         .p(px(16.))
         .rounded(radii::modal())
@@ -3109,6 +3174,7 @@ fn render_stream_info_popover(
                 .child(
                     div()
                         .id("ip-info-copy-path")
+                        .flex_shrink_0()
                         .cursor(CursorStyle::PointingHand)
                         .size(px(26.))
                         .rounded(px(6.))
@@ -3170,7 +3236,20 @@ impl InbuiltPipView {
                         should_stop = true;
                         return;
                     };
+                    let still_active_pip = this
+                        .app_state
+                        .read(cx)
+                        .active_pip_session
+                        .as_ref()
+                        .map(|p| Arc::ptr_eq(&p.player, &sess.player))
+                        .unwrap_or(false);
+                    if !still_active_pip {
+                        this.mark_transferred_back(cx);
+                        should_stop = true;
+                        return;
+                    }
                     if sess.player.is_stopped() {
+                        this.close_pip(None, cx);
                         should_stop = true;
                         return;
                     }
@@ -3290,6 +3369,14 @@ impl InbuiltPipView {
         window.remove_window();
     }
 
+    pub fn mark_transferred_back(&mut self, cx: &mut Context<Self>) {
+        self.transferred_back = true;
+        self.is_closed = true;
+        if let Some(img) = self.current_frame.take() {
+            cx.drop_image(img, None);
+        }
+    }
+
     fn close_pip(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if self.is_closed {
             return;
@@ -3299,23 +3386,24 @@ impl InbuiltPipView {
         if let Some(img) = self.current_frame.take() {
             cx.drop_image(img, window);
         }
+        let mut stale_win = self.app_state.read(cx).active_pip_window;
         if !self.transferred_back {
             if let Some(sess) = self.session.take() {
                 let pos = self.snapshot.position_secs;
-                self.app_state.update(cx, |state, cx| {
+                stale_win = self.app_state.update(cx, |state, cx| {
                     state.report_session_stopped(&sess, pos);
                     state.active_pip_session = None;
-                    state.active_pip_window = None;
+                    let w = state.active_pip_window.take();
                     state.pip_release_sub = None;
                     sess.player.shutdown();
                     state.load_content(cx);
                     cx.notify();
+                    w
                 });
             }
         }
         if !has_win {
-            let win_opt = self.app_state.read(cx).active_pip_window;
-            if let Some(h) = win_opt {
+            if let Some(h) = stale_win {
                 cx.defer(move |app| {
                     let _ = h.update(app, |_, win, _| win.remove_window());
                 });
@@ -3610,21 +3698,48 @@ impl Render for InbuiltPipView {
                                         .flex()
                                         .items_center()
                                         .gap(px(4.))
-                                        .child(pip_mini_button(
-                                            "pip-play-btn",
-                                            if snap.paused {
-                                                IconName::PlayFilled
-                                            } else {
-                                                IconName::SquareFilled
-                                            },
-                                            12.0,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(sess) = this.session.as_ref() {
-                                                    sess.player.toggle_pause();
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
+                                        .child(
+                                            div()
+                                                .id("pip-play-btn")
+                                                .cursor(CursorStyle::PointingHand)
+                                                .size(px(30.))
+                                                .rounded(radii::pill())
+                                                .bg(gpui::rgba(0xFFFFFF18))
+                                                .hover(|s| s.bg(gpui::rgba(0xFFFFFF2E)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(sess) = this.session.as_ref() {
+                                                        sess.player.toggle_pause();
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(if snap.paused {
+                                                    icon(IconName::PlayFilled, 12.0, colors::white())
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(2.5))
+                                                        .child(
+                                                            div()
+                                                                .w(px(3.0))
+                                                                .h(px(11.0))
+                                                                .rounded(px(1.0))
+                                                                .bg(colors::white()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(3.0))
+                                                                .h(px(11.0))
+                                                                .rounded(px(1.0))
+                                                                .bg(colors::white()),
+                                                        )
+                                                        .into_any_element()
+                                                }),
+                                        )
                                         .child(pip_mini_button(
                                             "pip-back10-btn",
                                             IconName::Rewind10,

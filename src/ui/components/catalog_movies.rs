@@ -229,7 +229,12 @@ pub fn render_movies_catalog(
                             active,
                             move |cx| {
                                 st_g.update(cx, |s, cx| {
-                                    s.movies_genre = if s.movies_genre.as_deref() == Some(&g_clone) {
+                                    let is_same = s
+                                        .movies_genre
+                                        .as_deref()
+                                        .map(|x| x.eq_ignore_ascii_case(&g_clone))
+                                        .unwrap_or(false);
+                                    s.movies_genre = if is_same {
                                         None
                                     } else {
                                         Some(g_clone.clone())

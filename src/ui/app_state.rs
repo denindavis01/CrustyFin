@@ -17,7 +17,7 @@ use crate::backend::{
     },
     mpv_runner,
     normalizer::{
-        build_stream_url, is_probable_local_url, normalize_jellyfin_item, normalize_server_url,
+        is_probable_local_url, normalize_jellyfin_item, normalize_server_url,
         server_host_label, server_urls_equal, set_client_device_id,
     },
 };
@@ -938,6 +938,22 @@ impl CrustyFinState {
 
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.content_generation = self.content_generation.wrapping_add(1);
+        self.pip_release_sub = None;
+        if let Some(prev_player) = self.active_inbuilt_player.take() {
+            if let Some((prev_sess, pos)) = prev_player.update(cx, |v, cx| v.close_from_state(cx)) {
+                self.report_session_stopped(&prev_sess, pos);
+            }
+        }
+        if let Some(prev_pip) = self.active_pip_session.take() {
+            prev_pip.player.shutdown();
+        }
+        if let Some(prev_win) = self.active_pip_window.take() {
+            cx.defer(move |app| {
+                let _ = prev_win.update(app, |_, win, _| {
+                    win.remove_window();
+                });
+            });
+        }
         if let Some(sess) = &self.active_session {
             let jf = self.jellyfin.clone();
             let u = sess.server_url.clone();
@@ -1476,9 +1492,21 @@ impl CrustyFinState {
         cx.notify();
     }
 
+    pub fn dismiss_settings_modal(&mut self, cx: &mut Context<Self>) {
+        if self.active_session.is_some() {
+            self.active_modal = None;
+            cx.notify();
+        } else if !self.saved_servers.is_empty() {
+            self.open_profile_switcher(false, None, cx);
+        } else {
+            self.active_modal = Some(ActiveModal::StartupWizard);
+            cx.notify();
+        }
+    }
+
     pub fn refresh_current_view(&mut self, cx: &mut Context<Self>) {
-        if let Some(details) = self.selected_media_for_details.clone() {
-            self.refresh_metadata_for(details, cx);
+        if self.selected_media_for_details.is_some() {
+            self.reload_active_item_after_edit(cx);
             return;
         }
         match self.active_view_category() {
@@ -1533,18 +1561,11 @@ impl CrustyFinState {
         cx.notify();
 
         let Some(sess) = self.active_session.clone() else {
+            self.details_loading = false;
+            cx.notify();
             return;
         };
-        let target_id = if item
-            .media_type
-            .as_deref()
-            .map(|t| t.eq_ignore_ascii_case("Episode"))
-            .unwrap_or(false)
-        {
-            item.id.clone()
-        } else {
-            item.id.clone()
-        };
+        let target_id = item.id.clone();
 
         let jf = self.jellyfin.clone();
         let url = sess.server_url;
@@ -1651,15 +1672,19 @@ impl CrustyFinState {
         self.details_episodes_unwatched_only = false;
         self.details_episode_chunk = None;
         self.details_episodes_loading = true;
-        cx.notify();
 
         let Some(sess) = self.active_session.clone() else {
+            self.details_episodes_loading = false;
+            cx.notify();
             return;
         };
+        cx.notify();
         let jf = self.jellyfin.clone();
         let url = sess.server_url;
         let uid = sess.user_id;
         let tok = sess.token;
+        let expected_series_id = series_id.clone();
+        let expected_season_id = season_id.clone();
 
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let eps = crate::tokio_rt::run_tokio(async move {
@@ -1669,10 +1694,26 @@ impl CrustyFinState {
             .await;
 
             let _ = this.update(cx, |state, cx| {
+                let matches_series = state
+                    .selected_media_for_details
+                    .as_ref()
+                    .map(|d| d.id == expected_series_id)
+                    .unwrap_or(false);
+                let matches_season =
+                    state.selected_season_id.as_deref() == Some(expected_season_id.as_str());
+                if !matches_series || !matches_season {
+                    return;
+                }
                 state.details_episodes_loading = false;
-                if let Ok(list) = eps {
-                    state.details_episode_chunk = Self::default_episode_chunk(&list);
-                    state.details_episodes = list;
+                match eps {
+                    Ok(list) => {
+                        state.details_episode_chunk = Self::default_episode_chunk(&list);
+                        state.details_episodes = list;
+                    }
+                    Err(err) => {
+                        state.details_episodes.clear();
+                        state.show_toast(format!("Failed loading season episodes: {err:#}"), true, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1849,7 +1890,7 @@ impl CrustyFinState {
         .detach();
     }
 
-    fn apply_watched_locally(&mut self, item_id: &str, is_played: bool) {
+    pub fn apply_watched_locally(&mut self, item_id: &str, is_played: bool) {
         let update_vec = |items: &mut Vec<MediaItem>| {
             for m in items.iter_mut() {
                 if m.id == item_id {
@@ -1881,6 +1922,9 @@ impl CrustyFinState {
         if let Some(d) = self.selected_media_for_details.as_mut() {
             if d.id == item_id {
                 d.is_played = Some(is_played);
+                if is_played {
+                    d.playback_position_seconds = Some(0);
+                }
             }
         }
     }
@@ -2085,7 +2129,11 @@ impl CrustyFinState {
         cx: &mut Context<Self>,
     ) {
         self.pip_release_sub = None;
-        self.active_pip_session = None;
+        if let Some(prev_pip) = self.active_pip_session.take() {
+            if !Arc::ptr_eq(&prev_pip.player, &session.player) {
+                prev_pip.player.shutdown();
+            }
+        }
         if let Some(prev_win) = self.active_pip_window.take() {
             cx.defer(move |app| {
                 let _ = prev_win.update(app, |_, win, _| {
@@ -2199,21 +2247,13 @@ impl CrustyFinState {
             None
         };
 
-        let stream_url = if is_audio {
-            format!(
-                "{}/Audio/{}/stream?Static=true&api_key={}",
-                normalize_server_url(&sess.server_url),
-                item.id,
-                sess.token
-            )
-        } else {
-            build_stream_url(
-                &sess.server_url,
-                &item.id,
-                resolved_source_id.as_deref(),
-                &sess.token,
-            )
-        };
+        let stream_url = crate::backend::normalizer::build_stream_url_with_options(
+            &sess.server_url,
+            &item.id,
+            resolved_source_id.as_deref(),
+            None,
+            is_audio,
+        );
 
         let start_secs = if resume {
             item.playback_position_seconds.filter(|&s| s > 5).map(|s| s as u64)

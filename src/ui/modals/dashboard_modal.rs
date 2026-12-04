@@ -21,6 +21,7 @@ pub struct ServerDashboardModal {
     app_state: Entity<CrustyFinState>,
     tab: DashboardTab,
     loading: bool,
+    fetching: bool,
     sessions: Vec<ServerSessionInfo>,
     tasks: Vec<ScheduledTaskInfo>,
     logs: Vec<ActivityLogEntry>,
@@ -28,6 +29,7 @@ pub struct ServerDashboardModal {
     virtual_folders: Vec<ServerVirtualFolder>,
     last_refreshed: String,
     error_msg: Option<String>,
+    pending_confirm: Option<String>,
 }
 
 impl ServerDashboardModal {
@@ -36,6 +38,7 @@ impl ServerDashboardModal {
             app_state,
             tab: DashboardTab::Sessions,
             loading: true,
+            fetching: false,
             sessions: Vec::new(),
             tasks: Vec::new(),
             logs: Vec::new(),
@@ -43,6 +46,7 @@ impl ServerDashboardModal {
             virtual_folders: Vec::new(),
             last_refreshed: Local::now().format("%-I:%M:%S %p").to_string(),
             error_msg: None,
+            pending_confirm: None,
         };
         this.refresh_all(cx);
 
@@ -64,12 +68,16 @@ impl ServerDashboardModal {
     }
 
     fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        if self.fetching {
+            return;
+        }
         let Some(sess) = self.app_state.read(cx).active_session.clone() else {
             self.loading = false;
-            self.error_msg = Some("No active server session".into());
+            self.error_msg = Some("No active Jellyfin session".to_string());
             cx.notify();
             return;
         };
+        self.fetching = true;
         let jf = self.app_state.read(cx).jellyfin.clone();
         let url = sess.server_url;
         let tok = sess.token;
@@ -87,24 +95,36 @@ impl ServerDashboardModal {
 
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
+                this.fetching = false;
                 let (s_r, t_r, a_r, i_r, v_r) = out;
-                if let Ok(list) = s_r {
-                    this.sessions = list;
+                let mut first_err: Option<String> = None;
+                match s_r {
+                    Ok(list) => this.sessions = list,
+                    Err(e) if first_err.is_none() => first_err = Some(format!("{:#}", e)),
+                    Err(_) => {}
                 }
-                if let Ok(list) = t_r {
-                    this.tasks = list;
+                match t_r {
+                    Ok(list) => this.tasks = list,
+                    Err(e) if first_err.is_none() => first_err = Some(format!("{:#}", e)),
+                    Err(_) => {}
                 }
-                if let Ok(list) = a_r {
-                    this.logs = list;
+                match a_r {
+                    Ok(list) => this.logs = list,
+                    Err(e) if first_err.is_none() => first_err = Some(format!("{:#}", e)),
+                    Err(_) => {}
                 }
-                if let Ok(info) = i_r {
-                    this.system_info = Some(info);
+                match i_r {
+                    Ok(info) => this.system_info = Some(info),
+                    Err(e) if first_err.is_none() => first_err = Some(format!("{:#}", e)),
+                    Err(_) => {}
                 }
-                if let Ok(vf) = v_r {
-                    this.virtual_folders = vf;
+                match v_r {
+                    Ok(vf) => this.virtual_folders = vf,
+                    Err(e) if first_err.is_none() => first_err = Some(format!("{:#}", e)),
+                    Err(_) => {}
                 }
                 this.last_refreshed = Local::now().format("%-I:%M:%S %p").to_string();
-                this.error_msg = None;
+                this.error_msg = first_err;
                 cx.notify();
             });
         })
@@ -112,6 +132,13 @@ impl ServerDashboardModal {
     }
 
     fn revoke_session(&mut self, device_id: String, cx: &mut Context<Self>) {
+        let confirm_key = format!("sess:{}", device_id);
+        if self.pending_confirm.as_deref() != Some(confirm_key.as_str()) {
+            self.pending_confirm = Some(confirm_key);
+            cx.notify();
+            return;
+        }
+        self.pending_confirm = None;
         let Some(sess) = self.app_state.read(cx).active_session.clone() else {
             return;
         };
@@ -148,14 +175,22 @@ impl ServerDashboardModal {
     }
 
     fn toggle_task(&mut self, task: ScheduledTaskInfo, cx: &mut Context<Self>) {
+        let confirm_key = format!("task:{}", task.id);
+        if self.pending_confirm.as_deref() != Some(confirm_key.as_str()) {
+            self.pending_confirm = Some(confirm_key);
+            cx.notify();
+            return;
+        }
+        self.pending_confirm = None;
         let Some(sess) = self.app_state.read(cx).active_session.clone() else {
             return;
         };
         let jf = self.app_state.read(cx).jellyfin.clone();
         let tid = task.id.clone();
         let running = task.state.eq_ignore_ascii_case("Running");
+        let app_state = self.app_state.clone();
         cx.spawn(async move |this, cx| {
-            let _ = crate::tokio_rt::run_tokio(async move {
+            let res = crate::tokio_rt::run_tokio(async move {
                 if running {
                     jf.stop_scheduled_task(&sess.server_url, &tid, &sess.token).await
                 } else {
@@ -163,6 +198,11 @@ impl ServerDashboardModal {
                 }
             })
             .await;
+            if let Err(e) = res {
+                let _ = app_state.update(cx, |st, cx| {
+                    st.show_toast(format!("Task control failed: {:#}", e), true, cx);
+                });
+            }
             let _ = this.update(cx, |this, cx| this.refresh_all(cx));
         })
         .detach();
@@ -208,6 +248,7 @@ impl Render for ServerDashboardModal {
                     .w(px(900.))
                     .max_w_full()
                     .max_h(px(780.))
+                    .max_h_full()
                     .rounded(radii::modal())
                     .bg(colors::modal_dashboard())
                     .border_1()
@@ -379,22 +420,27 @@ impl Render for ServerDashboardModal {
                             .border_b_1()
                             .border_color(colors::border_faint())
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
                             .child(dash_tab("dt-sess", "Active Sessions", IconName::Activity, self.tab == DashboardTab::Sessions, cx.listener(|this, _, _, cx| {
                                 this.tab = DashboardTab::Sessions;
+                                this.pending_confirm = None;
                                 cx.notify();
                             })))
                             .child(dash_tab("dt-task", "Scheduled Tasks", IconName::Clock, self.tab == DashboardTab::Tasks, cx.listener(|this, _, _, cx| {
                                 this.tab = DashboardTab::Tasks;
+                                this.pending_confirm = None;
                                 cx.notify();
                             })))
                             .child(dash_tab("dt-act", "Activity Log", IconName::Users, self.tab == DashboardTab::Activity, cx.listener(|this, _, _, cx| {
                                 this.tab = DashboardTab::Activity;
+                                this.pending_confirm = None;
                                 cx.notify();
                             })))
                             .child(dash_tab("dt-sys", "System & Storage", IconName::HardDrive, self.tab == DashboardTab::System, cx.listener(|this, _, _, cx| {
                                 this.tab = DashboardTab::System;
+                                this.pending_confirm = None;
                                 cx.notify();
                             }))),
                     )
@@ -403,11 +449,26 @@ impl Render for ServerDashboardModal {
                         div()
                             .id("dash-scroll-body")
                             .flex_1()
+                            .min_h(px(0.))
                             .overflow_y_scroll()
                             .p(px(24.))
                             .flex()
                             .flex_col()
                             .gap(px(16.))
+                            .when_some(self.error_msg.as_ref(), |body, err| {
+                                body.child(
+                                    div()
+                                        .px(px(12.))
+                                        .py(px(8.))
+                                        .rounded(radii::control())
+                                        .bg(colors::red_tint())
+                                        .border_1()
+                                        .border_color(colors::red_border())
+                                        .text_size(px(12.))
+                                        .text_color(colors::red_light())
+                                        .child(err.clone()),
+                                )
+                            })
                             .map(|body| match self.tab {
                                 DashboardTab::Sessions => body.child(self.render_sessions(cx)),
                                 DashboardTab::Tasks => body.child(self.render_tasks(cx)),
@@ -576,9 +637,12 @@ impl ServerDashboardModal {
                                     })
                                     .when(!is_self, |r| {
                                         r.when_some(revoke_dev_id, |r, dev_id| {
+                                            let confirming = self.pending_confirm.as_deref()
+                                                == Some(format!("sess:{}", dev_id).as_str());
                                             r.child(
                                                 div()
-                                                    .id(SharedString::from(format!("dash-revoke-sess-{}", idx)))
+                                                    .id(SharedString::from(format!("dash-revoke-sess-{}-{}", idx, dev_id)))
+                                                    .flex_shrink_0()
                                                     .cursor(CursorStyle::PointingHand)
                                                     .px(px(8.))
                                                     .py(px(3.))
@@ -593,7 +657,7 @@ impl ServerDashboardModal {
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.revoke_session(dev_id.clone(), cx);
                                                     }))
-                                                    .child("End"),
+                                                    .child(if confirming { "Confirm?" } else { "End" }),
                                             )
                                         })
                                     }),
@@ -745,20 +809,23 @@ impl ServerDashboardModal {
                                 )
                             }),
                     )
-                    .child(
+                    .child({
+                        let confirming_task = self.pending_confirm.as_deref()
+                            == Some(format!("task:{}", task.id).as_str());
                         div()
                             .id(SharedString::from(format!("dtask-{}", task.id)))
+                            .flex_shrink_0()
                             .cursor(CursorStyle::PointingHand)
                             .h(px(32.))
                             .px(px(12.))
                             .rounded(radii::pill())
-                            .bg(if running {
+                            .bg(if running || confirming_task {
                                 colors::red_tint()
                             } else {
                                 colors::pill_surface()
                             })
                             .border_1()
-                            .border_color(if running {
+                            .border_color(if running || confirming_task {
                                 colors::red_border()
                             } else {
                                 colors::border_medium()
@@ -768,7 +835,7 @@ impl ServerDashboardModal {
                             .gap(px(6.))
                             .text_size(px(11.))
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(if running {
+                            .text_color(if running || confirming_task {
                                 colors::red_light()
                             } else {
                                 colors::white()
@@ -783,14 +850,20 @@ impl ServerDashboardModal {
                                     IconName::PlayFilled
                                 },
                                 10.,
-                                if running {
+                                if running || confirming_task {
                                     colors::red_light()
                                 } else {
                                     colors::emerald_light()
                                 },
                             ))
-                            .child(if running { "Stop" } else { "Run" }),
-                    )
+                            .child(if confirming_task {
+                                "Confirm?"
+                            } else if running {
+                                "Stop"
+                            } else {
+                                "Run"
+                            })
+                    })
             }))
     }
 

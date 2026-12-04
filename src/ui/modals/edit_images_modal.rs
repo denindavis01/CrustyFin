@@ -52,9 +52,11 @@ pub struct EditImagesModal {
     downloading_urls: HashSet<String>,
     downloaded_urls: HashSet<String>,
 
-    // Direct URL modal prompt
+    // Direct URL modal prompt & safety state
     url_prompt_type: Option<String>,
     url_input: Entity<TextInput>,
+    remote_generation: u64,
+    confirm_delete_key: Option<String>,
 }
 
 impl EditImagesModal {
@@ -87,6 +89,8 @@ impl EditImagesModal {
             downloaded_urls: HashSet::new(),
             url_prompt_type: None,
             url_input,
+            remote_generation: 0,
+            confirm_delete_key: None,
         };
         this.load_local_images(cx);
         this
@@ -111,8 +115,15 @@ impl EditImagesModal {
 
             let _ = this.update(cx, |this, cx| {
                 this.loading_local = false;
-                if let Ok(list) = res {
-                    this.local_images = list;
+                match res {
+                    Ok(list) => {
+                        this.local_images = list;
+                    }
+                    Err(e) => {
+                        this.app_state.update(cx, |s, cx| {
+                            s.show_toast(format!("Failed loading local images: {:#}", e), true, cx);
+                        });
+                    }
                 }
                 cx.notify();
             });
@@ -136,6 +147,8 @@ impl EditImagesModal {
         let all_lang = self.include_all_languages;
         let prov = self.search_provider.clone();
 
+        self.remote_generation = self.remote_generation.wrapping_add(1);
+        let expected_gen = self.remote_generation;
         self.loading_remote = true;
         cx.notify();
 
@@ -154,11 +167,22 @@ impl EditImagesModal {
             .await;
 
             let _ = this.update(cx, |this, cx| {
+                if this.remote_generation != expected_gen {
+                    return;
+                }
                 this.loading_remote = false;
-                if let Ok(r) = res {
-                    this.remote_images = r.images;
-                    if !r.providers.is_empty() {
-                        this.available_providers = r.providers;
+                match res {
+                    Ok(r) => {
+                        this.remote_images = r.images;
+                        if !r.providers.is_empty() {
+                            this.available_providers = r.providers;
+                        }
+                    }
+                    Err(e) => {
+                        this.remote_images.clear();
+                        this.app_state.update(cx, |s, cx| {
+                            s.show_toast(format!("Failed searching remote artwork: {:#}", e), true, cx);
+                        });
                     }
                 }
                 cx.notify();
@@ -206,7 +230,7 @@ impl EditImagesModal {
                         this.load_local_images(cx);
                         this.app_state.update(cx, |s, cx| {
                             s.show_toast("Image saved to Jellyfin library", false, cx);
-                            s.load_content(cx);
+                            s.reload_active_item_after_edit(cx);
                         });
                     }
                     Err(e) => {
@@ -222,6 +246,16 @@ impl EditImagesModal {
     }
 
     fn delete_local_image(&mut self, img_type: String, idx: Option<i32>, cx: &mut Context<Self>) {
+        let confirm_key = format!("{}:{}", img_type, idx.map(|i| i.to_string()).unwrap_or_default());
+        if self.confirm_delete_key.as_deref() != Some(confirm_key.as_str()) {
+            self.confirm_delete_key = Some(confirm_key);
+            self.app_state.update(cx, |s, cx| {
+                s.show_toast("Click delete again to permanently remove this artwork", false, cx);
+            });
+            cx.notify();
+            return;
+        }
+        self.confirm_delete_key = None;
         let Some(sess) = self.app_state.read(cx).active_session.clone() else {
             return;
         };
@@ -234,13 +268,20 @@ impl EditImagesModal {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                if res.is_ok() {
-                    this.cache_bust += 1;
-                    this.load_local_images(cx);
-                    this.app_state.update(cx, |s, cx| {
-                        s.show_toast("Deleted image", false, cx);
-                        s.load_content(cx);
-                    });
+                match res {
+                    Ok(_) => {
+                        this.cache_bust += 1;
+                        this.load_local_images(cx);
+                        this.app_state.update(cx, |s, cx| {
+                            s.show_toast("Deleted image", false, cx);
+                            s.reload_active_item_after_edit(cx);
+                        });
+                    }
+                    Err(e) => {
+                        this.app_state.update(cx, |s, cx| {
+                            s.show_toast(format!("Failed deleting image: {:#}", e), true, cx);
+                        });
+                    }
                 }
                 cx.notify();
             });
@@ -274,6 +315,7 @@ impl Render for EditImagesModal {
                     .w(px(1080.))
                     .max_w_full()
                     .max_h(px(800.))
+                    .max_h_full()
                     .rounded(radii::modal())
                     .bg(colors::modal_edit_images())
                     .border_1()
@@ -465,10 +507,17 @@ impl Render for EditImagesModal {
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(colors::black())
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            let url = this.url_input.read(cx).text().trim().to_string();
-                                            if !url.is_empty() {
-                                                this.download_image(utype.clone(), url, None, cx);
-                                                this.url_prompt_type = None;
+                                            let raw_url = this.url_input.read(cx).text().trim().to_string();
+                                            match crate::backend::normalizer::validate_remote_image_url(&raw_url) {
+                                                Ok(valid_url) => {
+                                                    this.download_image(utype.clone(), valid_url, None, cx);
+                                                    this.url_prompt_type = None;
+                                                }
+                                                Err(err) => {
+                                                    this.app_state.update(cx, |s, cx| {
+                                                        s.show_toast(err, true, cx);
+                                                    });
+                                                }
                                             }
                                         }))
                                         .child("Apply"),

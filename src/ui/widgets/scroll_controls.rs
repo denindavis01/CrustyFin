@@ -18,7 +18,7 @@ pub fn horizontal_scroll_arrows(
     let cur_x = f32::from(scroll_handle.offset().x);
     let max_w = f32::from(scroll_handle.max_offset().width).max(0.0);
     let at_start = cur_x >= -2.0;
-    let at_end = max_w > 2.0 && -cur_x >= max_w - 2.0;
+    let at_end = max_w <= 2.0 || -cur_x >= max_w - 2.0;
 
     let prev_hover_key = prev_btn_id.to_string();
     let next_hover_key = next_btn_id.to_string();

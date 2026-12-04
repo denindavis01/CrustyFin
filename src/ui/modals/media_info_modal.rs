@@ -10,6 +10,7 @@ pub struct MediaInfoModal {
     item_id: String,
     details: Option<MediaItem>,
     loading: bool,
+    error_msg: Option<String>,
 }
 
 impl MediaInfoModal {
@@ -27,6 +28,7 @@ impl MediaInfoModal {
             item_id: item_id.clone(),
             details: preloaded.clone(),
             loading: preloaded.is_none(),
+            error_msg: None,
         };
 
         if preloaded.is_none() {
@@ -52,8 +54,14 @@ impl MediaInfoModal {
 
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
-                if let Ok(m) = res {
-                    this.details = Some(m);
+                match res {
+                    Ok(m) => {
+                        this.details = Some(m);
+                        this.error_msg = None;
+                    }
+                    Err(e) => {
+                        this.error_msg = Some(format!("Failed loading media info: {:#}", e));
+                    }
                 }
                 cx.notify();
             });
@@ -87,6 +95,7 @@ impl Render for MediaInfoModal {
                     .w(px(768.))
                     .max_w_full()
                     .max_h(px(760.))
+                    .max_h_full()
                     .rounded(radii::modal())
                     .bg(colors::modal_media_info())
                     .border_1()
@@ -176,12 +185,30 @@ impl Render for MediaInfoModal {
                                             .py(px(48.))
                                             .text_center()
                                             .text_size(px(13.))
-                                            .text_color(colors::text_muted())
-                                            .child("No stream telemetry available."),
+                                            .text_color(if self.error_msg.is_some() {
+                                                colors::red_light()
+                                            } else {
+                                                colors::text_muted()
+                                            })
+                                            .child(
+                                                self.error_msg
+                                                    .clone()
+                                                    .unwrap_or_else(|| "No stream telemetry available.".into()),
+                                            ),
                                     );
                                 };
 
-                                let src = item.media_sources.as_ref().and_then(|v| v.first());
+                                let selected_src_id = self
+                                    .app_state
+                                    .read(cx)
+                                    .selected_media_source_id
+                                    .clone();
+                                let src = item.media_sources.as_ref().and_then(|v| {
+                                    selected_src_id
+                                        .as_deref()
+                                        .and_then(|sid| v.iter().find(|s| s.id == sid))
+                                        .or_else(|| v.first())
+                                });
                                 let streams = src
                                     .map(|s| s.media_streams.as_slice())
                                     .or(item.media_streams.as_deref())
@@ -199,10 +226,11 @@ impl Render for MediaInfoModal {
                                     .filter(|t| t.stream_type.eq_ignore_ascii_case("Subtitle"))
                                     .collect();
 
-                                let path_str = src
-                                    .and_then(|s| s.path.clone())
-                                    .unwrap_or_else(|| "Remote Stream".into());
-                                let path_copy = path_str.clone();
+                                let real_path = src.and_then(|s| s.path.clone()).filter(|p| !p.trim().is_empty());
+                                let path_str = real_path
+                                    .clone()
+                                    .unwrap_or_else(|| "Remote Stream (server path unavailable)".into());
+                                let path_copy = real_path;
 
                                 body.flex()
                                     .flex_col()
@@ -267,26 +295,29 @@ impl Render for MediaInfoModal {
                                                             .truncate()
                                                             .child(path_str),
                                                     )
-                                                    .child(
-                                                        div()
-                                                            .id("mi-copy-path")
-                                                            .cursor(CursorStyle::PointingHand)
-                                                            .size(px(28.))
-                                                            .rounded(px(6.))
-                                                            .bg(colors::pill_surface())
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                                    path_copy.clone(),
-                                                                ));
-                                                                this.app_state.update(cx, |s, cx| {
-                                                                    s.show_toast("Copied server file path", false, cx);
-                                                                });
-                                                            }))
-                                                            .child(icon(IconName::Copy, 12., colors::text_muted())),
-                                                    ),
+                                                    .when_some(path_copy, |row, p_copy| {
+                                                        row.child(
+                                                            div()
+                                                                .id("mi-copy-path")
+                                                                .flex_shrink_0()
+                                                                .cursor(CursorStyle::PointingHand)
+                                                                .size(px(28.))
+                                                                .rounded(px(6.))
+                                                                .bg(colors::pill_surface())
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                                                        p_copy.clone(),
+                                                                    ));
+                                                                    this.app_state.update(cx, |s, cx| {
+                                                                        s.show_toast("Copied server file path", false, cx);
+                                                                    });
+                                                                }))
+                                                                .child(icon(IconName::Copy, 12., colors::text_muted())),
+                                                        )
+                                                    }),
                                             ),
                                     )
                                     // Video Streams
@@ -317,8 +348,12 @@ impl Render for MediaInfoModal {
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
+                                                        .gap(px(12.))
                                                         .child(
                                                             div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
                                                                 .text_size(px(13.))
                                                                 .font_weight(gpui::FontWeight::BOLD)
                                                                 .text_color(colors::white())
@@ -330,6 +365,7 @@ impl Render for MediaInfoModal {
                                                         )
                                                         .child(
                                                             div()
+                                                                .flex_shrink_0()
                                                                 .font_family(theme::FONT_MONO)
                                                                 .text_size(px(11.))
                                                                 .text_color(colors::text_muted())

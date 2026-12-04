@@ -607,11 +607,15 @@ impl TextInput {
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        let a = self.offset_from_utf16(range_utf16.start);
+        let b = self.offset_from_utf16(range_utf16.end);
+        a.min(b)..a.max(b)
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+        let a = self.offset_to_utf16(range.start);
+        let b = self.offset_to_utf16(range.end);
+        a.min(b)..a.max(b)
     }
 }
 
@@ -625,7 +629,12 @@ impl EntityInputHandler for TextInput {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
-        Some(self.content[range].to_string())
+        if self.is_password {
+            let masked_count = self.content[range].chars().count();
+            Some("•".repeat(masked_count))
+        } else {
+            Some(self.content[range].to_string())
+        }
     }
 
     fn selected_text_range(
@@ -661,11 +670,16 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
+        let raw_range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        let start = raw_range.start.min(raw_range.end).min(self.content.len());
+        let end = raw_range.start.max(raw_range.end).min(self.content.len());
+        let start = if self.content.is_char_boundary(start) { start } else { 0 };
+        let end = if self.content.is_char_boundary(end) { end } else { self.content.len() };
+        let range = start.min(end)..start.max(end);
 
         let clean_insert = new_text.replace(['\r', '\n'], "");
         self.content = format!(
@@ -690,11 +704,16 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
+        let raw_range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        let start = raw_range.start.min(raw_range.end).min(self.content.len());
+        let end = raw_range.start.max(raw_range.end).min(self.content.len());
+        let start = if self.content.is_char_boundary(start) { start } else { 0 };
+        let end = if self.content.is_char_boundary(end) { end } else { self.content.len() };
+        let range = start.min(end)..start.max(end);
 
         let clean_insert = new_text.replace(['\r', '\n'], "");
         self.content = format!(
@@ -710,8 +729,13 @@ impl EntityInputHandler for TextInput {
         }
         self.selected_range = new_selected_range_utf16
             .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .map(|r| r.start + range.start..r.end + range.start)
+            .map(|r| {
+                let rel_a = utf16_offset_to_utf8(&clean_insert, r.start);
+                let rel_b = utf16_offset_to_utf8(&clean_insert, r.end);
+                let s = (range.start + rel_a.min(rel_b)).min(self.content.len());
+                let e = (range.start + rel_a.max(rel_b)).min(self.content.len());
+                s.min(e)..s.max(e)
+            })
             .unwrap_or_else(|| {
                 let end = range.start + clean_insert.len();
                 end..end

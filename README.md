@@ -62,8 +62,10 @@ Most desktop media clients either wrap a heavy browser engine that wastes memory
 
 - [Rust](https://rustup.rs/) (stable toolchain)
 - **macOS builds**: **Xcode** installed (required for native macOS builds)
+- **Linux builds**: `pkg-config`, `libssl-dev`, `libasound2-dev`, `libclang-dev`, `libfontconfig-dev`, `libfreetype-dev`, `libvulkan-dev`, `libwayland-dev`, `libx11-dev`, `libx11-xcb-dev`, `libxcb1-dev`, `libxcb-render0-dev`, `libxcb-shape0-dev`, `libxcb-xfixes0-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`
 - **Playback Engine**:
   - **Windows / macOS**: Inbuilt `libmpv` and external MPV CLI can be installed and updated directly from **Settings → MPV Engine & Hardware**, or via a system [MPV](https://mpv.io/) install (`C:\Program Files\MPV Player\mpv.exe` on Windows, `brew install mpv` / `/Applications/mpv.app` on macOS).
+  - **Linux**: Install system `mpv` / `libmpv2` (e.g., `sudo apt install mpv libmpv2`).
 
 ### Run Tests & Development Build
 
@@ -81,6 +83,14 @@ cargo build --release
 ```
 
 The compiled binary is written to `target/release/crustyfin.exe`.
+
+#### Linux (`x86_64`)
+
+```bash
+cargo build --release
+```
+
+The compiled binary is written to `target/release/crustyfin`.
 
 #### macOS (Apple Silicon / Intel / Universal)
 
@@ -107,8 +117,9 @@ The native release binary is written to `target/release/crustyfin`.
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs tests and builds release artifacts on pushes to `main` or manual **workflow_dispatch**:
 - **Windows (`x86_64`)**: `CrustyFin-windows-x86_64.zip` *(with bundled MPV)* and standalone `CrustyFin.exe`
 - **macOS (`arm64` & `x86_64`)**: `CrustyFin-macos-arm64.dmg` / `.app.zip` and `CrustyFin-macos-x64.dmg` / `.app.zip` *(each with bundled `mpv.app`)*
+- **Linux (`x86_64`)**: `CrustyFin-linux-x86_64.tar.gz` *(uses system `mpv` / `libmpv2`)*
 
-Pushing a version tag (e.g. `git tag v0.9.0 && git push origin v0.9.0`) automatically publishes a GitHub Release with all Windows and macOS downloads attached.
+Pushing a version tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) automatically publishes a GitHub Release with all Windows, macOS, and Linux downloads attached.
 
 ## App Data Location
 
@@ -116,6 +127,14 @@ Pushing a version tag (e.g. `git tag v0.9.0 && git push origin v0.9.0`) automati
 - **macOS**: `~/Library/Application Support/CrustyFin`
 - **Linux / Unix**: `$XDG_DATA_HOME/CrustyFin` (or `~/.local/share/CrustyFin`)
 
+## Contributing & Bug Reports
+
+CrustyFin is under active development, with ongoing work focused on playback reliability, customizability (including the upcoming theming engine), and controller ergonomics.
+
+Contributions, bug reports, UX feedback, and feature ideas are welcome:
+- **Found a bug or rough edge?** Open an issue on GitHub with your OS, player mode (`Inbuilt` or external), and steps to reproduce.
+- **Want to contribute?** Fork the repository, create a branch from `main`, verify with `cargo test`, and submit a pull request.
+
 ## License
 
-Private repository. All rights reserved.
+Licensed under the [MIT License](LICENSE).

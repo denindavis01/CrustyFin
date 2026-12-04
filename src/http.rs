@@ -32,19 +32,33 @@ impl reqwest::dns::Resolve for PreferIpv4Resolver {
 }
 
 pub fn build_reqwest_client(request_timeout: Option<Duration>) -> reqwest::Client {
+    build_reqwest_client_with_redirect(request_timeout, true)
+}
+
+pub fn build_reqwest_client_with_redirect(
+    request_timeout: Option<Duration>,
+    follow_redirects: bool,
+) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("CrustyFin/", env!("CARGO_PKG_VERSION")))
         .pool_max_idle_per_host(16)
         .connect_timeout(Duration::from_secs(5))
         .dns_resolver(Arc::new(PreferIpv4Resolver));
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
     if let Some(t) = request_timeout {
         builder = builder.timeout(t);
     }
-    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    builder.build().unwrap_or_else(|err| {
+        log::error!("Failed constructing hardened reqwest client ({err:#}); falling back");
+        reqwest::Client::new()
+    })
 }
 
 pub struct ReqwestHttpClient {
     client: reqwest::Client,
+    no_redirect_client: reqwest::Client,
     user_agent: http_client::http::HeaderValue,
     semaphore: Arc<Semaphore>,
 }
@@ -52,8 +66,10 @@ pub struct ReqwestHttpClient {
 impl ReqwestHttpClient {
     pub fn new() -> Arc<Self> {
         let client = build_reqwest_client(Some(Duration::from_secs(15)));
+        let no_redirect_client = build_reqwest_client_with_redirect(Some(Duration::from_secs(15)), false);
         Arc::new(Self {
             client,
+            no_redirect_client,
             user_agent: http_client::http::HeaderValue::from_static(concat!(
                 "CrustyFin/",
                 env!("CARGO_PKG_VERSION")
@@ -76,13 +92,18 @@ impl HttpClient for ReqwestHttpClient {
         &self,
         mut req: http_client::http::Request<AsyncBody>,
     ) -> BoxFuture<'static, Result<Response<AsyncBody>>> {
-        let client = self.client.clone();
         let semaphore = self.semaphore.clone();
         let follow_redirects = req
             .extensions()
             .get::<RedirectPolicy>()
             .cloned()
             .unwrap_or(RedirectPolicy::FollowAll);
+        let client = match follow_redirects {
+            RedirectPolicy::FollowAll | RedirectPolicy::FollowLimit(1..) => self.client.clone(),
+            RedirectPolicy::NoFollow | RedirectPolicy::FollowLimit(0) => {
+                self.no_redirect_client.clone()
+            }
+        };
 
         crate::tokio_rt::run_tokio(async move {
             let _permit = semaphore.acquire_owned().await?;
@@ -113,7 +134,6 @@ impl HttpClient for ReqwestHttpClient {
                 builder = builder.body(body_bytes);
             }
 
-            let _ = follow_redirects;
             let resp = builder.send().await?;
             let status = http_client::StatusCode::from_u16(resp.status().as_u16())?;
             let mut resp_builder = Response::builder().status(status);

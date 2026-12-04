@@ -460,6 +460,12 @@ impl CrustyFinApp {
                 cx.notify();
                 return;
             }
+            if s.music_view_popover_open {
+                s.music_view_popover_open = false;
+                closed_something = true;
+                cx.notify();
+                return;
+            }
             if let Some(m) = &s.active_modal {
                 let can_dismiss = match m {
                     ActiveModal::StartupWizard => false,
@@ -467,15 +473,26 @@ impl CrustyFinApp {
                     _ => true,
                 };
                 if can_dismiss {
-                    s.active_modal = None;
+                    if matches!(m, ActiveModal::Settings(_)) {
+                        s.dismiss_settings_modal(cx);
+                    } else {
+                        s.active_modal = None;
+                        cx.notify();
+                    }
                     closed_something = true;
-                    cx.notify();
                     return;
                 }
             }
             if s.selected_media_for_details.is_some() {
                 s.close_details(cx);
                 closed_something = true;
+                return;
+            }
+            if s.music_drill_title.is_some() {
+                s.music_drill_title = None;
+                s.music_drill_items.clear();
+                closed_something = true;
+                cx.notify();
                 return;
             }
         });
@@ -490,7 +507,9 @@ impl CrustyFinApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.mounted_modal.is_some() || self.is_any_text_input_focused(window, cx) {
+        let player_open = self.state.read(cx).active_inbuilt_player.is_some();
+        if player_open || self.mounted_modal.is_some() || self.is_any_text_input_focused(window, cx)
+        {
             return;
         }
         if self.state.read(cx).active_session.is_none() {

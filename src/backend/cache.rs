@@ -1,9 +1,114 @@
 #![allow(dead_code)]
 
 use anyhow::Result;
+use base64::Engine as _;
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+const SECRET_DPAPI_PREFIX: &str = "dpapi:v1:";
+
+fn is_sensitive_setting_key(key: &str) -> bool {
+    key == "active_session"
+}
+
+#[cfg(target_os = "windows")]
+fn protect_secret(plaintext: &str) -> String {
+    if plaintext.is_empty() || plaintext.starts_with(SECRET_DPAPI_PREFIX) {
+        return plaintext.to_string();
+    }
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let mut data_bytes = plaintext.as_bytes().to_vec();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: data_bytes.len() as u32,
+        pbData: data_bytes.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok.is_ok() && !out_blob.pbData.is_null() && out_blob.cbData > 0 {
+        let encrypted =
+            unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(encrypted);
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(out_blob.pbData.cast())));
+        }
+        format!("{}{}", SECRET_DPAPI_PREFIX, b64)
+    } else {
+        log::warn!("DPAPI encryption failed; refusing to persist unprotected secret");
+        String::new()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn protect_secret(plaintext: &str) -> String {
+    plaintext.to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn unprotect_secret(stored: &str) -> String {
+    let Some(b64) = stored.strip_prefix(SECRET_DPAPI_PREFIX) else {
+        // Legacy plaintext row prior to DPAPI migration
+        return stored.to_string();
+    };
+    let Ok(mut cipher) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+        return String::new();
+    };
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: cipher.len() as u32,
+        pbData: cipher.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok.is_ok() && !out_blob.pbData.is_null() {
+        let plain_slice =
+            unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+        let out = String::from_utf8_lossy(plain_slice).into_owned();
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(out_blob.pbData.cast())));
+        }
+        out
+    } else {
+        log::warn!("Failed decrypting DPAPI-protected credential");
+        String::new()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn unprotect_secret(stored: &str) -> String {
+    stored
+        .strip_prefix(SECRET_DPAPI_PREFIX)
+        .map(|_| String::new())
+        .unwrap_or_else(|| stored.to_string())
+}
 
 use super::models::{
     CachedItem, JellyfinServer, JellyfinSession, MpvEngineSettings, UserHomePreferences,
@@ -72,14 +177,14 @@ pub fn default_cache_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(private_temp_fallback_base);
 
     #[cfg(target_os = "macos")]
     let base = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
         .map(|home| home.join("Library").join("Application Support"))
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(private_temp_fallback_base);
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let base = std::env::var_os("XDG_DATA_HOME")
@@ -91,9 +196,20 @@ pub fn default_cache_dir() -> PathBuf {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|home| home.join(".local").join("share"))
         })
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(private_temp_fallback_base);
 
     base.join("CrustyFin")
+}
+
+fn private_temp_fallback_base() -> PathBuf {
+    let user_tag = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| format!("uid-{}", std::process::id()));
+    let sanitized: String = user_tag
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    std::env::temp_dir().join(format!("crustyfin-{}", sanitized))
 }
 
 pub fn profile_scoped_key(server_url: &str, user_id_or_name: &str) -> String {
@@ -107,6 +223,10 @@ pub struct CacheManager {
 }
 
 impl CacheManager {
+    fn db_lock(&self) -> MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
     }
@@ -114,9 +234,19 @@ impl CacheManager {
     pub fn new<P: AsRef<Path>>(cache_dir: P) -> Result<Self> {
         let dir = cache_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
 
         let db_path = dir.join("crustyfin_cache.db");
         let conn = Connection::open(&db_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+        }
 
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -170,6 +300,11 @@ impl CacheManager {
         ensure_column(&conn, "saved_servers", "local_url", "TEXT");
         ensure_column(&conn, "saved_servers", "remote_url", "TEXT");
         ensure_column(&conn, "saved_servers", "jellyfin_server_id", "TEXT");
+        // Purge any obsolete GitHub PAT saved before the repository became public.
+        let _ = conn.execute(
+            "DELETE FROM app_settings WHERE key = 'github_update_token'",
+            [],
+        );
 
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
@@ -215,7 +350,7 @@ impl CacheManager {
     }
 
     pub fn insert_media(&self, item: &CachedItem) -> Result<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_lock();
         conn.execute(
             "INSERT INTO media_cache (id, name, media_type, container, primary_image_tag, playback_position_ticks, run_time_ticks, local_path, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -250,7 +385,7 @@ impl CacheManager {
         primary_image_tag: Option<&str>,
     ) -> Result<()> {
         let clean_url = normalize_server_url(server_url);
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_lock();
         let servers = Self::load_servers_with_conn(&conn).unwrap_or_default();
         let matched_server = servers.iter().find(|s| s.matches_url(&clean_url)).or_else(|| {
             server_id.and_then(|sid| {
@@ -308,6 +443,7 @@ impl CacheManager {
             let _ = conn.execute("DELETE FROM server_profiles WHERE id = ?1", params![pid]);
         }
 
+        let protected_token = protect_secret(auth_token);
         conn.execute(
             "INSERT INTO server_profiles (id, server_url, user_id, username, auth_token, server_name, server_id, primary_image_tag, is_active, local_url, remote_url)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)
@@ -326,7 +462,7 @@ impl CacheManager {
                 clean_url,
                 user_id,
                 username,
-                auth_token,
+                protected_token,
                 server_name,
                 server_id,
                 primary_image_tag,
@@ -338,14 +474,15 @@ impl CacheManager {
     }
 
     pub fn get_saved_profiles(&self) -> Result<Vec<JellyfinSession>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_lock();
         let mut stmt = conn.prepare("SELECT server_url, user_id, username, auth_token, server_name, server_id, primary_image_tag, local_url, remote_url FROM server_profiles WHERE is_active = 1")?;
         let rows = stmt.query_map([], |row| {
+            let stored_tok: String = row.get(3)?;
             Ok(JellyfinSession {
                 server_url: row.get(0)?,
                 user_id: row.get(1)?,
                 username: row.get(2)?,
-                token: row.get(3)?,
+                token: unprotect_secret(&stored_tok),
                 server_name: row.get(4)?,
                 server_id: row.get(5)?,
                 primary_image_tag: row.get(6)?,
@@ -362,14 +499,26 @@ impl CacheManager {
     }
 
     pub fn delete_profile(&self, server_url: Option<&str>, user_id: &str) -> Result<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_lock();
         if let Some(url) = server_url {
-            let clean = normalize_server_url(url);
-            let scoped_id = profile_scoped_key(&clean, user_id);
-            conn.execute(
-                "DELETE FROM server_profiles WHERE id = ?1 OR (user_id = ?2 AND lower(server_url) = lower(?3))",
-                params![scoped_id, user_id, clean],
-            )?;
+            let candidate_urls = self.server_candidate_urls_with_conn(&conn, url);
+            let mut stmt = conn.prepare("SELECT id, server_url, local_url, remote_url FROM server_profiles WHERE user_id = ?1")?;
+            let rows: Vec<(String, String, Option<String>, Option<String>)> = stmt
+                .query_map(params![user_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            for (pid, purl, ploc, prem) in rows {
+                let matches = candidate_urls.iter().any(|cand| {
+                    server_urls_equal(&purl, cand)
+                        || ploc.as_deref().map(|l| server_urls_equal(l, cand)).unwrap_or(false)
+                        || prem.as_deref().map(|r| server_urls_equal(r, cand)).unwrap_or(false)
+                });
+                if matches {
+                    conn.execute("DELETE FROM server_profiles WHERE id = ?1", params![pid])?;
+                }
+            }
         } else {
             conn.execute(
                 "DELETE FROM server_profiles WHERE user_id = ?1",
@@ -380,14 +529,14 @@ impl CacheManager {
     }
 
     pub fn clear_profiles(&self) -> Result<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_lock();
         conn.execute("DELETE FROM server_profiles", [])?;
         Ok(())
     }
 
     // Servers
     pub fn get_saved_servers(&self) -> Result<Vec<JellyfinServer>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_lock();
         Self::load_servers_with_conn(&conn)
     }
 
@@ -398,7 +547,7 @@ impl CacheManager {
         normalized.url = active.clone();
         normalized.local_url = local;
         normalized.remote_url = remote;
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_lock();
         Self::save_server_with_conn(&conn, &normalized, &active, None)?;
         Ok(())
     }
@@ -778,7 +927,7 @@ impl CacheManager {
     }
 
     pub fn update_server_ping(&self, server_url: &str, ping_ms: u64, version: &str) -> Result<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_lock();
         let all = Self::load_servers_with_conn(&conn)?;
         for srv in all {
             if srv.matches_url(server_url) {
@@ -792,7 +941,7 @@ impl CacheManager {
     }
 
     pub fn remove_server(&self, server_id_or_url: &str) -> Result<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_lock();
         let all = Self::load_servers_with_conn(&conn)?;
         let mut matching_urls: Vec<String> = Vec::new();
 
@@ -833,31 +982,61 @@ impl CacheManager {
 
     // App Settings
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_lock();
         let mut stmt = conn.prepare("SELECT value FROM app_settings WHERE key = ?1")?;
         let mut rows = stmt.query(params![key])?;
         if let Some(row) = rows.next()? {
             let val: String = row.get(0)?;
-            Ok(Some(val))
+            if is_sensitive_setting_key(key) {
+                Ok(Some(unprotect_secret(&val)))
+            } else {
+                Ok(Some(val))
+            }
         } else {
             Ok(None)
         }
     }
 
     pub fn set_setting(&self, key: &str, val: &str) -> Result<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_lock();
+        let stored = if is_sensitive_setting_key(key) {
+            protect_secret(val)
+        } else {
+            val.to_string()
+        };
         conn.execute(
             "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
-            params![key, val],
+            params![key, stored],
         )?;
         Ok(())
     }
 
     pub fn delete_setting(&self, key: &str) -> Result<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_lock();
         conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
         Ok(())
+    }
+
+    fn server_candidate_urls_with_conn(&self, conn: &Connection, server_url: &str) -> Vec<String> {
+        let mut urls = Vec::new();
+        let clean = normalize_server_url(server_url);
+        if !clean.is_empty() {
+            urls.push(clean.clone());
+        }
+        if let Ok(servers) = Self::load_servers_with_conn(conn) {
+            for srv in servers {
+                if (!clean.is_empty() && srv.matches_url(&clean)) || srv.id == server_url {
+                    for u in [Some(srv.url), srv.local_url, srv.remote_url].into_iter().flatten() {
+                        let cu = normalize_server_url(&u);
+                        if !cu.is_empty() && !urls.iter().any(|x| server_urls_equal(x, &cu)) {
+                            urls.push(cu);
+                        }
+                    }
+                }
+            }
+        }
+        urls
     }
 
     pub fn get_active_session(&self) -> Option<JellyfinSession> {
@@ -975,11 +1154,16 @@ impl CacheManager {
     }
 
     pub fn get_mpv_settings(&self) -> MpvEngineSettings {
-        self.get_setting("mpv_settings")
+        let mut settings: MpvEngineSettings = self
+            .get_setting("mpv_settings")
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.hwdec = super::models::HwdecCapabilities::detect()
+            .resolve_hwdec(&settings.hwdec)
+            .to_string();
+        settings
     }
 
     pub fn set_mpv_settings(&self, settings: &MpvEngineSettings) -> Result<()> {
@@ -1146,6 +1330,39 @@ mod tests {
         let remaining_servers = cache.get_saved_servers().unwrap();
         assert_eq!(remaining_servers.len(), 1);
         assert_eq!(remaining_servers[0].id, saved_lan.id);
+
+        // Profiles encrypt token at rest (DPAPI on Windows) and delete cleanly via either dual-URL
+        cache
+            .save_profile(
+                "http://192.168.2.104:8096",
+                "user-1",
+                "Denin",
+                "tok-secret-xyz",
+                Some("Home"),
+                Some("srv-id"),
+                None,
+            )
+            .unwrap();
+        let loaded_profs = cache.get_saved_profiles().unwrap();
+        assert_eq!(loaded_profs.len(), 1);
+        assert_eq!(loaded_profs[0].token, "tok-secret-xyz");
+        #[cfg(target_os = "windows")]
+        {
+            let raw_db_tok: String = cache
+                .db_lock()
+                .query_row(
+                    "SELECT auth_token FROM server_profiles WHERE user_id = 'user-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(raw_db_tok.starts_with(SECRET_DPAPI_PREFIX));
+            assert!(!raw_db_tok.contains("tok-secret-xyz"));
+        }
+        cache
+            .delete_profile(Some("https://jelly.denindavis.com"), "user-1")
+            .unwrap();
+        assert!(cache.get_saved_profiles().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

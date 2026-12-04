@@ -129,6 +129,7 @@ pub fn set_target(key: &str, target: f32, duration_ms: u64, window: &mut Window,
                             }
                         }
                         if !moving {
+                            store.entries.retain(|_, e| e.target > 0.001 || e.current > 0.001);
                             store.ticker_active = false;
                         }
                         moving
@@ -188,7 +189,7 @@ pub fn compute_horizontal_scroll_target(
 /// Immediately cancels any active button-triggered horizontal scroll animation for `key`
 /// so manual wheel/trackpad scrolling takes over smoothly without contention.
 pub fn cancel_horizontal_scroll(key: &str) {
-    let mut store = HSCROLL_STORE.lock().unwrap();
+    let mut store = HSCROLL_STORE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = store.get_mut(key) {
         entry.generation = entry.generation.wrapping_add(1);
         entry.duration_ms = 0;
@@ -210,7 +211,7 @@ pub fn animate_horizontal_scroll(
     let now = Instant::now();
 
     let (start_pos, target_pos, my_gen) = {
-        let mut store = HSCROLL_STORE.lock().unwrap();
+        let mut store = HSCROLL_STORE.lock().unwrap_or_else(|e| e.into_inner());
         let active_target = store.get(key).and_then(|e| {
             let dur = Duration::from_millis(e.duration_ms);
             if e.duration_ms > 0 && e.started_at.elapsed() < dur {
@@ -249,7 +250,7 @@ pub fn animate_horizontal_scroll(
                     .await;
 
                 let active_check = {
-                    let store = HSCROLL_STORE.lock().unwrap();
+                    let store = HSCROLL_STORE.lock().unwrap_or_else(|e| e.into_inner());
                     store
                         .get(&key_owned)
                         .map(|e| e.generation == my_gen)
@@ -267,7 +268,7 @@ pub fn animate_horizontal_scroll(
                 scroll_handle.set_offset(point(px(-next_pos), cur_y));
 
                 if raw_t >= 1.0 {
-                    let mut store = HSCROLL_STORE.lock().unwrap();
+                    let mut store = HSCROLL_STORE.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(e) = store.get_mut(&key_owned) {
                         if e.generation == my_gen {
                             e.duration_ms = 0;

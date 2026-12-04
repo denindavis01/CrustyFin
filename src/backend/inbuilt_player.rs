@@ -395,6 +395,7 @@ enum PlayerCmd {
     SeekRelative(f64),
     SetVolume(f64),
     ToggleMute,
+    SetMuted(bool),
     SetSpeed(f64),
     SetPropertyStr(&'static str, String),
     SetPropertyDouble(&'static str, f64),
@@ -663,6 +664,10 @@ impl InbuiltMpvPlayer {
 
     pub fn toggle_mute(&self) {
         self.send_cmd(PlayerCmd::ToggleMute);
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.send_cmd(PlayerCmd::SetMuted(muted));
     }
 
     pub fn set_speed(&self, speed: f64) {
@@ -955,12 +960,14 @@ fn run_mpv_session(
             #[cfg(not(target_os = "windows"))]
             let d3d11_dev: Option<()> = None;
 
+            let resolved_hwdec =
+                crate::backend::models::HwdecCapabilities::detect().resolve_hwdec(&req.hwdec);
             api.set_opt(mpv, "vo", "libmpv")?;
             if d3d11_dev.is_some() {
                 #[cfg(target_os = "windows")]
-                api.set_opt(mpv, "hwdec", &inbuilt_hwdec_option_for_d3d11(&req.hwdec))?;
+                api.set_opt(mpv, "hwdec", &inbuilt_hwdec_option_for_d3d11(resolved_hwdec))?;
             } else {
-                api.set_opt(mpv, "hwdec", &inbuilt_hwdec_option(&req.hwdec))?;
+                api.set_opt(mpv, "hwdec", &inbuilt_hwdec_option(resolved_hwdec))?;
                 let _ = api.set_opt(mpv, "sws-allow-zimg", "yes");
             }
             // Accurate HDR10 / HLG / Dolby Vision tone-mapping & BT.2020 -> BT.709 gamut compression
@@ -1125,11 +1132,49 @@ fn run_mpv_session(
         (api.render_context_set_update_callback)(render_ctx, Some(on_mpv_render_update), cb_ptr);
     }
 
+    // Validate stream URL scheme cleanly before passing to libmpv FFI
+    let valid_url = url::Url::parse(req.stream_url.trim())
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+    if valid_url.is_none() {
+        if let Ok(mut guard) = mpv_cell.0.lock() {
+            *guard = None;
+        }
+        unsafe {
+            (api.render_context_set_update_callback)(render_ctx, None, ptr::null_mut());
+            (api.render_context_free)(render_ctx);
+            (api.terminate_destroy)(mpv);
+            drop(Arc::from_raw(cb_ptr as *const RenderSignal));
+        }
+        let _ = init_tx.send(Err(anyhow::anyhow!(
+            "Refusing invalid playback stream URL"
+        )));
+        return;
+    }
+
     // Load media URL
-    if let (Ok(cmd), Ok(url)) = (CString::new("loadfile"), CString::new(req.stream_url.as_str())) {
-        let args = [cmd.as_ptr(), url.as_ptr(), ptr::null()];
-        let rc = unsafe { (api.command)(mpv, args.as_ptr()) };
-        if rc < 0 {
+    match (CString::new("loadfile"), CString::new(req.stream_url.as_str())) {
+        (Ok(cmd), Ok(url)) => {
+            let args = [cmd.as_ptr(), url.as_ptr(), ptr::null()];
+            let rc = unsafe { (api.command)(mpv, args.as_ptr()) };
+            if rc < 0 {
+                if let Ok(mut guard) = mpv_cell.0.lock() {
+                    *guard = None;
+                }
+                unsafe {
+                    (api.render_context_set_update_callback)(render_ctx, None, ptr::null_mut());
+                    (api.render_context_free)(render_ctx);
+                    (api.terminate_destroy)(mpv);
+                    drop(Arc::from_raw(cb_ptr as *const RenderSignal));
+                }
+                let _ = init_tx.send(Err(anyhow::anyhow!(
+                    "Failed loading media stream: {}",
+                    api.err_msg(rc)
+                )));
+                return;
+            }
+        }
+        _ => {
             if let Ok(mut guard) = mpv_cell.0.lock() {
                 *guard = None;
             }
@@ -1140,8 +1185,7 @@ fn run_mpv_session(
                 drop(Arc::from_raw(cb_ptr as *const RenderSignal));
             }
             let _ = init_tx.send(Err(anyhow::anyhow!(
-                "Failed loading media stream: {}",
-                api.err_msg(rc)
+                "Stream URL contains invalid NUL byte"
             )));
             return;
         }
@@ -1340,6 +1384,19 @@ fn run_mpv_session(
                 PlayerCmd::ToggleMute => {
                     let cur = unsafe { api.get_prop_flag(mpv, "mute") }.unwrap_or(false);
                     let mut next: c_int = if cur { 0 } else { 1 };
+                    if let Ok(cname) = CString::new("mute") {
+                        unsafe {
+                            (api.set_property)(
+                                mpv,
+                                cname.as_ptr(),
+                                MPV_FORMAT_FLAG,
+                                (&mut next as *mut c_int) as *mut c_void,
+                            )
+                        };
+                    }
+                }
+                PlayerCmd::SetMuted(muted) => {
+                    let mut next: c_int = if muted { 1 } else { 0 };
                     if let Ok(cname) = CString::new("mute") {
                         unsafe {
                             (api.set_property)(
@@ -1583,7 +1640,11 @@ fn run_mpv_session(
 
 pub fn build_mpv_http_header_fields(token: &str) -> Option<String> {
     let trimmed = token.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c == '\r' || c == '\n' || c == '\0' || c == ',' || c.is_control())
+    {
         return None;
     }
     Some(format!("X-Emby-Token: {}", trimmed))
@@ -1891,6 +1952,8 @@ mod tests {
             Some("X-Emby-Token: secret123".to_string())
         );
         assert_eq!(build_mpv_http_header_fields("   "), None);
+        assert_eq!(build_mpv_http_header_fields("tok\r\nEvil: 1"), None);
+        assert_eq!(build_mpv_http_header_fields("tok,Host: evil.com"), None);
     }
 
     #[test]

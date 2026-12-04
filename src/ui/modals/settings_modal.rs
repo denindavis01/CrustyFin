@@ -1,6 +1,6 @@
 use gpui::{
-    Animation, AnimationExt, App, AppContext, Context, CursorStyle, Entity, IntoElement,
-    MouseButton, SharedString, Subscription, Window, div, prelude::*, px,
+    Animation, AnimationExt, AppContext, Context, CursorStyle, Entity, IntoElement, MouseButton,
+    SharedString, Subscription, Window, div, prelude::*, px,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -12,7 +12,7 @@ use crate::backend::{
         self, DetectedSystemPlayer, InbuiltLibMpvStatus, MpvInstallSource, MpvLocalStatus,
         MpvReleaseInfo,
     },
-    normalizer::{is_probable_local_url, normalize_server_url, server_urls_equal},
+    normalizer::{is_probable_local_url, normalize_server_url},
 };
 use crate::ui::app_state::{CrustyFinState, SettingsTab};
 use crate::ui::icons::{IconName, icon};
@@ -81,8 +81,6 @@ pub struct SettingsModal {
     app_checking: bool,
     app_installing: bool,
     app_msg: Option<(String, bool)>,
-    gh_token_input: Entity<TextInput>,
-    show_token_input: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -100,23 +98,6 @@ impl SettingsModal {
         });
         let conn_user = cx.new(|cx| TextInput::new(cx).with_placeholder("Username"));
         let conn_pass = cx.new(|cx| TextInput::new(cx).with_placeholder("Password").password(true));
-        let saved_tok = app_state
-            .read(cx)
-            .cache
-            .get_setting("github_update_token")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let gh_token_input = cx.new(|cx| {
-            let mut inp = TextInput::new(cx)
-                .with_placeholder("github_pat_... (optional token for private repo)")
-                .monospace(true)
-                .password(true);
-            if !saved_tok.is_empty() {
-                inp = inp.with_initial_value(saved_tok);
-            }
-            inp
-        });
 
         let sub_local = cx.subscribe(&conn_local_url, |this, _, ev: &TextInputEvent, cx| {
             if matches!(ev, TextInputEvent::Submit(_)) {
@@ -136,11 +117,6 @@ impl SettingsModal {
         let sub_pass = cx.subscribe(&conn_pass, |this, _, ev: &TextInputEvent, cx| {
             if matches!(ev, TextInputEvent::Submit(_)) {
                 this.connect_server(cx);
-            }
-        });
-        let sub_tok = cx.subscribe(&gh_token_input, |this, _, ev: &TextInputEvent, cx| {
-            if matches!(ev, TextInputEvent::Submit(_)) {
-                this.save_github_token(cx);
             }
         });
 
@@ -194,9 +170,7 @@ impl SettingsModal {
             app_checking: false,
             app_installing: false,
             app_msg: None,
-            gh_token_input,
-            show_token_input: false,
-            _subs: vec![sub_local, sub_remote, sub_user, sub_pass, sub_tok, sub_custom_player],
+            _subs: vec![sub_local, sub_remote, sub_user, sub_pass, sub_custom_player],
         };
         if tab == SettingsTab::Servers {
             this.ping_all_servers(cx);
@@ -247,6 +221,9 @@ impl SettingsModal {
     }
 
     fn switch_to_server(&mut self, srv: JellyfinServer, cx: &mut Context<Self>) {
+        if self.is_connecting {
+            return;
+        }
         let saved_profile = self.app_state.read(cx).preferred_profile_for_server(&srv);
         if let Some(mut sess) = saved_profile {
             let jf = self.app_state.read(cx).jellyfin.clone();
@@ -299,33 +276,28 @@ impl SettingsModal {
     }
 
     fn connect_server(&mut self, cx: &mut Context<Self>) {
+        if self.is_connecting {
+            return;
+        }
         let raw_local = self.conn_local_url.read(cx).text().trim().to_string();
         let raw_remote = self.conn_remote_url.read(cx).text().trim().to_string();
         let user = self.conn_user.read(cx).text().trim().to_string();
         let pass = self.conn_pass.read(cx).text().to_string();
-        if (raw_local.is_empty() && raw_remote.is_empty()) || user.is_empty() {
-            self.connect_error = Some("Enter at least a Local or Remote URL plus username".into());
+        self.conn_pass.update(cx, |i, cx| i.clear(cx));
+        if user.is_empty() {
+            self.connect_error = Some("Enter username and at least one server URL".into());
             cx.notify();
             return;
         }
-        let clean_local = normalize_server_url(&raw_local);
-        let clean_remote = normalize_server_url(&raw_remote);
-        let (local_ep, mut remote_ep) = if !clean_local.is_empty() && !clean_remote.is_empty() {
-            (Some(clean_local), Some(clean_remote))
-        } else if !clean_local.is_empty() {
-            if is_probable_local_url(&clean_local) {
-                (Some(clean_local), None)
-            } else {
-                (None, Some(clean_local))
-            }
-        } else {
-            (None, Some(clean_remote))
-        };
-        if let (Some(l), Some(r)) = (&local_ep, &remote_ep) {
-            if server_urls_equal(l, r) {
-                remote_ep = None;
-            }
-        }
+        let (local_ep, remote_ep) =
+            match crate::backend::normalizer::validate_dual_endpoints(&raw_local, &raw_remote) {
+                Ok(eps) => eps,
+                Err(msg) => {
+                    self.connect_error = Some(msg);
+                    cx.notify();
+                    return;
+                }
+            };
 
         let jf = self.app_state.read(cx).jellyfin.clone();
         self.is_connecting = true;
@@ -370,17 +342,6 @@ impl SettingsModal {
         .detach();
     }
 
-    fn saved_github_token(&self, cx: &App) -> Option<String> {
-        self.app_state
-            .read(cx)
-            .cache
-            .get_setting("github_update_token")
-            .ok()
-            .flatten()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    }
-
     fn refresh_engine_and_app_checks(&mut self, cx: &mut Context<Self>) {
         self.mpv_status = mpv_runner::detect_mpv_status();
         self.libmpv_status = mpv_runner::detect_libmpv_status();
@@ -403,11 +364,31 @@ impl SettingsModal {
     }
 
     fn save_custom_player_path(&mut self, cx: &mut Context<Self>) {
-        let path = self.custom_player_input.read(cx).text().trim().to_string();
+        let raw = self.custom_player_input.read(cx).text().trim().to_string();
+        let cleaned = raw.trim_matches('"').trim_matches('\'').to_string();
+        if cleaned.is_empty() {
+            self.app_state.update(cx, |s, cx| {
+                s.show_toast("Enter an executable path before saving custom player", true, cx);
+            });
+            return;
+        }
+        if !std::path::Path::new(&cleaned).is_file() {
+            self.app_state.update(cx, |s, cx| {
+                s.show_toast(
+                    format!("Custom player executable not found: {}", cleaned),
+                    true,
+                    cx,
+                );
+            });
+            return;
+        }
         self.app_state.update(cx, |s, cx| {
-            s.mpv_settings.custom_player_path = path;
+            s.mpv_settings.custom_player_path = cleaned;
             s.mpv_settings.external_player_id = "custom".to_string();
-            let _ = s.cache.set_mpv_settings(&s.mpv_settings);
+            if let Err(err) = s.cache.set_mpv_settings(&s.mpv_settings) {
+                s.show_toast(format!("Failed saving custom player setting: {err:#}"), true, cx);
+                return;
+            }
             cx.notify();
         });
         self.flash_saved(cx);
@@ -592,12 +573,11 @@ impl SettingsModal {
         }
         self.app_checking = true;
         self.app_msg = None;
-        let saved_tok = self.saved_github_token(cx);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = crate::tokio_rt::run_tokio(async move {
-                app_updater::check_for_app_update(saved_tok.as_deref()).await
+                app_updater::check_for_app_update().await
             })
             .await;
 
@@ -605,9 +585,6 @@ impl SettingsModal {
                 this.app_checking = false;
                 match res {
                     Ok(info) => {
-                        if info.auth_required {
-                            this.show_token_input = true;
-                        }
                         this.app_update = Some(info);
                     }
                     Err(e) => {
@@ -628,14 +605,19 @@ impl SettingsModal {
             self.check_app_update(cx);
             return;
         };
-        let saved_tok = self.saved_github_token(cx);
+        const CONFIRM_PROMPT: &str = "Click Install Update again to download, replace app & restart CrustyFin";
+        if self.app_msg.as_ref().map(|(m, _)| m.as_str()) != Some(CONFIRM_PROMPT) {
+            self.app_msg = Some((CONFIRM_PROMPT.into(), false));
+            cx.notify();
+            return;
+        }
         self.app_installing = true;
         self.app_msg = Some(("Downloading release update from GitHub...".into(), false));
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = crate::tokio_rt::run_tokio(async move {
-                app_updater::download_and_install_app_update(&info, saved_tok.as_deref()).await
+                app_updater::download_and_install_app_update(&info).await
             })
             .await;
 
@@ -665,29 +647,6 @@ impl SettingsModal {
         })
         .detach();
     }
-
-    fn save_github_token(&mut self, cx: &mut Context<Self>) {
-        let raw = self.gh_token_input.read(cx).text().trim().to_string();
-        self.app_state.update(cx, |s, _| {
-            if raw.is_empty() {
-                let _ = s.cache.delete_setting("github_update_token");
-            } else {
-                let _ = s.cache.set_setting("github_update_token", &raw);
-            }
-        });
-        self.show_token_input = false;
-        self.flash_saved(cx);
-        self.check_app_update(cx);
-    }
-
-    fn clear_github_token(&mut self, cx: &mut Context<Self>) {
-        self.gh_token_input.update(cx, |inp, cx| inp.set_text("", cx));
-        self.app_state.update(cx, |s, _| {
-            let _ = s.cache.delete_setting("github_update_token");
-        });
-        self.show_token_input = false;
-        self.check_app_update(cx);
-    }
 }
 
 impl Render for SettingsModal {
@@ -710,8 +669,15 @@ impl Render for SettingsModal {
             .map(|s| s.username.clone())
             .unwrap_or_else(|| "Current User".to_string());
         let remote_val = self.conn_remote_url.read(cx).text().trim().to_string();
-        let remote_plain_http = remote_val.to_ascii_lowercase().starts_with("http://")
-            && !is_probable_local_url(&remote_val);
+        let local_val = self.conn_local_url.read(cx).text().trim().to_string();
+        let remote_norm = normalize_server_url(&remote_val);
+        let local_norm = normalize_server_url(&local_val);
+        let remote_plain_http = (!remote_norm.is_empty()
+            && remote_norm.to_ascii_lowercase().starts_with("http://")
+            && !is_probable_local_url(&remote_norm))
+            || (!local_norm.is_empty()
+                && local_norm.to_ascii_lowercase().starts_with("http://")
+                && !is_probable_local_url(&local_norm));
 
         div()
             .id("settings-backdrop")
@@ -726,8 +692,7 @@ impl Render for SettingsModal {
             .p(px(metrics.s(24.)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.app_state.update(cx, |s, cx| {
-                    s.active_modal = None;
-                    cx.notify();
+                    s.dismiss_settings_modal(cx);
                 });
             }))
             .child(
@@ -810,8 +775,7 @@ impl Render for SettingsModal {
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.app_state.update(cx, |s, cx| {
-                                            s.active_modal = None;
-                                            cx.notify();
+                                            s.dismiss_settings_modal(cx);
                                         });
                                     }))
                                     .child(hover_pill_layer(
@@ -850,6 +814,7 @@ impl Render for SettingsModal {
                             .border_b_1()
                             .border_color(colors::border_faint())
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(metrics.s(8.)))
                             .child(settings_tab_btn("st-t-srv", "Servers & Profiles", IconName::Server, self.tab == SettingsTab::Servers, ui_scale, cx.listener(|this, _, _, cx| {
@@ -2108,19 +2073,13 @@ impl Render for SettingsModal {
                                     let app_checking = self.app_checking;
                                     let app_installing = self.app_installing;
                                     let app_msg = self.app_msg.clone();
-                                    let show_token_input = self.show_token_input;
-                                    let has_saved_tok = self.saved_github_token(cx).is_some();
                                     let release_url = app_update
                                         .as_ref()
                                         .map(|u| u.release_url.clone())
                                         .unwrap_or_else(|| GITHUB_RELEASES_URL.to_string());
                                     let can_install_app = app_update
                                         .as_ref()
-                                        .map(|u| {
-                                            u.update_available
-                                                && (u.asset_download_url.is_some()
-                                                    || u.asset_api_url.is_some())
-                                        })
+                                        .map(|u| u.update_available && u.asset_download_url.is_some())
                                         .unwrap_or(false);
                                     let app_update_tag = app_update
                                         .as_ref()
@@ -2964,16 +2923,7 @@ impl Render for SettingsModal {
                                                                     .font_weight(gpui::FontWeight::BOLD)
                                                                     .text_color(colors::white())
                                                                     .child(concat!("v", env!("CARGO_PKG_VERSION"))),
-                                                            )
-                                                            .when_some(app_update.as_ref().and_then(|u| u.auth_source), |r, src| {
-                                                                r.child(
-                                                                    div()
-                                                                        .font_family(theme::FONT_MONO)
-                                                                        .text_size(px(metrics.s(10.)))
-                                                                        .text_color(colors::text_muted())
-                                                                        .child(src),
-                                                                )
-                                                            }),
+                                                            ),
                                                     )
                                                     .child(
                                                         div()
@@ -3137,81 +3087,6 @@ impl Render for SettingsModal {
                                                                         0.20,
                                                                     ))
                                                                     .child("GitHub Releases ↗")
-                                                            })
-                                                            .child({
-                                                                let tok_t = transitions::is_hover_animated("st-app-tok-toggle");
-                                                                div()
-                                                                    .id("st-app-tok-toggle")
-                                                                    .relative()
-                                                                    .cursor(CursorStyle::PointingHand)
-                                                                    .px(px(metrics.s(10.)))
-                                                                    .py(px(metrics.s(5.)))
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap(px(metrics.s(5.)))
-                                                                    .text_size(px(metrics.s(11.)))
-                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                    .text_color(if has_saved_tok {
-                                                                        colors::emerald_light()
-                                                                    } else {
-                                                                        lerp_hsla(
-                                                                            colors::text_secondary(),
-                                                                            colors::white(),
-                                                                            tok_t,
-                                                                        )
-                                                                    })
-                                                                    .on_hover(|hovered, window, cx| {
-                                                                        transitions::set_target(
-                                                                            "st-app-tok-toggle",
-                                                                            if *hovered { 1.0 } else { 0.0 },
-                                                                            165,
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                    })
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                                        this.show_token_input = !this.show_token_input;
-                                                                        cx.notify();
-                                                                    }))
-                                                                    .child(hover_pill_layer(
-                                                                        tok_t,
-                                                                        1.5 * ui_scale,
-                                                                        radii::pill(),
-                                                                        if has_saved_tok {
-                                                                            colors::emerald_tint()
-                                                                        } else {
-                                                                            lerp_hsla(
-                                                                                colors::pill_surface(),
-                                                                                colors::pill_hover(),
-                                                                                tok_t,
-                                                                            )
-                                                                        },
-                                                                        if has_saved_tok {
-                                                                            colors::emerald_border()
-                                                                        } else {
-                                                                            lerp_hsla(
-                                                                                colors::border_subtle(),
-                                                                                colors::border_strong(),
-                                                                                tok_t,
-                                                                            )
-                                                                        },
-                                                                        if has_saved_tok {
-                                                                            colors::emerald_light()
-                                                                        } else {
-                                                                            colors::white()
-                                                                        },
-                                                                        0.18,
-                                                                    ))
-                                                                    .child(icon(
-                                                                        IconName::KeyRound,
-                                                                        metrics.s(11.),
-                                                                        if has_saved_tok {
-                                                                            colors::emerald_light()
-                                                                        } else {
-                                                                            colors::text_muted()
-                                                                        },
-                                                                    ))
-                                                                    .child(if has_saved_tok { "Token" } else { "Auth" })
                                                             }),
                                                     ),
                                             )
@@ -3231,12 +3106,7 @@ impl Render for SettingsModal {
                                                         colors::text_muted(),
                                                     )
                                                 } else if let Some(u) = &app_update {
-                                                    if u.auth_required {
-                                                        (
-                                                            "Private GitHub repo — use the Releases link above, `gh auth login`, or save a read-only GitHub token for 1-click updates.".into(),
-                                                            colors::amber_light(),
-                                                        )
-                                                    } else if let Some(tag) = &u.latest_tag {
+                                                    if let Some(tag) = &u.latest_tag {
                                                         let date_s = u
                                                             .published_at
                                                             .as_deref()
@@ -3280,102 +3150,6 @@ impl Render for SettingsModal {
                                                     .text_size(px(metrics.s(11.)))
                                                     .text_color(status_col)
                                                     .child(status_txt)
-                                            })
-                                            .when(show_token_input, |card| {
-                                                card.child(
-                                                    div()
-                                                        .pt(px(metrics.s(4.)))
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(metrics.s(8.)))
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .h(px(metrics.s(34.)))
-                                                                .px(px(metrics.s(10.)))
-                                                                .rounded(radii::control())
-                                                                .bg(colors::surface())
-                                                                .border_1()
-                                                                .border_color(colors::border_medium())
-                                                                .flex()
-                                                                .items_center()
-                                                                .child(div().flex_1().h_full().flex().items_center().child(self.gh_token_input.clone())),
-                                                        )
-                                                        .child({
-                                                            let sv_t = transitions::is_hover_animated("st-app-tok-save");
-                                                            div()
-                                                                .id("st-app-tok-save")
-                                                                .relative()
-                                                                .cursor(CursorStyle::PointingHand)
-                                                                .px(px(metrics.s(12.)))
-                                                                .py(px(metrics.s(6.)))
-                                                                .flex()
-                                                                .items_center()
-                                                                .text_size(px(metrics.s(11.)))
-                                                                .font_weight(gpui::FontWeight::BOLD)
-                                                                .text_color(colors::black())
-                                                                .on_hover(|hovered, window, cx| {
-                                                                    transitions::set_target(
-                                                                        "st-app-tok-save",
-                                                                        if *hovered { 1.0 } else { 0.0 },
-                                                                        165,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                })
-                                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.save_github_token(cx);
-                                                                }))
-                                                                .child(hover_pill_layer(
-                                                                    sv_t,
-                                                                    1.3 * ui_scale,
-                                                                    radii::pill(),
-                                                                    colors::white(),
-                                                                    colors::white(),
-                                                                    colors::white(),
-                                                                    0.24,
-                                                                ))
-                                                                .child("Save Token")
-                                                        })
-                                                        .when(has_saved_tok, |row| {
-                                                            let clr_t = transitions::is_hover_animated("st-app-tok-clear");
-                                                            row.child(
-                                                                div()
-                                                                    .id("st-app-tok-clear")
-                                                                    .relative()
-                                                                    .cursor(CursorStyle::PointingHand)
-                                                                    .px(px(metrics.s(10.)))
-                                                                    .py(px(metrics.s(6.)))
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .text_size(px(metrics.s(11.)))
-                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                    .text_color(colors::red_light())
-                                                                    .on_hover(|hovered, window, cx| {
-                                                                        transitions::set_target(
-                                                                            "st-app-tok-clear",
-                                                                            if *hovered { 1.0 } else { 0.0 },
-                                                                            165,
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                    })
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                                        this.clear_github_token(cx);
-                                                                    }))
-                                                                    .child(hover_pill_layer(
-                                                                        clr_t,
-                                                                        1.3 * ui_scale,
-                                                                        radii::pill(),
-                                                                        colors::pill_surface(),
-                                                                        colors::border_subtle(),
-                                                                        colors::red_light(),
-                                                                        0.18,
-                                                                    ))
-                                                                    .child("Clear"),
-                                                            )
-                                                        }),
-                                                )
                                             }),
                                     )
                                     .child(
@@ -3396,35 +3170,16 @@ impl Render for SettingsModal {
                                                     .flex_wrap()
                                                     .gap(px(8.))
                                                     .children({
-                                                        #[cfg(target_os = "macos")]
-                                                        let hw_opts = [
-                                                            ("videotoolbox", "VideoToolbox (macOS)"),
-                                                            ("auto-safe", "Auto Safe"),
-                                                        ];
-                                                        #[cfg(target_os = "windows")]
-                                                        let hw_opts = [
-                                                            ("nvdec", "NVDEC (NVIDIA CUDA)"),
-                                                            ("d3d11va", "D3D11VA (DirectX 11)"),
-                                                            ("vulkan", "Vulkan"),
-                                                            ("auto-safe", "Auto Safe"),
-                                                        ];
-                                                        #[cfg(not(any(
-                                                            target_os = "windows",
-                                                            target_os = "macos"
-                                                        )))]
-                                                        let hw_opts = [
-                                                            ("vaapi", "VAAPI"),
-                                                            ("vulkan", "Vulkan"),
-                                                            ("auto-safe", "Auto Safe"),
-                                                        ];
-                                                        hw_opts
+                                                        let caps = crate::backend::models::HwdecCapabilities::detect();
+                                                        let active_hwdec = caps.resolve_hwdec(&mpv.hwdec);
+                                                        caps.available_options()
                                                             .into_iter()
-                                                            .map(|(val, label)| {
-                                                                let active = mpv.hwdec == val;
-                                                                let v = val.to_string();
+                                                            .map(|opt| {
+                                                                let active = active_hwdec == opt.id;
+                                                                let v = opt.id.to_string();
                                                                 option_pill(
-                                                                    SharedString::from(format!("st-hw-{}", val)),
-                                                                    label,
+                                                                    SharedString::from(format!("st-hw-{}", opt.id)),
+                                                                    opt.label,
                                                                     active,
                                                                     ui_scale,
                                                                     cx.listener(move |this, _, _, cx| {
@@ -3437,6 +3192,7 @@ impl Render for SettingsModal {
                                                                     }),
                                                                 )
                                                             })
+                                                            .collect::<Vec<_>>()
                                                     }),
                                             ),
                                     )

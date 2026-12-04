@@ -185,16 +185,43 @@ impl JellyfinService {
         }
     }
 
+    fn sanitize_header_val(s: &str) -> String {
+        s.chars()
+            .filter(|&c| !c.is_control() && c != '"' && c != '\r' && c != '\n')
+            .collect()
+    }
+
+    async fn send_json<T: serde::de::DeserializeOwned>(
+        resp: reqwest::Response,
+        op: &str,
+    ) -> Result<T> {
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let snippet: String = body.chars().take(180).collect();
+            if snippet.trim().is_empty() {
+                anyhow::bail!("{} failed (HTTP {})", op, status);
+            }
+            anyhow::bail!("{} failed (HTTP {}): {}", op, status, snippet);
+        }
+        Ok(resp.json().await?)
+    }
+
     fn auth_headers(server_url: &str, token: Option<&str>) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        let dev_id = crate::backend::normalizer::client_device_id(server_url);
-        let dev_name = crate::backend::normalizer::client_device_name();
+        let dev_id = Self::sanitize_header_val(&crate::backend::normalizer::client_device_id(server_url));
+        let dev_name = Self::sanitize_header_val(crate::backend::normalizer::client_device_name());
+        let token_part = token
+            .map(Self::sanitize_header_val)
+            .filter(|t| !t.is_empty())
+            .map(|t| format!(", Token=\"{}\"", t))
+            .unwrap_or_default();
         let auth_str = format!(
             "MediaBrowser Client=\"CrustyFin\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\"{}",
             dev_name,
             dev_id,
             env!("CARGO_PKG_VERSION"),
-            token.map(|t| format!(", Token=\"{}\"", t)).unwrap_or_default()
+            token_part
         );
         if let Ok(val) = HeaderValue::from_str(&auth_str) {
             headers.insert("Authorization", val.clone());
@@ -440,16 +467,15 @@ impl JellyfinService {
         let url = format!(
             "{}/Users/{}/Views",
             server_url.trim_end_matches('/'),
-            user_id
+            crate::backend::normalizer::encode_path_segment(user_id)
         );
-        let res: JellyfinViewsResult = self
+        let resp = self
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
             .send()
-            .await?
-            .json()
             .await?;
+        let res: JellyfinViewsResult = Self::send_json(resp, "Fetch user views").await?;
         Ok(res.items)
     }
 
@@ -463,16 +489,15 @@ impl JellyfinService {
         let url = format!(
             "{}/Users/{}/Items/Resume?Limit=12&MediaTypes=Video&Fields=Overview,Genres,PrimaryImageAspectRatio,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ImageTags",
             server_url.trim_end_matches('/'),
-            user_id
+            crate::backend::normalizer::encode_path_segment(user_id)
         );
-        let res: JellyfinItemsResult = self
+        let resp = self
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
             .send()
-            .await?
-            .json()
             .await?;
+        let res: JellyfinItemsResult = Self::send_json(resp, "Fetch resume items").await?;
         Ok(res.items)
     }
 
@@ -486,16 +511,15 @@ impl JellyfinService {
         let url = format!(
             "{}/Shows/NextUp?userId={}&Limit=12&Fields=Overview,Genres,PrimaryImageAspectRatio,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ImageTags",
             server_url.trim_end_matches('/'),
-            user_id
+            urlencoding::encode(user_id)
         );
-        let res: JellyfinItemsResult = self
+        let resp = self
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
             .send()
-            .await?
-            .json()
             .await?;
+        let res: JellyfinItemsResult = Self::send_json(resp, "Fetch Next Up").await?;
         Ok(res.items)
     }
 
@@ -589,16 +613,19 @@ impl JellyfinService {
             }
         }
 
-        let url = format!("{}/Users/{}/Items", clean_url, user_id);
-        let res: JellyfinItemsResult = self
+        let url = format!(
+            "{}/Users/{}/Items",
+            clean_url,
+            crate::backend::normalizer::encode_path_segment(user_id)
+        );
+        let resp = self
             .client
             .get(&url)
             .query(&query_params)
             .headers(Self::auth_headers(server_url, Some(token)))
             .send()
-            .await?
-            .json()
             .await?;
+        let res: JellyfinItemsResult = Self::send_json(resp, "Fetch library items").await?;
 
         Ok(res.items)
     }
@@ -614,17 +641,16 @@ impl JellyfinService {
         let url = format!(
             "{}/Shows/{}/Episodes?userId={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,DateCreated,PremiereDate,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags",
             server_url.trim_end_matches('/'),
-            series_id,
-            user_id
+            crate::backend::normalizer::encode_path_segment(series_id),
+            urlencoding::encode(user_id)
         );
-        let res: JellyfinItemsResult = self
+        let resp = self
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
             .send()
-            .await?
-            .json()
             .await?;
+        let res: JellyfinItemsResult = Self::send_json(resp, "Fetch series episodes").await?;
         Ok(res.items)
     }
 
@@ -641,18 +667,17 @@ impl JellyfinService {
         let url = format!(
             "{}/Shows/{}/Episodes?userId={}&Limit={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags",
             server_url.trim_end_matches('/'),
-            series_id,
-            user_id,
+            crate::backend::normalizer::encode_path_segment(series_id),
+            urlencoding::encode(user_id),
             lim
         );
-        let res: serde_json::Value = self
+        let resp = self
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
             .send()
-            .await?
-            .json()
             .await?;
+        let res: serde_json::Value = Self::send_json(resp, "Fetch series episodes preview").await?;
         let items = res["Items"].as_array().cloned().unwrap_or_default();
         Ok(items)
     }
@@ -1285,16 +1310,17 @@ impl JellyfinService {
         let clean = normalize_server_url(server_url);
         let url = format!(
             "{}/Users/{}/Items/Resume?Limit=16&MediaTypes=Video&Fields={}",
-            clean, user_id, Self::RICH_FIELDS
+            clean,
+            crate::backend::normalizer::encode_path_segment(user_id),
+            Self::RICH_FIELDS
         );
-        let res: serde_json::Value = self
+        let resp = self
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
             .send()
-            .await?
-            .json()
             .await?;
+        let res: serde_json::Value = Self::send_json(resp, "Fetch resume media").await?;
         let items = res["Items"]
             .as_array()
             .map(|arr| {
@@ -1316,16 +1342,17 @@ impl JellyfinService {
         let clean = normalize_server_url(server_url);
         let url = format!(
             "{}/Shows/NextUp?userId={}&Limit=16&Fields={}",
-            clean, user_id, Self::RICH_FIELDS
+            clean,
+            urlencoding::encode(user_id),
+            Self::RICH_FIELDS
         );
-        let res: serde_json::Value = self
+        let resp = self
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
             .send()
-            .await?
-            .json()
             .await?;
+        let res: serde_json::Value = Self::send_json(resp, "Fetch next up media").await?;
         let items = res["Items"]
             .as_array()
             .map(|arr| {
@@ -1419,16 +1446,19 @@ impl JellyfinService {
             }
         }
 
-        let url = format!("{}/Users/{}/Items", clean, user_id);
-        let res: serde_json::Value = self
+        let url = format!(
+            "{}/Users/{}/Items",
+            clean,
+            crate::backend::normalizer::encode_path_segment(user_id)
+        );
+        let resp = self
             .client
             .get(&url)
             .query(&query_params)
             .headers(Self::auth_headers(server_url, Some(token)))
             .send()
-            .await?
-            .json()
             .await?;
+        let res: serde_json::Value = Self::send_json(resp, "Fetch library media").await?;
 
         let items = res["Items"]
             .as_array()
@@ -1519,16 +1549,19 @@ impl JellyfinService {
                 query.push(("IncludeItemTypes", t.to_string()));
             }
         }
-        let url = format!("{}/Users/{}/Items", clean, user_id);
-        let res: serde_json::Value = self
+        let url = format!(
+            "{}/Users/{}/Items",
+            clean,
+            crate::backend::normalizer::encode_path_segment(user_id)
+        );
+        let resp = self
             .client
             .get(&url)
             .query(&query)
             .headers(Self::auth_headers(server_url, Some(token)))
             .send()
-            .await?
-            .json()
             .await?;
+        let res: serde_json::Value = Self::send_json(resp, "Fetch child items").await?;
         let items = res["Items"]
             .as_array()
             .map(|arr| {

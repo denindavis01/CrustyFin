@@ -44,6 +44,9 @@ pub fn render_hero_backdrop(state: &CrustyFinState, canvas_height: f32) -> AnyEl
             } else {
                 prev.poster_url.clone()
             };
+            if prev_bg.is_empty() {
+                return d;
+            }
             let prev_fallback = prev.poster_url.clone();
             d.child(
                 div()
@@ -56,10 +59,14 @@ pub fn render_hero_backdrop(state: &CrustyFinState, canvas_height: f32) -> AnyEl
                             .size_full()
                             .object_fit(ObjectFit::Cover)
                             .with_fallback(move || {
-                                img(SharedUri::from(prev_fallback.clone()))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover)
-                                    .into_any_element()
+                                if prev_fallback.is_empty() {
+                                    div().size_full().bg(colors::canvas()).into_any_element()
+                                } else {
+                                    img(SharedUri::from(prev_fallback.clone()))
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover)
+                                        .into_any_element()
+                                }
                             }),
                     ),
             )
@@ -76,18 +83,25 @@ pub fn render_hero_backdrop(state: &CrustyFinState, canvas_height: f32) -> AnyEl
                 .id(SharedString::from(format!("hero-bg-in-wrap-{}", epoch)))
                 .absolute()
                 .inset_0()
-                .child(
+                .child(if bg_uri.is_empty() {
+                    div().size_full().bg(colors::canvas()).into_any_element()
+                } else {
                     img(SharedUri::from(bg_uri))
                         .id(SharedString::from(format!("hero-bg-{}", item.id)))
                         .size_full()
                         .object_fit(ObjectFit::Cover)
                         .with_fallback(move || {
-                            img(SharedUri::from(bg_fallback.clone()))
-                                .size_full()
-                                .object_fit(ObjectFit::Cover)
-                                .into_any_element()
-                        }),
-                )
+                            if bg_fallback.is_empty() {
+                                div().size_full().bg(colors::canvas()).into_any_element()
+                            } else {
+                                img(SharedUri::from(bg_fallback.clone()))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .into_any_element()
+                            }
+                        })
+                        .into_any_element()
+                })
                 .map(|el| {
                     if epoch > 0 {
                         el.with_animation(
@@ -282,7 +296,9 @@ pub fn render_hero_foreground_sized(
     let st_watch = entity.clone();
     let st_fav = entity.clone();
 
-    let arrow_top = (hero_h * 0.42).round();
+    let arrow_top = (hero_h * 0.28)
+        .max(metrics.nav_height + metrics.s(12.0))
+        .round();
     let epoch = state.hero_transition_epoch;
     let resume_epoch = state.hero_resume_epoch;
     let anim_active = !state.hero_hovered
@@ -316,97 +332,6 @@ pub fn render_hero_foreground_sized(
         .w_full()
         .h(px(hero_h))
         .flex_shrink_0()
-        // Left & Right carousel arrows (fixed size — no hover layout shift)
-        .when(total_slides > 1, |d| {
-            d.child(
-                div()
-                    .id("hero-prev-btn")
-                    .cursor(CursorStyle::PointingHand)
-                    .absolute()
-                    .left(px((pad_x - 8.).max(12.)))
-                    .top(px(arrow_top))
-                    .size(px(arrow_sz))
-                    .opacity(lerp_f32(arrow_idle_opacity, 1.0, prev_t))
-                    .on_hover(move |hovered, window, cx| {
-                        transitions::set_target(
-                            "hero-prev-btn",
-                            if *hovered { 1.0 } else { 0.0 },
-                            175,
-                            window,
-                            cx,
-                        );
-                        st_hover_prev.update(cx, |s, cx| s.set_hero_control_hovered(1, *hovered, cx));
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(move |_, _, cx| {
-                        st_prev.update(cx, |s, cx| s.hero_prev(cx));
-                    })
-                    .child(hover_pill_layer(
-                        prev_t,
-                        2.0 * metrics.scale,
-                        radii::pill(),
-                        lerp_hsla(
-                            gpui::rgba(0x00000066).into(),
-                            gpui::rgba(0xFFFFFF2A).into(),
-                            prev_t,
-                        ),
-                        lerp_hsla(
-                            gpui::rgba(0xFFFFFF22).into(),
-                            colors::border_strong(),
-                            prev_t,
-                        ),
-                        colors::white(),
-                        0.28,
-                    ))
-                    .child(icon(IconName::ChevronLeft, metrics.s(17.), colors::white())),
-            )
-            .child(
-                div()
-                    .id("hero-next-btn")
-                    .cursor(CursorStyle::PointingHand)
-                    .absolute()
-                    .right(px((pad_x - 8.).max(12.)))
-                    .top(px(arrow_top))
-                    .size(px(arrow_sz))
-                    .opacity(lerp_f32(arrow_idle_opacity, 1.0, next_t))
-                    .on_hover(move |hovered, window, cx| {
-                        transitions::set_target(
-                            "hero-next-btn",
-                            if *hovered { 1.0 } else { 0.0 },
-                            175,
-                            window,
-                            cx,
-                        );
-                        st_hover_next.update(cx, |s, cx| s.set_hero_control_hovered(2, *hovered, cx));
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(move |_, _, cx| {
-                        st_next.update(cx, |s, cx| s.hero_next(cx));
-                    })
-                    .child(hover_pill_layer(
-                        next_t,
-                        2.0 * metrics.scale,
-                        radii::pill(),
-                        lerp_hsla(
-                            gpui::rgba(0x00000066).into(),
-                            gpui::rgba(0xFFFFFF2A).into(),
-                            next_t,
-                        ),
-                        lerp_hsla(
-                            gpui::rgba(0xFFFFFF22).into(),
-                            colors::border_strong(),
-                            next_t,
-                        ),
-                        colors::white(),
-                        0.28,
-                    ))
-                    .child(icon(IconName::ChevronRight, metrics.s(17.), colors::white())),
-            )
-        })
         // Bottom Bar: Featured info on bottom-left + Filling progress pill on bottom-right
         .child(
             div()
@@ -415,6 +340,7 @@ pub fn render_hero_foreground_sized(
                 .left(px(pad_x))
                 .right(px(pad_x))
                 .flex()
+                .flex_wrap()
                 .items_end()
                 .justify_between()
                 .gap(px(metrics.s(28.)))
@@ -969,6 +895,97 @@ pub fn render_hero_foreground_sized(
                     )
                 }),
         )
+        // Left & Right carousel arrows placed after Bottom Bar so they remain on top & clickable
+        .when(total_slides > 1, |d| {
+            d.child(
+                div()
+                    .id("hero-prev-btn")
+                    .cursor(CursorStyle::PointingHand)
+                    .absolute()
+                    .left(px((pad_x * 0.35).max(8.)))
+                    .top(px(arrow_top))
+                    .size(px(arrow_sz))
+                    .opacity(lerp_f32(arrow_idle_opacity, 1.0, prev_t))
+                    .on_hover(move |hovered, window, cx| {
+                        transitions::set_target(
+                            "hero-prev-btn",
+                            if *hovered { 1.0 } else { 0.0 },
+                            175,
+                            window,
+                            cx,
+                        );
+                        st_hover_prev.update(cx, |s, cx| s.set_hero_control_hovered(1, *hovered, cx));
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(move |_, _, cx| {
+                        st_prev.update(cx, |s, cx| s.hero_prev(cx));
+                    })
+                    .child(hover_pill_layer(
+                        prev_t,
+                        2.0 * metrics.scale,
+                        radii::pill(),
+                        lerp_hsla(
+                            gpui::rgba(0x00000066).into(),
+                            gpui::rgba(0xFFFFFF2A).into(),
+                            prev_t,
+                        ),
+                        lerp_hsla(
+                            gpui::rgba(0xFFFFFF22).into(),
+                            colors::border_strong(),
+                            prev_t,
+                        ),
+                        colors::white(),
+                        0.28,
+                    ))
+                    .child(icon(IconName::ChevronLeft, metrics.s(17.), colors::white())),
+            )
+            .child(
+                div()
+                    .id("hero-next-btn")
+                    .cursor(CursorStyle::PointingHand)
+                    .absolute()
+                    .right(px((pad_x * 0.35).max(8.)))
+                    .top(px(arrow_top))
+                    .size(px(arrow_sz))
+                    .opacity(lerp_f32(arrow_idle_opacity, 1.0, next_t))
+                    .on_hover(move |hovered, window, cx| {
+                        transitions::set_target(
+                            "hero-next-btn",
+                            if *hovered { 1.0 } else { 0.0 },
+                            175,
+                            window,
+                            cx,
+                        );
+                        st_hover_next.update(cx, |s, cx| s.set_hero_control_hovered(2, *hovered, cx));
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(move |_, _, cx| {
+                        st_next.update(cx, |s, cx| s.hero_next(cx));
+                    })
+                    .child(hover_pill_layer(
+                        next_t,
+                        2.0 * metrics.scale,
+                        radii::pill(),
+                        lerp_hsla(
+                            gpui::rgba(0x00000066).into(),
+                            gpui::rgba(0xFFFFFF2A).into(),
+                            next_t,
+                        ),
+                        lerp_hsla(
+                            gpui::rgba(0xFFFFFF22).into(),
+                            colors::border_strong(),
+                            next_t,
+                        ),
+                        colors::white(),
+                        0.28,
+                    ))
+                    .child(icon(IconName::ChevronRight, metrics.s(17.), colors::white())),
+            )
+        })
         .into_any_element()
 }
 

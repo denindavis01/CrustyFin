@@ -923,35 +923,45 @@ pub fn render_details_page(
                                                 .child(icon(IconName::Volume2, 14., colors::text_muted()))
                                                 .child("PREFERRED AUDIO TRACK"),
                                         )
-                                        .children(ranked_audio.iter().take(6).map(|rt| {
-                                            let idx = rt.track.index;
-                                            let active = active_audio_idx == Some(idx);
-                                            let st_aud = entity.clone();
-                                            let badge = if rt.is_original {
-                                                Some(("Native", true))
-                                            } else if rt.is_dub {
-                                                Some(("Dub", false))
-                                            } else {
-                                                None
-                                            };
-                                            let label = rt
-                                                .track
-                                                .display_title
-                                                .clone()
-                                                .unwrap_or_else(|| rt.track.codec.to_uppercase());
-                                            track_select_row(
-                                                SharedString::from(format!("aud-{}", idx)),
-                                                label,
-                                                badge,
-                                                active,
-                                                move |cx| {
-                                                    st_aud.update(cx, |s, cx| {
-                                                        s.selected_audio_stream_index = Some(idx);
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            )
-                                        }))
+                                        .child(
+                                            div()
+                                                .id("det-aud-scroll")
+                                                .max_h(px(230.))
+                                                .overflow_y_scroll()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.))
+                                                .children(ranked_audio.iter().map(|rt| {
+                                                    let idx = rt.track.index;
+                                                    let active = active_audio_idx == Some(idx);
+                                                    let st_aud = entity.clone();
+                                                    let badge = if rt.is_original {
+                                                        Some(("Native", true))
+                                                    } else if rt.is_dub {
+                                                        Some(("Dub", false))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    let label = rt
+                                                        .track
+                                                        .display_title
+                                                        .clone()
+                                                        .filter(|s| !s.trim().is_empty())
+                                                        .unwrap_or_else(|| rt.track.codec.to_uppercase());
+                                                    track_select_row(
+                                                        SharedString::from(format!("aud-{}", idx)),
+                                                        label,
+                                                        badge,
+                                                        active,
+                                                        move |cx| {
+                                                            st_aud.update(cx, |s, cx| {
+                                                                s.selected_audio_stream_index = Some(idx);
+                                                                cx.notify();
+                                                            });
+                                                        },
+                                                    )
+                                                })),
+                                        )
                                         .when(ranked_audio.is_empty(), |c| {
                                             c.child(
                                                 div()
@@ -963,56 +973,67 @@ pub fn render_details_page(
                                 )
                                 // Column 3: Preferred Subtitles
                                 .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(10.))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.))
-                                                .text_size(px(12.))
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(colors::text_muted())
-                                                .child(icon(IconName::Subtitles, 14., colors::text_muted()))
-                                                .child("PREFERRED SUBTITLES"),
-                                        )
-                                        .child({
-                                            let active = active_sub_idx.is_none();
-                                            let st_sub_off = entity.clone();
-                                            track_select_row(
-                                                "sub-off".into(),
-                                                "Off / No Subtitles".to_string(),
-                                                None,
-                                                active,
-                                                move |cx| {
-                                                    st_sub_off.update(cx, |s, cx| {
-                                                        s.selected_subtitle_stream_index =
-                                                            Some(None);
-                                                        cx.notify();
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .text_size(px(12.))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(colors::text_muted())
+                                            .child(icon(IconName::Subtitles, 14., colors::text_muted()))
+                                            .child("PREFERRED SUBTITLES"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("det-sub-scroll")
+                                            .max_h(px(230.))
+                                            .overflow_y_scroll()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.))
+                                            .child({
+                                                let active = active_sub_idx.is_none();
+                                                let st_sub_off = entity.clone();
+                                                track_select_row(
+                                                    "sub-off".into(),
+                                                    "Off / No Subtitles".to_string(),
+                                                    None,
+                                                    active,
+                                                    move |cx| {
+                                                        st_sub_off.update(cx, |s, cx| {
+                                                            s.selected_subtitle_stream_index =
+                                                                Some(None);
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                )
+                                            })
+                                            .children(sub_tracks.iter().map(|st_tr| {
+                                                let idx = st_tr.index;
+                                                let active = active_sub_idx == Some(idx);
+                                                let st_sub = entity.clone();
+                                                let badge = if st_tr.is_forced.unwrap_or(false) {
+                                                    Some(("Forced", false))
+                                                } else {
+                                                    None
+                                                };
+                                                let label = st_tr
+                                                    .display_title
+                                                    .clone()
+                                                    .filter(|s| !s.trim().is_empty())
+                                                    .unwrap_or_else(|| {
+                                                        st_tr
+                                                            .language
+                                                            .clone()
+                                                            .filter(|s| !s.trim().is_empty())
+                                                            .unwrap_or_else(|| "Subtitles".into())
                                                     });
-                                                },
-                                            )
-                                        })
-                                        .children(sub_tracks.iter().take(5).map(|st_tr| {
-                                            let idx = st_tr.index;
-                                            let active = active_sub_idx == Some(idx);
-                                            let st_sub = entity.clone();
-                                            let badge = if st_tr.is_forced.unwrap_or(false) {
-                                                Some(("Forced", false))
-                                            } else {
-                                                None
-                                            };
-                                            let label = st_tr
-                                                .display_title
-                                                .clone()
-                                                .unwrap_or_else(|| {
-                                                    st_tr
-                                                        .language
-                                                        .clone()
-                                                        .unwrap_or_else(|| "Subtitles".into())
-                                                });
                                             track_select_row(
                                                 SharedString::from(format!("sub-{}", idx)),
                                                 label,
@@ -1027,6 +1048,7 @@ pub fn render_details_page(
                                                 },
                                             )
                                         })),
+                                    ),
                                 ),
                         ),
                 )
@@ -1038,7 +1060,7 @@ pub fn render_details_page(
                 || !state.details_episodes.is_empty()
                 || state.details_episodes_loading,
             |col| {
-                let ui_scale = metrics.s(1.0);
+                let ui_scale = metrics.scale;
                 let use_dropdown =
                     should_use_season_dropdown(&state.details_seasons, usable_w, ui_scale);
                 let active_season = state
@@ -1662,7 +1684,11 @@ pub fn render_details_page(
                                     .map(|s| s == season.id)
                                     .unwrap_or(false);
                                 let sid = season.id.clone();
-                                let ser_id = season.series_id.clone();
+                                let ser_id = if season.series_id.trim().is_empty() {
+                                    item.id.clone()
+                                } else {
+                                    season.series_id.clone()
+                                };
                                 let sname = season.name.clone();
                                 let is_s_played = season.is_played.unwrap_or(false);
                                 let st_sel = entity.clone();

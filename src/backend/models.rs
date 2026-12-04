@@ -334,6 +334,290 @@ fn default_external_player_id() -> String {
     "auto".to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwdecPlatform {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+impl HwdecPlatform {
+    pub const fn current() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            Self::Linux
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwdecOption {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+/// Detected host hardware video decoder capabilities used to populate
+/// valid `--hwdec` options and pick a safe default per system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwdecCapabilities {
+    pub has_nvdec: bool,
+    pub has_d3d11va: bool,
+    pub has_videotoolbox: bool,
+    pub has_vaapi: bool,
+    pub has_vulkan: bool,
+}
+
+impl HwdecCapabilities {
+    /// Probes and caches the current host system's hardware decoding support.
+    pub fn detect() -> &'static Self {
+        static CAPS: std::sync::OnceLock<HwdecCapabilities> = std::sync::OnceLock::new();
+        CAPS.get_or_init(probe_system_hwdec_capabilities)
+    }
+
+    pub fn available_options(&self) -> Vec<HwdecOption> {
+        self.available_options_for(HwdecPlatform::current())
+    }
+
+    pub fn available_options_for(&self, platform: HwdecPlatform) -> Vec<HwdecOption> {
+        let mut opts = Vec::with_capacity(4);
+        match platform {
+            HwdecPlatform::MacOs => {
+                if self.has_videotoolbox {
+                    opts.push(HwdecOption {
+                        id: "videotoolbox",
+                        label: "VideoToolbox (macOS)",
+                    });
+                }
+            }
+            HwdecPlatform::Windows => {
+                if self.has_nvdec {
+                    opts.push(HwdecOption {
+                        id: "nvdec",
+                        label: "NVDEC (NVIDIA CUDA)",
+                    });
+                }
+                if self.has_d3d11va {
+                    opts.push(HwdecOption {
+                        id: "d3d11va",
+                        label: "D3D11VA (DirectX 11)",
+                    });
+                }
+                if self.has_vulkan {
+                    opts.push(HwdecOption {
+                        id: "vulkan",
+                        label: "Vulkan",
+                    });
+                }
+            }
+            HwdecPlatform::Linux => {
+                if self.has_nvdec {
+                    opts.push(HwdecOption {
+                        id: "nvdec",
+                        label: "NVDEC (NVIDIA CUDA)",
+                    });
+                }
+                if self.has_vaapi {
+                    opts.push(HwdecOption {
+                        id: "vaapi",
+                        label: "VAAPI",
+                    });
+                }
+                if self.has_vulkan {
+                    opts.push(HwdecOption {
+                        id: "vulkan",
+                        label: "Vulkan",
+                    });
+                }
+            }
+        }
+        opts.push(HwdecOption {
+            id: "auto-safe",
+            label: "Auto Safe",
+        });
+        opts
+    }
+
+    pub fn default_hwdec(&self) -> &'static str {
+        self.default_hwdec_for(HwdecPlatform::current())
+    }
+
+    pub fn default_hwdec_for(&self, platform: HwdecPlatform) -> &'static str {
+        match platform {
+            HwdecPlatform::MacOs => {
+                if self.has_videotoolbox {
+                    "videotoolbox"
+                } else {
+                    "auto-safe"
+                }
+            }
+            HwdecPlatform::Windows => {
+                if self.has_nvdec {
+                    "nvdec"
+                } else if self.has_d3d11va {
+                    "d3d11va"
+                } else {
+                    "auto-safe"
+                }
+            }
+            HwdecPlatform::Linux => {
+                if self.has_nvdec {
+                    "nvdec"
+                } else if self.has_vaapi {
+                    "vaapi"
+                } else {
+                    "auto-safe"
+                }
+            }
+        }
+    }
+
+    /// Returns `configured` if it is supported on the current platform, otherwise falls back
+    /// to the appropriate platform default (e.g., migrating saved `"nvdec"` off non-NVIDIA hosts).
+    pub fn resolve_hwdec(&self, configured: &str) -> &'static str {
+        self.resolve_hwdec_for(HwdecPlatform::current(), configured)
+    }
+
+    pub fn resolve_hwdec_for(&self, platform: HwdecPlatform, configured: &str) -> &'static str {
+        let trimmed = configured.trim();
+        if let Some(opt) = self
+            .available_options_for(platform)
+            .into_iter()
+            .find(|opt| opt.id.eq_ignore_ascii_case(trimmed))
+        {
+            return opt.id;
+        }
+        self.default_hwdec_for(platform)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_system_hwdec_capabilities() -> HwdecCapabilities {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
+    };
+
+    const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+    const MICROSOFT_VENDOR_ID: u32 = 0x1414;
+
+    let mut has_nvidia_adapter = false;
+    let mut has_hardware_adapter = false;
+
+    if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+        let mut index = 0u32;
+        loop {
+            match unsafe { factory.EnumAdapters1(index) } {
+                Ok(adapter) => {
+                    if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                        let is_software = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
+                            || desc.VendorId == MICROSOFT_VENDOR_ID;
+                        if !is_software {
+                            has_hardware_adapter = true;
+                            if desc.VendorId == NVIDIA_VENDOR_ID {
+                                has_nvidia_adapter = true;
+                            }
+                        }
+                    }
+                    index += 1;
+                }
+                Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(_) => break,
+            }
+        }
+    }
+
+    let system_root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let system32 = system_root.join("System32");
+    let has_nvcuda = system32.join("nvcuda.dll").is_file();
+    let has_vulkan = system32.join("vulkan-1.dll").is_file();
+
+    HwdecCapabilities {
+        has_nvdec: has_nvidia_adapter && has_nvcuda,
+        has_d3d11va: has_hardware_adapter,
+        has_videotoolbox: false,
+        has_vaapi: false,
+        has_vulkan,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_system_hwdec_capabilities() -> HwdecCapabilities {
+    HwdecCapabilities {
+        has_nvdec: false,
+        has_d3d11va: false,
+        has_videotoolbox: true,
+        has_vaapi: false,
+        has_vulkan: false,
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn has_non_nvidia_drm_render_node() -> bool {
+    let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("renderD") {
+            continue;
+        }
+        let vendor_path = format!("/sys/class/drm/{}/device/vendor", name_str);
+        match std::fs::read_to_string(&vendor_path) {
+            Ok(vendor) if vendor.trim().eq_ignore_ascii_case("0x10de") => continue,
+            _ => return true,
+        }
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn probe_system_hwdec_capabilities() -> HwdecCapabilities {
+    use std::path::Path;
+
+    let has_nvidia_dev =
+        Path::new("/dev/nvidiactl").exists() || Path::new("/dev/nvidia0").exists();
+    let has_libcuda = [
+        "/usr/lib/libcuda.so.1",
+        "/usr/lib64/libcuda.so.1",
+        "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+        "/usr/lib/aarch64-linux-gnu/libcuda.so.1",
+        "/run/opengl-driver/lib/libcuda.so.1",
+    ]
+    .iter()
+    .any(|p| Path::new(p).exists())
+        || Path::new("/proc/driver/nvidia/version").exists();
+    let has_nvdec = has_nvidia_dev && has_libcuda;
+
+    let has_vaapi = has_non_nvidia_drm_render_node();
+    let has_vulkan = [
+        "/usr/lib/libvulkan.so.1",
+        "/usr/lib64/libvulkan.so.1",
+        "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+        "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+        "/run/opengl-driver/lib/libvulkan.so.1",
+    ]
+    .iter()
+    .any(|p| Path::new(p).exists());
+
+    HwdecCapabilities {
+        has_nvdec,
+        has_d3d11va: false,
+        has_videotoolbox: false,
+        has_vaapi,
+        has_vulkan,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MpvEngineSettings {
@@ -350,15 +634,8 @@ pub struct MpvEngineSettings {
 
 impl Default for MpvEngineSettings {
     fn default() -> Self {
-        #[cfg(target_os = "macos")]
-        let hwdec = "videotoolbox".to_string();
-        #[cfg(target_os = "windows")]
-        let hwdec = "nvdec".to_string();
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let hwdec = "auto-safe".to_string();
-
         Self {
-            hwdec,
+            hwdec: HwdecCapabilities::detect().default_hwdec().to_string(),
             cache_size: "2048".to_string(),
             audio_passthrough: false,
             playback_mode: PlaybackEngineMode::Inbuilt,
@@ -885,5 +1162,133 @@ mod tests {
         assert_eq!(parsed.playback_mode, PlaybackEngineMode::Inbuilt);
         assert_eq!(parsed.external_player_id, "auto");
         assert!(parsed.custom_player_path.is_empty());
+    }
+
+    #[test]
+    fn hwdec_capabilities_matrix_windows_with_and_without_nvidia() {
+        let with_nv = HwdecCapabilities {
+            has_nvdec: true,
+            has_d3d11va: true,
+            has_videotoolbox: false,
+            has_vaapi: false,
+            has_vulkan: true,
+        };
+        let ids_with_nv: Vec<&str> = with_nv
+            .available_options_for(HwdecPlatform::Windows)
+            .into_iter()
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(ids_with_nv, vec!["nvdec", "d3d11va", "vulkan", "auto-safe"]);
+        assert_eq!(with_nv.default_hwdec_for(HwdecPlatform::Windows), "nvdec");
+        assert_eq!(
+            with_nv.resolve_hwdec_for(HwdecPlatform::Windows, "nvdec"),
+            "nvdec"
+        );
+
+        let amd_or_intel = HwdecCapabilities {
+            has_nvdec: false,
+            has_d3d11va: true,
+            has_videotoolbox: false,
+            has_vaapi: false,
+            has_vulkan: true,
+        };
+        let ids_no_nv: Vec<&str> = amd_or_intel
+            .available_options_for(HwdecPlatform::Windows)
+            .into_iter()
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(ids_no_nv, vec!["d3d11va", "vulkan", "auto-safe"]);
+        assert!(!ids_no_nv.contains(&"nvdec"));
+        assert_eq!(
+            amd_or_intel.default_hwdec_for(HwdecPlatform::Windows),
+            "d3d11va"
+        );
+        assert_eq!(
+            amd_or_intel.resolve_hwdec_for(HwdecPlatform::Windows, "nvdec"),
+            "d3d11va"
+        );
+        assert_eq!(
+            amd_or_intel.resolve_hwdec_for(HwdecPlatform::Windows, "vulkan"),
+            "vulkan"
+        );
+
+        let software_only = HwdecCapabilities {
+            has_nvdec: false,
+            has_d3d11va: false,
+            has_videotoolbox: false,
+            has_vaapi: false,
+            has_vulkan: false,
+        };
+        let ids_sw: Vec<&str> = software_only
+            .available_options_for(HwdecPlatform::Windows)
+            .into_iter()
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(ids_sw, vec!["auto-safe"]);
+        assert_eq!(
+            software_only.default_hwdec_for(HwdecPlatform::Windows),
+            "auto-safe"
+        );
+        assert_eq!(
+            software_only.resolve_hwdec_for(HwdecPlatform::Windows, "nvdec"),
+            "auto-safe"
+        );
+    }
+
+    #[test]
+    fn hwdec_capabilities_matrix_macos_and_linux() {
+        let mac = HwdecCapabilities {
+            has_nvdec: false,
+            has_d3d11va: false,
+            has_videotoolbox: true,
+            has_vaapi: false,
+            has_vulkan: false,
+        };
+        let mac_ids: Vec<&str> = mac
+            .available_options_for(HwdecPlatform::MacOs)
+            .into_iter()
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(mac_ids, vec!["videotoolbox", "auto-safe"]);
+        assert_eq!(mac.default_hwdec_for(HwdecPlatform::MacOs), "videotoolbox");
+        assert_eq!(
+            mac.resolve_hwdec_for(HwdecPlatform::MacOs, "nvdec"),
+            "videotoolbox"
+        );
+
+        let linux_amd = HwdecCapabilities {
+            has_nvdec: false,
+            has_d3d11va: false,
+            has_videotoolbox: false,
+            has_vaapi: true,
+            has_vulkan: true,
+        };
+        let linux_amd_ids: Vec<&str> = linux_amd
+            .available_options_for(HwdecPlatform::Linux)
+            .into_iter()
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(linux_amd_ids, vec!["vaapi", "vulkan", "auto-safe"]);
+        assert_eq!(linux_amd.default_hwdec_for(HwdecPlatform::Linux), "vaapi");
+        assert_eq!(
+            linux_amd.resolve_hwdec_for(HwdecPlatform::Linux, "nvdec"),
+            "vaapi"
+        );
+
+        let linux_headless = HwdecCapabilities {
+            has_nvdec: false,
+            has_d3d11va: false,
+            has_videotoolbox: false,
+            has_vaapi: false,
+            has_vulkan: false,
+        };
+        assert_eq!(
+            linux_headless.default_hwdec_for(HwdecPlatform::Linux),
+            "auto-safe"
+        );
+        assert_eq!(
+            linux_headless.resolve_hwdec_for(HwdecPlatform::Linux, "nvdec"),
+            "auto-safe"
+        );
     }
 }

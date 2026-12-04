@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -54,13 +54,57 @@ pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
     }
 }
 
+pub fn validate_external_http_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        anyhow::bail!("Refusing to open malformed external URL");
+    }
+    let parsed = url::Url::parse(trimmed).context("Invalid external URL")?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => anyhow::bail!("Unsupported external URL scheme '{}'", other),
+    }
+    if parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("Refusing external URL without valid public host or with embedded credentials");
+    }
+    Ok(parsed.to_string())
+}
+
 pub fn open_external_url(url: &str) -> Result<()> {
+    let safe_url = validate_external_http_url(url)?;
+    #[cfg(not(target_os = "windows"))]
+    let url = safe_url.as_str();
+
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", url]);
-        configure_hidden_command(&mut cmd);
-        cmd.spawn().context("Failed to open URL in browser")?;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op_wide: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let url_wide: Vec<u16> = std::ffi::OsStr::new(&safe_url)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(op_wide.as_ptr()),
+                PCWSTR(url_wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            anyhow::bail!("Failed to open URL via ShellExecuteW (code {})", res.0 as isize);
+        }
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -108,36 +152,9 @@ pub fn open_directory(path: &Path) -> Result<()> {
     }
 }
 
-pub fn resolve_github_token(saved_token: Option<&str>) -> Option<(String, &'static str)> {
-    if let Some(tok) = saved_token.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some((tok.to_string(), "Saved Token"));
-    }
-    for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
-        if let Ok(tok) = std::env::var(var) {
-            let trimmed = tok.trim();
-            if !trimmed.is_empty() {
-                return Some((trimmed.to_string(), "Env Token"));
-            }
-        }
-    }
-    let mut cmd = Command::new("gh");
-    cmd.args(["auth", "token"]);
-    configure_hidden_command(&mut cmd);
-    if let Ok(out) = cmd.output() {
-        if out.status.success() {
-            let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !tok.is_empty() {
-                return Some((tok, "GitHub CLI"));
-            }
-        }
-    }
-    None
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct GhReleaseAsset {
     pub name: String,
-    pub url: String,
     pub browser_download_url: String,
     pub size: Option<u64>,
 }
@@ -160,10 +177,69 @@ pub struct AppUpdateInfo {
     pub published_at: Option<String>,
     pub asset_name: Option<String>,
     pub asset_download_url: Option<String>,
-    pub asset_api_url: Option<String>,
     pub asset_size_bytes: Option<u64>,
-    pub auth_required: bool,
-    pub auth_source: Option<&'static str>,
+    pub checksum_asset_url: Option<String>,
+}
+
+fn select_checksum_asset<'a>(
+    assets: &'a [GhReleaseAsset],
+    target_name: Option<&str>,
+) -> Option<&'a GhReleaseAsset> {
+    if let Some(tname) = target_name {
+        let specific = format!("{}.sha256", tname);
+        if let Some(hit) = assets.iter().find(|a| a.name.eq_ignore_ascii_case(&specific)) {
+            return Some(hit);
+        }
+    }
+    assets.iter().find(|a| {
+        a.name.eq_ignore_ascii_case("SHA256SUMS.txt")
+            || a.name.eq_ignore_ascii_case("SHA256SUMS")
+            || a.name.eq_ignore_ascii_case("checksums.txt")
+    })
+}
+
+pub(crate) fn parse_expected_sha256(manifest: &str, asset_name: &str) -> Option<String> {
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        match parts.next() {
+            Some(file_col) => {
+                let clean_file = file_col.trim_start_matches('*');
+                let fname = Path::new(clean_file)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(clean_file);
+                if fname.eq_ignore_ascii_case(asset_name) {
+                    return Some(hash.to_ascii_lowercase());
+                }
+            }
+            None => {
+                // Single-file *.sha256 containing bare digest
+                return Some(hash.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    hex
 }
 
 #[derive(Debug, Clone)]
@@ -206,16 +282,35 @@ fn select_platform_app_asset(assets: &[GhReleaseAsset]) -> Option<&GhReleaseAsse
                     .find(|a| a.name.eq_ignore_ascii_case("CrustyFin-macos-universal.app.zip"))
             })
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(all(not(any(target_os = "windows", target_os = "macos")), target_arch = "x86_64"))]
+    {
+        assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("CrustyFin-linux-x86_64.tar.gz"))
+    }
+    #[cfg(all(not(any(target_os = "windows", target_os = "macos")), target_arch = "aarch64"))]
+    {
+        assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("CrustyFin-linux-arm64.tar.gz"))
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case("CrustyFin-linux-x86_64.tar.gz"))
+            })
+    }
+    #[cfg(all(
+        not(any(target_os = "windows", target_os = "macos")),
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
     {
         let _ = assets;
         None
     }
 }
 
-pub async fn check_for_app_update(saved_token: Option<&str>) -> Result<AppUpdateInfo> {
+pub async fn check_for_app_update() -> Result<AppUpdateInfo> {
     let current = env!("CARGO_PKG_VERSION").to_string();
-    let token_info = resolve_github_token(saved_token);
 
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(app_user_agent()));
@@ -223,11 +318,6 @@ pub async fn check_for_app_update(saved_token: Option<&str>) -> Result<AppUpdate
         ACCEPT,
         HeaderValue::from_static("application/vnd.github+json"),
     );
-    if let Some((ref tok, _)) = token_info {
-        if let Ok(val) = HeaderValue::from_str(&format!("Bearer {}", tok)) {
-            headers.insert(AUTHORIZATION, val);
-        }
-    }
 
     let client = crate::http::build_reqwest_client(Some(std::time::Duration::from_secs(15)));
     let resp = client
@@ -238,7 +328,7 @@ pub async fn check_for_app_update(saved_token: Option<&str>) -> Result<AppUpdate
         .context("Failed to reach GitHub Releases API")?;
 
     let status = resp.status();
-    if status.as_u16() == 401 || status.as_u16() == 403 || status.as_u16() == 404 {
+    if status.as_u16() == 404 {
         return Ok(AppUpdateInfo {
             current_version: current,
             latest_tag: None,
@@ -247,11 +337,20 @@ pub async fn check_for_app_update(saved_token: Option<&str>) -> Result<AppUpdate
             published_at: None,
             asset_name: None,
             asset_download_url: None,
-            asset_api_url: None,
             asset_size_bytes: None,
-            auth_required: token_info.is_none() || status.as_u16() == 401 || status.as_u16() == 403,
-            auth_source: token_info.map(|(_, s)| s),
+            checksum_asset_url: None,
         });
+    }
+
+    if status.as_u16() == 429
+        || (status.as_u16() == 403
+            && resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                == Some("0"))
+    {
+        bail!("GitHub API rate limit exceeded — please try again later or open GitHub Releases.");
     }
 
     if !status.is_success() {
@@ -263,52 +362,48 @@ pub async fn check_for_app_update(saved_token: Option<&str>) -> Result<AppUpdate
         .json()
         .await
         .context("Invalid JSON from GitHub Releases API")?;
-    let update_available = is_newer_semver(&release.tag_name, &current);
-    let picked = select_platform_app_asset(&release.assets);
-
-    Ok(AppUpdateInfo {
-        current_version: current,
-        latest_tag: Some(release.tag_name),
-        update_available,
-        release_url: release.html_url,
-        published_at: release.published_at.map(|s| s.chars().take(10).collect()),
-        asset_name: picked.map(|a| a.name.clone()),
-        asset_download_url: picked.map(|a| a.browser_download_url.clone()),
-        asset_api_url: picked.map(|a| a.url.clone()),
-        asset_size_bytes: picked.and_then(|a| a.size),
-        auth_required: false,
-        auth_source: token_info.map(|(_, s)| s),
-    })
+    Ok(app_update_from_release(release, &current))
 }
 
-pub async fn download_and_install_app_update(
-    info: &AppUpdateInfo,
-    saved_token: Option<&str>,
-) -> Result<AppUpdateApplyResult> {
+pub(crate) fn app_update_from_release(release: GhReleaseResponse, current: &str) -> AppUpdateInfo {
+    let update_available = is_newer_semver(&release.tag_name, current);
+    let picked = select_platform_app_asset(&release.assets);
+    let checksum_asset = select_checksum_asset(&release.assets, picked.map(|a| a.name.as_str()));
+    let release_url = validate_external_http_url(&release.html_url)
+        .map(|u| u.into())
+        .unwrap_or_else(|_| GITHUB_RELEASES_URL.to_string());
+
+    AppUpdateInfo {
+        current_version: current.to_string(),
+        latest_tag: Some(release.tag_name),
+        update_available,
+        release_url,
+        published_at: release.published_at.map(|s| s.chars().take(10).collect()),
+        asset_name: picked.map(|a| a.name.clone()),
+        asset_download_url: picked
+            .and_then(|a| validate_external_http_url(&a.browser_download_url).ok())
+            .map(|u| u.into()),
+        asset_size_bytes: picked.and_then(|a| a.size),
+        checksum_asset_url: checksum_asset
+            .and_then(|a| validate_external_http_url(&a.browser_download_url).ok())
+            .map(|u| u.into()),
+    }
+}
+
+pub async fn download_and_install_app_update(info: &AppUpdateInfo) -> Result<AppUpdateApplyResult> {
     let asset_name = info
         .asset_name
         .as_deref()
         .context("No downloadable release asset found for this OS/architecture")?;
-    let token_info = resolve_github_token(saved_token);
-
-    let (download_url, accept_header, auth_header) = match (
-        token_info.as_ref(),
-        info.asset_api_url.as_deref(),
-        info.asset_download_url.as_deref(),
-    ) {
-        (Some((tok, _)), Some(api_url), _) => (api_url, "application/octet-stream", Some(tok.clone())),
-        (_, _, Some(browser_url)) => (browser_url, "*/*", None),
-        _ => bail!("No download URL found for asset {}", asset_name),
-    };
+    let raw_url = info
+        .asset_download_url
+        .as_deref()
+        .with_context(|| format!("No download URL found for asset {}", asset_name))?;
+    let download_url = validate_external_http_url(raw_url)?;
 
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(app_user_agent()));
-    headers.insert(ACCEPT, HeaderValue::from_static(accept_header));
-    if let Some(tok) = auth_header {
-        if let Ok(val) = HeaderValue::from_str(&format!("Bearer {}", tok)) {
-            headers.insert(AUTHORIZATION, val);
-        }
-    }
+    headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
 
     let client = crate::http::build_reqwest_client(Some(std::time::Duration::from_secs(300)));
     let resp = client
@@ -323,11 +418,45 @@ pub async fn download_and_install_app_update(
     }
 
     let bytes = resp.bytes().await.context("Failed reading update payload")?;
+    if let Some(cs_url) = info.checksum_asset_url.as_deref() {
+        let cs_url = validate_external_http_url(cs_url)?;
+        let mut cs_headers = HeaderMap::new();
+        cs_headers.insert(USER_AGENT, HeaderValue::from_static(app_user_agent()));
+        let cs_resp = client
+            .get(cs_url)
+            .headers(cs_headers)
+            .send()
+            .await
+            .context("Failed downloading release SHA-256 checksum manifest")?;
+        if !cs_resp.status().is_success() {
+            bail!("Checksum manifest download failed with HTTP {}", cs_resp.status());
+        }
+        let cs_text = cs_resp
+            .text()
+            .await
+            .context("Failed reading release SHA-256 checksum manifest")?;
+        let expected_hex = parse_expected_sha256(&cs_text, asset_name)
+            .context("Release checksum manifest did not contain expected SHA-256 entry")?;
+        let actual_hex = sha256_hex(&bytes);
+        if actual_hex != expected_hex {
+            bail!(
+                "Update SHA-256 verification failed for {} (expected {}, got {})",
+                asset_name,
+                expected_hex,
+                actual_hex
+            );
+        }
+    }
+    let safe_asset_name = Path::new(asset_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .context("Invalid release asset filename")?;
     let updates_dir = crate::backend::cache::default_cache_dir().join("updates");
     let _ = std::fs::remove_dir_all(&updates_dir);
     std::fs::create_dir_all(&updates_dir)?;
 
-    let archive_path = updates_dir.join(asset_name);
+    let archive_path = updates_dir.join(safe_asset_name);
     std::fs::write(&archive_path, &bytes)?;
 
     #[cfg(target_os = "windows")]
@@ -345,17 +474,34 @@ pub async fn download_and_install_app_update(
     }
 }
 
+fn copy_zip_entry_capped<R: std::io::Read, W: std::io::Write>(
+    reader: R,
+    writer: &mut W,
+    remaining_budget: &mut u64,
+) -> Result<()> {
+    let cap = *remaining_budget;
+    let mut limited = reader.take(cap.saturating_add(1));
+    let copied = std::io::copy(&mut limited, writer)?;
+    if copied > cap {
+        bail!("Archive uncompressed size exceeds safety limit");
+    }
+    *remaining_budget = remaining_budget.saturating_sub(copied);
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn apply_windows_update(
     updates_dir: &Path,
     downloaded_path: &Path,
     asset_name: &str,
 ) -> Result<AppUpdateApplyResult> {
+    const MAX_ZIP_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
     let staged_exe = if asset_name.to_ascii_lowercase().ends_with(".zip") {
         let file = std::fs::File::open(downloaded_path)?;
         let mut archive = zip::ZipArchive::new(file).context("Invalid Windows update zip")?;
         let extract_dir = updates_dir.join("extracted");
         std::fs::create_dir_all(&extract_dir)?;
+        let mut remaining_budget = MAX_ZIP_EXTRACT_BYTES;
         let mut found_exe: Option<PathBuf> = None;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
@@ -370,7 +516,7 @@ fn apply_windows_update(
                     std::fs::create_dir_all(p)?;
                 }
                 let mut out_file = std::fs::File::create(&out)?;
-                std::io::copy(&mut entry, &mut out_file)?;
+                copy_zip_entry_capped(&mut entry, &mut out_file, &mut remaining_budget)?;
                 if out
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -431,10 +577,14 @@ fn apply_macos_update(updates_dir: &Path, archive_path: &Path) -> Result<AppUpda
     if !new_app.exists() {
         bail!("Update archive did not contain CrustyFin.app");
     }
-    let _ = Command::new("xattr")
-        .args(["-cr"])
+    let verify_status = Command::new("codesign")
+        .args(["--verify", "--deep", "--strict"])
         .arg(&new_app)
-        .status();
+        .status()
+        .context("Failed to verify macOS app bundle signature")?;
+    if !verify_status.success() {
+        bail!("Downloaded macOS update failed codesign verification");
+    }
 
     let current_exe = std::env::current_exe().context("Cannot locate current executable")?;
     let current_bundle = current_exe
@@ -512,27 +662,104 @@ mod tests {
         let assets = vec![
             GhReleaseAsset {
                 name: "CrustyFin.exe".into(),
-                url: "https://api.github.com/assets/1".into(),
                 browser_download_url: "https://example.com/CrustyFin.exe".into(),
                 size: Some(27_000_000),
             },
             GhReleaseAsset {
                 name: "CrustyFin-macos-arm64.app.zip".into(),
-                url: "https://api.github.com/assets/2".into(),
                 browser_download_url: "https://example.com/arm64.zip".into(),
                 size: Some(85_000_000),
             },
             GhReleaseAsset {
                 name: "CrustyFin-macos-x64.app.zip".into(),
-                url: "https://api.github.com/assets/3".into(),
                 browser_download_url: "https://example.com/x64.zip".into(),
                 size: Some(90_000_000),
             },
+            GhReleaseAsset {
+                name: "CrustyFin-linux-x86_64.tar.gz".into(),
+                browser_download_url: "https://example.com/linux.tar.gz".into(),
+                size: Some(32_000_000),
+            },
         ];
         let picked = select_platform_app_asset(&assets);
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(any(
+            target_os = "windows",
+            target_os = "macos",
+            all(not(any(target_os = "windows", target_os = "macos")), any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         assert!(picked.is_some());
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(all(
+            not(any(target_os = "windows", target_os = "macos")),
+            not(any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
         assert!(picked.is_none());
+    }
+
+    #[test]
+    fn validate_external_http_url_rejects_dangerous_schemes_and_injections() {
+        assert!(validate_external_http_url("https://github.com/denindavis01/CrustyFin/releases").is_ok());
+        assert!(validate_external_http_url("http://192.168.2.104:8096").is_ok());
+        assert!(validate_external_http_url("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_external_http_url("javascript:alert(1)").is_err());
+        assert!(validate_external_http_url("ms-msdt:/id PCWDiagnostic").is_err());
+        assert!(validate_external_http_url("https://github.com/a & calc.exe").is_err());
+        assert!(validate_external_http_url("https://user:pass@github.com/x").is_err());
+        assert!(validate_external_http_url("").is_err());
+    }
+
+    #[test]
+    fn sha256_manifest_parser_and_digest_verification_work() {
+        let payload = b"crustyfin-release-artifact";
+        let actual = sha256_hex(payload);
+        let manifest = format!(
+            "0000000000000000000000000000000000000000000000000000000000000000  other.zip\n{}  CrustyFin-windows-x86_64.zip\n",
+            actual
+        );
+        assert_eq!(
+            parse_expected_sha256(&manifest, "CrustyFin-windows-x86_64.zip").as_deref(),
+            Some(actual.as_str())
+        );
+        assert_eq!(parse_expected_sha256(&manifest, "missing.exe"), None);
+    }
+
+    #[test]
+    fn public_release_builds_update_info_without_auth_and_sanitizes_urls() {
+        let release = GhReleaseResponse {
+            tag_name: "v99.0.0".into(),
+            html_url: "https://github.com/denindavis01/CrustyFin/releases/tag/v99.0.0".into(),
+            published_at: Some("2026-12-04T00:00:00Z".into()),
+            assets: vec![
+                GhReleaseAsset {
+                    name: "CrustyFin.exe".into(),
+                    browser_download_url: "https://github.com/denindavis01/CrustyFin/releases/download/v99.0.0/CrustyFin.exe".into(),
+                    size: Some(30_000_000),
+                },
+                GhReleaseAsset {
+                    name: "CrustyFin-macos-arm64.app.zip".into(),
+                    browser_download_url: "file:///tmp/evil.zip".into(),
+                    size: Some(25_000_000),
+                },
+                GhReleaseAsset {
+                    name: "SHA256SUMS.txt".into(),
+                    browser_download_url: "https://github.com/denindavis01/CrustyFin/releases/download/v99.0.0/SHA256SUMS.txt".into(),
+                    size: Some(256),
+                },
+            ],
+        };
+        let info = app_update_from_release(release, "1.0.0");
+        assert!(info.update_available);
+        assert_eq!(info.latest_tag.as_deref(), Some("v99.0.0"));
+        assert_eq!(info.published_at.as_deref(), Some("2026-12-04"));
+        assert_eq!(
+            info.checksum_asset_url.as_deref(),
+            Some("https://github.com/denindavis01/CrustyFin/releases/download/v99.0.0/SHA256SUMS.txt")
+        );
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            info.asset_download_url.as_deref(),
+            Some("https://github.com/denindavis01/CrustyFin/releases/download/v99.0.0/CrustyFin.exe")
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(info.asset_download_url, None);
     }
 }

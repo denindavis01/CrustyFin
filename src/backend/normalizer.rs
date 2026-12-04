@@ -1,5 +1,6 @@
 use super::models::{CastMember, MediaItem, MediaSourceItem, MediaStreamTrack, SeasonItem};
 use serde_json::Value;
+use std::net::IpAddr;
 
 pub fn normalize_server_url(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -11,10 +12,198 @@ pub fn normalize_server_url(raw: &str) -> String {
         format!("http://{}", &trimmed[7..])
     } else if lower.starts_with("https://") {
         format!("https://{}", &trimmed[8..])
+    } else if trimmed.contains("://") {
+        // Keep other explicit schemes intact so validators can reject them cleanly
+        trimmed.to_string()
     } else {
         format!("http://{}", trimmed)
     };
     url.trim_end_matches('/').to_string()
+}
+
+/// Strict validation and canonicalization for Jellyfin server endpoint URLs.
+pub fn validate_and_normalize_server_url(raw: &str) -> Result<String, String> {
+    let normalized = normalize_server_url(raw);
+    if normalized.is_empty() {
+        return Err("Server URL cannot be empty".to_string());
+    }
+    if normalized.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Server URL must not contain whitespace or control characters".to_string());
+    }
+    let parsed = url::Url::parse(&normalized).map_err(|e| format!("Invalid server URL: {}", e))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "Unsupported URL scheme '{}'; use http:// or https://",
+                other
+            ));
+        }
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err("Server URL must include a hostname or IP address".to_string());
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Server URL must not include embedded credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Server URL must not contain query parameters or fragments".to_string());
+    }
+    let path = parsed.path().trim_end_matches('/');
+    let mut out = format!("{}://{}", parsed.scheme(), host);
+    if let Some(port) = parsed.port() {
+        out.push_str(&format!(":{}", port));
+    }
+    if !path.is_empty() {
+        out.push_str(path);
+    }
+    Ok(out)
+}
+
+/// Validates and classifies optional LAN + Remote Jellyfin URLs from dual-endpoint server forms.
+pub fn validate_dual_endpoints(
+    raw_primary_or_local: &str,
+    raw_remote: &str,
+) -> Result<(Option<String>, Option<String>), String> {
+    let p_trim = raw_primary_or_local.trim();
+    let r_trim = raw_remote.trim();
+    if p_trim.is_empty() && r_trim.is_empty() {
+        return Err("Enter at least a Local LAN or Remote HTTPS server URL".to_string());
+    }
+    let clean_primary = if p_trim.is_empty() {
+        String::new()
+    } else {
+        validate_and_normalize_server_url(p_trim)?
+    };
+    let clean_remote = if r_trim.is_empty() {
+        String::new()
+    } else {
+        validate_and_normalize_server_url(r_trim)?
+    };
+    let (local_ep, mut remote_ep) = if !clean_primary.is_empty() && !clean_remote.is_empty() {
+        (Some(clean_primary), Some(clean_remote))
+    } else if !clean_primary.is_empty() {
+        if is_probable_local_url(&clean_primary) {
+            (Some(clean_primary), None)
+        } else {
+            (None, Some(clean_primary))
+        }
+    } else {
+        (None, Some(clean_remote))
+    };
+    if let (Some(l), Some(r)) = (&local_ep, &remote_ep) {
+        if server_urls_equal(l, r) {
+            remote_ep = None;
+        }
+    }
+    Ok((local_ep, remote_ep))
+}
+
+/// Validates a direct remote artwork URL before asking Jellyfin to download it (SSRF guard).
+pub fn validate_remote_image_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Image URL cannot be empty".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Image URL contains invalid whitespace or control characters".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid image URL: {}", e))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "Image URL must use http:// or https:// (found '{}')",
+                other
+            ));
+        }
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Image URL must not embed credentials".to_string());
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err("Image URL must include a valid host".to_string());
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "metadata.google.internal"
+    {
+        return Err("Refusing loopback or metadata image URL host".to_string());
+    }
+    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+        if is_blocked_ssrf_ip(ip) {
+            return Err("Refusing loopback, link-local, or unspecified IP image URL".to_string());
+        }
+    }
+    Ok(parsed.to_string())
+}
+
+fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// Strip sensitive `api_key` / `token` query parameters from a URL string.
+pub fn strip_url_api_key(raw: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("api_key") && !k.eq_ignore_ascii_case("token"))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in kept {
+            ser.append_pair(&k, &v);
+        }
+        let q = ser.finish();
+        parsed.set_query(Some(&q));
+    }
+    parsed.to_string()
+}
+
+/// Redact `api_key` / `token` query parameters for UI display, clipboard copy, or logs.
+pub fn redact_url_token(raw: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let mut changed = false;
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            if k.eq_ignore_ascii_case("api_key") || k.eq_ignore_ascii_case("token") {
+                changed = true;
+                (k.into_owned(), "[REDACTED]".to_string())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    if changed {
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in pairs {
+            ser.append_pair(&k, &v);
+        }
+        let q = ser.finish();
+        parsed.set_query(Some(&q));
+    }
+    parsed.to_string()
+}
+
+/// Percent-encode a single Jellyfin URL path identifier safely.
+pub fn encode_path_segment(seg: &str) -> String {
+    urlencoding::encode(seg).into_owned()
 }
 
 pub fn server_urls_equal(a: &str, b: &str) -> bool {
@@ -127,7 +316,8 @@ pub fn is_probable_local_url(url: &str) -> bool {
     if clean.is_empty() {
         return false;
     }
-    let host_port = server_host_label(&clean);
+    let host_raw = server_host_label(&clean);
+    let host_port = host_raw.rsplit('@').next().unwrap_or(&host_raw);
     let host = if host_port.starts_with('[') {
         host_port
             .trim_start_matches('[')
@@ -184,17 +374,23 @@ pub fn build_image_url(
     if clean.is_empty() || item_id.is_empty() {
         return String::new();
     }
-    let url = format!("{}/Items/{}/Images/{}", clean, item_id, image_type);
+    let enc_id = encode_path_segment(item_id);
+    let enc_type: String = image_type
+        .split('/')
+        .map(encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    let url = format!("{}/Items/{}/Images/{}", clean, enc_id, enc_type);
     let mut query = vec![format!("quality={}", quality.unwrap_or(90))];
-    if let Some(t) = tag {
-        query.push(format!("tag={}", t));
+    if let Some(t) = tag.filter(|s| !s.is_empty()) {
+        query.push(format!("tag={}", urlencoding::encode(t)));
     }
     if let Some(w) = max_width {
         query.push(format!("maxWidth={}", w));
     }
     if let Some(tok) = token {
         if !tok.is_empty() {
-            query.push(format!("api_key={}", tok));
+            query.push(format!("api_key={}", urlencoding::encode(tok)));
         }
     }
     format!("{}?{}", url, query.join("&"))
@@ -211,24 +407,40 @@ pub fn build_user_avatar_url(server_url: &str, user_id: &str, tag: Option<&str>)
     }
     Some(format!(
         "{}/Users/{}/Images/Primary?tag={}&quality=90&maxWidth=300",
-        clean, user_id, tag_val
+        clean,
+        encode_path_segment(user_id),
+        urlencoding::encode(tag_val)
     ))
 }
 
+pub fn build_stream_url_with_options(
+    server_url: &str,
+    item_id: &str,
+    media_source_id: Option<&str>,
+    token: Option<&str>,
+    is_audio: bool,
+) -> String {
+    let clean = normalize_server_url(server_url);
+    let enc_id = encode_path_segment(item_id);
+    let kind = if is_audio { "Audio" } else { "Videos" };
+    let mut query = vec!["Static=true".to_string()];
+    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        query.push(format!("api_key={}", urlencoding::encode(tok)));
+    }
+    if let Some(src_id) = media_source_id.filter(|s| !s.is_empty()) {
+        query.push(format!("MediaSourceId={}", urlencoding::encode(src_id)));
+    }
+    format!("{}/{}/{}/stream?{}", clean, kind, enc_id, query.join("&"))
+}
+
+#[allow(dead_code)]
 pub fn build_stream_url(
     server_url: &str,
     item_id: &str,
     media_source_id: Option<&str>,
     token: &str,
 ) -> String {
-    let clean = normalize_server_url(server_url);
-    let mut url = format!("{}/Videos/{}/stream?Static=true&api_key={}", clean, item_id, token);
-    if let Some(src_id) = media_source_id {
-        if !src_id.is_empty() {
-            url.push_str(&format!("&MediaSourceId={}", src_id));
-        }
-    }
-    url
+    build_stream_url_with_options(server_url, item_id, media_source_id, Some(token), false)
 }
 
 pub fn resolution_rank(res: &str) -> i32 {
@@ -432,6 +644,9 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
                 let has_dovi_title = s["VideoDoViTitle"].as_str().is_some();
                 let is_hdr_flag = s["IsHDR"].as_bool().unwrap_or(false);
 
+                let has_dv_token = dt
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|tok| matches!(tok, "DV" | "DOVI" | "DVHE" | "DVAV" | "DOLBYVISION"));
                 let is_hdr = vr.contains("HDR")
                     || vr.contains("DOVI")
                     || vrt.contains("HDR")
@@ -439,7 +654,7 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
                     || dt.contains("HDR")
                     || dt.contains("DOVI")
                     || dt.contains("DOLBY VISION")
-                    || dt.contains("DV")
+                    || has_dv_token
                     || ct.contains("2084")
                     || ct.contains("b67")
                     || cp.contains("bt2020")
@@ -592,17 +807,18 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
             let is_4k = top_w.map(|w| w >= 3200).unwrap_or(false) || top_h.map(|h| h >= 1800).unwrap_or(false);
             let is_1080p = !is_4k && (top_w.map(|w| w >= 1600).unwrap_or(false) || top_h.map(|h| h >= 900).unwrap_or(false));
             let is_720p = !is_4k && !is_1080p && (top_w.map(|w| w >= 1100).unwrap_or(false) || top_h.map(|h| h >= 650).unwrap_or(false));
+            let is_480p = !is_4k && !is_1080p && !is_720p && (top_w.map(|w| w >= 640).unwrap_or(false) || top_h.map(|h| h >= 420).unwrap_or(false));
             if is_4k {
                 resolution = "4K".to_string();
             } else if is_1080p {
                 resolution = "1080p".to_string();
             } else if is_720p {
                 resolution = "720p".to_string();
+            } else if is_480p {
+                resolution = "480p".to_string();
             } else {
-                resolution = "1080p".to_string();
+                resolution = "SD".to_string();
             }
-        } else {
-            resolution = "1080p".to_string();
         }
     }
 
@@ -773,5 +989,72 @@ mod tests {
         let dev_b = client_device_id("https://jelly.denindavis.com");
         assert_eq!(dev_a, dev_b);
         assert!(dev_a.starts_with(&format!("{}-", client_device_prefix())));
+    }
+
+    #[test]
+    fn security_validators_and_metadata_edge_cases() {
+        assert_eq!(
+            validate_and_normalize_server_url("192.168.2.104:8096").as_deref(),
+            Ok("http://192.168.2.104:8096")
+        );
+        assert!(validate_and_normalize_server_url("ftp://192.168.2.104:8096").is_err());
+        assert!(validate_and_normalize_server_url("https://user:pass@jelly.example.com").is_err());
+        assert!(validate_and_normalize_server_url("https://jelly.example.com:99999").is_err());
+        assert!(validate_and_normalize_server_url("https://jelly.example.com?q=1").is_err());
+        assert!(!is_probable_local_url("https://user:pass@jelly.example.com"));
+
+        assert!(validate_remote_image_url("https://image.tmdb.org/t/p/original/abc.jpg").is_ok());
+        assert!(validate_remote_image_url("http://127.0.0.1:8096/Items/1/Images/Primary").is_err());
+        assert!(validate_remote_image_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_remote_image_url("http://[::1]/secret").is_err());
+        assert!(validate_remote_image_url("file:///etc/passwd").is_err());
+
+        let redacted = redact_url_token("http://192.168.2.104:8096/Videos/1/stream?Static=true&api_key=SECRET123&MediaSourceId=ms1");
+        assert!(!redacted.contains("SECRET123"));
+        assert!(redacted.contains("REDACTED"));
+        let stripped = strip_url_api_key("http://192.168.2.104:8096/Videos/1/stream?Static=true&api_key=SECRET123");
+        assert!(!stripped.contains("SECRET123"));
+        assert!(!stripped.contains("api_key"));
+
+        // Ensure "DVD" / "DVDRip" doesn't trigger false HDR badge and missing dimensions stay empty
+        let dvd_item = serde_json::json!({
+            "Id": "m1",
+            "Name": "Classic Movie",
+            "Type": "Movie",
+            "MediaSources": [{
+                "Id": "ms1",
+                "MediaStreams": [{
+                    "Type": "Video",
+                    "DisplayTitle": "480p DVDRip MPEG2"
+                }]
+            }]
+        });
+        let norm = normalize_jellyfin_item(&dvd_item, "http://192.168.2.104:8096", None);
+        assert_eq!(norm.resolution, "480p");
+
+        let unknown_dims = serde_json::json!({
+            "Id": "m1b",
+            "Name": "Unprobed Movie",
+            "Type": "Movie"
+        });
+        let norm_unknown = normalize_jellyfin_item(&unknown_dims, "http://192.168.2.104:8096", None);
+        assert_eq!(norm_unknown.resolution, "");
+
+        let dv_item = serde_json::json!({
+            "Id": "m2",
+            "Name": "DV Movie",
+            "Type": "Movie",
+            "MediaSources": [{
+                "Id": "ms2",
+                "MediaStreams": [{
+                    "Type": "Video",
+                    "Width": 3840,
+                    "Height": 2160,
+                    "DisplayTitle": "4K HEVC DV"
+                }]
+            }]
+        });
+        let norm_dv = normalize_jellyfin_item(&dv_item, "http://192.168.2.104:8096", None);
+        assert_eq!(norm_dv.resolution, "4K HDR");
     }
 }

@@ -91,7 +91,9 @@ impl QuickSearchModal {
 }
 
 impl Render for QuickSearchModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vh = f32::from(window.viewport_size().height);
+        let list_max_h = (vh - 220.0).clamp(180.0, 460.0);
         let results = self.compute_results(cx);
         if self.selected_idx >= results.len() && !results.is_empty() {
             self.selected_idx = results.len() - 1;
@@ -103,7 +105,9 @@ impl Render for QuickSearchModal {
             .occlude()
             .absolute()
             .inset_0()
-            .pt(px(64.))
+            .pt(px((vh * 0.08).clamp(20.0, 64.0)))
+            .pb(px(20.))
+            .px(px(20.))
             .bg(colors::overlay_backdrop())
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .flex()
@@ -144,7 +148,10 @@ impl Render for QuickSearchModal {
                     .border_color(colors::border_medium())
                     .shadow_2xl()
                     .overflow_hidden()
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.input.read(cx).focus(window);
+                        cx.stop_propagation();
+                    }))
                     .flex()
                     .flex_col()
                     // Search header (#121214)
@@ -178,7 +185,7 @@ impl Render for QuickSearchModal {
                     .child(
                         div()
                             .id("search-results-list")
-                            .max_h(px(460.))
+                            .max_h(px(list_max_h))
                             .overflow_y_scroll()
                             .p(px(10.))
                             .flex()
@@ -307,29 +314,39 @@ impl Render for QuickSearchModal {
                                                 )
                                             }),
                                     )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("qs-play-{}", item.id)))
-                                            .cursor(CursorStyle::PointingHand)
-                                            .px(px(12.))
-                                            .py(px(6.))
-                                            .rounded(radii::pill())
-                                            .bg(colors::white())
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .text_size(px(11.))
-                                            .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                            .text_color(colors::black())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.app_state.update(cx, |s, cx| {
-                                                    s.active_modal = None;
-                                                    s.play_item(m_play.clone(), None, None, None, true, cx);
-                                                });
-                                            }))
-                                            .child(icon(IconName::PlayFilled, 10., colors::black()))
-                                            .child("Play"),
+                                    .when(
+                                        !item
+                                            .media_type
+                                            .as_deref()
+                                            .map(|t| t.eq_ignore_ascii_case("MusicAlbum") || t.eq_ignore_ascii_case("MusicArtist") || t.eq_ignore_ascii_case("Playlist") || t.eq_ignore_ascii_case("BoxSet"))
+                                            .unwrap_or(false),
+                                        |row| {
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("qs-play-{}", item.id)))
+                                                    .flex_shrink_0()
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .px(px(12.))
+                                                    .py(px(6.))
+                                                    .rounded(radii::pill())
+                                                    .bg(colors::white())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.))
+                                                    .text_size(px(11.))
+                                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                    .text_color(colors::black())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.app_state.update(cx, |s, cx| {
+                                                            s.active_modal = None;
+                                                            s.play_item(m_play.clone(), None, None, None, true, cx);
+                                                        });
+                                                    }))
+                                                    .child(icon(IconName::PlayFilled, 10., colors::black()))
+                                                    .child("Play"),
+                                            )
+                                        },
                                     )
                             })),
                     )

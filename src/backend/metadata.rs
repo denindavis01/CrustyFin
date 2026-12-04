@@ -110,7 +110,15 @@ pub(crate) fn format_date_ymd(raw: Option<&str>) -> String {
     let Some(s) = raw.map(|x| x.trim()).filter(|x| !x.is_empty()) else {
         return String::new();
     };
-    if s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && s.is_char_boundary(10)
+    {
         s[..10].to_string()
     } else {
         s.to_string()
@@ -156,8 +164,10 @@ fn parse_optional_f32(raw: &str, label: &str) -> Result<Option<f32>, String> {
     } else {
         trimmed
             .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
             .map(Some)
-            .map_err(|_| format!("{} must be a valid decimal number", label))
+            .ok_or_else(|| format!("{} must be a valid finite decimal number", label))
     }
 }
 
@@ -1064,5 +1074,15 @@ mod tests {
         let ranked_partial = rank_and_filter_remote_search_results(raw_partial, &partial_query);
         assert_eq!(ranked_partial.len(), 1);
         assert_eq!(ranked_partial[0].name, "Breaking Bad");
+    }
+
+    #[test]
+    fn date_and_float_parsers_handle_utf8_and_non_finite_safely() {
+        assert_eq!(format_date_ymd(Some("2024-05-12T10:00:00Z")), "2024-05-12");
+        assert_eq!(format_date_ymd(Some("2024-01-ää")), "2024-01-ää");
+        assert_eq!(format_date_ymd(Some("2024-01-01ää")), "2024-01-01");
+        assert!(parse_optional_f32("NaN", "Community Rating").is_err());
+        assert!(parse_optional_f32("inf", "Community Rating").is_err());
+        assert_eq!(parse_optional_f32("8.5", "Community Rating"), Ok(Some(8.5)));
     }
 }

@@ -161,16 +161,88 @@ jobs:
             dist/CrustyFin-macos-${{ matrix.arch_label }}.dmg
             dist/CrustyFin-macos-${{ matrix.arch_label }}.app.zip
 
+  build-linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libssl-dev \
+            libasound2-dev \
+            libclang-dev \
+            libfontconfig-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build Linux release binary
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+
+      - name: Package Linux artifacts
+        run: |
+          mkdir -p dist/linux_pkg
+          cp target/x86_64-unknown-linux-gnu/release/crustyfin dist/linux_pkg/crustyfin
+          chmod +x dist/linux_pkg/crustyfin
+          cp LICENSE dist/linux_pkg/LICENSE
+          cp packaging/macos/icon.png dist/linux_pkg/crustyfin.png
+          cat << 'EOF' > dist/linux_pkg/README.txt
+          CrustyFin for Linux (x86_64)
+
+          Run:
+            ./crustyfin
+
+          Dependencies:
+            Install mpv / libmpv via your system package manager so in-app and external playback work:
+              Debian/Ubuntu: sudo apt install mpv libmpv2
+              Fedora:        sudo dnf install mpv mpv-libs
+              Arch Linux:    sudo pacman -S mpv
+          EOF
+          tar -czf dist/CrustyFin-linux-x86_64.tar.gz -C dist/linux_pkg .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CrustyFin-linux-x86_64
+          path: |
+            dist/CrustyFin-linux-x86_64.tar.gz
+
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Generate SHA-256 Checksums
+        working-directory: release-assets
+        run: |
+          sha256sum CrustyFin* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -183,6 +255,7 @@ jobs:
             - **Windows (x86_64)**: `CrustyFin-windows-x86_64.zip` *(includes bundled MPV)* or standalone `CrustyFin.exe` *(auto-installs MPV via Settings -> MPV Engine & Hardware)*
             - **macOS (Apple Silicon M-series)**: `CrustyFin-macos-arm64.dmg` or `CrustyFin-macos-arm64.app.zip` *(includes bundled MPV)*
             - **macOS (Intel)**: `CrustyFin-macos-x64.dmg` or `CrustyFin-macos-x64.app.zip` *(includes bundled MPV)*
+            - **Linux (x86_64)**: `CrustyFin-linux-x86_64.tar.gz` *(requires system `mpv` / `libmpv2`)*
 
             ### Notes
             - The macOS `.app` bundle uses ad-hoc signing; on first launch use Right-Click -> Open (or run `xattr -cr /Applications/CrustyFin.app`).
@@ -193,3 +266,5 @@ jobs:
             release-assets/CrustyFin-macos-arm64.app.zip
             release-assets/CrustyFin-macos-x64.dmg
             release-assets/CrustyFin-macos-x64.app.zip
+            release-assets/CrustyFin-linux-x86_64.tar.gz
+            release-assets/SHA256SUMS.txt

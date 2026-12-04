@@ -22,10 +22,15 @@ pub fn render_top_nav(
     let show_back = state.selected_media_for_details.is_some();
     let active_view_id = state.active_view_id.clone();
     let scale = metrics.scale;
+    let compact = metrics.vw < 1120.0;
     let pill_h = metrics.nav_pill_h;
     let nav_h = metrics.nav_height;
-    let pad_x = metrics.page_pad_x;
-    let font_sz = metrics.s(13.0);
+    let pad_x = if compact {
+        metrics.s(16.0)
+    } else {
+        metrics.page_pad_x
+    };
+    let font_sz = metrics.s(if compact { 12.0 } else { 13.0 });
 
     let header_bg: Hsla = if let Some(pal) = ambient.filter(|p| p.is_tinted) {
         lerp_hsla(with_alpha(pal.nav_scrolled, 0.0), pal.nav_scrolled, nav_alpha)
@@ -84,9 +89,13 @@ pub fn render_top_nav(
         .child(
             // Left navigation pills
             div()
+                .id("nav-links-scroll")
+                .flex_1()
+                .min_w_0()
+                .overflow_x_scroll()
                 .flex()
                 .items_center()
-                .gap(px(metrics.s(8.)))
+                .gap(px(metrics.s(if compact { 5. } else { 8. })))
                 .when(show_back, |this| {
                     let st = entity.clone();
                     let back_t = transitions::is_hover_animated("nav-back-btn");
@@ -94,9 +103,10 @@ pub fn render_top_nav(
                         div()
                             .id("nav-back-btn")
                             .relative()
+                            .flex_shrink_0()
                             .cursor(CursorStyle::PointingHand)
                             .h(px(pill_h))
-                            .px(px(metrics.s(14.)))
+                            .px(px(metrics.s(if compact { 10. } else { 14. })))
                             .flex()
                             .items_center()
                             .gap(px(metrics.s(6.)))
@@ -147,6 +157,7 @@ pub fn render_top_nav(
                         pill_h,
                         font_sz,
                         scale,
+                        compact,
                         move |cx| {
                             st.update(cx, |s, cx| s.select_nav_view("home", cx));
                         },
@@ -173,6 +184,7 @@ pub fn render_top_nav(
                         pill_h,
                         font_sz,
                         scale,
+                        compact,
                         move |cx| {
                             st.update(cx, |s, cx| s.select_nav_view(vid.clone(), cx));
                         },
@@ -182,9 +194,10 @@ pub fn render_top_nav(
         .child(
             // Right utility bar
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(metrics.s(10.)))
+                .gap(px(metrics.s(if compact { 6. } else { 10. })))
                 .when_some(state.active_pip_session.clone(), |row, pip_sess| {
                     let st = entity.clone();
                     let pip_t = transitions::is_hover_animated("nav-pip-restore-btn");
@@ -241,10 +254,10 @@ pub fn render_top_nav(
                         .relative()
                         .cursor(CursorStyle::PointingHand)
                         .h(px(pill_h))
-                        .px(px(metrics.s(14.)))
+                        .px(px(metrics.s(if compact { 10. } else { 14. })))
                         .flex()
                         .items_center()
-                        .gap(px(metrics.s(8.)))
+                        .gap(px(metrics.s(if compact { 6. } else { 8. })))
                         .text_size(px(metrics.s(12.)))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(lerp_hsla(colors::text_secondary(), colors::white(), s_hover))
@@ -282,19 +295,21 @@ pub fn render_top_nav(
                             lerp_hsla(colors::text_muted(), colors::white(), s_hover),
                         ))
                         .child("Search")
-                        .child(
-                            div()
-                                .px(px(metrics.s(6.)))
-                                .py(px(metrics.s(1.5)))
-                                .rounded(px(metrics.s(5.)))
-                                .bg(gpui::rgba(0xFFFFFF10))
-                                .border_1()
-                                .border_color(colors::border_subtle())
-                                .font_family(theme::FONT_MONO)
-                                .text_size(px(metrics.s(10.)))
-                                .text_color(colors::text_muted())
-                                .child("Ctrl+K"),
-                        )
+                        .when(!compact, |this| {
+                            this.child(
+                                div()
+                                    .px(px(metrics.s(6.)))
+                                    .py(px(metrics.s(1.5)))
+                                    .rounded(px(metrics.s(5.)))
+                                    .bg(gpui::rgba(0xFFFFFF10))
+                                    .border_1()
+                                    .border_color(colors::border_subtle())
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(px(metrics.s(10.)))
+                                    .text_color(colors::text_muted())
+                                    .child("Ctrl+K"),
+                            )
+                        })
                 })
                 .child({
                     let st = entity.clone();
@@ -304,10 +319,10 @@ pub fn render_top_nav(
                         .relative()
                         .cursor(CursorStyle::PointingHand)
                         .h(px(pill_h))
-                        .px(px(metrics.s(13.)))
+                        .px(px(metrics.s(if compact { 10. } else { 13. })))
                         .flex()
                         .items_center()
-                        .gap(px(metrics.s(7.)))
+                        .gap(px(metrics.s(if compact { 5. } else { 7. })))
                         .text_size(px(metrics.s(12.)))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(lerp_hsla(
@@ -348,7 +363,7 @@ pub fn render_top_nav(
                             metrics.s(13.),
                             lerp_hsla(colors::text_muted(), colors::white(), srv_hover),
                         ))
-                        .child(div().max_w(px(metrics.s(210.))).truncate().child(server_name))
+                        .child(div().max_w(px(metrics.s(if compact { 88. } else { 210. }))).truncate().child(server_name))
                         .child(div().size(px(metrics.s(7.))).rounded(radii::pill()).bg(online_dot))
                 })
                 .child({
@@ -360,10 +375,10 @@ pub fn render_top_nav(
                         .cursor(CursorStyle::PointingHand)
                         .h(px(pill_h))
                         .pl(px(metrics.s(5.)))
-                        .pr(px(metrics.s(13.)))
+                        .pr(px(metrics.s(if compact { 9. } else { 13. })))
                         .flex()
                         .items_center()
-                        .gap(px(metrics.s(8.)))
+                        .gap(px(metrics.s(if compact { 6. } else { 8. })))
                         .text_size(px(metrics.s(12.)))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(colors::white())
@@ -430,7 +445,7 @@ pub fn render_top_nav(
                                     }
                                 }),
                         )
-                        .child(div().max_w(px(metrics.s(110.))).truncate().child(username))
+                        .child(div().max_w(px(metrics.s(if compact { 70. } else { 110. }))).truncate().child(username))
                 })
                 .child({
                     let st = entity;
@@ -489,6 +504,7 @@ fn nav_pill(
     pill_h: f32,
     font_sz: f32,
     scale: f32,
+    compact: bool,
     on_click: impl Fn(&mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let key: SharedString = id.into();
@@ -518,12 +534,13 @@ fn nav_pill(
     div()
         .id(key)
         .relative()
+        .flex_shrink_0()
         .cursor(CursorStyle::PointingHand)
         .h(px(pill_h))
-        .px(px((14.0 * scale).round()))
+        .px(px((if compact { 9.5 } else { 14.0 } * scale).round()))
         .flex()
         .items_center()
-        .gap(px((7.0 * scale).round()))
+        .gap(px((if compact { 5.0 } else { 7.0 } * scale).round()))
         .text_size(px(font_sz))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(text_color)

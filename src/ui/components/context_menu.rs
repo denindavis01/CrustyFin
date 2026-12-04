@@ -3,7 +3,7 @@ use gpui::{
     prelude::*, px,
 };
 
-use crate::backend::normalizer::build_stream_url;
+use crate::backend::normalizer::{build_stream_url_with_options, redact_url_token};
 use crate::ui::app_state::{ActiveModal, ContextMenuState, CrustyFinState};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{AmbientPagePalette, colors, hover_pill_layer, lerp_hsla, radii};
@@ -59,14 +59,20 @@ pub fn render_context_menu(
     let left = menu.position.x.min((vp.width - menu_w - px(12.)).max(px(12.)));
     let top = menu.position.y.min((vp.height - menu_h - px(12.)).max(px(12.)));
     let stream_url = state.active_session.as_ref().map(|sess| {
-        build_stream_url(
+        let is_audio = item
+            .media_type
+            .as_deref()
+            .map(|t| t.eq_ignore_ascii_case("Audio"))
+            .unwrap_or(false);
+        build_stream_url_with_options(
             &sess.server_url,
             &item.id,
             item.media_sources
                 .as_ref()
                 .and_then(|s| s.first())
                 .map(|s| s.id.as_str()),
-            &sess.token,
+            None,
+            is_audio,
         )
     });
 
@@ -222,12 +228,18 @@ pub fn render_context_menu(
                                 let url_opt = stream_url;
                                 move |cx| {
                                     if let Some(u) = url_opt.clone() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(u));
+                                        let safe = redact_url_token(&u);
+                                        cx.write_to_clipboard(ClipboardItem::new_string(safe));
+                                        st.update(cx, |s, cx| {
+                                            s.context_menu = None;
+                                            s.show_toast("Copied stream URL (token omitted) to clipboard", false, cx);
+                                        });
+                                    } else {
+                                        st.update(cx, |s, cx| {
+                                            s.context_menu = None;
+                                            s.show_toast("No active session for stream URL", true, cx);
+                                        });
                                     }
-                                    st.update(cx, |s, cx| {
-                                        s.context_menu = None;
-                                        s.show_toast("Copied stream URL to clipboard", false, cx);
-                                    });
                                 }
                             },
                         ))

@@ -86,6 +86,9 @@ pub fn render_music_catalog(
                                             colors::white(),
                                             pop_t,
                                         ))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
                                         .on_hover(move |hovered, window, cx| {
                                             transitions::set_target(
                                                 "music-view-popover-btn",
@@ -124,81 +127,87 @@ pub fn render_music_catalog(
                                 })
                                 .when(state.music_view_popover_open, |wrap| {
                                     wrap.child(
-                                        div()
-                                            .id("music-view-popover")
-                                            .occlude()
-                                            .absolute()
-                                            .top(px(38.))
-                                            .left_0()
-                                            .w(px(190.))
-                                            .p(px(6.))
-                                            .rounded(radii::control())
-                                            .bg(gpui::rgb(0x16161B))
-                                            .border_1()
-                                            .border_color(colors::border_medium())
-                                            .shadow_lg()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .children(MusicSubView::all().into_iter().map(|sv| {
-                                                let active = state.music_sub_view == sv;
-                                                let st_sv = entity.clone();
-                                                let pop_key = format!("mpop-{}", sv.label());
-                                                let pop_key_h = pop_key.clone();
-                                                let row_t = transitions::is_hover_animated(&pop_key);
-                                                div()
-                                                    .id(SharedString::from(pop_key))
-                                                    .relative()
-                                                    .cursor(CursorStyle::PointingHand)
-                                                    .px(px(10.))
-                                                    .py(px(7.))
-                                                    .text_size(px(12.))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(colors::white())
-                                                    .on_hover(move |hovered, window, cx| {
-                                                        transitions::set_target(
-                                                            &pop_key_h,
-                                                            if *hovered { 1.0 } else { 0.0 },
-                                                            160,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    })
-                                                    .on_click(move |_, _, cx| {
-                                                        st_sv.update(cx, |s, cx| {
-                                                            s.music_sub_view = sv;
-                                                            s.music_drill_title = None;
-                                                            s.music_view_popover_open = false;
-                                                            cx.notify();
-                                                        });
-                                                    })
-                                                    .child(hover_pill_layer(
-                                                        row_t,
-                                                        1.0,
-                                                        px(8.),
-                                                        if active {
-                                                            colors::indigo_pill()
-                                                        } else {
-                                                            lerp_hsla(
-                                                                gpui::rgba(0x00000000).into(),
-                                                                colors::pill_hover(),
-                                                                row_t,
-                                                            )
-                                                        },
-                                                        if active {
-                                                            colors::indigo_pill()
-                                                        } else {
-                                                            lerp_hsla(
-                                                                gpui::rgba(0x00000000).into(),
-                                                                colors::border_subtle(),
-                                                                row_t,
-                                                            )
-                                                        },
-                                                        colors::indigo_pill(),
-                                                        if active { 0.30 } else { 0.16 },
-                                                    ))
-                                                    .child(sv.label())
-                                            })),
+                                        gpui::deferred(
+                                            div()
+                                                .id("music-view-popover")
+                                                .occlude()
+                                                .absolute()
+                                                .top(px(38.))
+                                                .left_0()
+                                                .w(px(190.))
+                                                .p(px(6.))
+                                                .rounded(radii::control())
+                                                .bg(gpui::rgb(0x16161B))
+                                                .border_1()
+                                                .border_color(colors::border_medium())
+                                                .shadow_lg()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .children(MusicSubView::all().into_iter().map(|sv| {
+                                                    let active = state.music_sub_view == sv;
+                                                    let st_sv = entity.clone();
+                                                    let pop_key = format!("mpop-{}", sv.label());
+                                                    let pop_key_h = pop_key.clone();
+                                                    let row_t = transitions::is_hover_animated(&pop_key);
+                                                    div()
+                                                        .id(SharedString::from(pop_key))
+                                                        .relative()
+                                                        .cursor(CursorStyle::PointingHand)
+                                                        .px(px(10.))
+                                                        .py(px(7.))
+                                                        .text_size(px(12.))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(colors::white())
+                                                        .on_hover(move |hovered, window, cx| {
+                                                            transitions::set_target(
+                                                                &pop_key_h,
+                                                                if *hovered { 1.0 } else { 0.0 },
+                                                                160,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        })
+                                                        .on_click(move |_, _, cx| {
+                                                            st_sv.update(cx, |s, cx| {
+                                                                s.music_sub_view = sv;
+                                                                s.music_drill_title = None;
+                                                                s.music_view_popover_open = false;
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .child(hover_pill_layer(
+                                                            row_t,
+                                                            1.0,
+                                                            px(8.),
+                                                            if active {
+                                                                colors::indigo_pill()
+                                                            } else {
+                                                                lerp_hsla(
+                                                                    gpui::rgba(0x00000000).into(),
+                                                                    colors::pill_hover(),
+                                                                    row_t,
+                                                                )
+                                                            },
+                                                            if active {
+                                                                colors::indigo_pill()
+                                                            } else {
+                                                                lerp_hsla(
+                                                                    gpui::rgba(0x00000000).into(),
+                                                                    colors::border_subtle(),
+                                                                    row_t,
+                                                                )
+                                                            },
+                                                            colors::indigo_pill(),
+                                                            if active { 0.30 } else { 0.16 },
+                                                        ))
+                                                        .child(sv.label())
+                                                })),
+                                        )
+                                        .with_priority(3),
                                     )
                                 }),
                         ),
@@ -644,7 +653,8 @@ fn render_album_grid(
                                                 )),
                                                 item.poster_url.clone(),
                                             )
-                                            .rounded(radii::modal()),
+                                            .rounded(radii::modal())
+                                            .with_fallback_uri(item.backdrop_url.clone()),
                                         )
                                         .child(
                                             div()
@@ -654,48 +664,54 @@ fn render_album_grid(
                                                 .border_1()
                                                 .border_color(border_col),
                                         )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(play_key))
-                                                .relative()
-                                                .cursor(CursorStyle::PointingHand)
-                                                .absolute()
-                                                .bottom(px(10.))
-                                                .right(px(10.))
-                                                .size(px(38.))
-                                                .opacity(card_hover_t)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .on_hover(move |hovered, window, cx| {
-                                                    transitions::set_target(
-                                                        &play_key_h,
-                                                        if *hovered { 1.0 } else { 0.0 },
-                                                        165,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    play_container_first_track(
-                                                        st_play.clone(),
-                                                        item_play.clone(),
-                                                        cx,
-                                                    );
-                                                })
-                                                .child(hover_pill_layer(
-                                                    (card_hover_t * 0.25 + play_hover_t * 0.75)
-                                                        .clamp(0.0, 1.0),
-                                                    2.5,
-                                                    radii::pill(),
-                                                    colors::indigo_pill(),
-                                                    colors::indigo_pill(),
-                                                    colors::indigo_pill(),
-                                                    0.42,
-                                                ))
-                                                .child(icon(IconName::PlayFilled, 14., colors::white())),
-                                        ),
+                                        .when(card_hover_t > 0.02, |ov| {
+                                            ov.child(
+                                                div()
+                                                    .id(SharedString::from(play_key))
+                                                    .relative()
+                                                    .cursor(CursorStyle::PointingHand)
+                                                    .absolute()
+                                                    .bottom(px(10.))
+                                                    .right(px(10.))
+                                                    .size(px(38.))
+                                                    .opacity(card_hover_t)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_hover(move |hovered, window, cx| {
+                                                        transitions::set_target(
+                                                            &play_key_h,
+                                                            if *hovered { 1.0 } else { 0.0 },
+                                                            165,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        play_container_first_track(
+                                                            st_play.clone(),
+                                                            item_play.clone(),
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .child(hover_pill_layer(
+                                                        (card_hover_t * 0.25 + play_hover_t * 0.75)
+                                                            .clamp(0.0, 1.0),
+                                                        2.5,
+                                                        radii::pill(),
+                                                        colors::indigo_pill(),
+                                                        colors::indigo_pill(),
+                                                        colors::indigo_pill(),
+                                                        0.42,
+                                                    ))
+                                                    .child(icon(
+                                                        IconName::PlayFilled,
+                                                        14.,
+                                                        colors::white(),
+                                                    )),
+                                            )
+                                        }),
                                 ),
                         ),
                 )
@@ -959,7 +975,8 @@ fn render_songs_table(songs: &[MediaItem], entity: Entity<CrustyFinState>) -> im
             let time_txt = format_duration_colon(
                 track
                     .total_duration_seconds
-                    .unwrap_or(track.duration_minutes * 60),
+                    .filter(|&s| s > 0)
+                    .unwrap_or_else(|| track.duration_minutes.max(0).saturating_mul(60)),
             );
 
             let row_key = format!("song-row-{}-{}", i, track.id);

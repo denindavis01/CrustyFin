@@ -47,7 +47,7 @@ fn crop_cover_image(src: &Arc<RenderImage>, target_aspect: f32) -> Arc<RenderIma
     let ratio_bucket = (target_aspect * 1000.0).round() as u32;
     let key = (src.id.0, ratio_bucket);
     {
-        let cache = CROP_CACHE.lock().unwrap();
+        let cache = CROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = cache.get(&key) {
             return hit.clone();
         }
@@ -91,7 +91,7 @@ fn crop_cover_image(src: &Arc<RenderImage>, target_aspect: f32) -> Arc<RenderIma
     };
     let cropped = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
 
-    let mut cache = CROP_CACHE.lock().unwrap();
+    let mut cache = CROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= 512 {
         cache.clear();
     }

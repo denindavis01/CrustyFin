@@ -118,12 +118,21 @@ pub fn render_continue_watching(
                     let fb_poster = item.poster_url.clone();
 
                     let pos = item.playback_position_seconds.unwrap_or(0).max(0);
-                    let total = item
+                    let total_raw = item
                         .total_duration_seconds
-                        .unwrap_or(item.duration_minutes * 60)
-                        .max(1);
-                    let pct = ((pos as f32 / total as f32) * 100.0).clamp(1.0, 99.0);
-                    let rem_mins = ((total - pos).max(0) / 60).max(1);
+                        .filter(|&s| s > 0)
+                        .unwrap_or_else(|| item.duration_minutes.max(0).saturating_mul(60));
+                    let total = total_raw.max(1);
+                    let pct = if total_raw > 0 {
+                        ((pos as f32 / total as f32) * 100.0).clamp(1.0, 99.0)
+                    } else {
+                        0.0
+                    };
+                    let rem_mins = if total_raw > 0 {
+                        ((total_raw - pos).max(0) / 60).max(1)
+                    } else {
+                        0
+                    };
                     let is_fav = item.is_favorite.unwrap_or(false);
                     let is_played = item.is_played.unwrap_or(false);
 
@@ -131,8 +140,10 @@ pub fn render_continue_watching(
                         let sn = item.season_number.unwrap_or(1);
                         let en = item.episode_number.unwrap_or(1);
                         format!("{} • S{:02}E{:02}", series, sn, en)
-                    } else if item.year > 0 {
+                    } else if item.year > 0 && !item.resolution.trim().is_empty() {
                         format!("{} • {}", item.year, item.resolution)
+                    } else if item.year > 0 {
+                        item.year.to_string()
                     } else {
                         item.resolution.clone()
                     };
@@ -405,42 +416,44 @@ pub fn render_continue_watching(
                                                     )
                                                 })
                                                 // Bottom progress track & remaining minutes
-                                                .child(
-                                                    div()
-                                                        .absolute()
-                                                        .bottom(px(metrics.s(10.)))
-                                                        .left(px(metrics.s(12.)))
-                                                        .right(px(metrics.s(12.)))
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(metrics.s(5.)))
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .text_size(px(metrics.s(11.)))
-                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                .text_color(colors::text_secondary())
-                                                                .child(format!("{}m left", rem_mins))
-                                                                .child(format!("{:.0}%", pct)),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .w_full()
-                                                                .h(px(metrics.s(3.5)))
-                                                                .rounded(radii::pill())
-                                                                .bg(gpui::rgba(0xFFFFFF38))
-                                                                .overflow_hidden()
-                                                                .child(
-                                                                    div()
-                                                                        .h_full()
-                                                                        .w(gpui::relative(pct / 100.0))
-                                                                        .rounded(radii::pill())
-                                                                        .bg(colors::white()),
-                                                                ),
-                                                        ),
-                                                )
+                                                .when(total_raw > 0, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .absolute()
+                                                            .bottom(px(metrics.s(10.)))
+                                                            .left(px(metrics.s(12.)))
+                                                            .right(px(metrics.s(12.)))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(metrics.s(5.)))
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .text_size(px(metrics.s(11.)))
+                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                    .text_color(colors::text_secondary())
+                                                                    .child(format!("{}m left", rem_mins))
+                                                                    .child(format!("{:.0}%", pct)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .h(px(metrics.s(3.5)))
+                                                                    .rounded(radii::pill())
+                                                                    .bg(gpui::rgba(0xFFFFFF38))
+                                                                    .overflow_hidden()
+                                                                    .child(
+                                                                        div()
+                                                                            .h_full()
+                                                                            .w(gpui::relative(pct / 100.0))
+                                                                            .rounded(radii::pill())
+                                                                            .bg(colors::white()),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                })
                                                 // Outer border overlay
                                                 .child(
                                                     div()

@@ -62,6 +62,8 @@ pub struct EditMetadataModal {
     identify_tmdb_input: Entity<TextInput>,
     identify_tvdb_input: Entity<TextInput>,
     identify_replace_images: bool,
+    confirm_refresh: bool,
+    confirm_apply_idx: Option<usize>,
     searching: bool,
     has_searched: bool,
     applying_idx: Option<usize>,
@@ -179,6 +181,16 @@ impl EditMetadataModal {
                 this.run_identify_search(cx);
             }
         });
+        let sub_id_tmdb = cx.subscribe(&identify_tmdb_input, |this, _, ev: &TextInputEvent, cx| {
+            if matches!(ev, TextInputEvent::Submit(_)) {
+                this.run_identify_search(cx);
+            }
+        });
+        let sub_id_tvdb = cx.subscribe(&identify_tvdb_input, |this, _, ev: &TextInputEvent, cx| {
+            if matches!(ev, TextInputEvent::Submit(_)) {
+                this.run_identify_search(cx);
+            }
+        });
 
         let mut modal = Self {
             app_state,
@@ -220,6 +232,8 @@ impl EditMetadataModal {
             identify_tmdb_input,
             identify_tvdb_input,
             identify_replace_images: false,
+            confirm_refresh: false,
+            confirm_apply_idx: None,
             searching: false,
             has_searched: false,
             applying_idx: None,
@@ -227,7 +241,7 @@ impl EditMetadataModal {
             identify_is_parent_series: false,
             search_error: None,
             search_results: Vec::new(),
-            _subs: vec![sub_id_name, sub_id_year, sub_id_imdb],
+            _subs: vec![sub_id_name, sub_id_year, sub_id_imdb, sub_id_tmdb, sub_id_tvdb],
         };
 
         modal.load_editable_metadata(initial_identify, cx);
@@ -377,9 +391,10 @@ impl EditMetadataModal {
     }
 
     fn save_metadata(&mut self, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.loading || self.saving || self.refreshing {
             return;
         }
+        self.confirm_refresh = false;
         let Some(edited) = self.collect_edited_metadata(cx) else {
             return;
         };
@@ -429,9 +444,22 @@ impl EditMetadataModal {
     }
 
     fn refresh_metadata_now(&mut self, cx: &mut Context<Self>) {
-        if self.refreshing {
+        if self.loading || self.saving || self.refreshing {
             return;
         }
+        if !self.confirm_refresh {
+            self.confirm_refresh = true;
+            self.app_state.update(cx, |s, cx| {
+                s.show_toast(
+                    "Click Refresh again to overwrite Jellyfin metadata from providers",
+                    false,
+                    cx,
+                );
+            });
+            cx.notify();
+            return;
+        }
+        self.confirm_refresh = false;
         let Some(sess) = self.app_state.read(cx).active_session.clone() else {
             return;
         };
@@ -470,9 +498,10 @@ impl EditMetadataModal {
     }
 
     fn run_identify_search(&mut self, cx: &mut Context<Self>) {
-        if self.searching {
+        if self.searching || self.applying_idx.is_some() {
             return;
         }
+        self.confirm_apply_idx = None;
         let Some(sess) = self.app_state.read(cx).active_session.clone() else {
             return;
         };
@@ -533,6 +562,7 @@ impl EditMetadataModal {
                         this.search_results = results;
                     }
                     Err(e) => {
+                        this.search_results.clear();
                         this.search_error = Some(format!("{}", e));
                     }
                 }
@@ -543,9 +573,26 @@ impl EditMetadataModal {
     }
 
     fn apply_search_result(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if self.applying_idx.is_some() {
+        if self.applying_idx.is_some() || self.searching {
             return;
         }
+        if self.confirm_apply_idx != Some(idx) {
+            self.confirm_apply_idx = Some(idx);
+            self.app_state.update(cx, |s, cx| {
+                s.show_toast(
+                    if self.identify_is_parent_series {
+                        "Click Apply again to update the parent Series match"
+                    } else {
+                        "Click Apply again to overwrite this item's metadata match"
+                    },
+                    false,
+                    cx,
+                );
+            });
+            cx.notify();
+            return;
+        }
+        self.confirm_apply_idx = None;
         let Some(result) = self.search_results.get(idx).cloned() else {
             return;
         };
@@ -610,6 +657,7 @@ impl EditMetadataModal {
                         });
                     }
                     Err(e) => {
+                        this.search_results.clear();
                         this.search_error = Some(format!("{}", e));
                     }
                 }
@@ -1285,9 +1333,10 @@ impl EditMetadataModal {
                             ),
                     ),
             )
-            .when_some(self.search_error.clone(), |col, err| {
-                col.child(error_banner(&err))
-            })
+            .when_some(
+                self.search_error.clone().or_else(|| self.error_message.clone()),
+                |col, err| col.child(error_banner(&err)),
+            )
             // Search results
             .child(if self.searching {
                 div()
@@ -1493,7 +1542,13 @@ impl EditMetadataModal {
                                             colors::black()
                                         },
                                     ))
-                                    .child(if is_applying { "Applying..." } else { "Apply" }),
+                                    .child(if is_applying {
+                                        "Applying..."
+                                    } else if self.confirm_apply_idx == Some(idx) {
+                                        "Confirm?"
+                                    } else {
+                                        "Apply"
+                                    }),
                             )
                     }))
                     .into_any_element()

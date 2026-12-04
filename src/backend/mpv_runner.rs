@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -643,7 +644,12 @@ pub async fn install_or_update_libmpv(release: &MpvReleaseInfo) -> Result<Inbuil
                         out_path.display()
                     )
                 })?;
-                std::io::copy(&mut entry, &mut f)?;
+                const MAX_LIBMPV_BYTES: u64 = 256 * 1024 * 1024;
+                let mut limited = (&mut entry).take(MAX_LIBMPV_BYTES + 1);
+                let copied = std::io::copy(&mut limited, &mut f)?;
+                if copied > MAX_LIBMPV_BYTES {
+                    bail!("libmpv archive entry exceeds size safety limit");
+                }
                 extracted_dll = true;
                 break;
             }
@@ -662,13 +668,18 @@ pub async fn install_or_update_libmpv(release: &MpvReleaseInfo) -> Result<Inbuil
             .find(|p| Path::new(p).exists())
             .map(str::to_string)
             .unwrap_or_else(|| "brew".to_string());
-        let out = Command::new(&brew)
-            .args(["install", "mpv"])
-            .output()
-            .context("Failed invoking Homebrew (`brew install mpv`) for libmpv")?;
-        if !out.status.success() {
-            let _ = Command::new(&brew).args(["upgrade", "mpv"]).output();
-        }
+        let brew_clone = brew.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let res = Command::new(&brew_clone).args(["install", "mpv"]).output()?;
+            if !res.status.success() {
+                let _ = Command::new(&brew_clone).args(["upgrade", "mpv"]).output();
+            }
+            Ok::<_, std::io::Error>(res)
+        })
+        .await
+        .context("Failed waiting for Homebrew libmpv task")?
+        .context("Failed invoking Homebrew (`brew install mpv`) for libmpv")?;
+        let _ = out;
         let status = detect_libmpv_status();
         if !status.available {
             bail!(
@@ -750,7 +761,12 @@ pub async fn install_or_update_mpv(release: &MpvReleaseInfo) -> Result<MpvLocalS
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir)?;
 
-    let archive_path = tmp_dir.join(&release.asset_name);
+    let safe_name = Path::new(&release.asset_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .context("Invalid MPV release asset filename")?;
+    let archive_path = tmp_dir.join(safe_name);
     std::fs::write(&archive_path, &bytes)?;
 
     let install_res = {
@@ -775,11 +791,13 @@ pub async fn install_or_update_mpv(release: &MpvReleaseInfo) -> Result<MpvLocalS
 
 #[cfg(target_os = "windows")]
 fn install_windows_mpv_zip(zip_path: &Path, tmp_dir: &Path) -> Result<()> {
+    const MAX_ZIP_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
     let staging = tmp_dir.join("extracted");
     std::fs::create_dir_all(&staging)?;
 
     let file = std::fs::File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file).context("Invalid Windows MPV zip archive")?;
+    let mut remaining_budget = MAX_ZIP_EXTRACT_BYTES;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
@@ -793,7 +811,13 @@ fn install_windows_mpv_zip(zip_path: &Path, tmp_dir: &Path) -> Result<()> {
                 std::fs::create_dir_all(parent)?;
             }
             let mut f = std::fs::File::create(&out)?;
-            std::io::copy(&mut entry, &mut f)?;
+            let cap = remaining_budget;
+            let mut limited = (&mut entry).take(cap.saturating_add(1));
+            let copied = std::io::copy(&mut limited, &mut f)?;
+            if copied > cap {
+                bail!("MPV zip archive uncompressed size exceeds safety limit");
+            }
+            remaining_budget = remaining_budget.saturating_sub(copied);
         }
     }
 
@@ -840,9 +864,14 @@ fn install_macos_mpv_zip(zip_path: &Path, tmp_dir: &Path) -> Result<()> {
             .map(|n| n.ends_with(".tar.gz"))
             .unwrap_or(false)
         {
+            const MAX_MAC_MPV_BYTES: u64 = 512 * 1024 * 1024;
             let out = tmp_dir.join(rel.file_name().unwrap());
             let mut f = std::fs::File::create(&out)?;
-            std::io::copy(&mut entry, &mut f)?;
+            let mut limited = (&mut entry).take(MAX_MAC_MPV_BYTES + 1);
+            let copied = std::io::copy(&mut limited, &mut f)?;
+            if copied > MAX_MAC_MPV_BYTES {
+                bail!("macOS MPV tarball exceeds size safety limit");
+            }
             tar_gz_path = Some(out);
             break;
         }
@@ -864,10 +893,13 @@ fn install_macos_mpv_zip(zip_path: &Path, tmp_dir: &Path) -> Result<()> {
     if !staged_app.exists() {
         bail!("Unpacked MPV tarball did not contain mpv.app");
     }
-    let _ = Command::new("xattr")
-        .args(["-cr"])
+    let verify_status = Command::new("codesign")
+        .args(["--verify", "--deep", "--strict"])
         .arg(&staged_app)
         .status();
+    if !verify_status.map(|s| s.success()).unwrap_or(false) {
+        log::warn!("Downloaded macOS mpv.app is unsigned or failed strict codesign check; leaving quarantine intact");
+    }
 
     let target_dir = managed_mpv_dir();
     std::fs::create_dir_all(&target_dir)?;
@@ -923,8 +955,21 @@ pub fn spawn_external_player(
                 Some(settings.audio_passthrough),
             );
         }
-        let mut cmd = Command::new(custom);
-        cmd.arg(stream_url);
+        let clean = custom.trim().trim_matches('"').trim_matches('\'');
+        let path = std::path::Path::new(clean);
+        if !path.is_file() {
+            return Err(format!(
+                "Configured custom player executable does not exist: {}",
+                clean
+            ));
+        }
+        let parsed = url::Url::parse(stream_url.trim())
+            .map_err(|_| "Invalid playback stream URL".to_string())?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err("Unsupported stream URL scheme for external player".to_string());
+        }
+        let mut cmd = Command::new(path);
+        cmd.arg(parsed.as_str());
         cmd.spawn()
             .map_err(|e| format!("Failed launching custom player ({}): {:#}", custom, e))?;
         return Ok(format!("Launched custom player {}", custom));
@@ -947,10 +992,28 @@ pub fn spawn_external_player(
         );
     };
 
+    let parsed_stream_url = url::Url::parse(stream_url.trim())
+        .map_err(|_| "Invalid playback stream URL".to_string())?;
+    if !matches!(parsed_stream_url.scheme(), "http" | "https")
+        || parsed_stream_url.host_str().is_none()
+    {
+        return Err("Unsupported stream URL scheme for external player".to_string());
+    }
+    let safe_url = parsed_stream_url.as_str();
+    let authed_url_for_legacy = match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) if !parsed_stream_url.query_pairs().any(|(k, _)| k.eq_ignore_ascii_case("api_key")) => {
+            let mut u = parsed_stream_url.clone();
+            u.query_pairs_mut().append_pair("api_key", t);
+            u.to_string()
+        }
+        _ => safe_url.to_string(),
+    };
+    let legacy_url = authed_url_for_legacy.as_str();
+
     match player.id.as_str() {
         "mpv" => spawn_mpv_at(
             &player.path,
-            stream_url,
+            safe_url,
             title,
             start_seconds,
             Some(&settings.hwdec),
@@ -964,20 +1027,21 @@ pub fn spawn_external_player(
         ),
         "vlc" => {
             let mut cmd = Command::new(&player.path);
-            cmd.arg(stream_url);
             cmd.arg(format!("--meta-title=CrustyFin - {}", title));
             if let Some(sec) = start_seconds {
                 if sec > 0 {
                     cmd.arg(format!("--start-time={}", sec));
                 }
             }
+            cmd.arg("--");
+            cmd.arg(legacy_url);
             cmd.spawn()
                 .map_err(|e| format!("Failed launching VLC: {:#}", e))?;
             Ok(format!("VLC launched via {}", player.path))
         }
         "mpc-hc" => {
             let mut cmd = Command::new(&player.path);
-            cmd.arg(stream_url);
+            cmd.arg(legacy_url);
             if let Some(sec) = start_seconds {
                 if sec > 0 {
                     cmd.arg("/start");
@@ -990,7 +1054,7 @@ pub fn spawn_external_player(
         }
         "potplayer" => {
             let mut cmd = Command::new(&player.path);
-            cmd.arg(stream_url);
+            cmd.arg(legacy_url);
             cmd.spawn()
                 .map_err(|e| format!("Failed launching PotPlayer: {:#}", e))?;
             Ok(format!("PotPlayer launched via {}", player.path))
@@ -998,18 +1062,19 @@ pub fn spawn_external_player(
         "iina" => {
             if player.path.ends_with(".app") {
                 Command::new("open")
-                    .args(["-a", &player.path, stream_url])
+                    .args(["-a", &player.path, legacy_url])
                     .spawn()
                     .map_err(|e| format!("Failed launching IINA: {:#}", e))?;
             } else {
                 let mut cmd = Command::new(&player.path);
                 cmd.arg("--no-stdin");
-                cmd.arg(stream_url);
                 if let Some(sec) = start_seconds {
                     if sec > 0 {
                         cmd.arg(format!("--mpv-start={}", sec));
                     }
                 }
+                cmd.arg("--");
+                cmd.arg(legacy_url);
                 cmd.spawn()
                     .map_err(|e| format!("Failed launching IINA CLI: {:#}", e))?;
             }
@@ -1017,14 +1082,14 @@ pub fn spawn_external_player(
         }
         "quicktime" => {
             Command::new("open")
-                .args(["-a", "QuickTime Player", stream_url])
+                .args(["-a", "QuickTime Player", legacy_url])
                 .spawn()
                 .map_err(|e| format!("Failed launching QuickTime Player: {:#}", e))?;
             Ok("QuickTime Player launched".to_string())
         }
         _ => {
             Command::new(&player.path)
-                .arg(stream_url)
+                .arg(legacy_url)
                 .spawn()
                 .map_err(|e| format!("Failed launching {}: {:#}", player.name, e))?;
             Ok(format!("{} launched", player.name))
@@ -1047,18 +1112,35 @@ fn spawn_mpv_at(
     cache_size: Option<&str>,
     passthrough: Option<bool>,
 ) -> std::result::Result<String, String> {
+    let parsed_url = url::Url::parse(stream_url.trim())
+        .map_err(|_| "Invalid playback stream URL".to_string())?;
+    if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
+        return Err("Unsupported stream URL scheme for mpv".to_string());
+    }
+    let header_field = token.and_then(crate::backend::inbuilt_player::build_mpv_http_header_fields);
+    let safe_stream_url = if header_field.is_some() {
+        crate::backend::normalizer::strip_url_api_key(parsed_url.as_str())
+    } else {
+        parsed_url.to_string()
+    };
+
+    let pid = std::process::id();
     let mut cmd = Command::new(mpv_path);
-    cmd.arg(stream_url);
     cmd.arg(format!("--title=CrustyFin - {}", title));
     cmd.arg("--force-window=immediate");
-    cmd.arg(format!("--hwdec={}", hwdec.unwrap_or("auto-safe")));
+    let hwdec_caps = crate::backend::models::HwdecCapabilities::detect();
+    let resolved_hwdec = match hwdec {
+        Some(raw) => hwdec_caps.resolve_hwdec(raw),
+        None => hwdec_caps.default_hwdec(),
+    };
+    cmd.arg(format!("--hwdec={}", resolved_hwdec));
     #[cfg(target_os = "windows")]
-    cmd.arg(r"--input-ipc-server=\\.\pipe\crustyfin-mpv");
+    cmd.arg(format!(r"--input-ipc-server=\\.\pipe\crustyfin-mpv-{}", pid));
     #[cfg(not(target_os = "windows"))]
     cmd.arg(format!(
         "--input-ipc-server={}",
         std::env::temp_dir()
-            .join("crustyfin-mpv.sock")
+            .join(format!("crustyfin-mpv-{}.sock", pid))
             .to_string_lossy()
     ));
     cmd.arg("--cache=yes");
@@ -1101,9 +1183,12 @@ fn spawn_mpv_at(
         }
     }
 
-    if let Some(t) = token {
-        cmd.arg(format!("--http-header-fields=X-Emby-Token: {}", t));
+    if let Some(hdr) = header_field {
+        cmd.arg(format!("--http-header-fields={}", hdr));
     }
+
+    cmd.arg("--");
+    cmd.arg(&safe_stream_url);
 
     cmd.spawn()
         .map_err(|e| format!("Failed to spawn MPV: {:#}", e))?;
@@ -1132,25 +1217,21 @@ mod tests {
         let assets = vec![
             GhReleaseAsset {
                 name: "mpv-v0.42.0-x86_64-pc-windows-msvc-pdb.zip".into(),
-                url: String::new(),
                 browser_download_url: "https://example.com/pdb.zip".into(),
                 size: None,
             },
             GhReleaseAsset {
                 name: "mpv-v0.42.0-x86_64-pc-windows-msvc.zip".into(),
-                url: String::new(),
                 browser_download_url: "https://example.com/win.zip".into(),
                 size: Some(28_696_222),
             },
             GhReleaseAsset {
                 name: "mpv-v0.42.0-macos-15-arm.zip".into(),
-                url: String::new(),
                 browser_download_url: "https://example.com/mac-arm.zip".into(),
                 size: Some(48_835_385),
             },
             GhReleaseAsset {
                 name: "mpv-v0.42.0-macos-15-intel.zip".into(),
-                url: String::new(),
                 browser_download_url: "https://example.com/mac-intel.zip".into(),
                 size: Some(53_343_668),
             },

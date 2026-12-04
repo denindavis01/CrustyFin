@@ -293,54 +293,56 @@ pub fn render_shows_catalog(
                                                                         },
                                                                     )),
                                                             )
-                                                            // Hover Play circle
-                                                            .child({
+                                                            // Hover Play circle (only intercept clicks when visible)
+                                                            .when(card_hover_t > 0.02, |ov| {
                                                                 let play_alpha = card_hover_t * 0.96;
                                                                 let btn_t = (card_hover_t * 0.2 + play_hover_t * 0.8)
                                                                     .clamp(0.0, 1.0);
                                                                 let play_key_h = play_key.clone();
-                                                                div()
-                                                                    .absolute()
-                                                                    .inset_0()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .justify_center()
-                                                                    .opacity(play_alpha)
-                                                                    .child(
-                                                                        div()
-                                                                            .id(SharedString::from(play_key))
-                                                                            .relative()
-                                                                            .cursor(CursorStyle::PointingHand)
-                                                                            .size(px(40.0 * ui_scale))
-                                                                            .flex()
-                                                                            .items_center()
-                                                                            .justify_center()
-                                                                            .on_hover(move |hovered, window, cx| {
-                                                                                transitions::set_target(
-                                                                                    &play_key_h,
-                                                                                    if *hovered { 1.0 } else { 0.0 },
-                                                                                    165,
-                                                                                    window,
-                                                                                    cx,
-                                                                                );
-                                                                            })
-                                                                            .on_click(move |_, _, cx| {
-                                                                                cx.stop_propagation();
-                                                                                st_play.update(cx, |s, cx| {
-                                                                                    s.play_item(ep_play.clone(), None, None, None, true, cx);
-                                                                                });
-                                                                            })
-                                                                            .child(hover_pill_layer(
-                                                                                btn_t,
-                                                                                3.0 * ui_scale,
-                                                                                radii::pill(),
-                                                                                colors::white(),
-                                                                                colors::white(),
-                                                                                colors::white(),
-                                                                                0.42,
-                                                                            ))
-                                                                            .child(icon(IconName::PlayFilled, 17., colors::black())),
-                                                                    )
+                                                                ov.child(
+                                                                    div()
+                                                                        .absolute()
+                                                                        .inset_0()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .opacity(play_alpha)
+                                                                        .child(
+                                                                            div()
+                                                                                .id(SharedString::from(play_key))
+                                                                                .relative()
+                                                                                .cursor(CursorStyle::PointingHand)
+                                                                                .size(px(40.0 * ui_scale))
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .on_hover(move |hovered, window, cx| {
+                                                                                    transitions::set_target(
+                                                                                        &play_key_h,
+                                                                                        if *hovered { 1.0 } else { 0.0 },
+                                                                                        165,
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                })
+                                                                                .on_click(move |_, _, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    st_play.update(cx, |s, cx| {
+                                                                                        s.play_item(ep_play.clone(), None, None, None, true, cx);
+                                                                                    });
+                                                                                })
+                                                                                .child(hover_pill_layer(
+                                                                                    btn_t,
+                                                                                    3.0 * ui_scale,
+                                                                                    radii::pill(),
+                                                                                    colors::white(),
+                                                                                    colors::white(),
+                                                                                    colors::white(),
+                                                                                    0.42,
+                                                                                ))
+                                                                                .child(icon(IconName::PlayFilled, 17., colors::black())),
+                                                                        ),
+                                                                )
                                                             }),
                                                     ),
                                             ),
@@ -556,7 +558,12 @@ pub fn render_shows_catalog(
                             active,
                             move |cx| {
                                 st_g.update(cx, |s, cx| {
-                                    s.shows_genre = if s.shows_genre.as_deref() == Some(&g_clone) {
+                                    let is_same = s
+                                        .shows_genre
+                                        .as_deref()
+                                        .map(|x| x.eq_ignore_ascii_case(&g_clone))
+                                        .unwrap_or(false);
+                                    s.shows_genre = if is_same {
                                         None
                                     } else {
                                         Some(g_clone.clone())

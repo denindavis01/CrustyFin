@@ -148,7 +148,8 @@ pub fn render_youtube_catalog(
                             let is_played = vid.is_played.unwrap_or(false);
                             let dur_str = format_duration_colon(
                                 vid.total_duration_seconds
-                                    .unwrap_or(vid.duration_minutes * 60),
+                                    .filter(|&s| s > 0)
+                                    .unwrap_or_else(|| vid.duration_minutes.max(0).saturating_mul(60)),
                             );
                             let card_id_str = format!("yt-card-{}", vid.id);
                             let card_key_hover = card_id_str.clone();
@@ -417,53 +418,55 @@ pub fn render_youtube_catalog(
                                                                 .text_color(colors::white())
                                                                 .child(dur_str),
                                                         )
-                                                        .child({
+                                                        .when(card_hover_t > 0.02, |ov| {
                                                             let play_alpha = card_hover_t * 0.96;
                                                             let btn_t = (card_hover_t * 0.2 + play_hover_t * 0.8)
                                                                 .clamp(0.0, 1.0);
                                                             let play_key_h = play_key.clone();
-                                                            div()
-                                                                .absolute()
-                                                                .inset_0()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .opacity(play_alpha)
-                                                                .child(
-                                                                    div()
-                                                                        .id(SharedString::from(play_key))
-                                                                        .relative()
-                                                                        .cursor(CursorStyle::PointingHand)
-                                                                        .size(px(40.0 * ui_scale))
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .justify_center()
-                                                                        .on_hover(move |hovered, window, cx| {
-                                                                            transitions::set_target(
-                                                                                &play_key_h,
-                                                                                if *hovered { 1.0 } else { 0.0 },
-                                                                                165,
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        })
-                                                                        .on_click(move |_, _, cx| {
-                                                                            cx.stop_propagation();
-                                                                            st_play.update(cx, |s, cx| {
-                                                                                s.play_item(vid_play.clone(), None, None, None, true, cx);
-                                                                            });
-                                                                        })
-                                                                        .child(hover_pill_layer(
-                                                                            btn_t,
-                                                                            3.0 * ui_scale,
-                                                                            radii::pill(),
-                                                                            colors::white(),
-                                                                            colors::white(),
-                                                                            colors::white(),
-                                                                            0.42,
-                                                                        ))
-                                                                        .child(icon(IconName::PlayFilled, 17., colors::black())),
-                                                                )
+                                                            ov.child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .inset_0()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .opacity(play_alpha)
+                                                                    .child(
+                                                                        div()
+                                                                            .id(SharedString::from(play_key))
+                                                                            .relative()
+                                                                            .cursor(CursorStyle::PointingHand)
+                                                                            .size(px(40.0 * ui_scale))
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .on_hover(move |hovered, window, cx| {
+                                                                                transitions::set_target(
+                                                                                    &play_key_h,
+                                                                                    if *hovered { 1.0 } else { 0.0 },
+                                                                                    165,
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            })
+                                                                            .on_click(move |_, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                                st_play.update(cx, |s, cx| {
+                                                                                    s.play_item(vid_play.clone(), None, None, None, true, cx);
+                                                                                });
+                                                                            })
+                                                                            .child(hover_pill_layer(
+                                                                                btn_t,
+                                                                                3.0 * ui_scale,
+                                                                                radii::pill(),
+                                                                                colors::white(),
+                                                                                colors::white(),
+                                                                                colors::white(),
+                                                                                0.42,
+                                                                            ))
+                                                                            .child(icon(IconName::PlayFilled, 17., colors::black())),
+                                                                    ),
+                                                            )
                                                         }),
                                                 ),
                                         ),

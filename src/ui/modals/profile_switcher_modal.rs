@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use crate::backend::{
     models::{JellyfinPublicUser, JellyfinServer, JellyfinSession},
-    normalizer::{build_user_avatar_url, is_probable_local_url, normalize_server_url, server_urls_equal},
+    normalizer::{build_user_avatar_url, normalize_server_url},
 };
 use crate::ui::app_state::{ActiveModal, CrustyFinState, SettingsTab};
 use crate::ui::icons::{IconName, icon};
@@ -283,7 +283,10 @@ impl ProfileSwitcherModal {
     fn select_target_server(&mut self, srv: JellyfinServer, open_profiles: bool, cx: &mut Context<Self>) {
         self.target_server = Some(srv);
         self.selected_user = None;
+        self.public_users.clear();
         self.error_msg = None;
+        self.pass_input.update(cx, |i, cx| i.clear(cx));
+        self.manual_pass_input.update(cx, |i, cx| i.clear(cx));
         if open_profiles {
             self.mode = ProfileViewMode::Profiles;
         }
@@ -292,6 +295,9 @@ impl ProfileSwitcherModal {
     }
 
     fn switch_to_server(&mut self, srv: JellyfinServer, cx: &mut Context<Self>) {
+        if self.is_logging_in {
+            return;
+        }
         if let Some(mut sess) = self.app_state.read(cx).preferred_profile_for_server(&srv) {
             let jf = self.app_state.read(cx).jellyfin.clone();
             let (local_ep, remote_ep) = srv.normalized_endpoints();
@@ -328,6 +334,9 @@ impl ProfileSwitcherModal {
     }
 
     fn login_with_credentials(&mut self, username: String, password: String, cx: &mut Context<Self>) {
+        if self.is_logging_in {
+            return;
+        }
         let Some(srv) = self.target_server.clone() else {
             return;
         };
@@ -381,6 +390,7 @@ impl ProfileSwitcherModal {
     fn submit_password_login(&mut self, cx: &mut Context<Self>) {
         if let Some(u) = self.selected_user.clone() {
             let pw = self.pass_input.read(cx).text().to_string();
+            self.pass_input.update(cx, |i, cx| i.clear(cx));
             self.login_with_credentials(u.name, pw, cx);
         }
     }
@@ -388,6 +398,7 @@ impl ProfileSwitcherModal {
     fn submit_manual_login(&mut self, cx: &mut Context<Self>) {
         let user = self.manual_user_input.read(cx).text().trim().to_string();
         let pass = self.manual_pass_input.read(cx).text().to_string();
+        self.manual_pass_input.update(cx, |i, cx| i.clear(cx));
         if user.is_empty() {
             self.error_msg = Some("Enter username".into());
             cx.notify();
@@ -397,32 +408,21 @@ impl ProfileSwitcherModal {
     }
 
     fn save_new_or_edited_server(&mut self, is_edit: bool, cx: &mut Context<Self>) {
+        if self.is_logging_in {
+            return;
+        }
         let raw_local = self.srv_local_url_input.read(cx).text().trim().to_string();
         let raw_remote = self.srv_remote_url_input.read(cx).text().trim().to_string();
         let name = self.srv_name_input.read(cx).text().trim().to_string();
-        if raw_local.is_empty() && raw_remote.is_empty() {
-            self.error_msg = Some("Enter at least a Local URL or Remote HTTPS URL".into());
-            cx.notify();
-            return;
-        }
-        let clean_local = normalize_server_url(&raw_local);
-        let clean_remote = normalize_server_url(&raw_remote);
-        let (local_ep, mut remote_ep) = if !clean_local.is_empty() && !clean_remote.is_empty() {
-            (Some(clean_local), Some(clean_remote))
-        } else if !clean_local.is_empty() {
-            if is_probable_local_url(&clean_local) {
-                (Some(clean_local), None)
-            } else {
-                (None, Some(clean_local))
-            }
-        } else {
-            (None, Some(clean_remote))
-        };
-        if let (Some(l), Some(r)) = (&local_ep, &remote_ep) {
-            if server_urls_equal(l, r) {
-                remote_ep = None;
-            }
-        }
+        let (local_ep, remote_ep) =
+            match crate::backend::normalizer::validate_dual_endpoints(&raw_local, &raw_remote) {
+                Ok(eps) => eps,
+                Err(msg) => {
+                    self.error_msg = Some(msg);
+                    cx.notify();
+                    return;
+                }
+            };
 
         let jf = self.app_state.read(cx).jellyfin.clone();
         let cache = self.app_state.read(cx).cache.clone();
@@ -569,6 +569,7 @@ impl Render for ProfileSwitcherModal {
                     .id("profile-modal-card")
                     .w(px(768.))
                     .max_w_full()
+                    .max_h_full()
                     .rounded(radii::wizard())
                     .bg(colors::modal_wizard())
                     .border_1()
@@ -728,34 +729,43 @@ impl Render for ProfileSwitcherModal {
                             ),
                     )
                     // BODY
-                    .child(match self.mode {
-                        ProfileViewMode::Servers => self
-                            .render_servers_list(
-                                &saved_servers,
-                                &saved_profiles,
-                                active_session.as_ref(),
-                                cx,
-                            )
-                            .into_any_element(),
-                        ProfileViewMode::AddServer => {
-                            self.render_server_form(false, cx).into_any_element()
-                        }
-                        ProfileViewMode::EditServer => {
-                            self.render_server_form(true, cx).into_any_element()
-                        }
-                        ProfileViewMode::Password => self.render_password_view(cx).into_any_element(),
-                        ProfileViewMode::ManualLogin => {
-                            self.render_manual_login_view(cx).into_any_element()
-                        }
-                        ProfileViewMode::Profiles => self
-                            .render_profiles_view(
-                                &saved_servers,
-                                &saved_profiles,
-                                active_session.as_ref(),
-                                cx,
-                            )
-                            .into_any_element(),
-                    })
+                    .child(
+                        div()
+                            .id("pm-body-scroll")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .child(match self.mode {
+                                ProfileViewMode::Servers => self
+                                    .render_servers_list(
+                                        &saved_servers,
+                                        &saved_profiles,
+                                        active_session.as_ref(),
+                                        cx,
+                                    )
+                                    .into_any_element(),
+                                ProfileViewMode::AddServer => {
+                                    self.render_server_form(false, cx).into_any_element()
+                                }
+                                ProfileViewMode::EditServer => {
+                                    self.render_server_form(true, cx).into_any_element()
+                                }
+                                ProfileViewMode::Password => {
+                                    self.render_password_view(cx).into_any_element()
+                                }
+                                ProfileViewMode::ManualLogin => {
+                                    self.render_manual_login_view(cx).into_any_element()
+                                }
+                                ProfileViewMode::Profiles => self
+                                    .render_profiles_view(
+                                        &saved_servers,
+                                        &saved_profiles,
+                                        active_session.as_ref(),
+                                        cx,
+                                    )
+                                    .into_any_element(),
+                            }),
+                    )
                     // FOOTER (matches screenshots 1 & 3)
                     .child(
                         div()
@@ -843,6 +853,20 @@ impl ProfileSwitcherModal {
             .flex()
             .flex_col()
             .gap(px(14.))
+            .when_some(self.error_msg.as_ref(), |col, err| {
+                col.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(radii::control())
+                        .bg(colors::red_tint())
+                        .border_1()
+                        .border_color(colors::red_border())
+                        .text_size(px(12.))
+                        .text_color(colors::red_light())
+                        .child(err.clone()),
+                )
+            })
             .children(servers.iter().enumerate().map(|(idx, srv)| {
                 let is_active = active_session
                     .map(|a| srv.matches_url(&a.server_url))
@@ -1040,12 +1064,24 @@ impl ProfileSwitcherModal {
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                     cx.stop_propagation();
                                                                     this.app_state.update(cx, |s, cx| {
-                                                                        let _ = s.cache.delete_profile(
-                                                                            Some(&p_del_url),
-                                                                            &p_del_uid,
-                                                                        );
-                                                                        s.persist_from_cache();
-                                                                        cx.notify();
+                                                                        let is_cur = s
+                                                                            .active_session
+                                                                            .as_ref()
+                                                                            .map(|a| {
+                                                                                a.user_id == p_del_uid
+                                                                                    && crate::backend::normalizer::server_urls_equal(&a.server_url, &p_del_url)
+                                                                            })
+                                                                            .unwrap_or(false);
+                                                                        if is_cur {
+                                                                            s.sign_out(cx);
+                                                                        } else {
+                                                                            let _ = s.cache.delete_profile(
+                                                                                Some(&p_del_url),
+                                                                                &p_del_uid,
+                                                                            );
+                                                                            s.persist_from_cache();
+                                                                            cx.notify();
+                                                                        }
                                                                     });
                                                                 }))
                                                                 .child("×"),
@@ -1485,6 +1521,32 @@ impl ProfileSwitcherModal {
                         .child(err.clone()),
                 )
             })
+            .when(
+                {
+                    let r_norm = normalize_server_url(self.srv_remote_url_input.read(cx).text().trim());
+                    let l_norm = normalize_server_url(self.srv_local_url_input.read(cx).text().trim());
+                    (!r_norm.is_empty()
+                        && r_norm.to_ascii_lowercase().starts_with("http://")
+                        && !crate::backend::normalizer::is_probable_local_url(&r_norm))
+                        || (!l_norm.is_empty()
+                            && l_norm.to_ascii_lowercase().starts_with("http://")
+                            && !crate::backend::normalizer::is_probable_local_url(&l_norm))
+                },
+                |col| {
+                    col.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .bg(colors::amber_tint())
+                            .border_1()
+                            .border_color(colors::amber_border())
+                            .text_size(px(11.))
+                            .text_color(colors::amber_light())
+                            .child("Remote URL uses unencrypted HTTP — HTTPS (e.g. Cloudflare Tunnel) is recommended."),
+                    )
+                },
+            )
             .child(
                 div()
                     .w(px(300.))
@@ -1561,6 +1623,32 @@ impl ProfileSwitcherModal {
                         .child(err.clone()),
                 )
             })
+            .when(
+                {
+                    let r_norm = normalize_server_url(self.srv_remote_url_input.read(cx).text().trim());
+                    let l_norm = normalize_server_url(self.srv_local_url_input.read(cx).text().trim());
+                    (!r_norm.is_empty()
+                        && r_norm.to_ascii_lowercase().starts_with("http://")
+                        && !crate::backend::normalizer::is_probable_local_url(&r_norm))
+                        || (!l_norm.is_empty()
+                            && l_norm.to_ascii_lowercase().starts_with("http://")
+                            && !crate::backend::normalizer::is_probable_local_url(&l_norm))
+                },
+                |col| {
+                    col.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .bg(colors::amber_tint())
+                            .border_1()
+                            .border_color(colors::amber_border())
+                            .text_size(px(11.))
+                            .text_color(colors::amber_light())
+                            .child("Remote URL uses unencrypted HTTP — HTTPS (e.g. Cloudflare Tunnel) is recommended."),
+                    )
+                },
+            )
             .child(
                 div()
                     .h(px(44.))
@@ -1609,6 +1697,8 @@ impl ProfileSwitcherModal {
                             .text_size(px(12.))
                             .text_color(colors::text_secondary())
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.error_msg = None;
+                                this.manual_pass_input.update(cx, |i, cx| i.clear(cx));
                                 this.mode = ProfileViewMode::Profiles;
                                 cx.notify();
                             }))
@@ -1652,6 +1742,32 @@ impl ProfileSwitcherModal {
                         .child(err.clone()),
                 )
             })
+            .when(
+                {
+                    let r_norm = normalize_server_url(self.srv_remote_url_input.read(cx).text().trim());
+                    let l_norm = normalize_server_url(self.srv_local_url_input.read(cx).text().trim());
+                    (!r_norm.is_empty()
+                        && r_norm.to_ascii_lowercase().starts_with("http://")
+                        && !crate::backend::normalizer::is_probable_local_url(&r_norm))
+                        || (!l_norm.is_empty()
+                            && l_norm.to_ascii_lowercase().starts_with("http://")
+                            && !crate::backend::normalizer::is_probable_local_url(&l_norm))
+                },
+                |col| {
+                    col.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .bg(colors::amber_tint())
+                            .border_1()
+                            .border_color(colors::amber_border())
+                            .text_size(px(11.))
+                            .text_color(colors::amber_light())
+                            .child("Remote URL uses unencrypted HTTP — HTTPS (e.g. Cloudflare Tunnel) is recommended."),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex()
@@ -1838,6 +1954,7 @@ impl ProfileSwitcherModal {
                                     .text_size(px(12.))
                                     .text_color(colors::text_secondary())
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.error_msg = None;
                                         this.mode = ProfileViewMode::Servers;
                                         cx.notify();
                                     }))
