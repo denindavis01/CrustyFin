@@ -20,6 +20,7 @@ Most desktop media clients either wrap a heavy browser engine that wastes memory
   - **Inbuilt Player**: Stream directly inside CrustyFin with hardware decoding, HDR tone mapping, a subtle pause showcase overlay, buffered cache progress on the seek bar, Picture-in-Picture mode, an interactive Episodes drawer, audio/speed controls, customizable subtitle appearance (size, color, and background), a stream & file technical info inspector, and automatic Jellyfin progress and resume syncing.
   - **External Player Support**: Switch anytime between **MPV**, **VLC**, **MPC-HC**, **PotPlayer**, **IINA**, **QuickTime**, or a **custom player executable**, with managed MPV installation and updates right inside Settings.
 - **Smart Playback & Track Intelligence**: Configurable hardware video decoding (`NVDEC`, `D3D11VA`, `Vulkan`, `VideoToolbox`, or `Auto Safe`), tunable demuxer RAM cache sizes (`512` / `1024` / `2048 MB`), optional audio passthrough, and automatic language/track ranking for audio and subtitles.
+- **Theming Engine & Ambient Personalization**: Supports **System**, **Light**, and **Dark** appearance modes, six curated presets (**CrustyFin**, **Fjord**, **Ocean**, **Grove**, **Ember**, **Obsidian**), custom hex theme cloning and editing, tunable contrast and glass opacity sliders, selectable interface fonts (**Outfit**, **System Sans**, **JetBrains Mono**), and optional adaptive ambient page gradients sampled from each title's backdrop or album cover.
 - **Customizable Home & Hero Spotlight**: Full-bleed hero spotlight blending into Continue Watching and Next Up, customizable Home section ordering and visibility per profile, and flexible display scaling (`Auto`, `90%`–`130%`).
 - **Movies, TV Shows, YouTube & Playlists**: Responsive catalog grids with instant search, sorting, genre filtering, hover actions, Season/Episode drilldowns, and a dedicated 16:9 YouTube Archive view.
 - **Dedicated Music Library**: Multi-tab Music browser supporting Albums, Suggestions, Album Artists, Artists, Playlists, Songs, Genres, and Collections.
@@ -29,7 +30,6 @@ Most desktop media clients either wrap a heavy browser engine that wastes memory
 
 ## Upcoming Features
 
-- **Theming Engine**: Deep visual customization with custom palettes, surface accents, contrast profiles, and user themes.
 - **Deeper Controller & External Tracking Support**: Full end-to-end gamepad navigation across every view and expanded progression tracking workflows across external player sessions.
 
 ## Keyboard Shortcuts
@@ -133,7 +133,7 @@ Pushing a version tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) automati
 
 ## Contributing & Bug Reports
 
-CrustyFin is under active development, with ongoing work focused on playback reliability, customizability (including the upcoming theming engine), and controller ergonomics.
+CrustyFin is under active development, with ongoing work focused on playback reliability, customizability, and controller ergonomics.
 
 Contributions, bug reports, UX feedback, and feature ideas are welcome:
 - **Found a bug or rough edge?** Open an issue on GitHub with your OS, player mode (`Inbuilt` or external), and steps to reproduce.
