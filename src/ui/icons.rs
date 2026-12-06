@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use gpui::{Hsla, Pixels, Styled, Svg, px, svg};
+use gpui::{Hsla, ImageSource, Img, Pixels, Resource, Styled, Svg, img, px, svg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconName {
@@ -51,6 +51,8 @@ pub enum IconName {
     Plus,
     Radio,
     RefreshCw,
+    Repeat,
+    RepeatOne,
     Rewind10,
     RotateCcw,
     RotateCw,
@@ -58,6 +60,9 @@ pub enum IconName {
     Server,
     Settings,
     ShieldCheck,
+    Shuffle,
+    SkipBack,
+    SkipForward,
     Smartphone,
     Sparkles,
     Square,
@@ -127,6 +132,8 @@ impl IconName {
             Self::Plus => "icons/plus.svg",
             Self::Radio => "icons/radio.svg",
             Self::RefreshCw => "icons/refresh-cw.svg",
+            Self::Repeat => "icons/repeat.svg",
+            Self::RepeatOne => "icons/repeat-1.svg",
             Self::Rewind10 => "icons/rewind-10.svg",
             Self::RotateCcw => "icons/rotate-ccw.svg",
             Self::RotateCw => "icons/rotate-cw.svg",
@@ -134,6 +141,9 @@ impl IconName {
             Self::Server => "icons/server.svg",
             Self::Settings => "icons/settings.svg",
             Self::ShieldCheck => "icons/shield-check.svg",
+            Self::Shuffle => "icons/shuffle.svg",
+            Self::SkipBack => "icons/skip-back.svg",
+            Self::SkipForward => "icons/skip-forward.svg",
             Self::Smartphone => "icons/smartphone.svg",
             Self::Sparkles => "icons/sparkles.svg",
             Self::Square => "icons/square.svg",
@@ -165,4 +175,11 @@ pub fn icon_px(name: IconName, size: Pixels, color: Hsla) -> Svg {
         .size(size)
         .flex_shrink_0()
         .text_color(color)
+}
+
+/// Full-color CrustyFin brand mark rendered from the embedded vector logo.
+pub fn app_logo(size_px: f32) -> Img {
+    img(ImageSource::Resource(Resource::Embedded("logo.svg".into())))
+        .size(px(size_px))
+        .flex_shrink_0()
 }

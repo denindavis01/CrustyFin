@@ -166,6 +166,341 @@ pub struct UserData {
     pub is_favorite: bool,
 }
 
+/// Identifiers tying Start / Progress / Stopped playstate calls to one Jellyfin playback session.
+#[derive(Debug, Clone)]
+pub struct PlaybackReportMeta {
+    pub item_id: String,
+    pub media_source_id: Option<String>,
+    pub play_session_id: String,
+}
+
+impl PlaybackReportMeta {
+    pub fn new(item_id: impl Into<String>, media_source_id: Option<String>) -> Self {
+        static NEXT_SESSION: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let seq = NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Self {
+            item_id: item_id.into(),
+            media_source_id: media_source_id.filter(|s| !s.trim().is_empty()),
+            play_session_id: format!("cf-{:x}-{:x}", ts, seq),
+        }
+    }
+}
+
+/// Computes the safest final position (in seconds) to send on playback stop.
+/// Guards against overwriting an existing resume bookmark with `0` if playback never loaded.
+pub fn effective_playback_stop_secs(
+    position_secs: f64,
+    duration_secs: f64,
+    observed_playback: bool,
+    eof_reached: bool,
+    initial_position_secs: f64,
+) -> f64 {
+    if eof_reached {
+        return duration_secs.max(position_secs).max(0.0);
+    }
+    if !observed_playback && position_secs <= 0.1 && initial_position_secs > 5.0 {
+        return initial_position_secs;
+    }
+    if duration_secs > 10.0 && position_secs >= duration_secs - 5.0 {
+        return duration_secs;
+    }
+    position_secs.max(0.0)
+}
+
+#[derive(Debug, Default)]
+struct ReporterStatus {
+    started: bool,
+    stopped: bool,
+}
+
+enum PlaybackReportCmd {
+    Start {
+        ticks: i64,
+        paused: bool,
+    },
+    Progress {
+        ticks: i64,
+        paused: bool,
+        event_name: &'static str,
+        ack: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+    Stop {
+        ticks: i64,
+        ack: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+}
+
+/// Serializes `/Sessions/Playing` -> `/Progress` -> `/Stopped` requests per playback session
+/// so Jellyfin always receives them in order and callers can await stop completion before refreshing UI.
+#[derive(Debug, Clone)]
+pub struct PlaybackSessionReporter {
+    tx: tokio::sync::mpsc::UnboundedSender<PlaybackReportCmd>,
+    meta: PlaybackReportMeta,
+    initial_position_secs: f64,
+    status: std::sync::Arc<std::sync::Mutex<ReporterStatus>>,
+}
+
+impl PlaybackSessionReporter {
+    pub fn spawn(
+        jf: std::sync::Arc<JellyfinService>,
+        server_url: String,
+        token: String,
+        meta: PlaybackReportMeta,
+        initial_position_secs: f64,
+    ) -> Self {
+        Self::spawn_with_handle(
+            jf,
+            server_url,
+            token,
+            meta,
+            initial_position_secs,
+            crate::tokio_rt::runtime().handle().clone(),
+        )
+    }
+
+    pub fn spawn_with_handle(
+        jf: std::sync::Arc<JellyfinService>,
+        server_url: String,
+        token: String,
+        meta: PlaybackReportMeta,
+        initial_position_secs: f64,
+        handle: tokio::runtime::Handle,
+    ) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PlaybackReportCmd>();
+        let status = std::sync::Arc::new(std::sync::Mutex::new(ReporterStatus::default()));
+        let task_meta = meta.clone();
+
+        handle.spawn(async move {
+            let mut started = false;
+            let mut stopped = false;
+
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    PlaybackReportCmd::Start { ticks, paused } => {
+                        if stopped || started {
+                            continue;
+                        }
+                        match jf
+                            .report_playback_start(&server_url, &task_meta, ticks, paused, &token)
+                            .await
+                        {
+                            Ok(()) => {
+                                started = true;
+                            }
+                            Err(err) => {
+                                log::warn!("Jellyfin playback start report failed: {:#}", err);
+                            }
+                        }
+                    }
+                    PlaybackReportCmd::Progress {
+                        ticks,
+                        paused,
+                        event_name,
+                        ack,
+                    } => {
+                        if !stopped {
+                            if !started
+                                && jf
+                                    .report_playback_start(
+                                        &server_url,
+                                        &task_meta,
+                                        ticks,
+                                        paused,
+                                        &token,
+                                    )
+                                    .await
+                                    .is_ok()
+                            {
+                                started = true;
+                            }
+                            if let Err(err) = jf
+                                .report_playback_progress(
+                                    &server_url,
+                                    &task_meta,
+                                    ticks,
+                                    paused,
+                                    event_name,
+                                    &token,
+                                )
+                                .await
+                            {
+                                log::warn!("Jellyfin playback progress report failed: {:#}", err);
+                            }
+                        }
+                        if let Some(ch) = ack {
+                            let _ = ch.send(());
+                        }
+                    }
+                    PlaybackReportCmd::Stop { ticks, ack } => {
+                        if !stopped {
+                            if !started
+                                && jf
+                                    .report_playback_start(
+                                        &server_url,
+                                        &task_meta,
+                                        ticks,
+                                        false,
+                                        &token,
+                                    )
+                                    .await
+                                    .is_ok()
+                            {
+                                started = true;
+                            }
+                            let mut stop_res = jf
+                                .report_playback_stopped(&server_url, &task_meta, ticks, &token)
+                                .await;
+                            if stop_res.is_err() {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                stop_res = jf
+                                    .report_playback_stopped(&server_url, &task_meta, ticks, &token)
+                                    .await;
+                            }
+                            if let Err(err) = stop_res {
+                                log::warn!("Jellyfin playback stop report failed: {:#}", err);
+                            }
+                            stopped = true;
+                        }
+                        if let Some(ch) = ack {
+                            let _ = ch.send(());
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            tx,
+            meta,
+            initial_position_secs: initial_position_secs.max(0.0),
+            status,
+        }
+    }
+
+    pub fn item_id(&self) -> &str {
+        &self.meta.item_id
+    }
+
+    pub fn initial_position_secs(&self) -> f64 {
+        self.initial_position_secs
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.status.lock().map(|s| s.stopped).unwrap_or(false)
+    }
+
+    fn secs_to_ticks(pos_secs: f64) -> i64 {
+        if pos_secs.is_finite() {
+            (pos_secs.max(0.0) * 10_000_000.0).round() as i64
+        } else {
+            0
+        }
+    }
+
+    pub fn report_start(&self, pos_secs: f64, paused: bool) {
+        let should_send = self
+            .status
+            .lock()
+            .map(|mut s| {
+                if s.started || s.stopped {
+                    false
+                } else {
+                    s.started = true;
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if should_send {
+            let _ = self.tx.send(PlaybackReportCmd::Start {
+                ticks: Self::secs_to_ticks(pos_secs),
+                paused,
+            });
+        }
+    }
+
+    pub fn report_progress(&self, pos_secs: f64, paused: bool, event_name: &'static str) {
+        if self.is_stopped() {
+            return;
+        }
+        let _ = self.tx.send(PlaybackReportCmd::Progress {
+            ticks: Self::secs_to_ticks(pos_secs),
+            paused,
+            event_name,
+            ack: None,
+        });
+    }
+
+    pub fn report_progress_blocking(&self, pos_secs: f64, paused: bool, timeout: Duration) {
+        if self.is_stopped() {
+            return;
+        }
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(PlaybackReportCmd::Progress {
+                ticks: Self::secs_to_ticks(pos_secs),
+                paused,
+                event_name: "timeupdate",
+                ack: Some(ack_tx),
+            })
+            .is_err()
+        {
+            return;
+        }
+        let _ = crate::tokio_rt::runtime()
+            .block_on(async move { tokio::time::timeout(timeout, ack_rx).await });
+    }
+
+    /// Sends playback stop and awaits completion. Returns `true` if this call initiated the stop.
+    pub fn stop_future(
+        &self,
+        pos_secs: f64,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        let should_stop = self
+            .status
+            .lock()
+            .map(|mut s| {
+                if s.stopped {
+                    false
+                } else {
+                    s.stopped = true;
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if !should_stop {
+            return None;
+        }
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(PlaybackReportCmd::Stop {
+                ticks: Self::secs_to_ticks(pos_secs),
+                ack: Some(ack_tx),
+            })
+            .is_err()
+        {
+            return None;
+        }
+        Some(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(4), ack_rx).await;
+        })
+    }
+
+    pub fn stop_blocking(&self, pos_secs: f64, timeout: Duration) {
+        let Some(fut) = self.stop_future(pos_secs) else {
+            return;
+        };
+        let _ = crate::tokio_rt::runtime()
+            .block_on(async move { tokio::time::timeout(timeout, fut).await });
+    }
+}
+
 pub struct JellyfinService {
     client: reqwest::Client,
 }
@@ -1042,76 +1377,135 @@ impl JellyfinService {
         Ok(())
     }
 
+    async fn post_playstate(
+        &self,
+        server_url: &str,
+        endpoint: &str,
+        body: &serde_json::Value,
+        token: &str,
+        op: &str,
+    ) -> Result<()> {
+        let clean = normalize_server_url(server_url);
+        let url = format!("{}{}", clean, endpoint);
+        let resp = self
+            .client
+            .post(&url)
+            .headers(Self::auth_headers(&clean, Some(token)))
+            .json(body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            let snippet: String = err_body.chars().take(180).collect();
+            anyhow::bail!("{} failed (HTTP {}): {}", op, status, snippet);
+        }
+        Ok(())
+    }
+
+    fn base_playstate_json(
+        meta: &PlaybackReportMeta,
+        position_ticks: i64,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "ItemId".into(),
+            serde_json::Value::String(meta.item_id.clone()),
+        );
+        map.insert(
+            "PlaySessionId".into(),
+            serde_json::Value::String(meta.play_session_id.clone()),
+        );
+        if let Some(src_id) = meta.media_source_id.as_deref() {
+            map.insert(
+                "MediaSourceId".into(),
+                serde_json::Value::String(src_id.to_string()),
+            );
+        }
+        map.insert(
+            "PositionTicks".into(),
+            serde_json::Value::Number(serde_json::Number::from(position_ticks.max(0))),
+        );
+        map
+    }
+
     /// Report playback started
     pub async fn report_playback_start(
         &self,
         server_url: &str,
-        item_id: &str,
+        meta: &PlaybackReportMeta,
+        position_ticks: i64,
+        is_paused: bool,
         token: &str,
     ) -> Result<()> {
-        let url = format!("{}/Sessions/Playing", server_url.trim_end_matches('/'));
-        let body = serde_json::json!({
-            "ItemId": item_id,
-            "CanSeek": true,
-            "PlayMethod": "DirectPlay"
-        });
-        let _ = self
-            .client
-            .post(&url)
-            .headers(Self::auth_headers(server_url, Some(token)))
-            .json(&body)
-            .send()
-            .await;
-        Ok(())
+        let mut map = Self::base_playstate_json(meta, position_ticks);
+        map.insert("CanSeek".into(), serde_json::Value::Bool(true));
+        map.insert("IsPaused".into(), serde_json::Value::Bool(is_paused));
+        map.insert("IsMuted".into(), serde_json::Value::Bool(false));
+        map.insert(
+            "PlayMethod".into(),
+            serde_json::Value::String("DirectPlay".into()),
+        );
+        self.post_playstate(
+            server_url,
+            "/Sessions/Playing",
+            &serde_json::Value::Object(map),
+            token,
+            "Report playback start",
+        )
+        .await
     }
 
     /// Report playback progress
     pub async fn report_playback_progress(
         &self,
         server_url: &str,
-        item_id: &str,
+        meta: &PlaybackReportMeta,
         position_ticks: i64,
         is_paused: bool,
+        event_name: &str,
         token: &str,
     ) -> Result<()> {
-        let url = format!("{}/Sessions/Playing/Progress", server_url.trim_end_matches('/'));
-        let body = serde_json::json!({
-            "ItemId": item_id,
-            "PositionTicks": position_ticks,
-            "IsPaused": is_paused,
-            "EventName": "timeupdate"
-        });
-        let _ = self
-            .client
-            .post(&url)
-            .headers(Self::auth_headers(server_url, Some(token)))
-            .json(&body)
-            .send()
-            .await;
-        Ok(())
+        let mut map = Self::base_playstate_json(meta, position_ticks);
+        map.insert("CanSeek".into(), serde_json::Value::Bool(true));
+        map.insert("IsPaused".into(), serde_json::Value::Bool(is_paused));
+        map.insert("IsMuted".into(), serde_json::Value::Bool(false));
+        map.insert(
+            "PlayMethod".into(),
+            serde_json::Value::String("DirectPlay".into()),
+        );
+        map.insert(
+            "EventName".into(),
+            serde_json::Value::String(event_name.to_string()),
+        );
+        self.post_playstate(
+            server_url,
+            "/Sessions/Playing/Progress",
+            &serde_json::Value::Object(map),
+            token,
+            "Report playback progress",
+        )
+        .await
     }
 
     /// Report playback stopped
     pub async fn report_playback_stopped(
         &self,
         server_url: &str,
-        item_id: &str,
+        meta: &PlaybackReportMeta,
         position_ticks: i64,
         token: &str,
     ) -> Result<()> {
-        let url = format!("{}/Sessions/Playing/Stopped", server_url.trim_end_matches('/'));
-        let body = serde_json::json!({
-            "ItemId": item_id,
-            "PositionTicks": position_ticks
-        });
-        let _ = self
-            .client
-            .post(&url)
-            .headers(Self::auth_headers(server_url, Some(token)))
-            .json(&body)
-            .send()
-            .await;
-        Ok(())
+        let mut map = Self::base_playstate_json(meta, position_ticks);
+        map.insert("Failed".into(), serde_json::Value::Bool(false));
+        self.post_playstate(
+            server_url,
+            "/Sessions/Playing/Stopped",
+            &serde_json::Value::Object(map),
+            token,
+            "Report playback stopped",
+        )
+        .await
     }
 
     /// Fetch connected sessions on the server (including idle connected clients whose tokens remain active)
@@ -1424,8 +1818,18 @@ impl JellyfinService {
                 query_params.push(("SortBy", "SortName".to_string()));
                 query_params.push(("SortOrder", "Ascending".to_string()));
             }
-            Some("collections") => {
-                query_params.push(("IncludeItemTypes", "BoxSet".to_string()));
+            Some("collections") | Some("boxsets") => {
+                query_params.push(("IncludeItemTypes", "BoxSet,Movie,Series".to_string()));
+                query_params.push(("SortBy", "SortName".to_string()));
+                query_params.push(("SortOrder", "Ascending".to_string()));
+            }
+            Some("homevideos") => {
+                query_params.push(("IncludeItemTypes", "Video,Movie,MusicVideo".to_string()));
+                query_params.push(("SortBy", "DateCreated,SortName".to_string()));
+                query_params.push(("SortOrder", "Descending".to_string()));
+            }
+            Some("musicvideos") => {
+                query_params.push(("IncludeItemTypes", "MusicVideo,Video".to_string()));
                 query_params.push(("SortBy", "SortName".to_string()));
                 query_params.push(("SortOrder", "Ascending".to_string()));
             }
@@ -1440,9 +1844,12 @@ impl JellyfinService {
                 query_params.push(("SortOrder", "Ascending".to_string()));
             }
             _ => {
-                query_params.push(("IncludeItemTypes", "Movie,Series".to_string()));
-                query_params.push(("SortBy", "DateCreated,SortName".to_string()));
-                query_params.push(("SortOrder", "Descending".to_string()));
+                query_params.push((
+                    "IncludeItemTypes",
+                    "Movie,Series,Video,MusicVideo,BoxSet,MusicAlbum".to_string(),
+                ));
+                query_params.push(("SortBy", "SortName,DateCreated".to_string()));
+                query_params.push(("SortOrder", "Ascending".to_string()));
             }
         }
 
@@ -1509,44 +1916,26 @@ impl JellyfinService {
             .collect())
     }
 
-    /// Fetch items belonging to a parent (e.g. album songs, playlist tracks, boxset items, artist albums)
-    pub async fn fetch_child_items(
+    async fn query_user_items(
         &self,
         server_url: &str,
         user_id: &str,
         token: &str,
-        parent_id: Option<&str>,
-        artist_ids: Option<&str>,
-        genres: Option<&str>,
-        include_item_types: Option<&str>,
+        extra_params: &[(&str, &str)],
         limit: u32,
     ) -> Result<Vec<MediaItem>> {
         let clean = normalize_server_url(server_url);
-        let mut query = vec![
-            ("Recursive", "true".to_string()),
-            ("Limit", limit.to_string()),
-            ("Fields", Self::RICH_FIELDS.to_string()),
-            ("SortBy", "ParentIndexNumber,IndexNumber,SortName".to_string()),
-            ("SortOrder", "Ascending".to_string()),
+        let limit_str = limit.to_string();
+        let mut query: Vec<(&str, &str)> = vec![
+            ("Recursive", "true"),
+            ("Limit", &limit_str),
+            ("Fields", Self::RICH_FIELDS),
+            ("SortBy", "ParentIndexNumber,IndexNumber,SortName"),
+            ("SortOrder", "Ascending"),
         ];
-        if let Some(pid) = parent_id {
-            if !pid.is_empty() {
-                query.push(("ParentId", pid.to_string()));
-            }
-        }
-        if let Some(aid) = artist_ids {
-            if !aid.is_empty() {
-                query.push(("ArtistIds", aid.to_string()));
-            }
-        }
-        if let Some(g) = genres {
-            if !g.is_empty() {
-                query.push(("Genres", g.to_string()));
-            }
-        }
-        if let Some(t) = include_item_types {
-            if !t.is_empty() {
-                query.push(("IncludeItemTypes", t.to_string()));
+        for &(k, v) in extra_params {
+            if !v.is_empty() {
+                query.push((k, v));
             }
         }
         let url = format!(
@@ -1562,15 +1951,316 @@ impl JellyfinService {
             .send()
             .await?;
         let res: serde_json::Value = Self::send_json(resp, "Fetch child items").await?;
-        let items = res["Items"]
+        Ok(res["Items"]
             .as_array()
             .map(|arr| {
                 arr.iter()
                     .map(|v| normalize_jellyfin_item(v, &clean, Some(token)))
                     .collect()
             })
+            .unwrap_or_default())
+    }
+
+    /// Fetch items belonging to a parent (e.g. album songs, playlist tracks, boxset items, artist albums)
+    pub async fn fetch_child_items(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        token: &str,
+        parent_id: Option<&str>,
+        artist_ids: Option<&str>,
+        genres: Option<&str>,
+        include_item_types: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<MediaItem>> {
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if let Some(pid) = parent_id.filter(|s| !s.is_empty()) {
+            extra.push(("ParentId", pid));
+        }
+        if let Some(aid) = artist_ids.filter(|s| !s.is_empty()) {
+            extra.push(("ArtistIds", aid));
+        }
+        if let Some(g) = genres.filter(|s| !s.is_empty()) {
+            extra.push(("Genres", g));
+        }
+        if let Some(t) = include_item_types.filter(|s| !s.is_empty()) {
+            extra.push(("IncludeItemTypes", t));
+        }
+        self.query_user_items(server_url, user_id, token, &extra, limit)
+            .await
+    }
+
+    /// Fetch tracks for an album, playlist, collection, or audio suggestion reliably.
+    ///
+    /// Jellyfin `MusicAlbum` entries often link tracks via `AlbumId` (`AlbumIds`) rather than
+    /// folder hierarchy (`ParentId`), especially with multi-disc folders or merged metadata tags.
+    pub async fn fetch_container_tracks(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        token: &str,
+        container: &MediaItem,
+    ) -> Result<Vec<MediaItem>> {
+        let clean = normalize_server_url(server_url);
+        let kind = container
+            .media_type
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if kind == "audio" {
+            if let Some(aid) = container.album_id.as_deref().filter(|s| !s.is_empty()) {
+                let mut tracks = self
+                    .query_user_items(
+                        server_url,
+                        user_id,
+                        token,
+                        &[("AlbumIds", aid), ("IncludeItemTypes", "Audio")],
+                        1000,
+                    )
+                    .await
+                    .unwrap_or_default();
+                if !tracks.is_empty() {
+                    sort_music_tracks(&mut tracks);
+                    return Ok(tracks);
+                }
+            }
+            return Ok(vec![container.clone()]);
+        }
+
+        if kind == "playlist" {
+            let url = format!(
+                "{}/Playlists/{}/Items",
+                clean,
+                crate::backend::normalizer::encode_path_segment(&container.id)
+            );
+            if let Ok(resp) = self
+                .client
+                .get(&url)
+                .query(&[
+                    ("userId", user_id),
+                    ("Fields", Self::RICH_FIELDS),
+                    ("Limit", "500"),
+                ])
+                .headers(Self::auth_headers(server_url, Some(token)))
+                .send()
+                .await
+            {
+                if let Ok(res) = Self::send_json::<serde_json::Value>(resp, "Fetch playlist items").await {
+                    let items: Vec<MediaItem> = res["Items"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|v| normalize_jellyfin_item(v, &clean, Some(token)))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !items.is_empty() {
+                        return Ok(items);
+                    }
+                }
+            }
+            let fallback = self
+                .query_user_items(
+                    server_url,
+                    user_id,
+                    token,
+                    &[("ParentId", &container.id)],
+                    500,
+                )
+                .await?;
+            return Ok(fallback);
+        }
+
+        if kind == "boxset" {
+            let direct = self
+                .query_user_items(
+                    server_url,
+                    user_id,
+                    token,
+                    &[("ParentId", &container.id), ("IncludeItemTypes", "Audio")],
+                    500,
+                )
+                .await
+                .unwrap_or_default();
+            if !direct.is_empty() {
+                return Ok(direct);
+            }
+            let children = self
+                .query_user_items(
+                    server_url,
+                    user_id,
+                    token,
+                    &[("ParentId", &container.id)],
+                    500,
+                )
+                .await?;
+            let mut tracks: Vec<MediaItem> = children
+                .iter()
+                .filter(|c| is_playable_music_child(c))
+                .cloned()
+                .collect();
+            for alb in children
+                .iter()
+                .filter(|c| {
+                    c.media_type
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("MusicAlbum"))
+                })
+                .take(12)
+            {
+                if let Ok(mut alb_tracks) = self
+                    .query_user_items(
+                        server_url,
+                        user_id,
+                        token,
+                        &[("AlbumIds", &alb.id), ("IncludeItemTypes", "Audio")],
+                        500,
+                    )
+                    .await
+                {
+                    sort_music_tracks(&mut alb_tracks);
+                    tracks.extend(alb_tracks);
+                }
+            }
+            return Ok(tracks);
+        }
+
+        // Standard album path: try AlbumIds first, then ParentId, then relaxed ParentId, then SearchTerm.
+        let mut tracks = self
+            .query_user_items(
+                server_url,
+                user_id,
+                token,
+                &[("AlbumIds", &container.id), ("IncludeItemTypes", "Audio")],
+                1000,
+            )
+            .await
             .unwrap_or_default();
-        Ok(items)
+
+        if tracks.is_empty() {
+            tracks = self
+                .query_user_items(
+                    server_url,
+                    user_id,
+                    token,
+                    &[("ParentId", &container.id), ("IncludeItemTypes", "Audio")],
+                    1000,
+                )
+                .await
+                .unwrap_or_default();
+        }
+
+        if tracks.is_empty() {
+            let relaxed = self
+                .query_user_items(
+                    server_url,
+                    user_id,
+                    token,
+                    &[("ParentId", &container.id)],
+                    1000,
+                )
+                .await
+                .unwrap_or_default();
+            tracks = relaxed
+                .into_iter()
+                .filter(is_playable_music_child)
+                .collect();
+        }
+
+        if tracks.is_empty() && !container.title.trim().is_empty() {
+            if let Ok(candidates) = self
+                .query_user_items(
+                    server_url,
+                    user_id,
+                    token,
+                    &[
+                        ("SearchTerm", container.title.trim()),
+                        ("IncludeItemTypes", "Audio"),
+                    ],
+                    300,
+                )
+                .await
+            {
+                tracks = candidates
+                    .into_iter()
+                    .filter(|t| track_matches_album(t, container))
+                    .collect();
+            }
+        }
+
+        sort_music_tracks(&mut tracks);
+        Ok(tracks)
+    }
+
+    /// Fetch tracks for a music artist or album artist with `AlbumArtistIds` / `ParentId` fallbacks.
+    pub async fn fetch_artist_tracks(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        token: &str,
+        artist_id: &str,
+        artist_name: &str,
+    ) -> Result<Vec<MediaItem>> {
+        let mut tracks = self
+            .query_user_items(
+                server_url,
+                user_id,
+                token,
+                &[("ArtistIds", artist_id), ("IncludeItemTypes", "Audio")],
+                500,
+            )
+            .await
+            .unwrap_or_default();
+
+        if tracks.is_empty() {
+            tracks = self
+                .query_user_items(
+                    server_url,
+                    user_id,
+                    token,
+                    &[("AlbumArtistIds", artist_id), ("IncludeItemTypes", "Audio")],
+                    500,
+                )
+                .await
+                .unwrap_or_default();
+        }
+
+        if tracks.is_empty() {
+            tracks = self
+                .query_user_items(
+                    server_url,
+                    user_id,
+                    token,
+                    &[("ParentId", artist_id), ("IncludeItemTypes", "Audio")],
+                    500,
+                )
+                .await
+                .unwrap_or_default();
+        }
+
+        if tracks.is_empty() && !artist_name.trim().is_empty() {
+            if let Ok(candidates) = self
+                .query_user_items(
+                    server_url,
+                    user_id,
+                    token,
+                    &[
+                        ("SearchTerm", artist_name.trim()),
+                        ("IncludeItemTypes", "Audio"),
+                    ],
+                    300,
+                )
+                .await
+            {
+                tracks = candidates
+                    .into_iter()
+                    .filter(|t| track_matches_artist(t, artist_name))
+                    .collect();
+            }
+        }
+
+        Ok(tracks)
     }
 
     /// Fetch normalized music artists / album artists
@@ -2238,6 +2928,71 @@ impl JellyfinService {
     }
 }
 
+fn is_playable_music_child(item: &MediaItem) -> bool {
+    let kind = item.media_type.as_deref().unwrap_or("");
+    !kind.eq_ignore_ascii_case("Folder")
+        && !kind.eq_ignore_ascii_case("MusicAlbum")
+        && !kind.eq_ignore_ascii_case("MusicArtist")
+        && !kind.eq_ignore_ascii_case("Playlist")
+        && !kind.eq_ignore_ascii_case("BoxSet")
+        && !kind.eq_ignore_ascii_case("PhotoAlbum")
+        && !kind.eq_ignore_ascii_case("CollectionFolder")
+}
+
+pub(crate) fn track_matches_album(track: &MediaItem, album: &MediaItem) -> bool {
+    if track.album_id.as_deref() == Some(album.id.as_str()) {
+        return true;
+    }
+    let Some(t_album) = track.album.as_deref().map(str::trim) else {
+        return false;
+    };
+    if !t_album.eq_ignore_ascii_case(album.title.trim()) {
+        return false;
+    }
+    let Some(expected_artist) = album
+        .album_artist
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    track_matches_artist(track, expected_artist)
+}
+
+pub(crate) fn track_matches_artist(track: &MediaItem, artist_name: &str) -> bool {
+    let target = artist_name.trim();
+    if target.is_empty() {
+        return false;
+    }
+    if track
+        .album_artist
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|a| a.eq_ignore_ascii_case(target))
+    {
+        return true;
+    }
+    track
+        .artists
+        .as_ref()
+        .is_some_and(|list| list.iter().any(|a| a.trim().eq_ignore_ascii_case(target)))
+}
+
+pub(crate) fn sort_music_tracks(items: &mut [MediaItem]) {
+    items.sort_by(|a, b| {
+        a.season_number
+            .unwrap_or(1)
+            .cmp(&b.season_number.unwrap_or(1))
+            .then_with(|| {
+                a.episode_number
+                    .unwrap_or(i32::MAX)
+                    .cmp(&b.episode_number.unwrap_or(i32::MAX))
+            })
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2331,5 +3086,225 @@ mod tests {
         assert!(!first_line.contains("ImageRefreshMode=Full&"), "{first_line}");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn serialized_reporter_orders_start_progress_stopped_with_full_payloads() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let cap_srv = captured.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                            let content_len = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            while buf.len() < pos + 4 + content_len {
+                                let m = sock.read(&mut tmp).await.unwrap_or(0);
+                                if m == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&tmp[..m]);
+                            }
+                            let path = hdr
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("")
+                                .to_string();
+                            let body_slice = &buf[pos + 4..buf.len().min(pos + 4 + content_len)];
+                            let json: serde_json::Value =
+                                serde_json::from_slice(body_slice).unwrap_or_default();
+                            cap_srv.lock().await.push((path, json));
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                                .await;
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let jf = std::sync::Arc::new(JellyfinService::new());
+        let meta = PlaybackReportMeta::new("movie-42", Some("ms-42".into()));
+        let reporter = PlaybackSessionReporter::spawn_with_handle(
+            jf,
+            format!("http://{}", addr),
+            "tok-abc".into(),
+            meta.clone(),
+            120.0,
+            tokio::runtime::Handle::current(),
+        );
+
+        reporter.report_progress(125.5, false, "timeupdate");
+        if let Some(stop_fut) = reporter.stop_future(1842.2) {
+            stop_fut.await;
+        }
+
+        let log = captured.lock().await;
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0].0, "/Sessions/Playing");
+        assert_eq!(log[1].0, "/Sessions/Playing/Progress");
+        assert_eq!(log[2].0, "/Sessions/Playing/Stopped");
+
+        for (_, payload) in log.iter() {
+            assert_eq!(payload["ItemId"], "movie-42");
+            assert_eq!(payload["MediaSourceId"], "ms-42");
+            assert_eq!(payload["PlaySessionId"], meta.play_session_id);
+        }
+        assert_eq!(log[1].1["PositionTicks"], 1_255_000_000_i64);
+        assert_eq!(log[1].1["IsPaused"], false);
+        assert_eq!(log[1].1["EventName"], "timeupdate");
+        assert_eq!(log[2].1["PositionTicks"], 18_422_000_000_i64);
+        assert_eq!(log[2].1["Failed"], false);
+
+        srv.abort();
+    }
+
+    #[test]
+    fn effective_playback_stop_secs_preserves_resume_if_unloaded_and_uses_duration_on_eof() {
+        // Closed before file loaded after resuming from 30m -> preserve 1800s instead of wiping to 0
+        assert_eq!(effective_playback_stop_secs(0.0, 0.0, false, false, 1800.0), 1800.0);
+        // Normal partial watch -> exact position
+        assert_eq!(effective_playback_stop_secs(1432.5, 5400.0, true, false, 0.0), 1432.5);
+        // Reached EOF -> duration
+        assert_eq!(effective_playback_stop_secs(5397.2, 5400.0, true, true, 0.0), 5400.0);
+    }
+
+    #[tokio::test]
+    async fn fetch_container_tracks_uses_album_ids_and_rescues_when_parent_id_empty() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_paths = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen_paths.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    seen_srv.lock().await.push(path.clone());
+
+                    let body = if path.contains("AlbumIds=alb-the-bends") {
+                        r#"{"Items":[
+                            {"Id":"t2","Name":"The Bends","Type":"Audio","AlbumId":"alb-the-bends","Album":"The Bends","AlbumArtist":"Radiohead","IndexNumber":2,"ParentIndexNumber":1},
+                            {"Id":"t1","Name":"Planet Telex","Type":"Audio","AlbumId":"alb-the-bends","Album":"The Bends","AlbumArtist":"Radiohead","IndexNumber":1,"ParentIndexNumber":1}
+                        ]}"#
+                    } else {
+                        r#"{"Items":[]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let jf = JellyfinService::new();
+        let album = normalize_jellyfin_item(
+            &serde_json::json!({
+                "Id": "alb-the-bends",
+                "Name": "The Bends",
+                "Type": "MusicAlbum",
+                "AlbumArtist": "Radiohead"
+            }),
+            &format!("http://{}", addr),
+            Some("tok"),
+        );
+
+        let tracks = jf
+            .fetch_container_tracks(&format!("http://{}", addr), "uid-1", "tok", &album)
+            .await
+            .expect("should fetch album tracks");
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].title, "Planet Telex");
+        assert_eq!(tracks[1].title, "The Bends");
+
+        let logged = seen_paths.lock().await;
+        assert!(logged.iter().any(|p| p.contains("AlbumIds=alb-the-bends")));
+        srv.abort();
+    }
+
+    #[test]
+    fn track_matches_album_checks_album_id_or_title_and_artist() {
+        let album = normalize_jellyfin_item(
+            &serde_json::json!({
+                "Id": "alb-bends",
+                "Name": "The Bends",
+                "Type": "MusicAlbum",
+                "AlbumArtist": "Radiohead"
+            }),
+            "http://127.0.0.1:8096",
+            None,
+        );
+        let matching_by_id = normalize_jellyfin_item(
+            &serde_json::json!({
+                "Id": "tr-1",
+                "Name": "High and Dry",
+                "Type": "Audio",
+                "AlbumId": "alb-bends",
+                "Album": "Different Box Tag",
+                "AlbumArtist": "Radiohead"
+            }),
+            "http://127.0.0.1:8096",
+            None,
+        );
+        let matching_by_tag = normalize_jellyfin_item(
+            &serde_json::json!({
+                "Id": "tr-2",
+                "Name": "Fake Plastic Trees",
+                "Type": "Audio",
+                "Album": "The Bends",
+                "Artists": ["Radiohead"]
+            }),
+            "http://127.0.0.1:8096",
+            None,
+        );
+        let wrong_artist = normalize_jellyfin_item(
+            &serde_json::json!({
+                "Id": "tr-3",
+                "Name": "The Bends",
+                "Type": "Audio",
+                "Album": "The Bends",
+                "AlbumArtist": "Other Band"
+            }),
+            "http://127.0.0.1:8096",
+            None,
+        );
+
+        assert!(track_matches_album(&matching_by_id, &album));
+        assert!(track_matches_album(&matching_by_tag, &album));
+        assert!(!track_matches_album(&wrong_artist, &album));
     }
 }

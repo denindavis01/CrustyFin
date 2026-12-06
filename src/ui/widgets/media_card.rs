@@ -102,7 +102,7 @@ pub fn render_poster_card_scaled(
                         .right(px(-card_grow))
                         .rounded(radii::media_card())
                         .bg(colors::card_placeholder())
-                        .shadow(hover_glow(colors::white(), card_hover_t, 1.0))
+                        .shadow(hover_glow(colors::hover_glow(), card_hover_t, 1.0))
                         .on_hover(move |hovered, window, cx| {
                             transitions::set_target(
                                 &card_hover_key,
@@ -377,7 +377,7 @@ pub fn render_poster_card_scaled(
                             .gap(px(5.0 * ui_scale))
                             .text_size(px(sub_px))
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(colors::text_secondary())
+                            .text_color(gpui::rgba(0xFFFFFFD6))
                             .when(!genre.is_empty(), |r| {
                                 r.child(div().truncate().child(genre.clone()))
                             })
@@ -404,8 +404,8 @@ pub fn render_poster_card_scaled(
                         .rounded(radii::media_card())
                         .border_1()
                         .border_color(lerp_hsla(
-                            gpui::rgba(0xFFFFFF0D).into(),
-                            colors::white(),
+                            colors::border_faint(),
+                            colors::accent(),
                             card_hover_t * 0.65,
                         )),
                 ),

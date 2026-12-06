@@ -900,16 +900,16 @@ impl Element for TextInputCanvas {
         };
 
         let text_color = if is_empty {
-            input.placeholder_color
+            theme::colors::text_subtle()
         } else {
-            input.text_color
+            theme::colors::text_primary()
         };
 
         let mut text_style = window.text_style();
         text_style.font_family = if input.monospace {
             theme::FONT_MONO.into()
         } else {
-            theme::FONT_SANS.into()
+            theme::interface_font().into()
         };
         text_style.font_size = input.text_size.into();
 
@@ -992,7 +992,7 @@ impl Element for TextInputCanvas {
                         point(cx_pos, bounds.top() + px(2.)),
                         size(px(2.), (bounds.size.height - px(4.)).max(px(12.))),
                     ),
-                    input.cursor_color,
+                    theme::colors::emerald_light(),
                 )),
             )
         } else if is_focused && !is_empty && d_sel_end > d_sel_start {
@@ -1004,7 +1004,7 @@ impl Element for TextInputCanvas {
                         point(sx, bounds.top()),
                         point(ex, bounds.bottom()),
                     ),
-                    input.selection_color,
+                    theme::colors::input_selection(),
                 )),
                 None,
             )

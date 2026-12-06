@@ -56,7 +56,7 @@ pub fn render_recently_added_feed(
                     div()
                         .text_size(px(title_px))
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(colors::white())
+                        .text_color(colors::text_primary())
                         .child(title.to_string()),
                 )
                 .child(horizontal_scroll_arrows(

@@ -52,7 +52,7 @@ pub fn render_context_menu(
     let menu_h = px(168. + f32::from(optional_rows) * 40.);
     let panel_bg = ambient
         .map(|a| a.popover_bg())
-        .unwrap_or_else(|| gpui::rgb(0x16161B).into());
+        .unwrap_or_else(colors::popover_bg);
     let panel_border = ambient
         .map(|a| a.popover_border())
         .unwrap_or_else(colors::border_medium);
@@ -303,7 +303,7 @@ fn ctx_row_inner(
         .text_color(if disabled {
             colors::text_subtle()
         } else {
-            lerp_hsla(colors::text_secondary(), colors::white(), row_t)
+            lerp_hsla(colors::text_secondary(), colors::text_primary(), row_t)
         })
         .when(!disabled, |el| {
             el.on_hover(move |hovered, window, cx| {
@@ -325,7 +325,7 @@ fn ctx_row_inner(
                 colors::border_subtle(),
                 row_t,
             ),
-            colors::white(),
+            colors::hover_glow(),
             if disabled { 0.0 } else { 0.16 },
         ))
         .child(icon(
@@ -334,7 +334,7 @@ fn ctx_row_inner(
             if disabled {
                 colors::text_subtle()
             } else {
-                lerp_hsla(colors::text_muted(), colors::white(), row_t)
+                lerp_hsla(colors::text_muted(), colors::text_primary(), row_t)
             },
         ))
         .child(label)
@@ -415,7 +415,7 @@ pub fn render_text_input_context_menu(
                 .w(menu_w)
                 .p(px(6.))
                 .rounded(radii::control())
-                .bg(gpui::rgb(0x16161B))
+                .bg(colors::popover_bg())
                 .border_1()
                 .border_color(colors::border_medium())
                 .shadow_2xl()

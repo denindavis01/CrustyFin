@@ -11,7 +11,7 @@ use crate::backend::{
     normalizer::{build_user_avatar_url, server_urls_equal},
 };
 use crate::ui::app_state::CrustyFinState;
-use crate::ui::icons::{IconName, icon};
+use crate::ui::icons::{IconName, app_logo, icon};
 use crate::ui::theme::{self, colors, radii};
 use crate::ui::widgets::cover_image::circle_avatar_img;
 use crate::ui::widgets::text_input::{TextInput, TextInputEvent};
@@ -353,6 +353,7 @@ impl Render for StartupWizardModal {
             .absolute()
             .inset_0()
             .bg(colors::overlay_backdrop())
+            .font_family(theme::interface_font())
             .flex()
             .items_center()
             .justify_center()
@@ -367,7 +368,7 @@ impl Render for StartupWizardModal {
                     .flex()
                     .flex_col()
                     .rounded(radii::wizard())
-                    .bg(colors::modal_wizard())
+                    .bg(colors::surface())
                     .border_1()
                     .border_color(colors::border_subtle())
                     .shadow_2xl()
@@ -380,8 +381,8 @@ impl Render for StartupWizardModal {
                             .rounded(radii::wizard())
                             .bg(linear_gradient(
                                 135.0,
-                                linear_color_stop(gpui::rgba(0x10B9811A), 0.0),
-                                linear_color_stop(gpui::rgba(0x10B98100), 0.42),
+                                linear_color_stop(colors::with_alpha(colors::emerald(), 0.10), 0.0),
+                                linear_color_stop(colors::with_alpha(colors::emerald(), 0.0), 0.42),
                             )),
                     )
                     .child(
@@ -391,8 +392,8 @@ impl Render for StartupWizardModal {
                             .rounded(radii::wizard())
                             .bg(linear_gradient(
                                 315.0,
-                                linear_color_stop(gpui::rgba(0x06B6D416), 0.0),
-                                linear_color_stop(gpui::rgba(0x06B6D400), 0.42),
+                                linear_color_stop(colors::with_alpha(colors::accent(), 0.08), 0.0),
+                                linear_color_stop(colors::with_alpha(colors::accent(), 0.0), 0.42),
                             )),
                     )
                     .child(
@@ -423,13 +424,11 @@ impl Render for StartupWizardModal {
                                                 div()
                                                     .size(px(38.))
                                                     .rounded(radii::control())
-                                                    .bg(colors::emerald_tint())
-                                                    .border_1()
-                                                    .border_color(colors::emerald_border())
+                                                    .overflow_hidden()
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .child(icon(IconName::Tv2, 19., colors::emerald_light())),
+                                                    .child(app_logo(38.)),
                                             )
                                             .child(
                                                 div()
@@ -445,7 +444,7 @@ impl Render for StartupWizardModal {
                                                                 div()
                                                                     .text_size(px(16.))
                                                                     .font_weight(gpui::FontWeight::BLACK)
-                                                                    .text_color(colors::white())
+                                                                    .text_color(colors::text_primary())
                                                                     .child("CrustyFin Setup"),
                                                             )
                                                             .child(
@@ -526,7 +525,7 @@ impl StartupWizardModal {
                         div()
                             .text_size(px(22.))
                             .font_weight(gpui::FontWeight::BLACK)
-                            .text_color(colors::white())
+                            .text_color(colors::text_primary())
                             .child("Connect your Jellyfin Server"),
                     )
                     .child(
@@ -565,7 +564,7 @@ impl StartupWizardModal {
                                     .h(px(44.))
                                     .px(px(14.))
                                     .rounded(radii::control())
-                                    .bg(gpui::rgba(0x00000070))
+                                    .bg(colors::modal_wizard())
                                     .border_1()
                                     .border_color(colors::border_medium())
                                     .flex()
@@ -579,7 +578,7 @@ impl StartupWizardModal {
                                     .h(px(44.))
                                     .px(px(18.))
                                     .rounded(radii::control())
-                                    .bg(colors::surface())
+                                    .bg(colors::modal_wizard())
                                     .border_1()
                                     .border_color(colors::border_subtle())
                                     .hover(|s| s.bg(colors::pill_hover()).border_color(colors::border_strong()))
@@ -588,7 +587,7 @@ impl StartupWizardModal {
                                     .gap(px(8.))
                                     .text_size(px(12.))
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(colors::white())
+                                    .text_color(colors::text_primary())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.test_and_continue(false, cx);
                                     }))
@@ -622,7 +621,7 @@ impl StartupWizardModal {
                             .h(px(44.))
                             .px(px(14.))
                             .rounded(radii::control())
-                            .bg(gpui::rgba(0x00000070))
+                            .bg(colors::modal_wizard())
                             .border_1()
                             .border_color(colors::border_subtle())
                             .flex()
@@ -736,7 +735,7 @@ impl StartupWizardModal {
                             .h(px(44.))
                             .px(px(14.))
                             .rounded(radii::control())
-                            .bg(gpui::rgba(0x00000070))
+                            .bg(colors::modal_wizard())
                             .border_1()
                             .border_color(colors::border_subtle())
                             .flex()
@@ -749,7 +748,7 @@ impl StartupWizardModal {
                 div()
                     .p(px(14.))
                     .rounded(radii::control())
-                    .bg(gpui::rgba(0xFFFFFF04))
+                    .bg(colors::ink_alpha(0.025))
                     .border_1()
                     .border_color(colors::border_faint())
                     .flex()
@@ -759,7 +758,7 @@ impl StartupWizardModal {
                         div()
                             .text_size(px(11.))
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(colors::white())
+                            .text_color(colors::text_primary())
                             .child("Quick Tips:"),
                     )
                     .child(tip_row("Running on same PC: use", "http://localhost:8096"))
@@ -780,18 +779,18 @@ impl StartupWizardModal {
                             .px(px(22.))
                             .rounded(radii::pill())
                             .bg(if has_url {
-                                colors::white()
+                                colors::accent()
                             } else {
-                                gpui::rgba(0xFFFFFF66).into()
+                                colors::with_alpha(colors::accent(), 0.40)
                             })
-                            .hover(|s| s.bg(colors::white()))
+                            .hover(|s| s.bg(colors::accent_hover()))
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .font_family(theme::FONT_MONO)
                             .text_size(px(12.))
                             .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                            .text_color(colors::black())
+                            .text_color(colors::on_accent())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.test_ok.is_some() {
                                     this.step = WizardStep::Profile;
@@ -808,7 +807,7 @@ impl StartupWizardModal {
                             } else {
                                 "CONTINUE TO PROFILES"
                             })
-                            .child(icon(IconName::ArrowRight, 14., colors::black())),
+                            .child(icon(IconName::ArrowRight, 14., colors::on_accent())),
                     ),
             )
     }
@@ -851,7 +850,7 @@ impl StartupWizardModal {
                                         this.manual_pass_input.update(cx, |i, cx| i.clear(cx));
                                         cx.notify();
                                     }))
-                                    .child(icon(IconName::ArrowLeft, 14., colors::white())),
+                                    .child(icon(IconName::ArrowLeft, 14., colors::text_primary())),
                             )
                             .child(
                                 div()
@@ -861,7 +860,7 @@ impl StartupWizardModal {
                                         div()
                                             .text_size(px(16.))
                                             .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(colors::white())
+                                            .text_color(colors::text_primary())
                                             .child(format!("Sign in to {}", self.server_name)),
                                     )
                                     .child(
@@ -934,7 +933,7 @@ impl StartupWizardModal {
                                     .h(px(44.))
                                     .px(px(14.))
                                     .rounded(radii::control())
-                                    .bg(colors::surface())
+                                    .bg(colors::modal_wizard())
                                     .border_1()
                                     .border_color(colors::border_medium())
                                     .flex()
@@ -948,7 +947,7 @@ impl StartupWizardModal {
                                     .h(px(44.))
                                     .px(px(14.))
                                     .rounded(radii::control())
-                                    .bg(colors::surface())
+                                    .bg(colors::modal_wizard())
                                     .border_1()
                                     .border_color(colors::border_medium())
                                     .flex()
@@ -969,18 +968,18 @@ impl StartupWizardModal {
                                             .h(px(42.))
                                             .px(px(24.))
                                             .rounded(radii::pill())
-                                            .bg(colors::white())
-                                            .hover(|s| s.bg(gpui::rgba(0xFFFFFFE5)))
+                                            .bg(colors::accent())
+                                            .hover(|s| s.bg(colors::accent_hover()))
                                             .flex()
                                             .items_center()
                                             .gap(px(8.))
                                             .text_size(px(13.))
                                             .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                            .text_color(colors::black())
+                                            .text_color(colors::on_accent())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.submit_manual_login(cx);
                                             }))
-                                            .child(icon(IconName::LogIn, 14., colors::black()))
+                                            .child(icon(IconName::LogIn, 14., colors::on_accent()))
                                             .child(if self.is_logging_in { "Signing in..." } else { "Sign In" }),
                                     ),
                             ),
@@ -1009,7 +1008,7 @@ impl StartupWizardModal {
                                 div()
                                     .size(px(84.))
                                     .rounded(radii::pill())
-                                    .bg(colors::surface())
+                                    .bg(colors::modal_wizard())
                                     .border_2()
                                     .border_color(colors::emerald_border())
                                     .overflow_hidden()
@@ -1026,7 +1025,7 @@ impl StartupWizardModal {
                                                 .justify_center()
                                                 .text_size(px(28.))
                                                 .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(colors::white())
+                                                .text_color(colors::text_primary())
                                                 .child(init.clone())
                                                 .into_any_element()
                                         }),
@@ -1036,7 +1035,7 @@ impl StartupWizardModal {
                                 div()
                                     .text_size(px(18.))
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(colors::white())
+                                    .text_color(colors::text_primary())
                                     .child(sel.name.clone()),
                             )
                             .child(
@@ -1045,7 +1044,7 @@ impl StartupWizardModal {
                                     .h(px(44.))
                                     .px(px(18.))
                                     .rounded(radii::pill())
-                                    .bg(colors::surface())
+                                    .bg(colors::modal_wizard())
                                     .border_1()
                                     .border_color(colors::border_medium())
                                     .flex()
@@ -1087,14 +1086,14 @@ impl StartupWizardModal {
                                             .h(px(40.))
                                             .px(px(24.))
                                             .rounded(radii::pill())
-                                            .bg(colors::white())
-                                            .hover(|s| s.bg(gpui::rgba(0xFFFFFFE5)))
+                                            .bg(colors::accent())
+                                            .hover(|s| s.bg(colors::accent_hover()))
                                             .flex()
                                             .items_center()
                                             .gap(px(8.))
                                             .text_size(px(13.))
                                             .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                            .text_color(colors::black())
+                                            .text_color(colors::on_accent())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.submit_selected_user_login(cx);
                                             }))
@@ -1156,10 +1155,10 @@ impl StartupWizardModal {
                                                 div()
                                                     .size(px(76.))
                                                     .rounded(radii::pill())
-                                                    .bg(colors::surface())
+                                                    .bg(colors::modal_wizard())
                                                     .border_2()
                                                     .border_color(colors::border_subtle())
-                                                    .hover(|s| s.border_color(colors::white()))
+                                                    .hover(|s| s.border_color(colors::accent()))
                                                     .overflow_hidden()
                                                     .child(
                                                         circle_avatar_img(wiz_av_id, av).with_fallback(
@@ -1171,7 +1170,7 @@ impl StartupWizardModal {
                                                                     .justify_center()
                                                                     .text_size(px(26.))
                                                                     .font_weight(gpui::FontWeight::BOLD)
-                                                                    .text_color(colors::white())
+                                                                    .text_color(colors::text_primary())
                                                                     .child(init.clone())
                                                                     .into_any_element()
                                                             },
@@ -1186,7 +1185,7 @@ impl StartupWizardModal {
                                                         .right(px(0.))
                                                         .size(px(22.))
                                                         .rounded(radii::pill())
-                                                        .bg(colors::modal_wizard())
+                                                        .bg(colors::surface())
                                                         .border_1()
                                                         .border_color(colors::border_medium())
                                                         .flex()
@@ -1200,7 +1199,7 @@ impl StartupWizardModal {
                                         div()
                                             .text_size(px(13.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(colors::white())
+                                            .text_color(colors::text_primary())
                                             .truncate()
                                             .child(u.name.clone()),
                                     )
@@ -1239,7 +1238,7 @@ impl StartupWizardModal {
                 div()
                     .text_size(px(22.))
                     .font_weight(gpui::FontWeight::BLACK)
-                    .text_color(colors::white())
+                    .text_color(colors::text_primary())
                     .child("You're All Set!"),
             )
             .child(
@@ -1247,7 +1246,7 @@ impl StartupWizardModal {
                     .w_full()
                     .p(px(18.))
                     .rounded(radii::modal())
-                    .bg(colors::surface())
+                    .bg(colors::modal_wizard())
                     .border_1()
                     .border_color(colors::border_subtle())
                     .flex()
@@ -1262,7 +1261,7 @@ impl StartupWizardModal {
                                 div()
                                     .text_size(px(14.))
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(colors::white())
+                                    .text_color(colors::text_primary())
                                     .child(self.server_name.clone()),
                             )
                             .child(
@@ -1294,18 +1293,18 @@ impl StartupWizardModal {
                     .h(px(46.))
                     .px(px(32.))
                     .rounded(radii::pill())
-                    .bg(colors::white())
-                    .hover(|s| s.bg(gpui::rgba(0xFFFFFFE5)))
+                    .bg(colors::accent())
+                    .hover(|s| s.bg(colors::accent_hover()))
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .text_size(px(14.))
                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                    .text_color(colors::black())
+                    .text_color(colors::on_accent())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.launch_crustyfin(cx);
                     }))
-                    .child(icon(IconName::PlayFilled, 14., colors::black()))
+                    .child(icon(IconName::PlayFilled, 14., colors::on_accent()))
                     .child("Launch CrustyFin"),
             )
     }
@@ -1324,7 +1323,7 @@ fn tip_row(prefix: &'static str, code: &'static str) -> impl IntoElement {
             div()
                 .font_family(theme::FONT_MONO)
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(colors::white())
+                .text_color(colors::text_primary())
                 .child(code),
         )
 }
@@ -1338,7 +1337,7 @@ fn step_pill(num: usize, label: &'static str, active_step: WizardStep) -> impl I
         .py(px(4.))
         .rounded(radii::pill())
         .bg(if is_active {
-            colors::white()
+            colors::accent()
         } else if is_done {
             colors::emerald_tint()
         } else {
@@ -1346,7 +1345,7 @@ fn step_pill(num: usize, label: &'static str, active_step: WizardStep) -> impl I
         })
         .border_1()
         .border_color(if is_active {
-            colors::white()
+            colors::accent()
         } else if is_done {
             colors::emerald_border()
         } else {
@@ -1358,7 +1357,7 @@ fn step_pill(num: usize, label: &'static str, active_step: WizardStep) -> impl I
         .text_size(px(11.))
         .font_weight(gpui::FontWeight::BOLD)
         .text_color(if is_active {
-            colors::black()
+            colors::on_accent()
         } else if is_done {
             colors::emerald_light()
         } else {

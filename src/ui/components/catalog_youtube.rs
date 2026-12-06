@@ -60,7 +60,7 @@ pub fn render_youtube_catalog(
                             div()
                                 .text_size(px(title_px))
                                 .font_weight(gpui::FontWeight::BLACK)
-                                .text_color(colors::white())
+                                .text_color(colors::text_primary())
                                 .child("YouTube Archive"),
                         )
                         .child(
@@ -164,8 +164,8 @@ pub fn render_youtube_catalog(
                             let watch_hover_t = transitions::is_hover_animated(&watch_key);
                             let grow = 3.5 * ui_scale * card_hover_t;
                             let border_col = lerp_hsla(
-                                gpui::rgba(0xFFFFFF0D).into(),
-                                colors::border_strong(),
+                                colors::border_faint(),
+                                colors::accent(),
                                 card_hover_t,
                             );
 
@@ -214,7 +214,7 @@ pub fn render_youtube_catalog(
                                                 .rounded(radii::media_card())
                                                 .bg(colors::card_placeholder())
                                                 .shadow(hover_glow(
-                                                    colors::white(),
+                                                    colors::hover_glow(),
                                                     card_hover_t,
                                                     0.34,
                                                 ))
@@ -481,7 +481,7 @@ pub fn render_youtube_catalog(
                                             div()
                                                 .text_size(px(card_title_px))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(colors::white())
+                                                .text_color(colors::text_primary())
                                                 .truncate()
                                                 .child(vid.title),
                                         )

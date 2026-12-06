@@ -15,22 +15,23 @@ use crate::ui::theme::{
 use crate::ui::transitions;
 use crate::ui::widgets::cover_image::cover_img;
 use crate::ui::widgets::media_card::render_poster_card_scaled;
-use crate::ui::widgets::text_input::TextInput;
 
 pub fn render_shows_catalog(
     state: &CrustyFinState,
     entity: Entity<CrustyFinState>,
-    search_input: &Entity<TextInput>,
     metrics: &DisplayMetrics,
 ) -> impl IntoElement {
+    let source_items = state.active_shows_items();
+    let is_loading = state.active_shows_loading();
+    let header_title = state.active_view_title("TV Shows");
     let filtered = filter_and_sort_catalog(
-        &state.shows_catalog,
+        source_items,
         state.shows_filter,
         state.shows_sort,
         state.shows_genre.as_deref(),
-        &state.shows_search,
+        "",
     );
-    let genres = collect_sorted_genres(&state.shows_catalog);
+    let genres = collect_sorted_genres(source_items);
     let cols_poster = metrics.poster_cols;
     let cols_wide = metrics.wide_cols;
     let poster_h = metrics.poster_card_h;
@@ -38,6 +39,7 @@ pub fn render_shows_catalog(
     let pad_x = metrics.page_pad_x;
     let top_pad = metrics.nav_height + 16.0;
     let sec_title_px = metrics.section_title_px;
+    let title_px = metrics.section_title_px + metrics.s(8.0);
     let card_title_px = metrics.card_title_px;
     let card_sub_px = metrics.card_sub_px;
     let ui_scale = metrics.scale;
@@ -72,7 +74,7 @@ pub fn render_shows_catalog(
                                 div()
                                     .text_size(px(sec_title_px))
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(colors::white())
+                                    .text_color(colors::text_primary())
                                     .child("Next Up"),
                             )
                             .child(
@@ -122,8 +124,8 @@ pub fn render_shows_catalog(
                                 let watch_hover_t = transitions::is_hover_animated(&watch_key);
                                 let grow = 3.5 * ui_scale * card_hover_t;
                                 let border_col = lerp_hsla(
-                                    gpui::rgba(0xFFFFFF0D).into(),
-                                    colors::border_strong(),
+                                    colors::border_faint(),
+                                    colors::accent(),
                                     card_hover_t,
                                 );
 
@@ -172,7 +174,7 @@ pub fn render_shows_catalog(
                                                     .rounded(radii::media_card())
                                                     .bg(colors::card_placeholder())
                                                     .shadow(hover_glow(
-                                                        colors::white(),
+                                                        colors::hover_glow(),
                                                         card_hover_t,
                                                         0.34,
                                                     ))
@@ -357,7 +359,7 @@ pub fn render_shows_catalog(
                                                 div()
                                                     .text_size(px(card_title_px))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(colors::white())
+                                                    .text_color(colors::text_primary())
                                                     .truncate()
                                                     .child(
                                                         ep.series_title
@@ -389,18 +391,21 @@ pub fn render_shows_catalog(
                 .child(
                     div()
                         .flex()
-                        .items_baseline()
-                        .gap(px(10.))
+                        .items_end()
+                        .gap(px(metrics.s(12.)))
                         .child(
                             div()
-                                .text_size(px(26.))
+                                .text_size(px(title_px))
+                                .line_height(px(title_px))
                                 .font_weight(gpui::FontWeight::BLACK)
-                                .text_color(colors::white())
-                                .child("TV Shows"),
+                                .text_color(colors::text_primary())
+                                .child(header_title),
                         )
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .pb(px(metrics.s(3.0)))
+                                .text_size(px(metrics.s(13.)))
+                                .line_height(px(metrics.s(14.)))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(colors::text_muted())
                                 .child(format!("{} series", filtered.len())),
@@ -411,21 +416,6 @@ pub fn render_shows_catalog(
                         .flex()
                         .items_center()
                         .gap(px(10.))
-                        .child(
-                            div()
-                                .w(px(240.))
-                                .h(px(36.))
-                                .px(px(12.))
-                                .rounded(radii::pill())
-                                .bg(colors::surface())
-                                .border_1()
-                                .border_color(colors::border_subtle())
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(icon(IconName::Search, 14., colors::text_muted()))
-                                .child(div().flex_1().h_full().flex().items_center().child(search_input.clone())),
-                        )
                         .child({
                             let sort_t = transitions::is_hover_animated("shows-sort-btn");
                             div()
@@ -441,7 +431,7 @@ pub fn render_shows_catalog(
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(lerp_hsla(
                                     colors::text_secondary(),
-                                    colors::white(),
+                                    colors::text_primary(),
                                     sort_t,
                                 ))
                                 .on_hover(move |hovered, window, cx| {
@@ -469,13 +459,13 @@ pub fn render_shows_catalog(
                                         colors::border_strong(),
                                         sort_t,
                                     ),
-                                    colors::white(),
+                                    colors::hover_glow(),
                                     0.22,
                                 ))
                                 .child(icon(
                                     IconName::ArrowUpDown,
                                     13.,
-                                    lerp_hsla(colors::text_muted(), colors::white(), sort_t),
+                                    lerp_hsla(colors::text_muted(), colors::text_primary(), sort_t),
                                 ))
                                 .child(state.shows_sort.label())
                         })
@@ -577,10 +567,7 @@ pub fn render_shows_catalog(
         })
         // Series poster grid
         .map(|col| {
-            if filtered.is_empty()
-                && state.shows_catalog.is_empty()
-                && (state.is_loading_content || state.is_initializing)
-            {
+            if filtered.is_empty() && is_loading {
                 col.child(
                     crate::ui::components::loading_skeleton::render_poster_grid_skeleton(
                         "shw-skel", metrics, 2,
@@ -662,7 +649,7 @@ pub fn render_shows_catalog(
                                     .justify_center()
                                     .text_size(px(12.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(colors::white())
+                                    .text_color(colors::text_primary())
                                     .on_hover(move |hovered, window, cx| {
                                         transitions::set_target(
                                             "shows-load-more-btn",
@@ -692,7 +679,7 @@ pub fn render_shows_catalog(
                                             colors::border_strong(),
                                             more_t,
                                         ),
-                                        colors::white(),
+                                        colors::hover_glow(),
                                         0.24,
                                     ))
                                     .child("Load More")

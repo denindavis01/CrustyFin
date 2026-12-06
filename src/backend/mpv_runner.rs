@@ -923,6 +923,130 @@ fn install_macos_mpv_zip(zip_path: &Path, tmp_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub struct ExternalPlayerLaunch {
+    pub player_id: String,
+    pub message: String,
+    pub child: Option<std::process::Child>,
+    pub ipc_path: Option<String>,
+    pub start_seconds: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ExternalMpvIpcState {
+    pub position_secs: Option<f64>,
+    pub duration_secs: Option<f64>,
+    pub paused: Option<bool>,
+    pub eof_reached: bool,
+}
+
+const MPV_IPC_BATCH: &[u8] = b"{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":1}\n\
+{\"command\":[\"get_property\",\"pause\"],\"request_id\":2}\n\
+{\"command\":[\"get_property\",\"duration\"],\"request_id\":3}\n\
+{\"command\":[\"get_property\",\"eof-reached\"],\"request_id\":4}\n";
+
+pub fn parse_mpv_ipc_response_line(line: &str, out: &mut ExternalMpvIpcState) -> Option<u8> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let req_id = v.get("request_id")?.as_u64()?;
+    if !(1..=4).contains(&req_id) {
+        return None;
+    }
+    let ok = v
+        .get("error")
+        .and_then(|e| e.as_str())
+        .map(|s| s == "success")
+        .unwrap_or(false);
+    if ok {
+        match req_id {
+            1 => {
+                if let Some(pos) = v.get("data").and_then(|d| d.as_f64()).filter(|p| p.is_finite()) {
+                    out.position_secs = Some(pos.max(0.0));
+                }
+            }
+            2 => {
+                if let Some(paused) = v.get("data").and_then(|d| d.as_bool()) {
+                    out.paused = Some(paused);
+                }
+            }
+            3 => {
+                if let Some(dur) = v.get("data").and_then(|d| d.as_f64()).filter(|d| d.is_finite()) {
+                    out.duration_secs = Some(dur.max(0.0));
+                }
+            }
+            4 => {
+                if let Some(eof) = v.get("data").and_then(|d| d.as_bool()) {
+                    out.eof_reached = eof;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(req_id as u8)
+}
+
+fn query_mpv_ipc_over_rw<R, W>(mut writer: W, reader: R) -> std::io::Result<ExternalMpvIpcState>
+where
+    W: std::io::Write,
+    R: std::io::Read,
+{
+    use std::io::BufRead;
+
+    writer.write_all(MPV_IPC_BATCH)?;
+    writer.flush()?;
+
+    let mut state = ExternalMpvIpcState::default();
+    let mut seen_mask: u8 = 0;
+    let mut buf_reader = std::io::BufReader::new(reader);
+    let mut line = String::new();
+
+    for _ in 0..64 {
+        line.clear();
+        let n = buf_reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(id) = parse_mpv_ipc_response_line(&line, &mut state) {
+            seen_mask |= 1 << (id - 1);
+            if seen_mask == 0b1111 {
+                break;
+            }
+        }
+    }
+    Ok(state)
+}
+
+pub fn query_mpv_ipc_state(ipc_path: &str) -> std::io::Result<ExternalMpvIpcState> {
+    #[cfg(target_os = "windows")]
+    {
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let mut last_err = None;
+        for _ in 0..3 {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(ipc_path)
+            {
+                Ok(pipe) => return query_mpv_ipc_over_rw(&pipe, &pipe),
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "MPV IPC pipe busy")
+        }))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let stream = std::os::unix::net::UnixStream::connect(ipc_path)?;
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(250)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(250)));
+        query_mpv_ipc_over_rw(&stream, &stream)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_external_player(
     settings: &MpvEngineSettings,
@@ -934,8 +1058,9 @@ pub fn spawn_external_player(
     subtitle_id: Option<&str>,
     audio_lang: Option<&str>,
     subtitle_lang: Option<&str>,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<ExternalPlayerLaunch, String> {
     let pref = settings.external_player_id.trim();
+    let base_start = start_seconds.unwrap_or(0);
     if pref.eq_ignore_ascii_case("custom") {
         let custom = settings.custom_player_path.trim();
         if custom.is_empty() {
@@ -973,9 +1098,16 @@ pub fn spawn_external_player(
         }
         let mut cmd = Command::new(path);
         cmd.arg(parsed.as_str());
-        cmd.spawn()
+        let child = cmd
+            .spawn()
             .map_err(|e| format!("Failed launching custom player ({}): {:#}", custom, e))?;
-        return Ok(format!("Launched custom player {}", custom));
+        return Ok(ExternalPlayerLaunch {
+            player_id: "custom".to_string(),
+            message: format!("Launched custom player {}", custom),
+            child: Some(child),
+            ipc_path: None,
+            start_seconds: base_start,
+        });
     }
 
     let detected = detect_system_players();
@@ -1038,9 +1170,16 @@ pub fn spawn_external_player(
             }
             cmd.arg("--");
             cmd.arg(legacy_url);
-            cmd.spawn()
+            let child = cmd
+                .spawn()
                 .map_err(|e| format!("Failed launching VLC: {:#}", e))?;
-            Ok(format!("VLC launched via {}", player.path))
+            Ok(ExternalPlayerLaunch {
+                player_id: "vlc".to_string(),
+                message: format!("VLC launched via {}", player.path),
+                child: Some(child),
+                ipc_path: None,
+                start_seconds: base_start,
+            })
         }
         "mpc-hc" => {
             let mut cmd = Command::new(&player.path);
@@ -1051,16 +1190,30 @@ pub fn spawn_external_player(
                     cmd.arg((sec * 1000).to_string());
                 }
             }
-            cmd.spawn()
+            let child = cmd
+                .spawn()
                 .map_err(|e| format!("Failed launching MPC-HC: {:#}", e))?;
-            Ok(format!("MPC-HC launched via {}", player.path))
+            Ok(ExternalPlayerLaunch {
+                player_id: "mpc-hc".to_string(),
+                message: format!("MPC-HC launched via {}", player.path),
+                child: Some(child),
+                ipc_path: None,
+                start_seconds: base_start,
+            })
         }
         "potplayer" => {
             let mut cmd = Command::new(&player.path);
             cmd.arg(legacy_url);
-            cmd.spawn()
+            let child = cmd
+                .spawn()
                 .map_err(|e| format!("Failed launching PotPlayer: {:#}", e))?;
-            Ok(format!("PotPlayer launched via {}", player.path))
+            Ok(ExternalPlayerLaunch {
+                player_id: "potplayer".to_string(),
+                message: format!("PotPlayer launched via {}", player.path),
+                child: Some(child),
+                ipc_path: None,
+                start_seconds: base_start,
+            })
         }
         "iina" => {
             if player.path.ends_with(".app") {
@@ -1068,6 +1221,13 @@ pub fn spawn_external_player(
                     .args(["-a", &player.path, legacy_url])
                     .spawn()
                     .map_err(|e| format!("Failed launching IINA: {:#}", e))?;
+                Ok(ExternalPlayerLaunch {
+                    player_id: "iina".to_string(),
+                    message: format!("IINA launched via {}", player.path),
+                    child: None,
+                    ipc_path: None,
+                    start_seconds: base_start,
+                })
             } else {
                 let mut cmd = Command::new(&player.path);
                 cmd.arg("--no-stdin");
@@ -1078,24 +1238,43 @@ pub fn spawn_external_player(
                 }
                 cmd.arg("--");
                 cmd.arg(legacy_url);
-                cmd.spawn()
+                let child = cmd
+                    .spawn()
                     .map_err(|e| format!("Failed launching IINA CLI: {:#}", e))?;
+                Ok(ExternalPlayerLaunch {
+                    player_id: "iina".to_string(),
+                    message: format!("IINA launched via {}", player.path),
+                    child: Some(child),
+                    ipc_path: None,
+                    start_seconds: base_start,
+                })
             }
-            Ok(format!("IINA launched via {}", player.path))
         }
         "quicktime" => {
             Command::new("open")
                 .args(["-a", "QuickTime Player", legacy_url])
                 .spawn()
                 .map_err(|e| format!("Failed launching QuickTime Player: {:#}", e))?;
-            Ok("QuickTime Player launched".to_string())
+            Ok(ExternalPlayerLaunch {
+                player_id: "quicktime".to_string(),
+                message: "QuickTime Player launched".to_string(),
+                child: None,
+                ipc_path: None,
+                start_seconds: base_start,
+            })
         }
         _ => {
-            Command::new(&player.path)
+            let child = Command::new(&player.path)
                 .arg(legacy_url)
                 .spawn()
                 .map_err(|e| format!("Failed launching {}: {:#}", player.name, e))?;
-            Ok(format!("{} launched", player.name))
+            Ok(ExternalPlayerLaunch {
+                player_id: player.id,
+                message: format!("{} launched", player.name),
+                child: Some(child),
+                ipc_path: None,
+                start_seconds: base_start,
+            })
         }
     }
 }
@@ -1114,7 +1293,9 @@ fn spawn_mpv_at(
     subtitle_lang: Option<&str>,
     cache_size: Option<&str>,
     passthrough: Option<bool>,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<ExternalPlayerLaunch, String> {
+    static NEXT_IPC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
     let parsed_url = url::Url::parse(stream_url.trim())
         .map_err(|_| "Invalid playback stream URL".to_string())?;
     if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
@@ -1128,6 +1309,15 @@ fn spawn_mpv_at(
     };
 
     let pid = std::process::id();
+    let seq = NEXT_IPC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(target_os = "windows")]
+    let ipc_path = format!(r"\\.\pipe\crustyfin-mpv-{}-{}", pid, seq);
+    #[cfg(not(target_os = "windows"))]
+    let ipc_path = std::env::temp_dir()
+        .join(format!("crustyfin-mpv-{}-{}.sock", pid, seq))
+        .to_string_lossy()
+        .into_owned();
+
     let mut cmd = Command::new(mpv_path);
     cmd.arg(format!("--title=CrustyFin - {}", title));
     cmd.arg("--force-window=immediate");
@@ -1137,15 +1327,7 @@ fn spawn_mpv_at(
         None => hwdec_caps.default_hwdec(),
     };
     cmd.arg(format!("--hwdec={}", resolved_hwdec));
-    #[cfg(target_os = "windows")]
-    cmd.arg(format!(r"--input-ipc-server=\\.\pipe\crustyfin-mpv-{}", pid));
-    #[cfg(not(target_os = "windows"))]
-    cmd.arg(format!(
-        "--input-ipc-server={}",
-        std::env::temp_dir()
-            .join(format!("crustyfin-mpv-{}.sock", pid))
-            .to_string_lossy()
-    ));
+    cmd.arg(format!("--input-ipc-server={}", ipc_path));
     cmd.arg("--cache=yes");
 
     let cache_mb = cache_size.unwrap_or("512");
@@ -1193,10 +1375,17 @@ fn spawn_mpv_at(
     cmd.arg("--");
     cmd.arg(&safe_stream_url);
 
-    cmd.spawn()
+    let child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to spawn MPV: {:#}", e))?;
 
-    Ok(format!("MPV spawned successfully using {}", mpv_path))
+    Ok(ExternalPlayerLaunch {
+        player_id: "mpv".to_string(),
+        message: format!("MPV spawned successfully using {}", mpv_path),
+        child: Some(child),
+        ipc_path: Some(ipc_path),
+        start_seconds: start_seconds.unwrap_or(0),
+    })
 }
 
 #[cfg(test)]
@@ -1244,5 +1433,109 @@ mod tests {
         assert!(picked.is_some());
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         assert!(picked.is_none());
+    }
+
+    #[test]
+    fn parses_mpv_ipc_json_replies_skipping_events() {
+        let stream = concat!(
+            r#"{"event":"file-loaded"}"#,
+            "\n",
+            r#"{"data":1842.75,"request_id":1,"error":"success"}"#,
+            "\n",
+            r#"{"data":true,"request_id":2,"error":"success"}"#,
+            "\n",
+            r#"{"data":5400.0,"request_id":3,"error":"success"}"#,
+            "\n",
+            r#"{"data":false,"request_id":4,"error":"success"}"#,
+            "\n",
+        );
+        let mut out_written = Vec::new();
+        let state = query_mpv_ipc_over_rw(&mut out_written, stream.as_bytes()).unwrap();
+        assert_eq!(out_written, MPV_IPC_BATCH);
+        assert_eq!(state.position_secs, Some(1842.75));
+        assert_eq!(state.paused, Some(true));
+        assert_eq!(state.duration_secs, Some(5400.0));
+        assert!(!state.eof_reached);
+    }
+
+    #[test]
+    fn handles_unavailable_mpv_ipc_properties_cleanly() {
+        let stream = concat!(
+            r#"{"request_id":1,"error":"property unavailable"}"#,
+            "\n",
+            r#"{"data":false,"request_id":2,"error":"success"}"#,
+            "\n",
+            r#"{"request_id":3,"error":"property unavailable"}"#,
+            "\n",
+            r#"{"data":true,"request_id":4,"error":"success"}"#,
+            "\n",
+        );
+        let mut out_written = Vec::new();
+        let state = query_mpv_ipc_over_rw(&mut out_written, stream.as_bytes()).unwrap();
+        assert_eq!(state.position_secs, None);
+        assert_eq!(state.paused, Some(false));
+        assert_eq!(state.duration_secs, None);
+        assert!(state.eof_reached);
+    }
+
+    #[test]
+    fn queries_live_mpv_ipc_pipe_if_installed() {
+        let Some(mpv_path) = find_mpv_binary() else {
+            return;
+        };
+        #[cfg(target_os = "windows")]
+        let ipc_path = format!(r"\\.\pipe\crustyfin-test-ipc-{}", std::process::id());
+        #[cfg(not(target_os = "windows"))]
+        let ipc_path = std::env::temp_dir()
+            .join(format!("crustyfin-test-ipc-{}.sock", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+
+        let mut cmd = Command::new(&mpv_path);
+        cmd.args([
+            "--no-config",
+            "--idle=yes",
+            "--vo=null",
+            "--ao=null",
+            "--really-quiet",
+            &format!("--input-ipc-server={}", ipc_path),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+
+        let child = cmd.spawn().expect("spawn live mpv for IPC test");
+        struct KillOnDrop(
+            std::process::Child,
+            #[cfg_attr(target_os = "windows", allow(dead_code))] String,
+        );
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                #[cfg(not(target_os = "windows"))]
+                let _ = std::fs::remove_file(&self.1);
+            }
+        }
+        let _guard = KillOnDrop(child, ipc_path.clone());
+
+        let mut first = None;
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if let Ok(state) = query_mpv_ipc_state(&ipc_path) {
+                first = Some(state);
+                break;
+            }
+        }
+        let s1 = first.expect("first query_mpv_ipc_state call should succeed against live mpv");
+        assert_eq!(s1.paused, Some(false));
+        let s2 = query_mpv_ipc_state(&ipc_path)
+            .expect("second sequential query_mpv_ipc_state call should reuse pipe cleanly");
+        assert_eq!(s2.paused, Some(false));
     }
 }

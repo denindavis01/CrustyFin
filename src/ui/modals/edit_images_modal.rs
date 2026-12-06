@@ -359,7 +359,7 @@ impl Render for EditImagesModal {
                                                     this.view = EditImagesView::Overview;
                                                     cx.notify();
                                                 }))
-                                                .child(icon(IconName::ArrowLeft, 14., colors::white())),
+                                                .child(icon(IconName::ArrowLeft, 14., colors::text_primary())),
                                         )
                                     })
                                     .child(div().flex_shrink_0().child(icon(IconName::Image, 18., colors::emerald_light())))
@@ -369,7 +369,7 @@ impl Render for EditImagesModal {
                                             .truncate()
                                             .text_size(px(17.))
                                             .font_weight(gpui::FontWeight::BLACK)
-                                            .text_color(colors::white())
+                                            .text_color(colors::text_primary())
                                             .child(format!("Edit Images — {}", self.item_name)),
                                     ),
                             )
@@ -428,17 +428,17 @@ impl Render for EditImagesModal {
                                                 .px(px(14.))
                                                 .py(px(7.))
                                                 .rounded(radii::pill())
-                                                .bg(colors::white())
+                                                .bg(colors::accent())
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.))
                                                 .text_size(px(12.))
                                                 .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                                .text_color(colors::black())
+                                                .text_color(colors::on_accent())
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.open_search_for("Primary", cx);
                                                 }))
-                                                .child(icon(IconName::Search, 13., colors::black()))
+                                                .child(icon(IconName::Search, 13., colors::on_accent()))
                                                 .child("Search Online Art"),
                                         )
                                     })
@@ -488,7 +488,7 @@ impl Render for EditImagesModal {
                                         .h(px(36.))
                                         .px(px(12.))
                                         .rounded(radii::control())
-                                        .bg(colors::surface())
+                                        .bg(colors::modal_wizard())
                                         .border_1()
                                         .border_color(colors::border_medium())
                                         .flex()
@@ -502,10 +502,10 @@ impl Render for EditImagesModal {
                                         .px(px(14.))
                                         .py(px(7.))
                                         .rounded(radii::pill())
-                                        .bg(colors::white())
+                                        .bg(colors::accent())
                                         .text_size(px(12.))
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(colors::black())
+                                        .text_color(colors::on_accent())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let raw_url = this.url_input.read(cx).text().trim().to_string();
                                             match crate::backend::normalizer::validate_remote_image_url(&raw_url) {
@@ -651,7 +651,7 @@ impl EditImagesModal {
                                                         div()
                                                             .text_size(px(13.))
                                                             .font_weight(gpui::FontWeight::BOLD)
-                                                            .text_color(colors::white())
+                                                            .text_color(colors::text_primary())
                                                             .child(itype),
                                                     )
                                                     .child(
@@ -680,7 +680,7 @@ impl EditImagesModal {
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 this.open_search_for(&itype_s, cx);
                                                             }))
-                                                            .child(icon(IconName::Search, 13., colors::white())),
+                                                            .child(icon(IconName::Search, 13., colors::text_primary())),
                                                     )
                                                     .child(
                                                         div()
@@ -733,7 +733,7 @@ impl EditImagesModal {
                                     .border_color(colors::border_subtle())
                                     .text_size(px(11.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(colors::white())
+                                    .text_color(colors::text_primary())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_search_for("Backdrop", cx);
                                     }))
@@ -754,7 +754,7 @@ impl EditImagesModal {
                                 div()
                                     .p(px(10.))
                                     .rounded(radii::control())
-                                    .bg(colors::surface())
+                                    .bg(colors::modal_wizard())
                                     .border_1()
                                     .border_color(colors::border_subtle())
                                     .flex()
@@ -846,10 +846,10 @@ impl EditImagesModal {
                                     .px(px(11.))
                                     .py(px(5.))
                                     .rounded(radii::pill())
-                                    .bg(if active { colors::white() } else { colors::pill_surface() })
+                                    .bg(if active { colors::accent() } else { colors::pill_surface() })
                                     .text_size(px(11.))
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(if active { colors::black() } else { colors::text_secondary() })
+                                    .text_color(if active { colors::on_accent() } else { colors::text_secondary() })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_search_for(&ts, cx);
                                     }))
@@ -936,7 +936,7 @@ impl EditImagesModal {
                                 div()
                                     .p(px(10.))
                                     .rounded(radii::control())
-                                    .bg(colors::surface())
+                                    .bg(colors::modal_wizard())
                                     .border_1()
                                     .border_color(colors::border_subtle())
                                     .flex()
@@ -971,7 +971,7 @@ impl EditImagesModal {
                                                         div()
                                                             .text_size(px(11.))
                                                             .font_weight(gpui::FontWeight::BOLD)
-                                                            .text_color(colors::white())
+                                                            .text_color(colors::text_primary())
                                                             .truncate()
                                                             .child(prov.clone().unwrap_or_else(|| "Provider".into())),
                                                     )
@@ -992,7 +992,7 @@ impl EditImagesModal {
                                                     .bg(if is_done {
                                                         colors::emerald_tint()
                                                     } else {
-                                                        colors::white()
+                                                        colors::accent()
                                                     })
                                                     .flex()
                                                     .items_center()
@@ -1019,7 +1019,7 @@ impl EditImagesModal {
                                                         if is_done {
                                                             colors::emerald_light()
                                                         } else {
-                                                            colors::black()
+                                                            colors::on_accent()
                                                         },
                                                     )),
                                             ),
@@ -1038,7 +1038,7 @@ fn missing_art_slot(itype: &'static str, cx: &mut Context<EditImagesModal>) -> i
         .rounded(radii::control())
         .border_1()
         .border_color(colors::border_medium())
-        .bg(gpui::rgba(0xFFFFFF04))
+        .bg(colors::ink_alpha(0.02))
         .flex()
         .flex_col()
         .items_center()
@@ -1069,7 +1069,7 @@ fn missing_art_slot(itype: &'static str, cx: &mut Context<EditImagesModal>) -> i
                         .border_color(colors::border_subtle())
                         .text_size(px(11.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(colors::white())
+                        .text_color(colors::text_primary())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_search_for(itype, cx);
                         }))

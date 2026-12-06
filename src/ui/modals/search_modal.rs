@@ -55,6 +55,7 @@ impl QuickSearchModal {
             .iter()
             .chain(st.shows_catalog.iter())
             .chain(st.youtube_catalog.iter())
+            .chain(st.library_items.values().flatten())
             .chain(st.music_albums.iter())
             .chain(st.music_songs.iter())
         {
@@ -172,7 +173,7 @@ impl Render for QuickSearchModal {
                                     .px(px(8.))
                                     .py(px(3.))
                                     .rounded(px(5.))
-                                    .bg(gpui::rgba(0xFFFFFF10))
+                                    .bg(colors::pill_surface())
                                     .border_1()
                                     .border_color(colors::border_subtle())
                                     .font_family(theme::FONT_MONO)
@@ -223,11 +224,11 @@ impl Render for QuickSearchModal {
                                     .py(px(8.))
                                     .rounded(radii::control())
                                     .bg(if active {
-                                        gpui::rgba(0xFFFFFF16)
+                                        colors::pill_hover()
                                     } else {
                                         gpui::rgba(0x00000000).into()
                                     })
-                                    .hover(|s| s.bg(gpui::rgba(0xFFFFFF10)))
+                                    .hover(|s| s.bg(colors::pill_surface()))
                                     .flex()
                                     .items_center()
                                     .gap(px(12.))
@@ -300,7 +301,7 @@ impl Render for QuickSearchModal {
                                                 div()
                                                     .text_size(px(14.))
                                                     .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(colors::white())
+                                                    .text_color(colors::text_primary())
                                                     .truncate()
                                                     .child(item.title.clone()),
                                             )
@@ -329,13 +330,13 @@ impl Render for QuickSearchModal {
                                                     .px(px(12.))
                                                     .py(px(6.))
                                                     .rounded(radii::pill())
-                                                    .bg(colors::white())
+                                                    .bg(colors::accent())
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(5.))
                                                     .text_size(px(11.))
                                                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                                    .text_color(colors::black())
+                                                    .text_color(colors::on_accent())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
                                                         this.app_state.update(cx, |s, cx| {
@@ -343,7 +344,7 @@ impl Render for QuickSearchModal {
                                                             s.play_item(m_play.clone(), None, None, None, true, cx);
                                                         });
                                                     }))
-                                                    .child(icon(IconName::PlayFilled, 10., colors::black()))
+                                                    .child(icon(IconName::PlayFilled, 10., colors::on_accent()))
                                                     .child("Play"),
                                             )
                                         },

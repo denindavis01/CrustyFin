@@ -54,7 +54,7 @@ pub fn render_continue_watching(
                     div()
                         .text_size(px(metrics.section_title_px))
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(colors::white())
+                        .text_color(colors::text_primary())
                         .child("Continue Watching"),
                 )
                 .child(horizontal_scroll_arrows(
@@ -184,7 +184,7 @@ pub fn render_continue_watching(
                                         .right(px(-card_grow))
                                         .rounded(radii::media_card())
                                         .bg(colors::card_placeholder())
-                                        .shadow(hover_glow(colors::white(), card_t, 1.0))
+                                        .shadow(hover_glow(colors::hover_glow(), card_t, 1.0))
                                         .on_hover(move |hovered, window, cx| {
                                             transitions::set_target(
                                                 &c_key_hover,
@@ -433,7 +433,7 @@ pub fn render_continue_watching(
                                                                     .justify_between()
                                                                     .text_size(px(metrics.s(11.)))
                                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                    .text_color(colors::text_secondary())
+                                                                    .text_color(gpui::rgba(0xFFFFFFD6))
                                                                     .child(format!("{}m left", rem_mins))
                                                                     .child(format!("{:.0}%", pct)),
                                                             )
@@ -449,7 +449,11 @@ pub fn render_continue_watching(
                                                                             .h_full()
                                                                             .w(gpui::relative(pct / 100.0))
                                                                             .rounded(radii::pill())
-                                                                            .bg(colors::white()),
+                                                                            .bg(if colors::accent() == colors::white() {
+                                                                                colors::white()
+                                                                            } else {
+                                                                                colors::accent()
+                                                                            }),
                                                                     ),
                                                             ),
                                                     )
@@ -462,8 +466,8 @@ pub fn render_continue_watching(
                                                         .rounded(radii::media_card())
                                                         .border_1()
                                                         .border_color(lerp_hsla(
-                                                            gpui::rgba(0xFFFFFF10).into(),
-                                                            colors::white(),
+                                                            colors::border_faint(),
+                                                            colors::accent(),
                                                             card_t * 0.65,
                                                         )),
                                                 ),

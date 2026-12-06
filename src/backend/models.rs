@@ -909,6 +909,10 @@ pub struct UserHomePreferences {
     pub sections: Vec<HomeSectionConfig>,
     #[serde(default)]
     pub ui_scale: UiScaleMode,
+    #[serde(default)]
+    pub hidden_nav_views: Vec<String>,
+    #[serde(default)]
+    pub nav_view_order: Vec<String>,
 }
 
 impl Default for UserHomePreferences {
@@ -923,6 +927,8 @@ impl Default for UserHomePreferences {
                 })
                 .collect(),
             ui_scale: UiScaleMode::Auto,
+            hidden_nav_views: Vec::new(),
+            nav_view_order: Vec::new(),
         }
     }
 }
@@ -943,9 +949,27 @@ impl UserHomePreferences {
                 });
             }
         }
+        let mut hidden_nav_views = Vec::new();
+        let mut seen_hidden = std::collections::HashSet::new();
+        for id in &self.hidden_nav_views {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && seen_hidden.insert(trimmed.to_string()) {
+                hidden_nav_views.push(trimmed.to_string());
+            }
+        }
+        let mut nav_view_order = Vec::new();
+        let mut seen_order = std::collections::HashSet::new();
+        for id in &self.nav_view_order {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && seen_order.insert(trimmed.to_string()) {
+                nav_view_order.push(trimmed.to_string());
+            }
+        }
         Self {
             sections,
             ui_scale: self.ui_scale,
+            hidden_nav_views,
+            nav_view_order,
         }
     }
 }
@@ -1077,6 +1101,298 @@ pub struct SubtitleStyleSettings {
     pub color: SubtitleColorPreset,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ColorSchemeMode {
+    System,
+    Light,
+    #[default]
+    Dark,
+}
+
+impl ColorSchemeMode {
+    pub fn all() -> [Self; 3] {
+        [Self::System, Self::Light, Self::Dark]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InterfaceFontMode {
+    #[default]
+    Outfit,
+    SystemSans,
+    JetBrainsMono,
+}
+
+impl InterfaceFontMode {
+    pub fn all() -> [Self; 3] {
+        [Self::Outfit, Self::SystemSans, Self::JetBrainsMono]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Outfit => "Outfit (Default)",
+            Self::SystemSans => "System Sans",
+            Self::JetBrainsMono => "JetBrains Mono",
+        }
+    }
+
+    pub fn font_family(self) -> &'static str {
+        match self {
+            Self::Outfit => "Outfit",
+            Self::SystemSans => {
+                #[cfg(target_os = "macos")]
+                {
+                    ".AppleSystemUIFont"
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    "Segoe UI"
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                {
+                    "sans-serif"
+                }
+            }
+            Self::JetBrainsMono => "JetBrains Mono",
+        }
+    }
+}
+
+fn default_tint_strength() -> u8 {
+    18
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomThemeSpec {
+    pub id: String,
+    pub name: String,
+    pub accent_rgb: u32,
+    pub tint_rgb: u32,
+    #[serde(default = "default_tint_strength")]
+    pub tint_strength: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePresetDef {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub is_monochrome_default: bool,
+    pub dark_canvas_rgb: u32,
+    pub dark_surface_rgb: u32,
+    pub dark_recessed_rgb: u32,
+    pub dark_accent_rgb: u32,
+    pub light_canvas_rgb: u32,
+    pub light_surface_rgb: u32,
+    pub light_recessed_rgb: u32,
+    pub light_accent_rgb: u32,
+    pub swatch_light_rgb: u32,
+    pub swatch_dark_rgb: u32,
+}
+
+pub fn built_in_theme_presets() -> &'static [ThemePresetDef] {
+    &[
+        ThemePresetDef {
+            id: "crustyfin",
+            name: "CrustyFin",
+            is_monochrome_default: true,
+            dark_canvas_rgb: 0x0D0D0F,
+            dark_surface_rgb: 0x17171A,
+            dark_recessed_rgb: 0x121215,
+            dark_accent_rgb: 0xFFFFFF,
+            light_canvas_rgb: 0xF4F4F6,
+            light_surface_rgb: 0xFFFFFF,
+            light_recessed_rgb: 0xECECEF,
+            light_accent_rgb: 0x111115,
+            swatch_light_rgb: 0xF4F4F6,
+            swatch_dark_rgb: 0x17171A,
+        },
+        ThemePresetDef {
+            id: "t3-code",
+            name: "Fjord",
+            is_monochrome_default: false,
+            dark_canvas_rgb: 0x0B0D12,
+            dark_surface_rgb: 0x141720,
+            dark_recessed_rgb: 0x101219,
+            dark_accent_rgb: 0x5B8CFF,
+            light_canvas_rgb: 0xF3F5FA,
+            light_surface_rgb: 0xFFFFFF,
+            light_recessed_rgb: 0xE8ECF6,
+            light_accent_rgb: 0x2563EB,
+            swatch_light_rgb: 0xDBEAFE,
+            swatch_dark_rgb: 0x1D4ED8,
+        },
+        ThemePresetDef {
+            id: "ocean",
+            name: "Ocean",
+            is_monochrome_default: false,
+            dark_canvas_rgb: 0x091118,
+            dark_surface_rgb: 0x111D28,
+            dark_recessed_rgb: 0x0D1720,
+            dark_accent_rgb: 0x38BDF8,
+            light_canvas_rgb: 0xF0F7FB,
+            light_surface_rgb: 0xFFFFFF,
+            light_recessed_rgb: 0xE2F0F8,
+            light_accent_rgb: 0x0284C7,
+            swatch_light_rgb: 0xBAE6FD,
+            swatch_dark_rgb: 0x0369A1,
+        },
+        ThemePresetDef {
+            id: "grove",
+            name: "Grove",
+            is_monochrome_default: false,
+            dark_canvas_rgb: 0x09120E,
+            dark_surface_rgb: 0x111D17,
+            dark_recessed_rgb: 0x0D1712,
+            dark_accent_rgb: 0x34D399,
+            light_canvas_rgb: 0xF1F9F5,
+            light_surface_rgb: 0xFFFFFF,
+            light_recessed_rgb: 0xE3F3EB,
+            light_accent_rgb: 0x059669,
+            swatch_light_rgb: 0xBBF7D0,
+            swatch_dark_rgb: 0x047857,
+        },
+        ThemePresetDef {
+            id: "ember",
+            name: "Ember",
+            is_monochrome_default: false,
+            dark_canvas_rgb: 0x130E0B,
+            dark_surface_rgb: 0x1E1612,
+            dark_recessed_rgb: 0x18110E,
+            dark_accent_rgb: 0xFB923C,
+            light_canvas_rgb: 0xFAF4EF,
+            light_surface_rgb: 0xFFFFFF,
+            light_recessed_rgb: 0xF3E8DF,
+            light_accent_rgb: 0xD97706,
+            swatch_light_rgb: 0xFED7AA,
+            swatch_dark_rgb: 0xB45309,
+        },
+        ThemePresetDef {
+            id: "iris",
+            name: "Obsidian",
+            is_monochrome_default: false,
+            dark_canvas_rgb: 0x0F0D18,
+            dark_surface_rgb: 0x181526,
+            dark_recessed_rgb: 0x131020,
+            dark_accent_rgb: 0xA78BFA,
+            light_canvas_rgb: 0xF5F3FC,
+            light_surface_rgb: 0xFFFFFF,
+            light_recessed_rgb: 0xEBE7F9,
+            light_accent_rgb: 0x7C3AED,
+            swatch_light_rgb: 0xDDD6FE,
+            swatch_dark_rgb: 0x6D28D9,
+        },
+    ]
+}
+
+pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
+pub fn format_hex_rgb(rgb: u32) -> String {
+    format!("#{:06X}", rgb & 0x00FF_FFFF)
+}
+
+fn default_theme_id() -> String {
+    "crustyfin".to_string()
+}
+
+fn default_contrast_pct() -> u8 {
+    100
+}
+
+fn default_glass_opacity_pct() -> u8 {
+    85
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemePreferences {
+    #[serde(default)]
+    pub color_scheme: ColorSchemeMode,
+    #[serde(default = "default_theme_id")]
+    pub theme_id: String,
+    #[serde(default = "default_contrast_pct")]
+    pub contrast_pct: u8,
+    #[serde(default = "default_glass_opacity_pct")]
+    pub glass_opacity_pct: u8,
+    #[serde(default = "default_true")]
+    pub inherit_details_backdrop: bool,
+    #[serde(default)]
+    pub interface_font: InterfaceFontMode,
+    #[serde(default)]
+    pub custom_themes: Vec<CustomThemeSpec>,
+}
+
+impl Default for ThemePreferences {
+    fn default() -> Self {
+        Self {
+            color_scheme: ColorSchemeMode::Dark,
+            theme_id: default_theme_id(),
+            contrast_pct: default_contrast_pct(),
+            glass_opacity_pct: default_glass_opacity_pct(),
+            inherit_details_backdrop: true,
+            interface_font: InterfaceFontMode::Outfit,
+            custom_themes: Vec::new(),
+        }
+    }
+}
+
+impl ThemePreferences {
+    pub fn normalized(&self) -> Self {
+        let mut out = self.clone();
+        out.contrast_pct = out.contrast_pct.clamp(50, 125);
+        out.glass_opacity_pct = out.glass_opacity_pct.clamp(35, 100);
+
+        let mut deduped = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for mut ct in out.custom_themes {
+            let trimmed_id = ct.id.trim().to_string();
+            let trimmed_name = ct.name.trim().to_string();
+            if trimmed_id.is_empty() || trimmed_name.is_empty() {
+                continue;
+            }
+            if built_in_theme_presets().iter().any(|p| p.id == trimmed_id) {
+                continue;
+            }
+            if seen.insert(trimmed_id.clone()) {
+                ct.id = trimmed_id;
+                ct.name = trimmed_name;
+                ct.accent_rgb &= 0x00FF_FFFF;
+                ct.tint_rgb &= 0x00FF_FFFF;
+                ct.tint_strength = ct.tint_strength.clamp(0, 60);
+                deduped.push(ct);
+            }
+        }
+        out.custom_themes = deduped;
+
+        let valid_builtin = built_in_theme_presets().iter().any(|p| p.id == out.theme_id);
+        let valid_custom = out.custom_themes.iter().any(|c| c.id == out.theme_id);
+        if !valid_builtin && !valid_custom {
+            out.theme_id = default_theme_id();
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1116,6 +1432,8 @@ mod tests {
                 },
             ],
             ui_scale: UiScaleMode::Large,
+            hidden_nav_views: Vec::new(),
+            nav_view_order: Vec::new(),
         };
         let norm = partial.normalized();
         assert_eq!(norm.sections.len(), HomeSectionKind::all().len());
@@ -1290,5 +1608,115 @@ mod tests {
             linux_headless.resolve_hwdec_for(HwdecPlatform::Linux, "nvdec"),
             "auto-safe"
         );
+    }
+
+    #[test]
+    fn theme_preferences_defaults_match_classic_crustyfin() {
+        let prefs = ThemePreferences::default().normalized();
+        assert_eq!(prefs.color_scheme, ColorSchemeMode::Dark);
+        assert_eq!(prefs.theme_id, "crustyfin");
+        assert_eq!(prefs.contrast_pct, 100);
+        assert_eq!(prefs.glass_opacity_pct, 85);
+        assert!(prefs.inherit_details_backdrop);
+        assert_eq!(prefs.interface_font, InterfaceFontMode::Outfit);
+        assert!(prefs.custom_themes.is_empty());
+
+        let preset_names: Vec<(&str, &str)> = built_in_theme_presets()
+            .iter()
+            .map(|p| (p.id, p.name))
+            .collect();
+        assert_eq!(
+            preset_names,
+            vec![
+                ("crustyfin", "CrustyFin"),
+                ("t3-code", "Fjord"),
+                ("ocean", "Ocean"),
+                ("grove", "Grove"),
+                ("ember", "Ember"),
+                ("iris", "Obsidian"),
+            ]
+        );
+    }
+
+    #[test]
+    fn theme_preferences_normalize_clamps_dedups_and_falls_back() {
+        let dirty = ThemePreferences {
+            color_scheme: ColorSchemeMode::System,
+            theme_id: "missing-id".to_string(),
+            contrast_pct: 10,
+            glass_opacity_pct: 200,
+            inherit_details_backdrop: false,
+            interface_font: InterfaceFontMode::SystemSans,
+            custom_themes: vec![
+                CustomThemeSpec {
+                    id: "empty-name".to_string(),
+                    name: "  ".to_string(),
+                    accent_rgb: 0x00_112233,
+                    tint_rgb: 0x00_000000,
+                    tint_strength: 10,
+                },
+                CustomThemeSpec {
+                    id: "my-sky".to_string(),
+                    name: "  Sky Custom  ".to_string(),
+                    accent_rgb: 0xFF_38BDF8,
+                    tint_rgb: 0x00_131B26,
+                    tint_strength: 120,
+                },
+                CustomThemeSpec {
+                    id: "my-sky".to_string(),
+                    name: "Duplicate".to_string(),
+                    accent_rgb: 0x00_FF0000,
+                    tint_rgb: 0x00_000000,
+                    tint_strength: 20,
+                },
+            ],
+        };
+        let norm = dirty.normalized();
+        assert_eq!(norm.contrast_pct, 50);
+        assert_eq!(norm.glass_opacity_pct, 100);
+        assert_eq!(norm.theme_id, "crustyfin");
+        assert_eq!(norm.custom_themes.len(), 1);
+        assert_eq!(norm.custom_themes[0].name, "Sky Custom");
+        assert_eq!(norm.custom_themes[0].accent_rgb, 0x00_38BDF8);
+        assert_eq!(norm.custom_themes[0].tint_strength, 60);
+    }
+
+    #[test]
+    fn hex_rgb_helpers_parse_and_format_cleanly() {
+        assert_eq!(parse_hex_rgb("#38bdf8"), Some(0x38BDF8));
+        assert_eq!(parse_hex_rgb("  17171a "), Some(0x17171A));
+        assert_eq!(parse_hex_rgb("#FFF"), None);
+        assert_eq!(parse_hex_rgb("zzzzzz"), None);
+        assert_eq!(format_hex_rgb(0x38BDF8), "#38BDF8");
+    }
+
+    #[test]
+    fn user_home_prefs_nav_views_backward_compatible_and_normalized() {
+        let legacy_json = r#"{"sections":[],"uiScale":"compact"}"#;
+        let legacy: UserHomePreferences =
+            serde_json::from_str(legacy_json).expect("legacy home prefs json should parse");
+        assert!(legacy.hidden_nav_views.is_empty());
+        assert!(legacy.nav_view_order.is_empty());
+        assert_eq!(legacy.ui_scale, UiScaleMode::Compact);
+
+        let dirty = UserHomePreferences {
+            sections: Vec::new(),
+            ui_scale: UiScaleMode::default(),
+            hidden_nav_views: vec![
+                " view-b ".into(),
+                "".into(),
+                "view-b".into(),
+                "view-a".into(),
+            ],
+            nav_view_order: vec![
+                "v1".into(),
+                "  ".into(),
+                "v1".into(),
+                "v2".into(),
+            ],
+        };
+        let norm = dirty.normalized();
+        assert_eq!(norm.hidden_nav_views, vec!["view-b", "view-a"]);
+        assert_eq!(norm.nav_view_order, vec!["v1", "v2"]);
     }
 }

@@ -73,8 +73,8 @@ pub fn horizontal_scroll_arrows(
                     1.5 * ui_scale,
                     radii::pill(),
                     lerp_hsla(colors::pill_surface(), colors::pill_hover(), eff_t),
-                    lerp_hsla(colors::border_subtle(), colors::white(), eff_t * 0.7),
-                    colors::white(),
+                    lerp_hsla(colors::border_subtle(), colors::accent(), eff_t * 0.7),
+                    colors::hover_glow(),
                     0.85,
                 ))
                 .child(icon(
@@ -123,8 +123,8 @@ pub fn horizontal_scroll_arrows(
                     1.5 * ui_scale,
                     radii::pill(),
                     lerp_hsla(colors::pill_surface(), colors::pill_hover(), eff_t),
-                    lerp_hsla(colors::border_subtle(), colors::white(), eff_t * 0.7),
-                    colors::white(),
+                    lerp_hsla(colors::border_subtle(), colors::accent(), eff_t * 0.7),
+                    colors::hover_glow(),
                     0.85,
                 ))
                 .child(icon(

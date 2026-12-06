@@ -19,7 +19,9 @@ pub fn render_top_nav(
     nav_alpha: f32,
     ambient: Option<&AmbientPagePalette>,
 ) -> impl IntoElement {
-    let show_back = state.selected_media_for_details.is_some();
+    let in_music_drill = state.active_view_category() == ViewCategory::Music
+        && state.music_drill_title.is_some();
+    let show_back = state.selected_media_for_details.is_some() || in_music_drill;
     let active_view_id = state.active_view_id.clone();
     let scale = metrics.scale;
     let compact = metrics.vw < 1120.0;
@@ -35,11 +37,8 @@ pub fn render_top_nav(
     let header_bg: Hsla = if let Some(pal) = ambient.filter(|p| p.is_tinted) {
         lerp_hsla(with_alpha(pal.nav_scrolled, 0.0), pal.nav_scrolled, nav_alpha)
     } else {
-        lerp_hsla(
-            gpui::rgba(0x0D0D0F00).into(),
-            gpui::rgba(0x0D0D0FEC).into(),
-            nav_alpha,
-        )
+        let scrolled = colors::nav_scrolled();
+        lerp_hsla(with_alpha(scrolled, 0.0), scrolled, nav_alpha)
     };
     let border_col: Hsla = lerp_hsla(
         gpui::rgba(0xFFFFFF00).into(),
@@ -64,12 +63,6 @@ pub fn render_top_nav(
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_else(|| "U".to_string());
 
-    let online_dot = if state.server_online {
-        colors::emerald_light()
-    } else {
-        colors::red_light()
-    };
-
     div()
         .id("top-nav-bar")
         .occlude()
@@ -86,12 +79,17 @@ pub fn render_top_nav(
         .items_center()
         .justify_between()
         .gap(px(metrics.s(12.)))
-        .child(
-            // Left navigation pills
+        .child({
+            // Left navigation pills (pad scroll viewport so hover expand + glow aren't clipped)
+            let v_pad = ((nav_h - pill_h - 1.0) * 0.5).floor().max(metrics.s(10.));
+            let h_pad = metrics.s(4.);
             div()
                 .id("nav-links-scroll")
                 .flex_1()
                 .min_w_0()
+                .ml(px(-h_pad))
+                .py(px(v_pad))
+                .px(px(h_pad))
                 .overflow_x_scroll()
                 .flex()
                 .items_center()
@@ -112,7 +110,7 @@ pub fn render_top_nav(
                             .gap(px(metrics.s(6.)))
                             .text_size(px(font_sz))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(colors::white())
+                            .text_color(colors::text_primary())
                             .on_hover(|hovered, window, cx| {
                                 transitions::set_target(
                                     "nav-back-btn",
@@ -123,15 +121,22 @@ pub fn render_top_nav(
                                 );
                             })
                             .on_click(move |_, _, cx| {
-                                st.update(cx, |s, cx| s.close_details(cx));
+                                st.update(cx, |s, cx| {
+                                    if s.selected_media_for_details.is_some() {
+                                        s.close_details(cx);
+                                    } else if s.music_drill_title.is_some() {
+                                        s.clear_music_drill();
+                                        cx.notify();
+                                    }
+                                });
                             })
                             .child(hover_pill_layer(
                                 back_t,
                                 1.5 * scale,
                                 radii::pill(),
                                 lerp_hsla(
-                                    gpui::rgba(0xFFFFFF18).into(),
-                                    gpui::rgba(0xFFFFFF30).into(),
+                                    colors::nav_pill_bg(),
+                                    colors::pill_hover(),
                                     back_t,
                                 ),
                                 lerp_hsla(
@@ -139,10 +144,10 @@ pub fn render_top_nav(
                                     colors::border_strong(),
                                     back_t,
                                 ),
-                                colors::white(),
+                                colors::hover_glow(),
                                 0.24,
                             ))
-                            .child(icon(IconName::ArrowLeft, metrics.s(14.), colors::white()))
+                            .child(icon(IconName::ArrowLeft, metrics.s(14.), colors::text_primary()))
                             .child("Back"),
                     )
                 })
@@ -163,12 +168,12 @@ pub fn render_top_nav(
                         },
                     )
                 })
-                .children(state.library_views.iter().map(|view| {
+                .children(state.visible_nav_views().into_iter().map(|view| {
                     let vid = view.id.clone();
                     let label = view.name.clone();
                     let pill_id_str = format!("nav-lib-{}", vid);
                     let active = !show_back && active_view_id == vid;
-                    let ic = match classify_library(view) {
+                    let ic = match classify_library(&view) {
                         ViewCategory::Movies => IconName::Film,
                         ViewCategory::TvShows => IconName::Tv,
                         ViewCategory::YouTube => IconName::Video,
@@ -189,8 +194,8 @@ pub fn render_top_nav(
                             st.update(cx, |s, cx| s.select_nav_view(vid.clone(), cx));
                         },
                     )
-                })),
-        )
+                }))
+        })
         .child(
             // Right utility bar
             div()
@@ -213,7 +218,7 @@ pub fn render_top_nav(
                             .gap(px(metrics.s(7.)))
                             .text_size(px(metrics.s(12.)))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(colors::white())
+                            .text_color(colors::text_primary())
                             .on_hover(|hovered, window, cx| {
                                 transitions::set_target(
                                     "nav-pip-restore-btn",
@@ -234,10 +239,10 @@ pub fn render_top_nav(
                                 radii::pill(),
                                 lerp_hsla(colors::nav_pill_bg(), colors::pill_hover(), pip_t),
                                 lerp_hsla(colors::border_medium(), colors::border_strong(), pip_t),
-                                colors::white(),
+                                colors::hover_glow(),
                                 0.22,
                             ))
-                            .child(icon(IconName::Pip, metrics.s(13.), colors::white()))
+                            .child(icon(IconName::Pip, metrics.s(13.), colors::text_primary()))
                             .child(
                                 div()
                                     .max_w(px(metrics.s(150.)))
@@ -260,7 +265,7 @@ pub fn render_top_nav(
                         .gap(px(metrics.s(if compact { 6. } else { 8. })))
                         .text_size(px(metrics.s(12.)))
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(lerp_hsla(colors::text_secondary(), colors::white(), s_hover))
+                        .text_color(lerp_hsla(colors::text_secondary(), colors::text_primary(), s_hover))
                         .on_hover(|hovered, window, cx| {
                             transitions::set_target(
                                 "nav-search-btn",
@@ -286,13 +291,13 @@ pub fn render_top_nav(
                                 colors::border_strong(),
                                 s_hover,
                             ),
-                            colors::white(),
+                            colors::hover_glow(),
                             0.22,
                         ))
                         .child(icon(
                             IconName::Search,
                             metrics.s(13.),
-                            lerp_hsla(colors::text_muted(), colors::white(), s_hover),
+                            lerp_hsla(colors::text_muted(), colors::text_primary(), s_hover),
                         ))
                         .child("Search")
                         .when(!compact, |this| {
@@ -301,7 +306,7 @@ pub fn render_top_nav(
                                     .px(px(metrics.s(6.)))
                                     .py(px(metrics.s(1.5)))
                                     .rounded(px(metrics.s(5.)))
-                                    .bg(gpui::rgba(0xFFFFFF10))
+                                    .bg(colors::ink_alpha(0.06))
                                     .border_1()
                                     .border_color(colors::border_subtle())
                                     .font_family(theme::FONT_MONO)
@@ -327,7 +332,7 @@ pub fn render_top_nav(
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(lerp_hsla(
                             colors::text_secondary(),
-                            colors::white(),
+                            colors::text_primary(),
                             srv_hover,
                         ))
                         .on_hover(|hovered, window, cx| {
@@ -355,16 +360,15 @@ pub fn render_top_nav(
                                 colors::border_strong(),
                                 srv_hover,
                             ),
-                            colors::white(),
+                            colors::hover_glow(),
                             0.22,
                         ))
                         .child(icon(
                             IconName::Server,
                             metrics.s(13.),
-                            lerp_hsla(colors::text_muted(), colors::white(), srv_hover),
+                            lerp_hsla(colors::text_muted(), colors::text_primary(), srv_hover),
                         ))
                         .child(div().max_w(px(metrics.s(if compact { 88. } else { 210. }))).truncate().child(server_name))
-                        .child(div().size(px(metrics.s(7.))).rounded(radii::pill()).bg(online_dot))
                 })
                 .child({
                     let st = entity.clone();
@@ -381,7 +385,7 @@ pub fn render_top_nav(
                         .gap(px(metrics.s(if compact { 6. } else { 8. })))
                         .text_size(px(metrics.s(12.)))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(colors::white())
+                        .text_color(colors::text_primary())
                         .on_hover(|hovered, window, cx| {
                             transitions::set_target(
                                 "nav-profile-btn",
@@ -406,7 +410,7 @@ pub fn render_top_nav(
                                 colors::border_strong(),
                                 p_hover,
                             ),
-                            colors::white(),
+                            colors::hover_glow(),
                             0.22,
                         ))
                         .child(
@@ -414,7 +418,7 @@ pub fn render_top_nav(
                                 .relative()
                                 .size(px(metrics.s(24.)))
                                 .rounded(radii::pill())
-                                .bg(gpui::rgba(0xFFFFFF18))
+                                .bg(colors::ink_alpha(0.09))
                                 .border_1()
                                 .border_color(colors::border_medium())
                                 .overflow_hidden()
@@ -423,7 +427,7 @@ pub fn render_top_nav(
                                 .justify_center()
                                 .text_size(px(metrics.s(11.)))
                                 .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(colors::white())
+                                .text_color(colors::text_primary())
                                 .map(|el| {
                                     if let Some(url) = avatar_url.clone() {
                                         let init = avatar_initial.clone();
@@ -484,13 +488,13 @@ pub fn render_top_nav(
                                 colors::border_strong(),
                                 st_hover,
                             ),
-                            colors::white(),
+                            colors::hover_glow(),
                             0.24,
                         ))
                         .child(icon(
                             IconName::Settings,
                             metrics.s(15.),
-                            lerp_hsla(colors::text_secondary(), colors::white(), st_hover),
+                            lerp_hsla(colors::text_secondary(), colors::text_primary(), st_hover),
                         ))
                 }),
         )
@@ -511,22 +515,22 @@ fn nav_pill(
     let key_hover = key.clone();
     let hover_t = transitions::is_hover_animated(key.as_ref());
     let icon_color = if active {
-        colors::black()
+        colors::on_accent()
     } else {
-        lerp_hsla(colors::text_secondary(), colors::white(), hover_t)
+        lerp_hsla(colors::text_secondary(), colors::text_primary(), hover_t)
     };
     let text_color = if active {
-        colors::black()
+        colors::on_accent()
     } else {
-        lerp_hsla(colors::text_secondary(), colors::white(), hover_t)
+        lerp_hsla(colors::text_secondary(), colors::text_primary(), hover_t)
     };
     let bg = if active {
-        colors::white()
+        colors::accent()
     } else {
-        lerp_hsla(colors::nav_pill_bg(), gpui::rgba(0xFFFFFF18).into(), hover_t)
+        lerp_hsla(colors::nav_pill_bg(), colors::pill_hover(), hover_t)
     };
     let border = if active {
-        colors::white()
+        colors::accent()
     } else {
         lerp_hsla(colors::border_subtle(), colors::border_strong(), hover_t)
     };
@@ -563,7 +567,7 @@ fn nav_pill(
             radii::pill(),
             bg,
             border,
-            colors::white(),
+            colors::hover_glow(),
             if active { 0.28 } else { 0.22 },
         ))
         .child(icon(ic, 14.0 * scale, icon_color))

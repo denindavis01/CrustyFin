@@ -129,7 +129,7 @@ impl Render for MediaInfoModal {
                                             .truncate()
                                             .text_size(px(16.))
                                             .font_weight(gpui::FontWeight::BLACK)
-                                            .text_color(colors::white())
+                                            .text_color(colors::text_primary())
                                             .child(
                                                 self.details
                                                     .as_ref()
@@ -240,7 +240,7 @@ impl Render for MediaInfoModal {
                                         div()
                                             .p(px(16.))
                                             .rounded(radii::control())
-                                            .bg(colors::surface())
+                                            .bg(colors::modal_wizard())
                                             .border_1()
                                             .border_color(colors::border_subtle())
                                             .flex()
@@ -342,7 +342,7 @@ impl Render for MediaInfoModal {
                                                     div()
                                                         .p(px(12.))
                                                         .rounded(radii::control())
-                                                        .bg(colors::surface())
+                                                        .bg(colors::modal_wizard())
                                                         .border_1()
                                                         .border_color(colors::border_subtle())
                                                         .flex()
@@ -356,7 +356,7 @@ impl Render for MediaInfoModal {
                                                                 .truncate()
                                                                 .text_size(px(13.))
                                                                 .font_weight(gpui::FontWeight::BOLD)
-                                                                .text_color(colors::white())
+                                                                .text_color(colors::text_primary())
                                                                 .child(
                                                                     v.display_title
                                                                         .clone()
@@ -402,7 +402,7 @@ impl Render for MediaInfoModal {
                                                             div()
                                                                 .p(px(12.))
                                                                 .rounded(radii::control())
-                                                                .bg(colors::surface())
+                                                                .bg(colors::modal_wizard())
                                                                 .border_1()
                                                                 .border_color(colors::border_subtle())
                                                                 .flex()
@@ -412,7 +412,7 @@ impl Render for MediaInfoModal {
                                                                     div()
                                                                         .text_size(px(12.))
                                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                        .text_color(colors::white())
+                                                                        .text_color(colors::text_primary())
                                                                         .truncate()
                                                                         .child(
                                                                             a.display_title
@@ -459,7 +459,7 @@ impl Render for MediaInfoModal {
                                                             div()
                                                                 .p(px(10.))
                                                                 .rounded(radii::control())
-                                                                .bg(colors::surface())
+                                                                .bg(colors::modal_wizard())
                                                                 .border_1()
                                                                 .border_color(colors::border_subtle())
                                                                 .flex()
@@ -469,7 +469,7 @@ impl Render for MediaInfoModal {
                                                                     div()
                                                                         .text_size(px(12.))
                                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                        .text_color(colors::white())
+                                                                        .text_color(colors::text_primary())
                                                                         .truncate()
                                                                         .child(
                                                                             s.display_title
@@ -522,7 +522,7 @@ fn mi_cell(label: &'static str, val: String) -> impl IntoElement {
                 .font_family(theme::FONT_MONO)
                 .text_size(px(12.))
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(colors::white())
+                .text_color(colors::text_primary())
                 .child(val),
         )
 }

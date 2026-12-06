@@ -250,7 +250,7 @@ impl Render for ServerDashboardModal {
                     .max_h(px(780.))
                     .max_h_full()
                     .rounded(radii::modal())
-                    .bg(colors::modal_dashboard())
+                    .bg(colors::surface())
                     .border_1()
                     .border_color(colors::border_subtle())
                     .shadow_2xl()
@@ -258,12 +258,11 @@ impl Render for ServerDashboardModal {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_col()
-                    // Top header (#14141c)
+                    // Top header
                     .child(
                         div()
                             .px(px(24.))
                             .py(px(18.))
-                            .bg(colors::modal_dashboard_header())
                             .border_b_1()
                             .border_color(colors::border_faint())
                             .flex()
@@ -304,12 +303,12 @@ impl Render for ServerDashboardModal {
                                                     .items_center()
                                                     .gap(px(8.))
                                                     .child(
-                                                        div()
+                                                            div()
                                                             .min_w(px(0.))
                                                             .truncate()
                                                             .text_size(px(17.))
                                                             .font_weight(gpui::FontWeight::BLACK)
-                                                            .text_color(colors::white())
+                                                            .text_color(colors::text_primary())
                                                             .child(server_name),
                                                     )
                                                     .child(
@@ -357,18 +356,18 @@ impl Render for ServerDashboardModal {
                                             .h(px(34.))
                                             .px(px(14.))
                                             .rounded(radii::pill())
-                                            .bg(colors::white())
-                                            .hover(|s| s.bg(gpui::rgba(0xFFFFFFE5)))
+                                            .bg(colors::accent())
+                                            .hover(|s| s.bg(colors::accent_hover()))
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
                                             .text_size(px(12.))
                                             .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                            .text_color(colors::black())
+                                            .text_color(colors::on_accent())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.app_state.update(cx, |s, cx| s.trigger_library_scan(cx));
                                             }))
-                                            .child(icon(IconName::RefreshCw, 13., colors::black()))
+                                            .child(icon(IconName::RefreshCw, 13., colors::on_accent()))
                                             .child("Scan Library"),
                                     )
                                     .child(
@@ -416,7 +415,6 @@ impl Render for ServerDashboardModal {
                         div()
                             .px(px(24.))
                             .py(px(10.))
-                            .bg(colors::modal_dashboard_header())
                             .border_b_1()
                             .border_color(colors::border_faint())
                             .flex()
@@ -536,7 +534,7 @@ impl ServerDashboardModal {
                 div()
                     .p(px(16.))
                     .rounded(radii::control())
-                    .bg(colors::modal_dashboard_header())
+                    .bg(colors::modal_wizard())
                     .border_1()
                     .border_color(if is_self {
                         colors::emerald_border()
@@ -570,7 +568,7 @@ impl ServerDashboardModal {
                                                 div()
                                                     .text_size(px(13.))
                                                     .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(colors::white())
+                                                    .text_color(colors::text_primary())
                                                     .truncate()
                                                     .child(format!("{} • {}", user, device)),
                                             )
@@ -680,7 +678,7 @@ impl ServerDashboardModal {
                             div()
                                 .p(px(10.))
                                 .rounded(px(8.))
-                                .bg(gpui::rgba(0xFFFFFF08))
+                                .bg(colors::ink_alpha(0.032))
                                 .flex()
                                 .flex_col()
                                 .gap(px(6.))
@@ -693,7 +691,7 @@ impl ServerDashboardModal {
                                             div()
                                                 .text_size(px(12.))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(colors::white())
+                                                .text_color(colors::text_primary())
                                                 .truncate()
                                                 .child(now.title.clone()),
                                         )
@@ -714,7 +712,7 @@ impl ServerDashboardModal {
                                         .w_full()
                                         .h(px(4.))
                                         .rounded(radii::pill())
-                                        .bg(gpui::rgba(0xFFFFFF1C))
+                                        .bg(colors::ink_alpha(0.11))
                                         .overflow_hidden()
                                         .child(
                                             div()
@@ -749,7 +747,7 @@ impl ServerDashboardModal {
                 div()
                     .p(px(14.))
                     .rounded(radii::control())
-                    .bg(colors::modal_dashboard_header())
+                    .bg(colors::modal_wizard())
                     .border_1()
                     .border_color(colors::border_subtle())
                     .flex()
@@ -772,7 +770,7 @@ impl ServerDashboardModal {
                                         div()
                                             .text_size(px(13.))
                                             .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(colors::white())
+                                            .text_color(colors::text_primary())
                                             .child(task.name.clone()),
                                     )
                                     .child(
@@ -838,7 +836,7 @@ impl ServerDashboardModal {
                             .text_color(if running || confirming_task {
                                 colors::red_light()
                             } else {
-                                colors::white()
+                                colors::text_primary()
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_task(t_clone.clone(), cx);
@@ -877,7 +875,7 @@ impl ServerDashboardModal {
                     .px(px(14.))
                     .py(px(10.))
                     .rounded(radii::control())
-                    .bg(colors::modal_dashboard_header())
+                    .bg(colors::modal_wizard())
                     .border_1()
                     .border_color(colors::border_faint())
                     .flex()
@@ -895,7 +893,7 @@ impl ServerDashboardModal {
                                 div()
                                     .text_size(px(13.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(colors::white())
+                                    .text_color(colors::text_primary())
                                     .truncate()
                                     .child(entry.name.clone()),
                             )
@@ -967,7 +965,7 @@ impl ServerDashboardModal {
                                 div()
                                     .p(px(14.))
                                     .rounded(radii::control())
-                                    .bg(colors::modal_dashboard_header())
+                                    .bg(colors::modal_wizard())
                                     .border_1()
                                     .border_color(colors::border_subtle())
                                     .flex()
@@ -988,7 +986,7 @@ impl ServerDashboardModal {
                                                         div()
                                                             .text_size(px(13.))
                                                             .font_weight(gpui::FontWeight::BOLD)
-                                                            .text_color(colors::white())
+                                                            .text_color(colors::text_primary())
                                                             .child(vf.name.clone()),
                                                     ),
                                             )
@@ -1029,16 +1027,16 @@ fn dash_tab(
         .px(px(13.))
         .py(px(6.))
         .rounded(radii::pill())
-        .bg(if active { colors::white() } else { gpui::rgba(0x00000000).into() })
+        .bg(if active { colors::accent() } else { gpui::rgba(0x00000000).into() })
         .hover(|s| if active { s } else { s.bg(colors::pill_surface()) })
         .flex()
         .items_center()
         .gap(px(7.))
         .text_size(px(12.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(if active { colors::black() } else { colors::text_secondary() })
+        .text_color(if active { colors::on_accent() } else { colors::text_secondary() })
         .on_click(on_click)
-        .child(icon(ic, 13., if active { colors::black() } else { colors::text_muted() }))
+        .child(icon(ic, 13., if active { colors::on_accent() } else { colors::text_muted() }))
         .child(label)
 }
 
@@ -1046,7 +1044,7 @@ fn stat_card(label: &'static str, value: &str) -> impl IntoElement {
     div()
         .p(px(14.))
         .rounded(radii::control())
-        .bg(colors::modal_dashboard_header())
+        .bg(colors::modal_wizard())
         .border_1()
         .border_color(colors::border_subtle())
         .flex()
@@ -1063,7 +1061,7 @@ fn stat_card(label: &'static str, value: &str) -> impl IntoElement {
             div()
                 .text_size(px(13.))
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(colors::white())
+                .text_color(colors::text_primary())
                 .truncate()
                 .child(value.to_string()),
         )

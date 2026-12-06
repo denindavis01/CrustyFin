@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -41,12 +41,6 @@ const PAUSE_SHOWCASE_DELAY_MS: u64 = 2000;
 const PIP_WIDTH_PX: f32 = 464.0;
 const PIP_HEIGHT_PX: f32 = 261.0;
 
-#[derive(Debug, Default)]
-pub struct PlaybackReportTracker {
-    pub reported_start: bool,
-    pub reported_stop: bool,
-}
-
 #[derive(Clone)]
 pub struct InbuiltPlaybackSession {
     pub player: Arc<InbuiltMpvPlayer>,
@@ -56,7 +50,86 @@ pub struct InbuiltPlaybackSession {
     pub stream_method_label: String,
     pub server_is_local: bool,
     pub title: String,
-    pub report_tracker: Arc<Mutex<PlaybackReportTracker>>,
+    pub reporter: crate::backend::jellyfin::PlaybackSessionReporter,
+}
+
+struct LiveReportThrottle {
+    started_sent: bool,
+    last_sent_at: Instant,
+    last_paused: Option<bool>,
+    last_pos_secs: f64,
+}
+
+impl LiveReportThrottle {
+    fn new(initial_pos: f64) -> Self {
+        Self {
+            started_sent: false,
+            last_sent_at: Instant::now(),
+            last_paused: None,
+            last_pos_secs: initial_pos,
+        }
+    }
+
+    fn tick(
+        &mut self,
+        sess: &InbuiltPlaybackSession,
+        snap: &PlayerSnapshot,
+        app_state: &Entity<CrustyFinState>,
+        cx: &mut App,
+    ) {
+        if !snap.file_loaded {
+            return;
+        }
+        if !self.started_sent {
+            self.started_sent = true;
+            let start_pos = if snap.position_secs > 0.1 {
+                snap.position_secs
+            } else {
+                sess.reporter.initial_position_secs()
+            };
+            sess.reporter.report_start(start_pos, snap.paused);
+            self.last_sent_at = Instant::now();
+            self.last_paused = Some(snap.paused);
+            self.last_pos_secs = start_pos;
+            return;
+        }
+        if snap.eof_reached {
+            return;
+        }
+        let elapsed = self.last_sent_at.elapsed();
+        let pause_changed = self.last_paused.map(|p| p != snap.paused).unwrap_or(false);
+        let seek_jumped =
+            (snap.position_secs - self.last_pos_secs).abs() >= 8.0 && elapsed >= Duration::from_secs(1);
+
+        if pause_changed || seek_jumped || elapsed >= Duration::from_secs(5) {
+            let event_name = if pause_changed {
+                if snap.paused { "pause" } else { "unpause" }
+            } else {
+                "timeupdate"
+            };
+            self.last_sent_at = Instant::now();
+            self.last_paused = Some(snap.paused);
+            self.last_pos_secs = snap.position_secs;
+            let item_id = sess.item.id.clone();
+            let pos_round = snap.position_secs.round() as i64;
+            app_state.update(cx, |state, _| {
+                state.update_local_playback_position(&item_id, pos_round);
+            });
+            sess.reporter
+                .report_progress(snap.position_secs, snap.paused, event_name);
+        }
+    }
+}
+
+fn merge_player_snapshot(view_snap: &PlayerSnapshot, sess: &InbuiltPlaybackSession) -> PlayerSnapshot {
+    let mut live = sess.player.snapshot();
+    if view_snap.eof_reached {
+        live.eof_reached = true;
+    }
+    if live.duration_secs <= 0.0 && view_snap.duration_secs > 0.0 {
+        live.duration_secs = view_snap.duration_secs;
+    }
+    live
 }
 
 pub struct InbuiltPlayerView {
@@ -152,9 +225,15 @@ impl InbuiltPlayerView {
     fn start_poll_loop(&mut self, cx: &mut Context<Self>) {
         self.session_token = self.session_token.wrapping_add(1);
         let token = self.session_token;
+        let initial_pos = self
+            .session
+            .as_ref()
+            .map(|s| s.reporter.initial_position_secs())
+            .unwrap_or(0.0);
 
         cx.spawn(async move |this, cx| {
             let mut ticks: u64 = 0;
+            let mut throttle = LiveReportThrottle::new(initial_pos);
             loop {
                 cx.background_executor().timer(Duration::from_millis(16)).await;
                 ticks += 1;
@@ -192,18 +271,9 @@ impl InbuiltPlayerView {
                         || snap.sid != this.snapshot.sid;
 
                     this.snapshot = snap.clone();
-
-                    if snap.file_loaded {
-                        this.maybe_report_jellyfin_start(&sess, cx);
-                    }
-
-                    if ticks % 312 == 0 && !snap.eof_reached {
-                        this.report_jellyfin_progress(&sess, snap.position_secs, snap.paused, cx);
-                    }
+                    throttle.tick(&sess, &snap, &this.app_state, cx);
 
                     if snap.eof_reached {
-                        let dur_pos = snap.duration_secs.max(snap.position_secs);
-                        this.report_jellyfin_stopped(&sess, dur_pos, cx);
                         this.close_player(None, cx);
                         should_stop = true;
                         return;
@@ -374,12 +444,19 @@ impl InbuiltPlayerView {
 
         let prev_sess = self.session.take();
         if let Some(ref prev) = prev_sess {
-            let pos = self.snapshot.position_secs;
-            self.report_jellyfin_stopped(prev, pos, cx);
+            let live_snap = merge_player_snapshot(&self.snapshot, prev);
             prev.player.shutdown();
+            self.app_state.update(cx, |state, cx| {
+                state.stop_inbuilt_session(prev, &live_snap, false, cx);
+            });
         }
         let stream_url = req.stream_url.clone();
         let title = req.title.clone();
+        let reporter = self.app_state.read(cx).create_playback_reporter(
+            &ep.id,
+            source_id.clone(),
+            req.start_seconds.unwrap_or(0) as f64,
+        );
 
         match InbuiltMpvPlayer::start(req) {
             Ok(player) => {
@@ -391,7 +468,7 @@ impl InbuiltPlayerView {
                     stream_method_label: method_label,
                     server_is_local: is_local,
                     title,
-                    report_tracker: Arc::new(Mutex::new(PlaybackReportTracker::default())),
+                    reporter,
                 };
                 self.snapshot = next_sess.player.snapshot();
                 self.session = Some(next_sess);
@@ -416,74 +493,6 @@ impl InbuiltPlayerView {
 
     pub fn focus(&self, window: &mut Window) {
         self.focus_handle.focus(window);
-    }
-
-    fn maybe_report_jellyfin_start(
-        &self,
-        sess_info: &InbuiltPlaybackSession,
-        cx: &mut Context<Self>,
-    ) {
-        let should_report = sess_info
-            .report_tracker
-            .lock()
-            .map(|mut t| {
-                if t.reported_start {
-                    false
-                } else {
-                    t.reported_start = true;
-                    true
-                }
-            })
-            .unwrap_or(false);
-        if !should_report {
-            return;
-        }
-        let item_id = sess_info.item.id.clone();
-        self.app_state.update(cx, |state, _| {
-            let Some(sess) = state.active_session.clone() else {
-                return;
-            };
-            let jf = state.jellyfin.clone();
-            tokio_spawn_fire(async move {
-                let _ = jf
-                    .report_playback_start(&sess.server_url, &item_id, &sess.token)
-                    .await;
-            });
-        });
-    }
-
-    fn report_jellyfin_progress(
-        &self,
-        sess_info: &InbuiltPlaybackSession,
-        pos_secs: f64,
-        paused: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let ticks = (pos_secs.max(0.0) * 10_000_000.0).round() as i64;
-        let item_id = sess_info.item.id.clone();
-        self.app_state.update(cx, |state, _| {
-            state.update_local_playback_position(&item_id, pos_secs.round() as i64);
-            let Some(sess) = state.active_session.clone() else {
-                return;
-            };
-            let jf = state.jellyfin.clone();
-            tokio_spawn_fire(async move {
-                let _ = jf
-                    .report_playback_progress(&sess.server_url, &item_id, ticks, paused, &sess.token)
-                    .await;
-            });
-        });
-    }
-
-    fn report_jellyfin_stopped(
-        &self,
-        sess_info: &InbuiltPlaybackSession,
-        pos_secs: f64,
-        cx: &mut Context<Self>,
-    ) {
-        self.app_state.update(cx, |state, _| {
-            state.report_session_stopped(sess_info, pos_secs);
-        });
     }
 
     pub fn enter_pip_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -524,17 +533,17 @@ impl InbuiltPlayerView {
 
     /// Closes and shuts down the player when called synchronously from inside
     /// `CrustyFinState` so we never re-entrantly lease `app_state`. Returns any
-    /// stopped session + position for `CrustyFinState` to report directly.
-    pub fn close_from_state(&mut self, cx: &mut Context<Self>) -> Option<(InbuiltPlaybackSession, f64)> {
+    /// stopped session + live snapshot for `CrustyFinState` to report directly.
+    pub fn close_from_state(&mut self, cx: &mut Context<Self>) -> Option<(InbuiltPlaybackSession, PlayerSnapshot)> {
         if self.is_closed {
             return None;
         }
         self.is_closed = true;
         let stopped = if !self.transferred_to_pip {
             self.session.take().map(|sess| {
-                let pos = self.snapshot.position_secs;
+                let live_snap = merge_player_snapshot(&self.snapshot, &sess);
                 sess.player.shutdown();
-                (sess, pos)
+                (sess, live_snap)
             })
         } else {
             None
@@ -551,20 +560,15 @@ impl InbuiltPlayerView {
             return;
         }
         self.is_closed = true;
-        if !self.transferred_to_pip {
-            if let Some(sess) = self.session.take() {
-                let pos = self.snapshot.position_secs;
-                let eof = self.snapshot.eof_reached;
-                let eid = sess.item.id.clone();
-                self.report_jellyfin_stopped(&sess, pos, cx);
+        let stopped_sess = if !self.transferred_to_pip {
+            self.session.take().map(|sess| {
+                let live_snap = merge_player_snapshot(&self.snapshot, &sess);
                 sess.player.shutdown();
-                if eof {
-                    self.app_state.update(cx, |s, _| {
-                        s.apply_watched_locally(&eid, true);
-                    });
-                }
-            }
-        }
+                (sess, live_snap)
+            })
+        } else {
+            None
+        };
         if let Some(window) = window {
             if let Some(img) = self.current_frame.take() {
                 cx.drop_image(img, Some(window));
@@ -588,7 +592,9 @@ impl InbuiltPlayerView {
         }
         self.app_state.update(cx, |state, cx| {
             state.active_inbuilt_player = None;
-            state.load_content(cx);
+            if let Some((sess, live_snap)) = stopped_sess {
+                state.stop_inbuilt_session(&sess, &live_snap, true, cx);
+            }
             cx.notify();
         });
     }
@@ -3220,9 +3226,11 @@ impl InbuiltPipView {
     ) -> Self {
         let snapshot = session.player.snapshot();
         let focus_handle = cx.focus_handle();
+        let initial_pos = session.reporter.initial_position_secs();
 
         cx.spawn(async move |this, cx| {
             let mut ticks: u64 = 0;
+            let mut throttle = LiveReportThrottle::new(initial_pos);
             loop {
                 cx.background_executor().timer(Duration::from_millis(16)).await;
                 ticks += 1;
@@ -3262,30 +3270,7 @@ impl InbuiltPipView {
                         || snap.eof_reached != this.snapshot.eof_reached;
                     this.snapshot = snap.clone();
 
-                    if ticks % 312 == 0 && !snap.eof_reached {
-                        let ticks_val = (snap.position_secs.max(0.0) * 10_000_000.0).round() as i64;
-                        let item_id = sess.item.id.clone();
-                        this.app_state.update(cx, |state, _| {
-                            state.update_local_playback_position(
-                                &item_id,
-                                snap.position_secs.round() as i64,
-                            );
-                            if let Some(srv) = state.active_session.clone() {
-                                let jf = state.jellyfin.clone();
-                                tokio_spawn_fire(async move {
-                                    let _ = jf
-                                        .report_playback_progress(
-                                            &srv.server_url,
-                                            &item_id,
-                                            ticks_val,
-                                            snap.paused,
-                                            &srv.token,
-                                        )
-                                        .await;
-                                });
-                            }
-                        });
-                    }
+                    throttle.tick(&sess, &snap, &this.app_state, cx);
 
                     if snap.eof_reached {
                         this.close_pip(None, cx);
@@ -3389,14 +3374,13 @@ impl InbuiltPipView {
         let mut stale_win = self.app_state.read(cx).active_pip_window;
         if !self.transferred_back {
             if let Some(sess) = self.session.take() {
-                let pos = self.snapshot.position_secs;
+                let live_snap = merge_player_snapshot(&self.snapshot, &sess);
                 stale_win = self.app_state.update(cx, |state, cx| {
-                    state.report_session_stopped(&sess, pos);
                     state.active_pip_session = None;
                     let w = state.active_pip_window.take();
                     state.pip_release_sub = None;
                     sess.player.shutdown();
-                    state.load_content(cx);
+                    state.stop_inbuilt_session(&sess, &live_snap, true, cx);
                     cx.notify();
                     w
                 });
@@ -3417,13 +3401,12 @@ impl InbuiltPipView {
         }
         self.is_closed = true;
         if let Some(sess) = self.session.take() {
-            let pos = self.snapshot.position_secs;
-            state.report_session_stopped(&sess, pos);
+            let live_snap = merge_player_snapshot(&self.snapshot, &sess);
             sess.player.shutdown();
             state.active_pip_session = None;
             state.active_pip_window = None;
             state.pip_release_sub = None;
-            state.load_content(cx);
+            state.stop_inbuilt_session(&sess, &live_snap, true, cx);
             cx.notify();
         }
     }
@@ -3997,13 +3980,6 @@ fn info_cell(label: &'static str, value: String) -> impl IntoElement {
         )
 }
 
-fn tokio_spawn_fire<F>(fut: F)
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    crate::tokio_rt::runtime().spawn(fut);
-}
-
 fn format_track_label(kind: &str, t: &PlayerTrack) -> String {
     match (&t.title, &t.lang) {
         (Some(title), Some(lang)) => format!("{} ({})", title, lang.to_uppercase()),
@@ -4163,8 +4139,16 @@ fn fit_image_contain_bounds(bounds: Bounds<Pixels>, img_w: f32, img_h: f32) -> B
     }
 }
 
-struct BoundsTracker {
-    slot: Rc<Cell<Bounds<Pixels>>>,
+pub(crate) struct BoundsTracker {
+    pub(crate) slot: Rc<Cell<Bounds<Pixels>>>,
+}
+
+pub(crate) fn bounds_fraction_x(bounds: Bounds<Pixels>, mouse_x: Pixels) -> Option<f32> {
+    let w = f32::from(bounds.size.width);
+    if w <= 1.0 {
+        return None;
+    }
+    Some(((f32::from(mouse_x - bounds.origin.x)) / w).clamp(0.0, 1.0))
 }
 
 impl IntoElement for BoundsTracker {

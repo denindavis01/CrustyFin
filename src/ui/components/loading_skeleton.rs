@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Hsla, IntoElement, Pixels, SharedString, div,
-    linear_color_stop, linear_gradient, prelude::*, px, rgba,
+    linear_color_stop, linear_gradient, prelude::*, px,
 };
 
 use crate::ui::app_state::CrustyFinState;
@@ -23,7 +23,7 @@ fn shimmer_block(
         .rounded(radius)
         .bg(base)
         .border_1()
-        .border_color(rgba(0xFFFFFF0D))
+        .border_color(colors::border_faint())
         .with_animation(
             id,
             Animation::new(Duration::from_millis(duration_ms))
@@ -47,7 +47,7 @@ fn shimmer_flex_box(
         .rounded(radius)
         .bg(base)
         .border_1()
-        .border_color(rgba(0xFFFFFF0D))
+        .border_color(colors::border_faint())
         .with_animation(
             id,
             Animation::new(Duration::from_millis(duration_ms))
@@ -63,9 +63,9 @@ pub fn status_loading_pill(id: &str, label: String, s: f32) -> impl IntoElement 
         .h(px(30.0 * s))
         .px(px(13.0 * s))
         .rounded(radii::pill())
-        .bg(rgba(0x161A24CC))
+        .bg(colors::nav_pill_bg())
         .border_1()
-        .border_color(rgba(0xFFFFFF1F))
+        .border_color(colors::border_subtle())
         .flex()
         .items_center()
         .gap(px(8.0 * s))
@@ -113,7 +113,7 @@ pub fn render_hero_loading_skeleton(
                 .inset_0()
                 .bg(linear_gradient(
                     135.0,
-                    linear_color_stop(rgba(0x161926FF), 0.0),
+                    linear_color_stop(colors::surface(), 0.0),
                     linear_color_stop(colors::canvas(), 0.78),
                 )),
         )
@@ -127,7 +127,7 @@ pub fn render_hero_loading_skeleton(
                 .bg(linear_gradient(
                     0.0,
                     linear_color_stop(colors::canvas(), 0.08),
-                    linear_color_stop(rgba(0x0D0D0F00), 1.0),
+                    linear_color_stop(colors::canvas_alpha(0.0), 1.0),
                 )),
         )
         // Bottom-left hero metadata + actions skeleton aligned with real Hero Spotlight
@@ -146,7 +146,7 @@ pub fn render_hero_loading_skeleton(
                     px(118.0 * s),
                     px(11.0 * s),
                     radii::pill(),
-                    rgba(0xFFFFFF18).into(),
+                    colors::ink_alpha(0.095),
                     1450,
                 ))
                 // Cinematic title silhouette
@@ -160,7 +160,7 @@ pub fn render_hero_loading_skeleton(
                             px(340.0 * s),
                             px(44.0 * s),
                             px(12.0 * s),
-                            rgba(0xFFFFFF1D).into(),
+                            colors::ink_alpha(0.11),
                             1550,
                         ))
                         .child(shimmer_block(
@@ -168,7 +168,7 @@ pub fn render_hero_loading_skeleton(
                             px(210.0 * s),
                             px(22.0 * s),
                             px(8.0 * s),
-                            rgba(0xFFFFFF15).into(),
+                            colors::ink_alpha(0.08),
                             1650,
                         )),
                 )
@@ -183,7 +183,7 @@ pub fn render_hero_loading_skeleton(
                             px(52.0 * s),
                             px(22.0 * s),
                             radii::pill(),
-                            rgba(0xFFFFFF14).into(),
+                            colors::ink_alpha(0.08),
                             1500,
                         ))
                         .child(shimmer_block(
@@ -191,7 +191,7 @@ pub fn render_hero_loading_skeleton(
                             px(70.0 * s),
                             px(22.0 * s),
                             radii::pill(),
-                            rgba(0xFFFFFF12).into(),
+                            colors::ink_alpha(0.07),
                             1620,
                         ))
                         .child(shimmer_block(
@@ -199,7 +199,7 @@ pub fn render_hero_loading_skeleton(
                             px(58.0 * s),
                             px(22.0 * s),
                             radii::pill(),
-                            rgba(0xFFFFFF12).into(),
+                            colors::ink_alpha(0.07),
                             1740,
                         )),
                 )
@@ -214,7 +214,7 @@ pub fn render_hero_loading_skeleton(
                             px(420.0 * s),
                             px(11.0 * s),
                             radii::pill(),
-                            rgba(0xFFFFFF12).into(),
+                            colors::ink_alpha(0.07),
                             1600,
                         ))
                         .child(shimmer_block(
@@ -222,7 +222,7 @@ pub fn render_hero_loading_skeleton(
                             px(300.0 * s),
                             px(11.0 * s),
                             radii::pill(),
-                            rgba(0xFFFFFF0F).into(),
+                            colors::ink_alpha(0.06),
                             1720,
                         )),
                 )
@@ -244,7 +244,7 @@ pub fn render_hero_loading_skeleton(
                                     px(116.0 * s),
                                     px(42.0 * s),
                                     radii::pill(),
-                                    rgba(0xFFFFFF29).into(),
+                                    colors::ink_alpha(0.16),
                                     1480,
                                 ))
                                 .child(shimmer_block(
@@ -252,7 +252,7 @@ pub fn render_hero_loading_skeleton(
                                     px(42.0 * s),
                                     px(42.0 * s),
                                     radii::pill(),
-                                    rgba(0xFFFFFF14).into(),
+                                    colors::ink_alpha(0.08),
                                     1580,
                                 ))
                                 .child(shimmer_block(
@@ -260,7 +260,7 @@ pub fn render_hero_loading_skeleton(
                                     px(42.0 * s),
                                     px(42.0 * s),
                                     radii::pill(),
-                                    rgba(0xFFFFFF14).into(),
+                                    colors::ink_alpha(0.08),
                                     1680,
                                 ))
                                 .child(shimmer_block(
@@ -268,7 +268,7 @@ pub fn render_hero_loading_skeleton(
                                     px(96.0 * s),
                                     px(42.0 * s),
                                     radii::pill(),
-                                    rgba(0xFFFFFF14).into(),
+                                    colors::ink_alpha(0.08),
                                     1760,
                                 )),
                         )
@@ -282,7 +282,7 @@ pub fn render_hero_loading_skeleton(
                                     px(24.0 * s),
                                     px(7.0 * s),
                                     radii::pill(),
-                                    rgba(0xFFFFFF30).into(),
+                                    colors::ink_alpha(0.19),
                                     1500,
                                 ))
                                 .child(shimmer_block(
@@ -290,7 +290,7 @@ pub fn render_hero_loading_skeleton(
                                     px(7.0 * s),
                                     px(7.0 * s),
                                     radii::pill(),
-                                    rgba(0xFFFFFF18).into(),
+                                    colors::ink_alpha(0.095),
                                     1600,
                                 ))
                                 .child(shimmer_block(
@@ -298,7 +298,7 @@ pub fn render_hero_loading_skeleton(
                                     px(7.0 * s),
                                     px(7.0 * s),
                                     radii::pill(),
-                                    rgba(0xFFFFFF18).into(),
+                                    colors::ink_alpha(0.095),
                                     1700,
                                 ))
                                 .child(shimmer_block(
@@ -306,7 +306,7 @@ pub fn render_hero_loading_skeleton(
                                     px(7.0 * s),
                                     px(7.0 * s),
                                     radii::pill(),
-                                    rgba(0xFFFFFF18).into(),
+                                    colors::ink_alpha(0.095),
                                     1800,
                                 )),
                         ),
@@ -351,7 +351,7 @@ pub fn render_home_loading_screen(
                             px(185.0 * s),
                             px(20.0 * s),
                             radii::pill(),
-                            rgba(0xFFFFFF18).into(),
+                            colors::ink_alpha(0.095),
                             1500,
                         ))
                         .child(
@@ -364,7 +364,7 @@ pub fn render_home_loading_screen(
                                     px(arrow_sz),
                                     px(arrow_sz),
                                     radii::pill(),
-                                    rgba(0xFFFFFF12).into(),
+                                    colors::ink_alpha(0.07),
                                     1500,
                                 ))
                                 .child(shimmer_block(
@@ -372,7 +372,7 @@ pub fn render_home_loading_screen(
                                     px(arrow_sz),
                                     px(arrow_sz),
                                     radii::pill(),
-                                    rgba(0xFFFFFF12).into(),
+                                    colors::ink_alpha(0.07),
                                     1600,
                                 )),
                         ),
@@ -399,7 +399,7 @@ pub fn render_home_loading_screen(
                                         .rounded(radii::media_card())
                                         .bg(colors::surface())
                                         .border_1()
-                                        .border_color(rgba(0xFFFFFF0D))
+                                        .border_color(colors::border_faint())
                                         .p(px(12.0 * s))
                                         .flex()
                                         .flex_col()
@@ -409,7 +409,7 @@ pub fn render_home_loading_screen(
                                             px(metrics.cw_card_w * 0.62),
                                             px(4.0 * s),
                                             radii::pill(),
-                                            rgba(0xFFFFFF20).into(),
+                                            colors::ink_alpha(0.125),
                                             dur,
                                         ))
                                         .with_animation(
@@ -425,7 +425,7 @@ pub fn render_home_loading_screen(
                                     px(metrics.cw_card_w * 0.66),
                                     px(12.0 * s),
                                     radii::pill(),
-                                    rgba(0xFFFFFF16).into(),
+                                    colors::ink_alpha(0.085),
                                     dur + 60,
                                 ))
                                 .child(shimmer_block(
@@ -433,7 +433,7 @@ pub fn render_home_loading_screen(
                                     px(metrics.cw_card_w * 0.42),
                                     px(10.0 * s),
                                     radii::pill(),
-                                    rgba(0xFFFFFF10).into(),
+                                    colors::ink_alpha(0.06),
                                     dur + 120,
                                 ))
                         })),
@@ -457,7 +457,7 @@ pub fn render_home_loading_screen(
                             px(210.0 * s),
                             px(20.0 * s),
                             radii::pill(),
-                            rgba(0xFFFFFF18).into(),
+                            colors::ink_alpha(0.095),
                             1550,
                         ))
                         .child(
@@ -470,7 +470,7 @@ pub fn render_home_loading_screen(
                                     px(arrow_sz),
                                     px(arrow_sz),
                                     radii::pill(),
-                                    rgba(0xFFFFFF12).into(),
+                                    colors::ink_alpha(0.07),
                                     1550,
                                 ))
                                 .child(shimmer_block(
@@ -478,7 +478,7 @@ pub fn render_home_loading_screen(
                                     px(arrow_sz),
                                     px(arrow_sz),
                                     radii::pill(),
-                                    rgba(0xFFFFFF12).into(),
+                                    colors::ink_alpha(0.07),
                                     1650,
                                 )),
                         ),
@@ -511,7 +511,7 @@ pub fn render_home_loading_screen(
                                     px(metrics.rec_card_w * 0.72),
                                     px(12.0 * s),
                                     radii::pill(),
-                                    rgba(0xFFFFFF15).into(),
+                                    colors::ink_alpha(0.08),
                                     dur + 60,
                                 ))
                                 .child(shimmer_block(
@@ -519,7 +519,7 @@ pub fn render_home_loading_screen(
                                     px(metrics.rec_card_w * 0.45),
                                     px(10.0 * s),
                                     radii::pill(),
-                                    rgba(0xFFFFFF0E).into(),
+                                    colors::ink_alpha(0.055),
                                     dur + 120,
                                 ))
                         })),
@@ -562,7 +562,7 @@ pub fn render_poster_grid_skeleton(
                     SharedString::from(format!("{}-t1-{}", id_prefix, idx)),
                     px(12.0 * s),
                     radii::pill(),
-                    rgba(0xFFFFFF14).into(),
+                    colors::ink_alpha(0.08),
                     dur + 70,
                 ))
         }))
@@ -596,14 +596,14 @@ pub fn render_wide_grid_skeleton(
                     SharedString::from(format!("{}-card-{}", id_prefix, idx)),
                     px(metrics.wide_card_h.round()),
                     radii::media_card(),
-                    rgba(0xFFFFFF0D).into(),
+                    colors::pill_surface(),
                     dur,
                 ))
                 .child(shimmer_flex_box(
                     SharedString::from(format!("{}-t1-{}", id_prefix, idx)),
                     px(12.0 * s),
                     radii::pill(),
-                    rgba(0xFFFFFF15).into(),
+                    colors::ink_alpha(0.08),
                     dur + 60,
                 ))
                 .child(shimmer_block(
@@ -611,7 +611,7 @@ pub fn render_wide_grid_skeleton(
                     px(140.0 * s),
                     px(10.0 * s),
                     radii::pill(),
-                    rgba(0xFFFFFF0E).into(),
+                    colors::ink_alpha(0.055),
                     dur + 120,
                 ))
         }))

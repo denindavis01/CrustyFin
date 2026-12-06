@@ -282,7 +282,12 @@ pub fn render_details_page(
                                 }),
                         )
                         // Top scrim melting seamlessly under transparent Top Nav
-                        .child(
+                        .child({
+                            let scrim_base = if crate::ui::theme::is_light_mode() {
+                                colors::media_scrim(0.72)
+                            } else {
+                                with_alpha(ambient.hero_base, 0.68)
+                            };
                             div()
                                 .absolute()
                                 .top_0()
@@ -291,23 +296,33 @@ pub fn render_details_page(
                                 .h(px(195.))
                                 .bg(linear_gradient(
                                     180.0,
-                                    linear_color_stop(with_alpha(ambient.hero_base, 0.68), 0.0),
-                                    linear_color_stop(with_alpha(ambient.hero_base, 0.0), 1.0),
-                                )),
-                        )
-                        // Left scrim for text readability
-                        .child(
+                                    linear_color_stop(scrim_base, 0.0),
+                                    linear_color_stop(with_alpha(scrim_base, 0.0), 1.0),
+                                ))
+                        })
+                        // Left scrim for text readability over full-bleed art
+                        .child({
+                            let scrim_left = if crate::ui::theme::is_light_mode() {
+                                colors::media_scrim(0.84)
+                            } else {
+                                with_alpha(ambient.hero_base, 0.86)
+                            };
                             div()
                                 .absolute()
                                 .inset_0()
                                 .bg(linear_gradient(
                                     90.0,
-                                    linear_color_stop(with_alpha(ambient.hero_base, 0.86), 0.0),
-                                    linear_color_stop(with_alpha(ambient.hero_base, 0.0), 0.68),
-                                )),
-                        )
-                        // Tall bottom gradient melting smoothly into ambient.hero_base before hero edge
-                        .child(
+                                    linear_color_stop(scrim_left, 0.0),
+                                    linear_color_stop(with_alpha(scrim_left, 0.0), 0.68),
+                                ))
+                        })
+                        // Tall bottom gradient over artwork, then feather cleanly into ambient.hero_base at hero edge
+                        .child({
+                            let art_fade = if crate::ui::theme::is_light_mode() {
+                                colors::media_scrim(0.86)
+                            } else {
+                                ambient.hero_base
+                            };
                             div()
                                 .absolute()
                                 .bottom_0()
@@ -316,10 +331,25 @@ pub fn render_details_page(
                                 .h(px((hero_h * 0.72).max(460.0)))
                                 .bg(linear_gradient(
                                     0.0,
-                                    linear_color_stop(ambient.hero_base, 0.14),
-                                    linear_color_stop(with_alpha(ambient.hero_base, 0.0), 1.0),
-                                )),
-                        ),
+                                    linear_color_stop(art_fade, 0.14),
+                                    linear_color_stop(with_alpha(art_fade, 0.0), 1.0),
+                                ))
+                        })
+                        .when(crate::ui::theme::is_light_mode(), |box_d| {
+                            box_d.child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(72.))
+                                    .bg(linear_gradient(
+                                        0.0,
+                                        linear_color_stop(ambient.hero_base, 0.0),
+                                        linear_color_stop(with_alpha(ambient.hero_base, 0.0), 1.0),
+                                    )),
+                            )
+                        }),
                 )
                 // Foreground Hero Metadata Stack
                 .child(
@@ -403,7 +433,7 @@ pub fn render_details_page(
                                         div()
                                             .text_size(px(13.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(colors::text_secondary())
+                                            .text_color(gpui::rgba(0xFFFFFFBD))
                                             .child(item.year.to_string()),
                                     )
                                 })
@@ -411,7 +441,7 @@ pub fn render_details_page(
                                     r.child(
                                         div()
                                             .text_size(px(13.))
-                                            .text_color(colors::text_secondary())
+                                            .text_color(gpui::rgba(0xFFFFFFBD))
                                             .child(format_runtime_hm(item.duration_minutes)),
                                     )
                                 })
@@ -423,10 +453,10 @@ pub fn render_details_page(
                                             .rounded(px(5.))
                                             .bg(gpui::rgba(0xFFFFFF12))
                                             .border_1()
-                                            .border_color(colors::border_medium())
+                                            .border_color(gpui::rgba(0xFFFFFF29))
                                             .text_size(px(11.))
                                             .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(colors::text_secondary())
+                                            .text_color(gpui::rgba(0xFFFFFFBD))
                                             .child(off.clone()),
                                     )
                                 })
@@ -451,7 +481,7 @@ pub fn render_details_page(
                                             .rounded(px(5.))
                                             .bg(gpui::rgba(0xFFFFFF12))
                                             .border_1()
-                                            .border_color(colors::border_subtle())
+                                            .border_color(gpui::rgba(0xFFFFFF1A))
                                             .font_family(theme::FONT_MONO)
                                             .text_size(px(11.))
                                             .font_weight(gpui::FontWeight::BOLD)
@@ -463,7 +493,7 @@ pub fn render_details_page(
                                     r.child(
                                         div()
                                             .text_size(px(12.))
-                                            .text_color(colors::text_muted())
+                                            .text_color(gpui::rgba(0xFFFFFF85))
                                             .child(ends_at),
                                     )
                                 }),
@@ -490,7 +520,7 @@ pub fn render_details_page(
                                         .gap(px(metrics.s(10.)))
                                         .text_size(px(metrics.s(15.5)))
                                         .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                        .text_color(colors::black())
+                                        .text_color(colors::on_accent())
                                         .on_hover(|hovered, window, cx| {
                                             transitions::set_target(
                                                 "details-play-btn",
@@ -517,15 +547,15 @@ pub fn render_details_page(
                                             2.5 * ui_scale,
                                             radii::pill(),
                                             lerp_hsla(
-                                                colors::white(),
-                                                gpui::rgb(0xF6F6FB).into(),
+                                                colors::accent(),
+                                                colors::accent_hover(),
                                                 play_hover_t,
                                             ),
-                                            colors::white(),
-                                            colors::white(),
+                                            colors::accent(),
+                                            colors::hover_glow(),
                                             1.15,
                                         ))
-                                        .child(icon(IconName::PlayFilled, metrics.s(17.5), colors::black()))
+                                        .child(icon(IconName::PlayFilled, metrics.s(17.5), colors::on_accent()))
                                         .child(if pos_secs > 15 { "Resume" } else { "Play" }),
                                 )
                                 // Mark Watched circle
@@ -793,7 +823,7 @@ pub fn render_details_page(
                                     .max_w(px(780.))
                                     .text_size(px(14.))
                                     .line_height(px(22.))
-                                    .text_color(colors::text_secondary())
+                                    .text_color(gpui::rgba(0xFFFFFFC8))
                                     .child(item.overview.clone()),
                             )
                         })
@@ -810,12 +840,12 @@ pub fn render_details_page(
                                             .px(px(12.))
                                             .py(px(4.))
                                             .rounded(radii::pill())
-                                            .bg(colors::pill_surface())
+                                            .bg(gpui::rgba(0xFFFFFF10))
                                             .border_1()
-                                            .border_color(colors::border_subtle())
+                                            .border_color(gpui::rgba(0xFFFFFF1F))
                                             .text_size(px(11.))
                                             .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(colors::text_secondary())
+                                            .text_color(gpui::rgba(0xFFFFFFBD))
                                             .child(g.clone())
                                     })),
                             )
@@ -1117,19 +1147,16 @@ pub fn render_details_page(
                                                             .px(px(metrics.s(9.0)))
                                                             .h(px(metrics.s(22.0)))
                                                             .rounded(px(999.))
-                                                            .bg(with_alpha(colors::white(), 0.08))
+                                                            .bg(colors::ink_alpha(0.08))
                                                             .border_1()
-                                                            .border_color(with_alpha(
-                                                                colors::white(),
-                                                                0.14,
-                                                            ))
+                                                            .border_color(colors::ink_alpha(0.14))
                                                             .flex()
                                                             .items_center()
                                                             .text_size(px(metrics.s(11.0)))
                                                             .font_weight(
                                                                 gpui::FontWeight::SEMIBOLD,
                                                             )
-                                                            .text_color(colors::white())
+                                                            .text_color(colors::text_primary())
                                                             .child(active_label),
                                                     )
                                                 }),
@@ -1155,17 +1182,15 @@ pub fn render_details_page(
                                                         .h(px(metrics.s(28.0)))
                                                         .px(px(metrics.s(12.0)))
                                                         .rounded(px(999.))
-                                                        .bg(with_alpha(
-                                                            colors::white(),
+                                                        .bg(colors::ink_alpha(
                                                             if dropdown_open { 0.14 } else { 0.08 },
                                                         ))
                                                         .border_1()
-                                                        .border_color(with_alpha(
-                                                            colors::white(),
+                                                        .border_color(colors::ink_alpha(
                                                             if dropdown_open { 0.32 } else { 0.14 },
                                                         ))
                                                         .hover(|st| {
-                                                            st.bg(with_alpha(colors::white(), 0.14))
+                                                            st.bg(colors::ink_alpha(0.14))
                                                         })
                                                         .flex()
                                                         .items_center()
@@ -1187,7 +1212,7 @@ pub fn render_details_page(
                                                                 .font_weight(
                                                                     gpui::FontWeight::SEMIBOLD,
                                                                 )
-                                                                .text_color(colors::white())
+                                                                .text_color(colors::text_primary())
                                                                 .child(trigger_label),
                                                         )
                                                         .child(
@@ -1267,21 +1292,12 @@ pub fn render_details_page(
                                                                                 .justify_between()
                                                                                 .gap(px(metrics.s(8.0)))
                                                                                 .bg(if is_sel {
-                                                                                    with_alpha(
-                                                                                        colors::white(),
-                                                                                        0.14,
-                                                                                    )
+                                                                                    colors::ink_alpha(0.14)
                                                                                 } else {
-                                                                                    with_alpha(
-                                                                                        colors::white(),
-                                                                                        0.0,
-                                                                                    )
+                                                                                    colors::ink_alpha(0.0)
                                                                                 })
                                                                                 .hover(|st| {
-                                                                                    st.bg(with_alpha(
-                                                                                        colors::white(),
-                                                                                        0.10,
-                                                                                    ))
+                                                                                    st.bg(colors::ink_alpha(0.10))
                                                                                 })
                                                                                 .on_click(move |_, _, cx| {
                                                                                     st_pick.update(cx, |s, cx| {
@@ -1306,9 +1322,9 @@ pub fn render_details_page(
                                                                                             gpui::FontWeight::MEDIUM
                                                                                         })
                                                                                         .text_color(if is_sel {
-                                                                                            colors::white()
+                                                                                            colors::text_primary()
                                                                                         } else {
-                                                                                            with_alpha(colors::white(), 0.85)
+                                                                                            colors::ink_alpha(0.85)
                                                                                         })
                                                                                         .child(season.name.clone()),
                                                                                 )
@@ -1329,7 +1345,7 @@ pub fn render_details_page(
                                                                                             r.child(crate::ui::icons::icon(
                                                                                                 crate::ui::icons::IconName::Check,
                                                                                                 metrics.s(11.5),
-                                                                                                colors::white(),
+                                                                                                colors::text_primary(),
                                                                                             ))
                                                                                         }),
                                                                                 )
@@ -1373,24 +1389,21 @@ pub fn render_details_page(
                                                         .items_center()
                                                         .gap(px(metrics.s(5.0)))
                                                         .bg(if is_sel {
-                                                            colors::white()
+                                                            colors::accent()
                                                         } else {
-                                                            with_alpha(colors::white(), 0.055)
+                                                            colors::ink_alpha(0.055)
                                                         })
                                                         .border_1()
                                                         .border_color(if is_sel {
-                                                            colors::white()
+                                                            colors::accent()
                                                         } else {
-                                                            with_alpha(colors::white(), 0.12)
+                                                            colors::ink_alpha(0.12)
                                                         })
                                                         .hover(|st| {
                                                             if is_sel {
-                                                                st.bg(colors::white())
+                                                                st.bg(colors::accent())
                                                             } else {
-                                                                st.bg(with_alpha(
-                                                                    colors::white(),
-                                                                    0.11,
-                                                                ))
+                                                                st.bg(colors::ink_alpha(0.11))
                                                             }
                                                         })
                                                         .on_click(move |_, _, cx| {
@@ -1408,9 +1421,9 @@ pub fn render_details_page(
                                                                 crate::ui::icons::IconName::Check,
                                                                 metrics.s(10.0),
                                                                 if is_sel {
-                                                                    gpui::rgb(0x11151d).into()
+                                                                    colors::on_accent()
                                                                 } else {
-                                                                    with_alpha(colors::white(), 0.65)
+                                                                    colors::ink_alpha(0.65)
                                                                 },
                                                             ))
                                                         })
@@ -1423,9 +1436,9 @@ pub fn render_details_page(
                                                                     gpui::FontWeight::SEMIBOLD
                                                                 })
                                                                 .text_color(if is_sel {
-                                                                    gpui::rgb(0x11151d).into()
+                                                                    colors::on_accent()
                                                                 } else {
-                                                                    with_alpha(colors::white(), 0.86)
+                                                                    colors::ink_alpha(0.86)
                                                                 })
                                                                 .child(season.name.clone()),
                                                         )
@@ -1440,8 +1453,7 @@ pub fn render_details_page(
                                                                         )
                                                                         .text_color(if is_sel {
                                                                             with_alpha(
-                                                                                gpui::rgb(0x11151d)
-                                                                                    .into(),
+                                                                                colors::on_accent(),
                                                                                 0.7,
                                                                             )
                                                                         } else {
@@ -1479,10 +1491,9 @@ pub fn render_details_page(
                                                 .h(px(metrics.s(28.0)))
                                                 .px(px(metrics.s(10.0)))
                                                 .rounded(px(999.))
-                                                .bg(with_alpha(colors::white(), 0.055))
+                                                .bg(colors::ink_alpha(0.055))
                                                 .border_1()
-                                                .border_color(with_alpha(
-                                                    colors::white(),
+                                                .border_color(colors::ink_alpha(
                                                     if has_query { 0.28 } else { 0.12 },
                                                 ))
                                                 .flex()
@@ -1510,10 +1521,7 @@ pub fn render_details_page(
                                                             .p(px(metrics.s(2.0)))
                                                             .rounded(px(999.))
                                                             .hover(|st| {
-                                                                st.bg(with_alpha(
-                                                                    colors::white(),
-                                                                    0.12,
-                                                                ))
+                                                                st.bg(colors::ink_alpha(0.12))
                                                             })
                                                             .on_click(move |_, _, cx| {
                                                                 ep_inp_clear.update(cx, |inp, cx| {
@@ -1541,21 +1549,21 @@ pub fn render_details_page(
                                                 .px(px(metrics.s(10.0)))
                                                 .rounded(px(999.))
                                                 .bg(if unwatched_on {
-                                                    colors::white()
+                                                    colors::accent()
                                                 } else {
-                                                    with_alpha(colors::white(), 0.055)
+                                                    colors::ink_alpha(0.055)
                                                 })
                                                 .border_1()
                                                 .border_color(if unwatched_on {
-                                                    colors::white()
+                                                    colors::accent()
                                                 } else {
-                                                    with_alpha(colors::white(), 0.12)
+                                                    colors::ink_alpha(0.12)
                                                 })
                                                 .hover(|st| {
                                                     if unwatched_on {
-                                                        st.bg(colors::white())
+                                                        st.bg(colors::accent())
                                                     } else {
-                                                        st.bg(with_alpha(colors::white(), 0.11))
+                                                        st.bg(colors::ink_alpha(0.11))
                                                     }
                                                 })
                                                 .flex()
@@ -1578,9 +1586,9 @@ pub fn render_details_page(
                                                             gpui::FontWeight::SEMIBOLD
                                                         })
                                                         .text_color(if unwatched_on {
-                                                            gpui::rgb(0x11151d).into()
+                                                            colors::on_accent()
                                                         } else {
-                                                            with_alpha(colors::white(), 0.85)
+                                                            colors::ink_alpha(0.85)
                                                         })
                                                         .child(if unwatched_total > 0 {
                                                             format!(
@@ -1603,21 +1611,21 @@ pub fn render_details_page(
                                             .px(px(metrics.s(10.0)))
                                             .rounded(px(999.))
                                             .bg(if posters_on {
-                                                colors::white()
+                                                colors::accent()
                                             } else {
-                                                with_alpha(colors::white(), 0.055)
+                                                colors::ink_alpha(0.055)
                                             })
                                             .border_1()
                                             .border_color(if posters_on {
-                                                colors::white()
+                                                colors::accent()
                                             } else {
-                                                with_alpha(colors::white(), 0.12)
+                                                colors::ink_alpha(0.12)
                                             })
                                             .hover(|st| {
                                                 if posters_on {
-                                                    st.bg(colors::white())
+                                                    st.bg(colors::accent())
                                                 } else {
-                                                    st.bg(with_alpha(colors::white(), 0.11))
+                                                    st.bg(colors::ink_alpha(0.11))
                                                 }
                                             })
                                             .flex()
@@ -1635,7 +1643,7 @@ pub fn render_details_page(
                                                 crate::ui::icons::IconName::Image,
                                                 metrics.s(12.0),
                                                 if posters_on {
-                                                    gpui::rgb(0x11151d).into()
+                                                    colors::on_accent()
                                                 } else {
                                                     colors::text_muted()
                                                 },
@@ -1649,9 +1657,9 @@ pub fn render_details_page(
                                                         gpui::FontWeight::SEMIBOLD
                                                     })
                                                     .text_color(if posters_on {
-                                                        gpui::rgb(0x11151d).into()
+                                                        colors::on_accent()
                                                     } else {
-                                                        with_alpha(colors::white(), 0.85)
+                                                        colors::ink_alpha(0.85)
                                                     })
                                                     .child("Posters"),
                                             ),
@@ -1704,11 +1712,11 @@ pub fn render_details_page(
                                 let season_grow = lerp_f32(0.0, 3.5 * ui_scale, season_hover_t);
                                 let border_col = lerp_hsla(
                                     if selected {
-                                        colors::white()
+                                        colors::accent()
                                     } else {
-                                        gpui::rgba(0xFFFFFF12).into()
+                                        colors::border_faint()
                                     },
-                                    colors::white(),
+                                    colors::accent(),
                                     season_hover_t,
                                 );
 
@@ -1758,7 +1766,7 @@ pub fn render_details_page(
                                                     .rounded(radii::media_card())
                                                     .bg(ambient.card_placeholder)
                                                     .shadow(hover_glow(
-                                                        colors::white(),
+                                                        colors::hover_glow(),
                                                         season_hover_t,
                                                         1.0,
                                                     ))
@@ -1781,7 +1789,7 @@ pub fn render_details_page(
                                                                     .inset_0()
                                                                     .rounded(radii::media_card())
                                                                     .when(selected, |d| {
-                                                                        d.border_2().border_color(colors::white())
+                                                                        d.border_2().border_color(colors::accent())
                                                                     })
                                                                     .when(!selected, |d| {
                                                                         d.border_1().border_color(border_col)
@@ -1796,10 +1804,10 @@ pub fn render_details_page(
                                                                         .px(px(9.))
                                                                         .py(px(3.))
                                                                         .rounded(radii::pill())
-                                                                        .bg(colors::white())
+                                                                        .bg(colors::accent())
                                                                         .text_size(px(10.))
                                                                         .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                                                        .text_color(colors::black())
+                                                                        .text_color(colors::on_accent())
                                                                         .child("Selected"),
                                                                 )
                                                             })
@@ -1915,7 +1923,7 @@ pub fn render_details_page(
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(lerp_hsla(
                                                 colors::text_secondary(),
-                                                colors::white(),
+                                                colors::text_primary(),
                                                 if selected { 1.0 } else { season_hover_t },
                                             ))
                                             .truncate()
@@ -2004,7 +2012,7 @@ pub fn render_details_page(
                                         div()
                                             .text_size(px(sec_title_px))
                                             .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(colors::white())
+                                            .text_color(colors::text_primary())
                                             .child("Episodes"),
                                     )
                                     .when_some(active_season_name, |row, sname| {
@@ -2042,10 +2050,10 @@ pub fn render_details_page(
                                         .h(px(metrics.s(26.0)))
                                         .px(px(metrics.s(11.0)))
                                         .rounded(px(999.))
-                                        .bg(with_alpha(colors::white(), 0.08))
+                                        .bg(colors::pill_surface())
                                         .border_1()
-                                        .border_color(with_alpha(colors::white(), 0.16))
-                                        .hover(|st| st.bg(with_alpha(colors::white(), 0.15)))
+                                        .border_color(colors::border_subtle())
+                                        .hover(|st| st.bg(colors::pill_hover()))
                                         .flex()
                                         .items_center()
                                         .gap(px(metrics.s(6.0)))
@@ -2064,13 +2072,13 @@ pub fn render_details_page(
                                         .child(crate::ui::icons::icon(
                                             crate::ui::icons::IconName::PlayFilled,
                                             metrics.s(10.0),
-                                            colors::white(),
+                                            colors::text_primary(),
                                         ))
                                         .child(
                                             div()
                                                 .text_size(px(metrics.s(11.0)))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(colors::white())
+                                                .text_color(colors::text_primary())
                                                 .child(label),
                                         ),
                                 )
@@ -2102,21 +2110,21 @@ pub fn render_details_page(
                                         .px(px(metrics.s(9.0)))
                                         .rounded(px(999.))
                                         .bg(if all_active {
-                                            colors::white()
+                                            colors::accent()
                                         } else {
-                                            with_alpha(colors::white(), 0.055)
+                                            colors::ink_alpha(0.055)
                                         })
                                         .border_1()
                                         .border_color(if all_active {
-                                            colors::white()
+                                            colors::accent()
                                         } else {
-                                            with_alpha(colors::white(), 0.12)
+                                            colors::ink_alpha(0.12)
                                         })
                                         .hover(|st| {
                                             if all_active {
-                                                st.bg(colors::white())
+                                                st.bg(colors::accent())
                                             } else {
-                                                st.bg(with_alpha(colors::white(), 0.11))
+                                                st.bg(colors::ink_alpha(0.11))
                                             }
                                         })
                                         .flex()
@@ -2136,9 +2144,9 @@ pub fn render_details_page(
                                                     gpui::FontWeight::MEDIUM
                                                 })
                                                 .text_color(if all_active {
-                                                    gpui::rgb(0x11151d).into()
+                                                    colors::on_accent()
                                                 } else {
-                                                    with_alpha(colors::white(), 0.8)
+                                                    colors::ink_alpha(0.8)
                                                 })
                                                 .child("All"),
                                         ),
@@ -2156,21 +2164,21 @@ pub fn render_details_page(
                                             .px(px(metrics.s(9.0)))
                                             .rounded(px(999.))
                                             .bg(if is_active {
-                                                colors::white()
+                                                colors::accent()
                                             } else {
-                                                with_alpha(colors::white(), 0.055)
+                                                colors::ink_alpha(0.055)
                                             })
                                             .border_1()
                                             .border_color(if is_active {
-                                                colors::white()
+                                                colors::accent()
                                             } else {
-                                                with_alpha(colors::white(), 0.12)
+                                                colors::ink_alpha(0.12)
                                             })
                                             .hover(|st| {
                                                 if is_active {
-                                                    st.bg(colors::white())
+                                                    st.bg(colors::accent())
                                                 } else {
-                                                    st.bg(with_alpha(colors::white(), 0.11))
+                                                    st.bg(colors::ink_alpha(0.11))
                                                 }
                                             })
                                             .flex()
@@ -2190,9 +2198,9 @@ pub fn render_details_page(
                                                         gpui::FontWeight::MEDIUM
                                                     })
                                                     .text_color(if is_active {
-                                                        gpui::rgb(0x11151d).into()
+                                                        colors::on_accent()
                                                     } else {
-                                                        with_alpha(colors::white(), 0.8)
+                                                        colors::ink_alpha(0.8)
                                                     })
                                                     .child(format!("{start_ep}–{end_ep}")),
                                             )
@@ -2218,9 +2226,9 @@ pub fn render_details_page(
                                 .py(px(metrics.s(24.0)))
                                 .px(px(metrics.s(18.0)))
                                 .rounded(px(metrics.s(12.0)))
-                                .bg(with_alpha(colors::white(), 0.04))
+                                .bg(colors::ink_alpha(0.04))
                                 .border_1()
-                                .border_color(with_alpha(colors::white(), 0.08))
+                                .border_color(colors::ink_alpha(0.08))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -2238,15 +2246,15 @@ pub fn render_details_page(
                                         .h(px(metrics.s(28.0)))
                                         .px(px(metrics.s(12.0)))
                                         .rounded(px(999.))
-                                        .bg(with_alpha(colors::white(), 0.1))
+                                        .bg(colors::ink_alpha(0.10))
                                         .border_1()
-                                        .border_color(with_alpha(colors::white(), 0.16))
-                                        .hover(|st| st.bg(with_alpha(colors::white(), 0.16)))
+                                        .border_color(colors::ink_alpha(0.16))
+                                        .hover(|st| st.bg(colors::ink_alpha(0.16)))
                                         .flex()
                                         .items_center()
                                         .text_size(px(metrics.s(11.0)))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(colors::white())
+                                        .text_color(colors::text_primary())
                                         .on_click(move |_, _, cx| {
                                             ep_inp_reset.update(cx, |inp, cx| {
                                                 inp.perform_clear(cx);
@@ -2297,8 +2305,8 @@ pub fn render_details_page(
                                 let ep_hover_t = transitions::is_hover_animated(&ep_card_id);
                                 let ep_grow = lerp_f32(0.0, 3.5 * ui_scale, ep_hover_t);
                                 let ep_border = lerp_hsla(
-                                    gpui::rgba(0xFFFFFF0D).into(),
-                                    colors::border_strong(),
+                                    colors::border_faint(),
+                                    colors::accent(),
                                     ep_hover_t,
                                 );
 
@@ -2324,7 +2332,7 @@ pub fn render_details_page(
                                                     .rounded(radii::media_card())
                                                     .bg(ambient.card_placeholder)
                                                     .shadow(hover_glow(
-                                                        colors::white(),
+                                                        colors::hover_glow(),
                                                         ep_hover_t,
                                                         1.0,
                                                     ))
@@ -2564,7 +2572,7 @@ pub fn render_details_page(
                                                 div()
                                                     .text_size(px(card_title_px))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(colors::white())
+                                                    .text_color(colors::text_primary())
                                                     .truncate()
                                                     .child(ep.title.clone()),
                                             )
@@ -2615,7 +2623,7 @@ pub fn render_details_page(
                                 div()
                                     .text_size(px(sec_title_px))
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(colors::white())
+                                    .text_color(colors::text_primary())
                                     .child("Cast & Crew"),
                             )
                             .child(
@@ -2717,7 +2725,7 @@ pub fn render_details_page(
                                                     .max_w(px(122.))
                                                     .text_size(px(13.))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(colors::white())
+                                                    .text_color(colors::text_primary())
                                                     .truncate()
                                                     .child(person.name.clone()),
                                             )
@@ -2862,7 +2870,7 @@ fn more_menu_row(
         .gap(px(9.))
         .text_size(px(13.))
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(lerp_hsla(colors::text_secondary(), colors::white(), hover_t))
+        .text_color(lerp_hsla(colors::text_secondary(), colors::text_primary(), hover_t))
         .on_hover(move |hovered, window, cx| {
             transitions::set_target(id, if *hovered { 1.0 } else { 0.0 }, 160, window, cx);
         })
@@ -2873,10 +2881,10 @@ fn more_menu_row(
             px(8.),
             lerp_hsla(gpui::rgba(0xFFFFFF00).into(), colors::pill_hover(), hover_t),
             lerp_hsla(gpui::rgba(0xFFFFFF00).into(), colors::border_subtle(), hover_t),
-            colors::white(),
+            colors::hover_glow(),
             0.55,
         ))
-        .child(icon(ic, 14., lerp_hsla(colors::text_muted(), colors::white(), hover_t)))
+        .child(icon(ic, 14., lerp_hsla(colors::text_muted(), colors::text_primary(), hover_t)))
         .child(label)
 }
 
@@ -2892,14 +2900,14 @@ fn track_select_row(
     let key_hover = key.clone();
     let eff_bg = lerp_hsla(
         if active {
-            gpui::rgba(0xFFFFFF18).into()
+            colors::ink_alpha(0.095)
         } else {
-            gpui::rgba(0xFFFFFF06).into()
+            colors::ink_alpha(0.03)
         },
         if active {
-            gpui::rgba(0xFFFFFF24).into()
+            colors::ink_alpha(0.14)
         } else {
-            gpui::rgba(0xFFFFFF14).into()
+            colors::ink_alpha(0.08)
         },
         hover_t,
     );
@@ -2909,7 +2917,7 @@ fn track_select_row(
         } else {
             colors::border_faint()
         },
-        colors::white(),
+        colors::accent(),
         hover_t * 0.75,
     );
 
@@ -2939,7 +2947,7 @@ fn track_select_row(
             radii::control(),
             eff_bg,
             eff_border,
-            colors::white(),
+            colors::hover_glow(),
             0.7,
         ))
         .child(
@@ -2953,7 +2961,7 @@ fn track_select_row(
                     gpui::FontWeight::MEDIUM
                 })
                 .text_color(if active {
-                    colors::white()
+                    colors::text_primary()
                 } else {
                     colors::text_secondary()
                 })

@@ -61,8 +61,23 @@ fn main() {
             };
 
             cx.open_window(options, |window, cx| {
-                configure_native_window_chrome(window);
-                cx.new(ui::app_view::CrustyFinApp::new)
+                let sys_is_light = matches!(
+                    window.appearance(),
+                    gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
+                );
+                let app = cx.new(|cx| ui::app_view::CrustyFinApp::new(sys_is_light, cx));
+                let state = app.read(cx).state_entity();
+                configure_native_window_chrome(window, !ui::theme::is_light_mode());
+                window.on_window_should_close(cx, move |_win, cx| {
+                    let player_view = state.read(cx).active_inbuilt_player.clone();
+                    let stopped_inbuilt =
+                        player_view.and_then(|pv| pv.update(cx, |v, cx| v.close_from_state(cx)));
+                    state.update(cx, |s, _| {
+                        s.flush_active_playback_on_app_close(stopped_inbuilt);
+                    });
+                    true
+                });
+                app
             })
             .expect("Failed to open CrustyFin main window");
 
@@ -71,7 +86,7 @@ fn main() {
 }
 
 #[cfg(target_os = "windows")]
-fn configure_native_window_chrome(window: &mut Window) {
+fn configure_native_window_chrome(window: &mut Window, dark_mode: bool) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
@@ -93,11 +108,11 @@ fn configure_native_window_chrome(window: &mut Window) {
         if (style & wanted) != wanted {
             SetWindowLongPtrW(hwnd, GWL_STYLE, style | wanted);
         }
-        let dark_mode: i32 = 1;
+        let dark_val: i32 = if dark_mode { 1 } else { 0 };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_mode as *const _ as *const core::ffi::c_void,
+            &dark_val as *const _ as *const core::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
         );
         let _ = SetWindowPos(
@@ -112,5 +127,32 @@ fn configure_native_window_chrome(window: &mut Window) {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn update_native_window_theme(window: &Window, dark_mode: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut core::ffi::c_void);
+    unsafe {
+        let dark_val: i32 = if dark_mode { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_val as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
-fn configure_native_window_chrome(_window: &mut Window) {}
+fn configure_native_window_chrome(_window: &mut Window, _dark_mode: bool) {}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn update_native_window_theme(_window: &Window, _dark_mode: bool) {}

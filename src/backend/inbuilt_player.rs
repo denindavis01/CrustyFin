@@ -386,6 +386,9 @@ pub struct InbuiltPlaybackRequest {
     pub audio_lang: Option<String>,
     pub subtitle_lang: Option<String>,
     pub subtitle_style: SubtitleStyleSettings,
+    pub audio_only: bool,
+    pub initial_volume: Option<f64>,
+    pub initial_muted: bool,
 }
 
 enum PlayerCmd {
@@ -651,7 +654,11 @@ impl InbuiltMpvPlayer {
     }
 
     pub fn seek_absolute(&self, secs: f64) {
-        self.send_cmd(PlayerCmd::SeekAbsolute(secs.max(0.0)));
+        let target = secs.max(0.0);
+        if let Ok(mut s) = self.snapshot.lock() {
+            s.position_secs = target;
+        }
+        self.send_cmd(PlayerCmd::SeekAbsolute(target));
     }
 
     pub fn seek_relative(&self, delta_secs: f64) {
@@ -659,14 +666,24 @@ impl InbuiltMpvPlayer {
     }
 
     pub fn set_volume(&self, volume: f64) {
-        self.send_cmd(PlayerCmd::SetVolume(volume.clamp(0.0, 150.0)));
+        let clamped = volume.clamp(0.0, 150.0);
+        if let Ok(mut s) = self.snapshot.lock() {
+            s.volume = clamped;
+        }
+        self.send_cmd(PlayerCmd::SetVolume(clamped));
     }
 
     pub fn toggle_mute(&self) {
+        if let Ok(mut s) = self.snapshot.lock() {
+            s.muted = !s.muted;
+        }
         self.send_cmd(PlayerCmd::ToggleMute);
     }
 
     pub fn set_muted(&self, muted: bool) {
+        if let Ok(mut s) = self.snapshot.lock() {
+            s.muted = muted;
+        }
         self.send_cmd(PlayerCmd::SetMuted(muted));
     }
 
@@ -956,32 +973,56 @@ fn run_mpv_session(
     let setup_res = (|| -> Result<(*mut MpvRenderContext, RenderBackend)> {
         unsafe {
             #[cfg(target_os = "windows")]
-            let d3d11_dev = d3d11_backend::D3d11Renderer::create().ok();
+            let d3d11_dev = if req.audio_only {
+                None
+            } else {
+                d3d11_backend::D3d11Renderer::create().ok()
+            };
             #[cfg(not(target_os = "windows"))]
             let d3d11_dev: Option<()> = None;
 
-            let resolved_hwdec =
-                crate::backend::models::HwdecCapabilities::detect().resolve_hwdec(&req.hwdec);
-            api.set_opt(mpv, "vo", "libmpv")?;
-            if d3d11_dev.is_some() {
-                #[cfg(target_os = "windows")]
-                api.set_opt(mpv, "hwdec", &inbuilt_hwdec_option_for_d3d11(resolved_hwdec))?;
+            if req.audio_only {
+                api.set_opt(mpv, "vid", "no")?;
+                api.set_opt(mpv, "vo", "null")?;
+                api.set_opt(mpv, "keep-open", "no")?;
             } else {
-                api.set_opt(mpv, "hwdec", &inbuilt_hwdec_option(resolved_hwdec))?;
-                let _ = api.set_opt(mpv, "sws-allow-zimg", "yes");
+                let resolved_hwdec =
+                    crate::backend::models::HwdecCapabilities::detect().resolve_hwdec(&req.hwdec);
+                api.set_opt(mpv, "vo", "libmpv")?;
+                if d3d11_dev.is_some() {
+                    #[cfg(target_os = "windows")]
+                    api.set_opt(mpv, "hwdec", &inbuilt_hwdec_option_for_d3d11(resolved_hwdec))?;
+                } else {
+                    api.set_opt(mpv, "hwdec", &inbuilt_hwdec_option(resolved_hwdec))?;
+                    let _ = api.set_opt(mpv, "sws-allow-zimg", "yes");
+                }
+                // Accurate HDR10 / HLG / Dolby Vision tone-mapping & BT.2020 -> BT.709 gamut compression
+                // matching External MPV's gpu-next / libplacebo color pipeline.
+                let _ = api.set_opt(mpv, "tone-mapping", "auto");
+                let _ = api.set_opt(mpv, "gamut-mapping-mode", "auto");
+                let _ = api.set_opt(mpv, "hdr-compute-peak", "yes");
+                let _ = api.set_opt(mpv, "target-prim", "bt.709");
+                let _ = api.set_opt(mpv, "target-trc", "srgb");
+                let _ = api.set_opt(mpv, "target-colorspace-hint", "no");
+                let _ = api.set_opt(mpv, "background", "color");
+                let _ = api.set_opt(mpv, "background-color", "#FF000000");
+                api.set_opt(mpv, "keep-open", "yes")?;
             }
-            // Accurate HDR10 / HLG / Dolby Vision tone-mapping & BT.2020 -> BT.709 gamut compression
-            // matching External MPV's gpu-next / libplacebo color pipeline.
-            let _ = api.set_opt(mpv, "tone-mapping", "auto");
-            let _ = api.set_opt(mpv, "gamut-mapping-mode", "auto");
-            let _ = api.set_opt(mpv, "hdr-compute-peak", "yes");
-            let _ = api.set_opt(mpv, "target-prim", "bt.709");
-            let _ = api.set_opt(mpv, "target-trc", "srgb");
-            let _ = api.set_opt(mpv, "target-colorspace-hint", "no");
-            let _ = api.set_opt(mpv, "background", "color");
-            let _ = api.set_opt(mpv, "background-color", "#FF000000");
 
-            api.set_opt(mpv, "keep-open", "yes")?;
+            if let Some(vol) = req.initial_volume {
+                let clamped = vol.clamp(0.0, 100.0);
+                let _ = api.set_opt(mpv, "volume", &format!("{:.1}", clamped));
+                if let Ok(mut s) = snapshot.lock() {
+                    s.volume = clamped;
+                }
+            }
+            if req.initial_muted {
+                let _ = api.set_opt(mpv, "mute", "yes");
+                if let Ok(mut s) = snapshot.lock() {
+                    s.muted = true;
+                }
+            }
+
             api.set_opt(mpv, "osc", "no")?;
             api.set_opt(mpv, "osd-level", "0")?;
             api.set_opt(mpv, "input-default-bindings", "no")?;
@@ -1057,6 +1098,11 @@ fn run_mpv_session(
             api.observe(mpv, 10, "track-list/count", MPV_FORMAT_INT64);
             api.observe(mpv, 11, "demuxer-cache-duration", MPV_FORMAT_DOUBLE);
             api.observe(mpv, 12, "demuxer-cache-time", MPV_FORMAT_DOUBLE);
+            api.observe(mpv, 13, "eof-reached", MPV_FORMAT_FLAG);
+
+            if req.audio_only {
+                return Ok((ptr::null_mut(), RenderBackend::Sw));
+            }
 
             #[cfg(target_os = "windows")]
             if let Some(d3d11) = d3d11_dev {
@@ -1126,26 +1172,37 @@ fn run_mpv_session(
         *guard = Some(SendMpvHandle(mpv));
     }
 
-    // Store callback pointer using Arc::into_raw, reclaimed after update callback cleared and joined.
-    let cb_ptr = Arc::into_raw(render_signal.clone()) as *mut c_void;
-    unsafe {
-        (api.render_context_set_update_callback)(render_ctx, Some(on_mpv_render_update), cb_ptr);
-    }
+    // Store callback pointer using Arc::into_raw when a video render context exists.
+    let cb_ptr: Option<*mut c_void> = if !render_ctx.is_null() {
+        let p = Arc::into_raw(render_signal.clone()) as *mut c_void;
+        unsafe {
+            (api.render_context_set_update_callback)(render_ctx, Some(on_mpv_render_update), p);
+        }
+        Some(p)
+    } else {
+        None
+    };
+
+    let cleanup_early = |api: &LibMpvApi| {
+        if let Ok(mut guard) = mpv_cell.0.lock() {
+            *guard = None;
+        }
+        unsafe {
+            if let Some(cb) = cb_ptr {
+                (api.render_context_set_update_callback)(render_ctx, None, ptr::null_mut());
+                (api.render_context_free)(render_ctx);
+                drop(Arc::from_raw(cb as *const RenderSignal));
+            }
+            (api.terminate_destroy)(mpv);
+        }
+    };
 
     // Validate stream URL scheme cleanly before passing to libmpv FFI
     let valid_url = url::Url::parse(req.stream_url.trim())
         .ok()
         .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
     if valid_url.is_none() {
-        if let Ok(mut guard) = mpv_cell.0.lock() {
-            *guard = None;
-        }
-        unsafe {
-            (api.render_context_set_update_callback)(render_ctx, None, ptr::null_mut());
-            (api.render_context_free)(render_ctx);
-            (api.terminate_destroy)(mpv);
-            drop(Arc::from_raw(cb_ptr as *const RenderSignal));
-        }
+        cleanup_early(&api);
         let _ = init_tx.send(Err(anyhow::anyhow!(
             "Refusing invalid playback stream URL"
         )));
@@ -1158,15 +1215,7 @@ fn run_mpv_session(
             let args = [cmd.as_ptr(), url.as_ptr(), ptr::null()];
             let rc = unsafe { (api.command)(mpv, args.as_ptr()) };
             if rc < 0 {
-                if let Ok(mut guard) = mpv_cell.0.lock() {
-                    *guard = None;
-                }
-                unsafe {
-                    (api.render_context_set_update_callback)(render_ctx, None, ptr::null_mut());
-                    (api.render_context_free)(render_ctx);
-                    (api.terminate_destroy)(mpv);
-                    drop(Arc::from_raw(cb_ptr as *const RenderSignal));
-                }
+                cleanup_early(&api);
                 let _ = init_tx.send(Err(anyhow::anyhow!(
                     "Failed loading media stream: {}",
                     api.err_msg(rc)
@@ -1175,15 +1224,7 @@ fn run_mpv_session(
             }
         }
         _ => {
-            if let Ok(mut guard) = mpv_cell.0.lock() {
-                *guard = None;
-            }
-            unsafe {
-                (api.render_context_set_update_callback)(render_ctx, None, ptr::null_mut());
-                (api.render_context_free)(render_ctx);
-                (api.terminate_destroy)(mpv);
-                drop(Arc::from_raw(cb_ptr as *const RenderSignal));
-            }
+            cleanup_early(&api);
             let _ = init_tx.send(Err(anyhow::anyhow!(
                 "Stream URL contains invalid NUL byte"
             )));
@@ -1191,19 +1232,21 @@ fn run_mpv_session(
         }
     }
 
-    // Spawn dedicated render worker thread (all mpv_render_* calls happen exclusively here while alive).
-    let api_r = api.clone();
-    let frame_r = latest_frame;
-    let seq_r = frame_seq;
-    let tw_r = target_w;
-    let th_r = target_h;
-    let stop_r = stop_flag.clone();
-    let sig_r = render_signal.clone();
-    let send_ctx = SendRenderCtx(render_ctx);
+    // Spawn dedicated render worker thread only when rendering video frames.
+    let render_thread = if !render_ctx.is_null() {
+        let api_r = api.clone();
+        let frame_r = latest_frame;
+        let seq_r = frame_seq;
+        let tw_r = target_w;
+        let th_r = target_h;
+        let stop_r = stop_flag.clone();
+        let sig_r = render_signal.clone();
+        let send_ctx = SendRenderCtx(render_ctx);
 
-    let render_thread = thread::Builder::new()
-        .name("crustyfin-inbuilt-mpv-render".into())
-        .spawn(move || {
+        Some(
+            thread::Builder::new()
+                .name("crustyfin-inbuilt-mpv-render".into())
+                .spawn(move || {
             let ctx = send_ctx;
             let ctx = ctx.0;
             let fmt_c = CString::new("bgra").unwrap();
@@ -1308,7 +1351,11 @@ fn run_mpv_session(
                     seq_r.fetch_add(1, Ordering::Release);
                 }
             }
-        });
+        }),
+        )
+    } else {
+        None
+    };
 
     let _ = init_tx.send(Ok(()));
 
@@ -1609,6 +1656,16 @@ fn run_mpv_session(
                             }
                         }
                     }
+                    13 if prop.format == MPV_FORMAT_FLAG => {
+                        let val = unsafe { *(prop.data as *const c_int) } != 0;
+                        if val {
+                            if let Ok(mut s) = snapshot.lock() {
+                                if s.file_loaded {
+                                    s.eof_reached = true;
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1622,19 +1679,25 @@ fn run_mpv_session(
         *guard = None;
     }
     // 2. Unset render update callback & signal + join render thread BEFORE freeing render_ctx
-    unsafe {
-        (api.render_context_set_update_callback)(render_ctx, None, ptr::null_mut());
+    if cb_ptr.is_some() {
+        unsafe {
+            (api.render_context_set_update_callback)(render_ctx, None, ptr::null_mut());
+        }
     }
     stop_flag.store(true, Ordering::SeqCst);
     render_signal.signal();
-    if let Ok(jh) = render_thread {
+    if let Some(Ok(jh)) = render_thread {
         let _ = jh.join();
     }
     // 3. Free render context BEFORE mpv core destroy, then reclaim callback Arc cleanly.
     unsafe {
-        (api.render_context_free)(render_ctx);
+        if !render_ctx.is_null() {
+            (api.render_context_free)(render_ctx);
+        }
         (api.terminate_destroy)(mpv);
-        drop(Arc::from_raw(cb_ptr as *const RenderSignal));
+        if let Some(cb) = cb_ptr {
+            drop(Arc::from_raw(cb as *const RenderSignal));
+        }
     }
 }
 

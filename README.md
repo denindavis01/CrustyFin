@@ -1,4 +1,8 @@
-# CrustyFin 🦀
+<p align="center">
+  <img src="assets/logo.svg" alt="CrustyFin" width="96" />
+</p>
+
+# CrustyFin
 
 A lightweight, fast native Jellyfin desktop client built in Rust—designed to give you control over how your media plays without losing progression tracking.
 

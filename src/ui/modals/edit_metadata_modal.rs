@@ -751,7 +751,7 @@ impl Render for EditMetadataModal {
                                                     .truncate()
                                                     .text_size(px(16.))
                                                     .font_weight(gpui::FontWeight::BLACK)
-                                                    .text_color(colors::white())
+                                                    .text_color(colors::text_primary())
                                                     .child(self.item_name.clone()),
                                             )
                                             .child(
@@ -782,7 +782,7 @@ impl Render for EditMetadataModal {
                                         div()
                                             .p(px(3.))
                                             .rounded(radii::pill())
-                                            .bg(colors::surface())
+                                            .bg(colors::modal_wizard())
                                             .border_1()
                                             .border_color(colors::border_subtle())
                                             .flex()
@@ -1022,7 +1022,7 @@ impl EditMetadataModal {
                     .bg(if lock {
                         colors::amber_tint()
                     } else {
-                        colors::surface()
+                        colors::modal_wizard()
                     })
                     .border_1()
                     .border_color(if lock {
@@ -1060,7 +1060,7 @@ impl EditMetadataModal {
                                         div()
                                             .text_size(px(13.))
                                             .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(colors::white())
+                                            .text_color(colors::text_primary())
                                             .child("Lock metadata against future automatic refreshes"),
                                     )
                                     .child(
@@ -1084,7 +1084,7 @@ impl EditMetadataModal {
                             .text_size(px(11.))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(if lock {
-                                colors::black()
+                                colors::canvas()
                             } else {
                                 colors::text_muted()
                             })
@@ -1099,7 +1099,6 @@ impl EditMetadataModal {
         div()
             .px(px(24.))
             .py(px(14.))
-            .bg(colors::modal_dashboard_header())
             .border_t_1()
             .border_color(colors::border_faint())
             .flex()
@@ -1151,7 +1150,7 @@ impl EditMetadataModal {
                             .text_size(px(12.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(colors::text_muted())
-                            .hover(|s| s.text_color(colors::white()))
+                            .hover(|s| s.text_color(colors::text_primary()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.app_state.update(cx, |s, cx| {
                                     s.active_modal = None;
@@ -1170,7 +1169,7 @@ impl EditMetadataModal {
                             .bg(if busy {
                                 colors::pill_surface()
                             } else {
-                                colors::white()
+                                colors::accent()
                             })
                             .flex()
                             .items_center()
@@ -1180,7 +1179,7 @@ impl EditMetadataModal {
                             .text_color(if busy {
                                 colors::text_muted()
                             } else {
-                                colors::black()
+                                colors::on_accent()
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_metadata(cx);
@@ -1191,7 +1190,7 @@ impl EditMetadataModal {
                                 if busy {
                                     colors::text_muted()
                                 } else {
-                                    colors::black()
+                                    colors::on_accent()
                                 },
                             ))
                             .child(if self.saving {
@@ -1246,7 +1245,7 @@ impl EditMetadataModal {
                 div()
                     .p(px(16.))
                     .rounded(radii::control())
-                    .bg(colors::surface())
+                    .bg(colors::modal_wizard())
                     .border_1()
                     .border_color(colors::border_subtle())
                     .flex()
@@ -1266,17 +1265,17 @@ impl EditMetadataModal {
                                     .h(px(36.))
                                     .px(px(18.))
                                     .rounded(radii::control())
-                                    .bg(colors::white())
+                                    .bg(colors::accent())
                                     .flex()
                                     .items_center()
                                     .gap(px(7.))
                                     .text_size(px(12.))
                                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                    .text_color(colors::black())
+                                    .text_color(colors::on_accent())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run_identify_search(cx);
                                     }))
-                                    .child(icon(IconName::Search, 13., colors::black()))
+                                    .child(icon(IconName::Search, 13., colors::on_accent()))
                                     .child(if self.searching { "Searching..." } else { "Search" }),
                             ),
                     )
@@ -1390,7 +1389,7 @@ impl EditMetadataModal {
                             .id(SharedString::from(format!("em-res-{}", idx)))
                             .p(px(12.))
                             .rounded(radii::control())
-                            .bg(colors::surface())
+                            .bg(colors::modal_wizard())
                             .border_1()
                             .border_color(colors::border_faint())
                             .hover(|s| s.border_color(colors::border_medium()))
@@ -1447,7 +1446,7 @@ impl EditMetadataModal {
                                                 div()
                                                     .text_size(px(14.))
                                                     .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(colors::white())
+                                                    .text_color(colors::text_primary())
                                                     .child(r.name.clone()),
                                             )
                                             .when_some(r.production_year, |row, y| {
@@ -1518,7 +1517,7 @@ impl EditMetadataModal {
                                     .bg(if is_applying {
                                         colors::pill_surface()
                                     } else {
-                                        colors::white()
+                                        colors::accent()
                                     })
                                     .flex()
                                     .items_center()
@@ -1528,7 +1527,7 @@ impl EditMetadataModal {
                                     .text_color(if is_applying {
                                         colors::text_muted()
                                     } else {
-                                        colors::black()
+                                        colors::on_accent()
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.apply_search_result(idx, cx);
@@ -1539,7 +1538,7 @@ impl EditMetadataModal {
                                         if is_applying {
                                             colors::text_muted()
                                         } else {
-                                            colors::black()
+                                            colors::on_accent()
                                         },
                                     ))
                                     .child(if is_applying {
@@ -1571,7 +1570,7 @@ fn tab_pill(
         .py(px(5.))
         .rounded(radii::pill())
         .bg(if active {
-            colors::white()
+            colors::accent()
         } else {
             gpui::rgba(0x00000000).into()
         })
@@ -1585,7 +1584,7 @@ fn tab_pill(
             gpui::FontWeight::SEMIBOLD
         })
         .text_color(if active {
-            colors::black()
+            colors::on_accent()
         } else {
             colors::text_muted()
         })
@@ -1594,7 +1593,7 @@ fn tab_pill(
             ic,
             13.,
             if active {
-                colors::black()
+                colors::on_accent()
             } else {
                 colors::text_muted()
             },
@@ -1627,7 +1626,7 @@ fn labeled_field(label: &str, input: &Entity<TextInput>) -> impl IntoElement {
                 .h(px(36.))
                 .px(px(11.))
                 .rounded(radii::control())
-                .bg(colors::surface())
+                .bg(colors::modal_wizard())
                 .border_1()
                 .border_color(colors::border_subtle())
                 .flex()

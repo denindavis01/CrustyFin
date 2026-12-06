@@ -160,7 +160,7 @@ pub fn render_hero_backdrop(state: &CrustyFinState, canvas_height: f32) -> AnyEl
                     linear_color_stop(gpui::rgba(0x0D0D0F00), 0.56),
                 )),
         )
-        // Smooth atmospheric mid-fade down across Continue Watching into #0D0D0F canvas
+        // Smooth atmospheric mid-fade down across Continue Watching into page canvas
         .child(
             div()
                 .absolute()
@@ -170,11 +170,14 @@ pub fn render_hero_backdrop(state: &CrustyFinState, canvas_height: f32) -> AnyEl
                 .h(px((canvas_height * 0.62).clamp(320., 680.)))
                 .bg(linear_gradient(
                     0.0,
-                    linear_color_stop(gpui::rgba(0x0D0D0FD6), 0.0),
-                    linear_color_stop(gpui::rgba(0x0D0D0F00), 1.0),
+                    linear_color_stop(
+                        crate::ui::theme::with_alpha(colors::canvas(), 0.84),
+                        0.0,
+                    ),
+                    linear_color_stop(crate::ui::theme::with_alpha(colors::canvas(), 0.0), 1.0),
                 )),
         )
-        // Seamless feather to solid #0D0D0F at the bottom edge behind Continue Watching cards
+        // Seamless feather to solid page canvas at the bottom edge behind Continue Watching cards
         .child(
             div()
                 .absolute()
@@ -184,8 +187,8 @@ pub fn render_hero_backdrop(state: &CrustyFinState, canvas_height: f32) -> AnyEl
                 .h(px((canvas_height * 0.36).clamp(240., 400.)))
                 .bg(linear_gradient(
                     0.0,
-                    linear_color_stop(gpui::rgba(0x0D0D0FFF), 0.06),
-                    linear_color_stop(gpui::rgba(0x0D0D0F00), 1.0),
+                    linear_color_stop(colors::canvas(), 0.06),
+                    linear_color_stop(crate::ui::theme::with_alpha(colors::canvas(), 0.0), 1.0),
                 )),
         )
         .into_any_element()
@@ -296,7 +299,9 @@ pub fn render_hero_foreground_sized(
     let st_watch = entity.clone();
     let st_fav = entity.clone();
 
-    let arrow_top = (hero_h * 0.28)
+    let arrow_sz = metrics.s(38.0);
+    let arrow_idle_opacity = 0.45;
+    let arrow_top = ((hero_h - arrow_sz) * 0.5)
         .max(metrics.nav_height + metrics.s(12.0))
         .round();
     let epoch = state.hero_transition_epoch;
@@ -323,8 +328,6 @@ pub fn render_hero_foreground_sized(
 
     let btn_h = metrics.btn_h;
     let pad_x = metrics.page_pad_x;
-    let arrow_sz = metrics.s(38.0);
-    let arrow_idle_opacity = 0.45;
 
     div()
         .id("hero-spotlight")
@@ -366,7 +369,7 @@ pub fn render_hero_foreground_sized(
                                             .font_family(crate::ui::theme::FONT_MONO)
                                             .text_size(px(metrics.s(11.5)))
                                             .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(colors::text_secondary())
+                                            .text_color(gpui::rgba(0xFFFFFFBD))
                                             .child(txt),
                                     )
                                 })
@@ -425,7 +428,7 @@ pub fn render_hero_foreground_sized(
                                         .gap(px(metrics.s(8.)))
                                         .text_size(px(metrics.s(13.)))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(colors::text_secondary())
+                                        .text_color(gpui::rgba(0xFFFFFFBD))
                                         .when_some(item.community_rating, |row, score| {
                                             row.child(
                                                 div()
@@ -445,7 +448,7 @@ pub fn render_hero_foreground_sized(
                                                         .flex()
                                                         .items_center()
                                                         .gap(px(metrics.s(4.)))
-                                                        .child(icon(IconName::Calendar, metrics.s(11.5), colors::text_muted()))
+                                                        .child(icon(IconName::Calendar, metrics.s(11.5), gpui::rgba(0xFFFFFF85).into()))
                                                         .child(item.year.to_string()),
                                                 )
                                         })
@@ -462,7 +465,7 @@ pub fn render_hero_foreground_sized(
                                                         IconName::Film
                                                     },
                                                     metrics.s(11.5),
-                                                    colors::text_muted(),
+                                                    gpui::rgba(0xFFFFFF85).into(),
                                                 ))
                                                 .child(genre_label),
                                         )
@@ -474,7 +477,7 @@ pub fn render_hero_foreground_sized(
                                                 div()
                                                     .font_family(crate::ui::theme::FONT_MONO)
                                                     .text_size(px(metrics.s(11.5)))
-                                                    .text_color(colors::text_secondary())
+                                                    .text_color(gpui::rgba(0xFFFFFFBD))
                                                     .child(item.resolution.clone()),
                                             )
                                         }),
@@ -486,7 +489,7 @@ pub fn render_hero_foreground_sized(
                                             .max_w(px(metrics.s(530.)))
                                             .text_size(px(metrics.s(13.)))
                                             .line_height(px(metrics.s(19.)))
-                                            .text_color(colors::text_secondary())
+                                            .text_color(gpui::rgba(0xFFFFFFBD))
                                             .child(ov),
                                     )
                                 })
@@ -540,7 +543,7 @@ pub fn render_hero_foreground_sized(
                                         .gap(px(metrics.s(8.)))
                                         .text_size(px(metrics.s(13.5)))
                                         .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                        .text_color(colors::black())
+                                        .text_color(colors::on_accent())
                                         .on_click(move |_, _, cx| {
                                             st_play.update(cx, |s, cx| {
                                                 s.play_item(item_clone_play.clone(), None, None, None, true, cx);
@@ -551,18 +554,18 @@ pub fn render_hero_foreground_sized(
                                             2.5 * metrics.scale,
                                             radii::pill(),
                                             lerp_hsla(
-                                                colors::white(),
-                                                gpui::rgb(0xF4F4F5).into(),
+                                                colors::accent(),
+                                                colors::accent_hover(),
                                                 play_t,
                                             ),
-                                            colors::white(),
-                                            colors::white(),
+                                            colors::accent(),
+                                            colors::hover_glow(),
                                             0.40,
                                         ))
                                         .child(icon(
                                             IconName::PlayFilled,
                                             metrics.s(13.5),
-                                            colors::black(),
+                                            colors::on_accent(),
                                         ))
                                         .child(if is_resuming { "Resume" } else { "Play" })
                                 })
@@ -757,7 +760,7 @@ pub fn render_hero_foreground_sized(
                                             IconName::Info,
                                             metrics.s(15.),
                                             lerp_hsla(
-                                                colors::text_secondary(),
+                                                gpui::rgba(0xFFFFFFBD).into(),
                                                 colors::white(),
                                                 details_t,
                                             ),
@@ -802,7 +805,7 @@ pub fn render_hero_foreground_sized(
                                         )))
                                         .h_full()
                                         .rounded(radii::pill())
-                                        .bg(colors::white());
+                                        .bg(colors::accent());
 
                                     let fill_el = if anim_active {
                                         bar.with_animation(

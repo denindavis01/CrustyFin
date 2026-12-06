@@ -1184,6 +1184,20 @@ impl CacheManager {
         let json = serde_json::to_string(settings)?;
         self.set_setting("subtitle_appearance", &json)
     }
+
+    pub fn get_theme_preferences(&self) -> super::models::ThemePreferences {
+        self.get_setting("theme_preferences")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<super::models::ThemePreferences>(&s).ok())
+            .map(|p| p.normalized())
+            .unwrap_or_default()
+    }
+
+    pub fn set_theme_preferences(&self, prefs: &super::models::ThemePreferences) -> Result<()> {
+        let json = serde_json::to_string(&prefs.normalized())?;
+        self.set_setting("theme_preferences", &json)
+    }
 }
 
 #[cfg(test)]

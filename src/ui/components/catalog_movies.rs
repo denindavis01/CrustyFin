@@ -7,27 +7,28 @@ use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{DisplayMetrics, colors, hover_pill_layer, lerp_hsla, radii};
 use crate::ui::transitions;
 use crate::ui::widgets::media_card::render_poster_card_scaled;
-use crate::ui::widgets::text_input::TextInput;
 
 pub fn render_movies_catalog(
     state: &CrustyFinState,
     entity: Entity<CrustyFinState>,
-    search_input: &Entity<TextInput>,
     metrics: &DisplayMetrics,
 ) -> impl IntoElement {
+    let source_items = state.active_movies_items();
+    let is_loading = state.active_movies_loading();
+    let header_title = state.active_view_title("Movies");
     let filtered = filter_and_sort_catalog(
-        &state.movies_catalog,
+        source_items,
         state.movies_filter,
         state.movies_sort,
         state.movies_genre.as_deref(),
-        &state.movies_search,
+        "",
     );
-    let genres = collect_sorted_genres(&state.movies_catalog);
+    let genres = collect_sorted_genres(source_items);
     let cols = metrics.poster_cols;
     let col_h = metrics.poster_card_h;
     let pad_x = metrics.page_pad_x;
     let top_pad = metrics.nav_height + 16.0;
-    let title_px = metrics.section_title_px + metrics.s(4.0);
+    let title_px = metrics.section_title_px + metrics.s(8.0);
     let card_title_px = metrics.card_title_px;
     let card_sub_px = metrics.card_sub_px;
     let ui_scale = metrics.scale;
@@ -46,7 +47,7 @@ pub fn render_movies_catalog(
         .flex()
         .flex_col()
         .gap(px(20.))
-        // Header + Search & Sort & Filter
+        // Header + Sort & Filter
         .child(
             div()
                 .flex()
@@ -57,18 +58,21 @@ pub fn render_movies_catalog(
                 .child(
                     div()
                         .flex()
-                        .items_baseline()
-                        .gap(px(10.))
+                        .items_end()
+                        .gap(px(metrics.s(12.)))
                         .child(
                             div()
                                 .text_size(px(title_px))
+                                .line_height(px(title_px))
                                 .font_weight(gpui::FontWeight::BLACK)
-                                .text_color(colors::white())
-                                .child("Movies"),
+                                .text_color(colors::text_primary())
+                                .child(header_title),
                         )
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .pb(px(metrics.s(3.0)))
+                                .text_size(px(metrics.s(13.)))
+                                .line_height(px(metrics.s(14.)))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(colors::text_muted())
                                 .child(format!("{} titles", filtered.len())),
@@ -79,22 +83,6 @@ pub fn render_movies_catalog(
                         .flex()
                         .items_center()
                         .gap(px(10.))
-                        // Search box
-                        .child(
-                            div()
-                                .w(px(240.))
-                                .h(px(36.))
-                                .px(px(12.))
-                                .rounded(radii::pill())
-                                .bg(colors::surface())
-                                .border_1()
-                                .border_color(colors::border_subtle())
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(icon(IconName::Search, 14., colors::text_muted()))
-                                .child(div().flex_1().h_full().flex().items_center().child(search_input.clone())),
-                        )
                         // Sort cycle button
                         .child({
                             let sort_t = transitions::is_hover_animated("movies-sort-btn");
@@ -111,7 +99,7 @@ pub fn render_movies_catalog(
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(lerp_hsla(
                                     colors::text_secondary(),
-                                    colors::white(),
+                                    colors::text_primary(),
                                     sort_t,
                                 ))
                                 .on_hover(move |hovered, window, cx| {
@@ -139,13 +127,13 @@ pub fn render_movies_catalog(
                                         colors::border_strong(),
                                         sort_t,
                                     ),
-                                    colors::white(),
+                                    colors::hover_glow(),
                                     0.22,
                                 ))
                                 .child(icon(
                                     IconName::ArrowUpDown,
                                     13.,
-                                    lerp_hsla(colors::text_muted(), colors::white(), sort_t),
+                                    lerp_hsla(colors::text_muted(), colors::text_primary(), sort_t),
                                 ))
                                 .child(state.movies_sort.label())
                         })
@@ -248,10 +236,7 @@ pub fn render_movies_catalog(
         })
         // Responsive Grid or Loading/Empty state
         .map(|col| {
-            if filtered.is_empty()
-                && state.movies_catalog.is_empty()
-                && (state.is_loading_content || state.is_initializing)
-            {
+            if filtered.is_empty() && is_loading {
                 col.child(
                     crate::ui::components::loading_skeleton::render_poster_grid_skeleton(
                         "mov-skel", metrics, 2,
@@ -333,7 +318,7 @@ pub fn render_movies_catalog(
                                     .justify_center()
                                     .text_size(px(12.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(colors::white())
+                                    .text_color(colors::text_primary())
                                     .on_hover(move |hovered, window, cx| {
                                         transitions::set_target(
                                             "movies-load-more-btn",
@@ -366,7 +351,7 @@ pub fn render_movies_catalog(
                                                 colors::border_strong(),
                                                 more_t,
                                             ),
-                                            colors::white(),
+                                            colors::hover_glow(),
                                             0.24,
                                         )
                                     })
@@ -387,7 +372,7 @@ pub fn render_movies_catalog(
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(lerp_hsla(
                                         colors::text_secondary(),
-                                        colors::white(),
+                                        colors::text_primary(),
                                         all_t,
                                     ))
                                     .on_hover(move |hovered, window, cx| {
@@ -419,7 +404,7 @@ pub fn render_movies_catalog(
                                             colors::border_strong(),
                                             all_t,
                                         ),
-                                        colors::white(),
+                                        colors::hover_glow(),
                                         0.20,
                                     ))
                                     .child("Show All")
@@ -452,9 +437,9 @@ pub fn filter_pill(
         .text_size(px(12.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(if active {
-            colors::black()
+            colors::on_accent()
         } else {
-            lerp_hsla(colors::text_muted(), colors::white(), hover_t)
+            lerp_hsla(colors::text_muted(), colors::text_primary(), hover_t)
         })
         .on_hover(move |hovered, window, cx| {
             transitions::set_target(&key_h, if *hovered { 1.0 } else { 0.0 }, 165, window, cx);
@@ -465,16 +450,16 @@ pub fn filter_pill(
             1.2,
             radii::pill(),
             if active {
-                colors::white()
+                colors::accent()
             } else {
                 lerp_hsla(
                     gpui::rgba(0x00000000).into(),
-                    gpui::rgba(0xFFFFFF16).into(),
+                    colors::pill_hover(),
                     hover_t,
                 )
             },
             if active {
-                colors::white()
+                colors::accent()
             } else {
                 lerp_hsla(
                     gpui::rgba(0x00000000).into(),
@@ -482,7 +467,7 @@ pub fn filter_pill(
                     hover_t,
                 )
             },
-            colors::white(),
+            colors::hover_glow(),
             if active { 0.24 } else { 0.16 },
         ))
         .child(label.to_string())
@@ -510,9 +495,9 @@ pub fn genre_pill(
         .text_size(px(12.))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(if active {
-            colors::black()
+            colors::on_accent()
         } else {
-            lerp_hsla(colors::text_secondary(), colors::white(), hover_t)
+            lerp_hsla(colors::text_secondary(), colors::text_primary(), hover_t)
         })
         .on_hover(move |hovered, window, cx| {
             transitions::set_target(&key_h, if *hovered { 1.0 } else { 0.0 }, 165, window, cx);
@@ -523,17 +508,389 @@ pub fn genre_pill(
             1.5,
             radii::pill(),
             if active {
-                colors::white()
+                colors::accent()
             } else {
                 lerp_hsla(colors::pill_surface(), colors::pill_hover(), hover_t)
             },
             if active {
-                colors::white()
+                colors::accent()
             } else {
                 lerp_hsla(colors::border_subtle(), colors::border_medium(), hover_t)
             },
-            colors::white(),
+            colors::hover_glow(),
             if active { 0.24 } else { 0.20 },
         ))
         .child(label.into())
+}
+
+pub fn render_custom_collection_catalog(
+    state: &CrustyFinState,
+    entity: Entity<CrustyFinState>,
+    metrics: &DisplayMetrics,
+) -> impl IntoElement {
+    let source_items = state.active_custom_items();
+    let is_loading = state.active_custom_loading();
+    let header_title = state.active_view_title("Collection");
+    let active_view = state.active_library_view().cloned();
+    let filtered = filter_and_sort_catalog(
+        source_items,
+        state.custom_filter,
+        state.custom_sort,
+        state.custom_genre.as_deref(),
+        "",
+    );
+    let genres = collect_sorted_genres(source_items);
+    let cols = metrics.poster_cols;
+    let col_h = metrics.poster_card_h;
+    let pad_x = metrics.page_pad_x;
+    let top_pad = metrics.nav_height + 16.0;
+    let title_px = metrics.section_title_px + metrics.s(8.0);
+    let card_title_px = metrics.card_title_px;
+    let card_sub_px = metrics.card_sub_px;
+    let ui_scale = metrics.scale;
+
+    let st_sort = entity.clone();
+    let st_ref = entity.clone();
+    let st_all = entity.clone();
+    let st_unw = entity.clone();
+    let st_fav = entity.clone();
+    let st_gen_all = entity.clone();
+
+    div()
+        .w_full()
+        .pt(px(top_pad))
+        .pb(px(48.))
+        .px(px(pad_x))
+        .flex()
+        .flex_col()
+        .gap(px(20.))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap(px(metrics.s(12.)))
+                        .child(
+                            div()
+                                .text_size(px(title_px))
+                                .line_height(px(title_px))
+                                .font_weight(gpui::FontWeight::BLACK)
+                                .text_color(colors::text_primary())
+                                .child(header_title),
+                        )
+                        .child(
+                            div()
+                                .pb(px(metrics.s(3.0)))
+                                .text_size(px(metrics.s(13.)))
+                                .line_height(px(metrics.s(14.)))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(colors::text_muted())
+                                .child(format!("{} items", filtered.len())),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child({
+                            let sort_t = transitions::is_hover_animated("custom-sort-btn");
+                            div()
+                                .id("custom-sort-btn")
+                                .relative()
+                                .cursor(CursorStyle::PointingHand)
+                                .h(px(36.))
+                                .px(px(14.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .text_size(px(12.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(lerp_hsla(
+                                    colors::text_secondary(),
+                                    colors::text_primary(),
+                                    sort_t,
+                                ))
+                                .on_hover(move |hovered, window, cx| {
+                                    transitions::set_target(
+                                        "custom-sort-btn",
+                                        if *hovered { 1.0 } else { 0.0 },
+                                        175,
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .on_click(move |_, _, cx| {
+                                    st_sort.update(cx, |s, cx| {
+                                        s.custom_sort = s.custom_sort.next();
+                                        cx.notify();
+                                    });
+                                })
+                                .child(hover_pill_layer(
+                                    sort_t,
+                                    1.5 * ui_scale,
+                                    radii::pill(),
+                                    lerp_hsla(colors::surface(), colors::pill_hover(), sort_t),
+                                    lerp_hsla(
+                                        colors::border_subtle(),
+                                        colors::border_strong(),
+                                        sort_t,
+                                    ),
+                                    colors::hover_glow(),
+                                    0.22,
+                                ))
+                                .child(icon(
+                                    IconName::ArrowUpDown,
+                                    13.,
+                                    lerp_hsla(colors::text_muted(), colors::text_primary(), sort_t),
+                                ))
+                                .child(state.custom_sort.label())
+                        })
+                        .child(
+                            div()
+                                .p(px(3.))
+                                .rounded(radii::pill())
+                                .bg(colors::surface())
+                                .border_1()
+                                .border_color(colors::border_subtle())
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .child(filter_pill(
+                                    "cust-f-all",
+                                    "All",
+                                    state.custom_filter == CatalogFilterMode::All,
+                                    move |cx| {
+                                        st_all.update(cx, |s, cx| {
+                                            s.custom_filter = CatalogFilterMode::All;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(filter_pill(
+                                    "cust-f-unw",
+                                    "Unwatched",
+                                    state.custom_filter == CatalogFilterMode::Unwatched,
+                                    move |cx| {
+                                        st_unw.update(cx, |s, cx| {
+                                            s.custom_filter = CatalogFilterMode::Unwatched;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(filter_pill(
+                                    "cust-f-fav",
+                                    "Favorites",
+                                    state.custom_filter == CatalogFilterMode::Favorites,
+                                    move |cx| {
+                                        st_fav.update(cx, |s, cx| {
+                                            s.custom_filter = CatalogFilterMode::Favorites;
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                        )
+                        .when_some(active_view, |row, view| {
+                            let ref_t = transitions::is_hover_animated("custom-refresh-btn");
+                            row.child(
+                                div()
+                                    .id("custom-refresh-btn")
+                                    .relative()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .size(px(36.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_hover(move |hovered, window, cx| {
+                                        transitions::set_target(
+                                            "custom-refresh-btn",
+                                            if *hovered { 1.0 } else { 0.0 },
+                                            175,
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        let v = view.clone();
+                                        st_ref.update(cx, |s, cx| {
+                                            s.library_items.remove(&v.id);
+                                            s.load_library_view_items(v, cx);
+                                        });
+                                    })
+                                    .child(hover_pill_layer(
+                                        ref_t,
+                                        1.5 * ui_scale,
+                                        radii::pill(),
+                                        lerp_hsla(colors::surface(), colors::pill_hover(), ref_t),
+                                        lerp_hsla(
+                                            colors::border_subtle(),
+                                            colors::border_strong(),
+                                            ref_t,
+                                        ),
+                                        colors::hover_glow(),
+                                        0.24,
+                                    ))
+                                    .child(icon(
+                                        IconName::RefreshCw,
+                                        14.,
+                                        lerp_hsla(
+                                            colors::text_secondary(),
+                                            colors::text_primary(),
+                                            ref_t,
+                                        ),
+                                    )),
+                            )
+                        }),
+                ),
+        )
+        .when(!genres.is_empty(), |col| {
+            col.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(genre_pill(
+                        "cust-gen-all",
+                        "All Genres",
+                        state.custom_genre.is_none(),
+                        move |cx| {
+                            st_gen_all.update(cx, |s, cx| {
+                                s.custom_genre = None;
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .children(genres.into_iter().map(|g| {
+                        let st_g = entity.clone();
+                        let active = state
+                            .custom_genre
+                            .as_deref()
+                            .map(|x| x.eq_ignore_ascii_case(&g))
+                            .unwrap_or(false);
+                        let g_clone = g.clone();
+                        genre_pill(
+                            SharedString::from(format!("cust-gen-{}", g)),
+                            g,
+                            active,
+                            move |cx| {
+                                st_g.update(cx, |s, cx| {
+                                    let is_same = s
+                                        .custom_genre
+                                        .as_deref()
+                                        .map(|x| x.eq_ignore_ascii_case(&g_clone))
+                                        .unwrap_or(false);
+                                    s.custom_genre = if is_same {
+                                        None
+                                    } else {
+                                        Some(g_clone.clone())
+                                    };
+                                    cx.notify();
+                                });
+                            },
+                        )
+                    })),
+            )
+        })
+        .map(|col| {
+            if filtered.is_empty() && is_loading {
+                col.child(
+                    crate::ui::components::loading_skeleton::render_poster_grid_skeleton(
+                        "cust-skel", metrics, 2,
+                    ),
+                )
+            } else if filtered.is_empty() {
+                col.child(
+                    div()
+                        .py(px(72.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.))
+                        .child(icon(IconName::Layers, 32., colors::text_subtle()))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(colors::text_secondary())
+                                .child("No matching items found"),
+                        ),
+                )
+            } else {
+                let total_filtered = filtered.len();
+                let visible_limit = state.custom_visible_limit.min(total_filtered);
+                let st_more = entity.clone();
+
+                col.child(
+                    div()
+                        .grid()
+                        .grid_cols(cols)
+                        .gap(px(18.))
+                        .children(
+                            filtered
+                                .iter()
+                                .take(visible_limit)
+                                .map(|m| {
+                                    render_poster_card_scaled(
+                                        m,
+                                        "cust",
+                                        None,
+                                        col_h,
+                                        card_title_px,
+                                        card_sub_px,
+                                        ui_scale,
+                                        entity.clone(),
+                                    )
+                                }),
+                        ),
+                )
+                .when(visible_limit < total_filtered, |c| {
+                    c.child(
+                        div()
+                            .pt(px(12.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(colors::text_muted())
+                                    .child(format!(
+                                        "Showing {} of {} items",
+                                        visible_limit, total_filtered
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("custom-load-more-btn")
+                                    .relative()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px(px(16.))
+                                    .py(px(7.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(colors::text_primary())
+                                    .on_click(move |_, _, cx| {
+                                        st_more.update(cx, |s, cx| {
+                                            s.custom_visible_limit += 80;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child("Load More"),
+                            ),
+                    )
+                })
+            }
+        })
 }

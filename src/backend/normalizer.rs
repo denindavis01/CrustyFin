@@ -547,10 +547,23 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
         .unwrap_or(false)
         || (item["IndexNumber"].as_i64().is_some() && series_id.is_some());
 
+    let album_id_ref = item["AlbumId"].as_str();
+    let album_primary_tag = item["AlbumPrimaryImageTag"].as_str();
+
     let poster_url = if let Some(tag) = primary_tag {
         build_image_url(&clean_server, &id, "Primary", Some(tag), Some(340), Some(90), token)
     } else if let Some(sid) = &series_id {
         build_image_url(&clean_server, sid, "Primary", None, Some(340), Some(90), token)
+    } else if let Some(aid) = album_id_ref {
+        build_image_url(
+            &clean_server,
+            aid,
+            "Primary",
+            album_primary_tag,
+            Some(340),
+            Some(90),
+            token,
+        )
     } else {
         build_image_url(&clean_server, &id, "Primary", None, Some(340), Some(90), token)
     };
