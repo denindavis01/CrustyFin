@@ -6,6 +6,8 @@
 
 A lightweight, fast native Jellyfin desktop client built in Rust—designed to give you control over how your media plays without losing progression tracking.
 
+![CrustyFin Home Spotlight (Grove Dark)](docs/screenshots/home-spotlight.png)
+
 ## Philosophy
 
 Most desktop media clients either wrap a heavy browser engine that wastes memory or lock you into an inflexible player with little control over playback. CrustyFin is built around three core principles:
@@ -17,8 +19,9 @@ Most desktop media clients either wrap a heavy browser engine that wastes memory
 ## Core Features
 
 - **Inbuilt Player & External Player Choice**
-  - **Inbuilt Player**: Stream directly inside CrustyFin with hardware decoding, HDR tone mapping, a subtle pause showcase overlay, buffered cache progress on the seek bar, Picture-in-Picture mode, an interactive Episodes drawer, audio/speed controls, customizable subtitle appearance (size, color, and background), a stream & file technical info inspector, and automatic Jellyfin progress and resume syncing.
+  - **Inbuilt Player**: Stream directly inside CrustyFin with hardware decoding, HDR tone mapping, a subtle pause showcase overlay, buffered cache progress on the seek bar, an interactive Episodes drawer, audio/speed controls, customizable subtitle appearance (size, color, and background), a stream & file technical info inspector, and automatic Jellyfin progress and resume syncing.
   - **External Player Support**: Switch anytime between **MPV**, **VLC**, **MPC-HC**, **PotPlayer**, **IINA**, **QuickTime**, or a **custom player executable**, with managed MPV installation and updates right inside Settings.
+- **Picture-in-Picture Mode**: Pop video out from the inbuilt player (`P` or the player HUD button) into a floating, always-on-top, draggable, and resizable mini window while browsing the rest of your library or working across other apps. Includes hover playback controls (play/pause, ±10s skip, mute, scrub bar with cache progress, elapsed/total duration), continuous Jellyfin resume tracking, and one-click return via **Expand** or **Resume Full Player** in the top navigation bar.
 - **Smart Playback & Track Intelligence**: Configurable hardware video decoding (`NVDEC`, `D3D11VA`, `Vulkan`, `VideoToolbox`, or `Auto Safe`), tunable demuxer RAM cache sizes (`512` / `1024` / `2048 MB`), optional audio passthrough, and automatic language/track ranking for audio and subtitles.
 - **Theming Engine & Ambient Personalization**: Supports **System**, **Light**, and **Dark** appearance modes, six curated presets (**CrustyFin**, **Fjord**, **Ocean**, **Grove**, **Ember**, **Obsidian**), custom hex theme cloning and editing, tunable contrast and glass opacity sliders, selectable interface fonts (**Outfit**, **System Sans**, **JetBrains Mono**), and optional adaptive ambient page gradients sampled from each title's backdrop or album cover.
 - **Customizable Home & Hero Spotlight**: Full-bleed hero spotlight blending into Continue Watching and Next Up, customizable Home section ordering and visibility per profile, and flexible display scaling (`Auto`, `90%`–`130%`).
@@ -27,6 +30,87 @@ Most desktop media clients either wrap a heavy browser engine that wastes memory
 - **Multi-Server Failover & Profile Switching**: Dual LAN (`HTTP`) and remote (`HTTPS`) server pairing with latency probing and automatic failover, Startup Wizard, quick Profile Switcher, and global Quick Search (`Ctrl+K` / `Cmd+K`).
 - **Metadata & Artwork Management**: Edit media metadata, run Jellyfin remote **Identify** lookups, and manage artwork directly inside the app.
 - **Built-in Engine & App Updates**: Check for, install, or update both the managed MPV playback engine and CrustyFin releases straight from **Settings → MPV Engine & Hardware**.
+
+## Screenshots
+
+### Ambient Details, Inbuilt Playback & Music Mini-Player
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/title-details.png" alt="Title Details with Ambient Backdrop Inheritance" width="100%" />
+      <br />
+      <sub><strong>Ambient Details Page</strong> — backdrop-derived gradient, clearlogo, version &amp; track preferences</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/inbuilt-player.png" alt="Inbuilt libmpv Player with Seek Cache and Picture-in-Picture Controls" width="100%" />
+      <br />
+      <sub><strong>Inbuilt Player</strong> — hardware decoding, cache seek preview, subtitles, audio/speed &amp; Picture-in-Picture HUD</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/screenshots/music-player.png" alt="Music Album View and Persistent Cross-App Mini-Player" width="100%" />
+      <br />
+      <sub><strong>Music Album &amp; Persistent Mini-Player</strong> — album-derived ambient background, full tracklist &amp; docked playback controls</sub>
+    </td>
+  </tr>
+</table>
+
+### Theming Engine (`Settings → Home & Interface`)
+
+Customize appearance mode (**System**, **Light**, **Dark**), switch between six built-in palettes, clone or create custom hex color themes live, and fine-tune contrast, glass opacity, backdrop color inheritance, and interface typography.
+
+<table>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/screenshots/theming-presets.png" alt="Settings Color Scheme and Built-in Theme Presets" width="100%" />
+      <br />
+      <sub><strong>Color Schemes &amp; Built-in Presets</strong> — System, Light &amp; Dark modes paired with CrustyFin, Fjord, Ocean, Grove, Ember &amp; Obsidian</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/theming-custom-editor.png" alt="Custom Hex Theme Creator in Settings" width="100%" />
+      <br />
+      <sub><strong>Custom Theme Creator</strong> — customize accent colors, surface tints &amp; hex values with live preview</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/theming-controls.png" alt="Contrast, Glass Opacity, Ambient Backdrop Toggle &amp; Interface Fonts" width="100%" />
+      <br />
+      <sub><strong>Fine-Grained Controls</strong> — Contrast, Glass opacity, Backdrop inheritance toggle &amp; Outfit / System Sans / JetBrains Mono fonts</sub>
+    </td>
+  </tr>
+</table>
+
+### Theme Showcase
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/home-spotlight.png" alt="Grove Dark Theme on Home Spotlight" width="100%" />
+      <br />
+      <sub><strong>Grove (Dark)</strong> — Home Spotlight &amp; Continue Watching</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/theme-ember.png" alt="Ember Dark Theme on TV Shows" width="100%" />
+      <br />
+      <sub><strong>Ember (Dark)</strong> — Shows catalog &amp; Next Up</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/theme-obsidian.png" alt="Obsidian Dark Theme on Music Library" width="100%" />
+      <br />
+      <sub><strong>Obsidian (Dark)</strong> — Dedicated Music Albums library</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/theme-fjord-light.png" alt="Fjord Light Theme on Movies Catalog" width="100%" />
+      <br />
+      <sub><strong>Fjord (Light)</strong> — Crisp Light mode across Movies catalog</sub>
+    </td>
+  </tr>
+</table>
 
 ## Upcoming Features
 
