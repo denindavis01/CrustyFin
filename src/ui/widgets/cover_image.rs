@@ -31,6 +31,18 @@ fn load_cached_uri(
     cache_entity.update(cx, |cache, cx| cache.load(&res, window, cx))
 }
 
+/// Forget cached results (typically failures) for `uris` so they are fetched again on next paint.
+pub fn evict_cover_uris(uris: &[Resource], window: &mut Window, cx: &mut App) {
+    if let Some(g) = cx.try_global::<SharedCoverCache>() {
+        let cache_entity = g.0.clone();
+        cache_entity.update(cx, |cache, cx| {
+            for res in uris {
+                cache.remove(res, window, cx);
+            }
+        });
+    }
+}
+
 fn crop_cover_image(src: &Arc<RenderImage>, target_aspect: f32) -> Arc<RenderImage> {
     let sz = src.size(0);
     let sw = u32::from(sz.width);
@@ -197,13 +209,12 @@ impl Element for CoverImage {
 
         let mut replacement = None;
         let mut replacement_id = None;
-        if failed {
-            if let Some(fb) = &self.fallback {
+        if failed
+            && let Some(fb) = &self.fallback {
                 let mut el = fb();
                 replacement_id = Some(el.request_layout(window, cx));
                 replacement = Some(el);
             }
-        }
 
         let mut style = Style::default();
         style.size.width = Length::Definite(DefiniteLength::Fraction(1.0));

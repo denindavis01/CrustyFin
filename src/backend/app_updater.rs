@@ -44,14 +44,73 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
 }
 
 pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    // Unparseable tags (e.g. "nightly") are never treated as newer: offering them would prompt
+    // users into arbitrary side-grades or downgrades.
     match (parse_semver(candidate), parse_semver(current)) {
         (Some(a), Some(b)) => a > b,
-        _ => {
-            let ca = candidate.trim().trim_start_matches(['v', 'V']);
-            let cb = current.trim().trim_start_matches(['v', 'V']);
-            !ca.is_empty() && !cb.is_empty() && !ca.eq_ignore_ascii_case(cb)
-        }
+        _ => false,
     }
+}
+
+/// Hosts that serve GitHub release assets (the `browser_download_url` on github.com redirects to
+/// one of the CDN hosts). Update payloads may only be fetched from these, over https.
+const TRUSTED_RELEASE_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+/// Hard ceiling for a downloaded update payload (current release assets are ~30-90 MB).
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// Hard ceiling for a checksum manifest.
+const MAX_CHECKSUM_MANIFEST_BYTES: u64 = 256 * 1024;
+
+pub(crate) fn is_trusted_release_url(url: &url::Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none_or(|p| p == 443)
+        && url
+            .host_str()
+            .is_some_and(|h| TRUSTED_RELEASE_HOSTS.iter().any(|t| h.eq_ignore_ascii_case(t)))
+}
+
+pub(crate) fn validate_release_asset_url(raw: &str) -> Result<String> {
+    let safe = validate_external_http_url(raw)?;
+    let parsed = url::Url::parse(&safe).context("Invalid release asset URL")?;
+    if !is_trusted_release_url(&parsed) {
+        bail!("Refusing to download from untrusted location {}", parsed.host_str().unwrap_or("?"));
+    }
+    Ok(safe)
+}
+
+/// HTTP client for GitHub release downloads (app updates, mpv, libmpv): every redirect hop must also be a trusted https release host.
+pub(crate) fn release_download_client(timeout: std::time::Duration) -> reqwest::Client {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            attempt.error("too many redirects while downloading release asset")
+        } else if is_trusted_release_url(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("release download redirected to an untrusted host")
+        }
+    });
+    crate::http::build_reqwest_client_with_policy(Some(timeout), policy)
+}
+
+/// Read a response body without ever buffering more than `cap` bytes.
+pub(crate) async fn read_body_capped(mut resp: reqwest::Response, cap: u64, what: &str) -> Result<Vec<u8>> {
+    if resp.content_length().is_some_and(|len| len > cap) {
+        bail!("{} is larger than the {} MB safety limit", what, cap / (1024 * 1024));
+    }
+    let mut out = Vec::with_capacity(resp.content_length().unwrap_or(0).min(cap) as usize);
+    while let Some(chunk) = resp.chunk().await.with_context(|| format!("Failed reading {}", what))? {
+        if out.len() as u64 + chunk.len() as u64 > cap {
+            bail!("{} exceeded the {} MB safety limit", what, cap / (1024 * 1024));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 pub fn validate_external_http_url(raw: &str) -> Result<String> {
@@ -370,7 +429,6 @@ pub(crate) fn app_update_from_release(release: GhReleaseResponse, current: &str)
     let picked = select_platform_app_asset(&release.assets);
     let checksum_asset = select_checksum_asset(&release.assets, picked.map(|a| a.name.as_str()));
     let release_url = validate_external_http_url(&release.html_url)
-        .map(|u| u.into())
         .unwrap_or_else(|_| GITHUB_RELEASES_URL.to_string());
 
     AppUpdateInfo {
@@ -381,16 +439,16 @@ pub(crate) fn app_update_from_release(release: GhReleaseResponse, current: &str)
         published_at: release.published_at.map(|s| s.chars().take(10).collect()),
         asset_name: picked.map(|a| a.name.clone()),
         asset_download_url: picked
-            .and_then(|a| validate_external_http_url(&a.browser_download_url).ok())
-            .map(|u| u.into()),
+            .and_then(|a| validate_external_http_url(&a.browser_download_url).ok()),
         asset_size_bytes: picked.and_then(|a| a.size),
         checksum_asset_url: checksum_asset
-            .and_then(|a| validate_external_http_url(&a.browser_download_url).ok())
-            .map(|u| u.into()),
+            .and_then(|a| validate_external_http_url(&a.browser_download_url).ok()),
     }
 }
 
-pub async fn download_and_install_app_update(info: &AppUpdateInfo) -> Result<AppUpdateApplyResult> {
+/// Download the release asset for this platform and verify it against the release's SHA-256
+/// manifest. Nothing is written to disk; the caller installs the returned bytes.
+async fn download_verified_update(info: &AppUpdateInfo) -> Result<(&str, Vec<u8>)> {
     let asset_name = info
         .asset_name
         .as_deref()
@@ -399,13 +457,36 @@ pub async fn download_and_install_app_update(info: &AppUpdateInfo) -> Result<App
         .asset_download_url
         .as_deref()
         .with_context(|| format!("No download URL found for asset {}", asset_name))?;
-    let download_url = validate_external_http_url(raw_url)?;
+    let download_url = validate_release_asset_url(raw_url)?;
+    // Fail closed: an update is only installed when the release publishes a checksum for it.
+    let cs_url = info.checksum_asset_url.as_deref().context(
+        "This release has no SHA-256 checksum manifest, so the update cannot be verified. \
+         Download it manually from GitHub Releases instead.",
+    )?;
+    let cs_url = validate_release_asset_url(cs_url)?;
+
+    let client = release_download_client(std::time::Duration::from_secs(300));
+
+    // Fetch the (small) checksum manifest first so we never download a payload we can't verify.
+    let mut cs_headers = HeaderMap::new();
+    cs_headers.insert(USER_AGENT, HeaderValue::from_static(app_user_agent()));
+    let cs_resp = client
+        .get(cs_url)
+        .headers(cs_headers)
+        .send()
+        .await
+        .context("Failed downloading release SHA-256 checksum manifest")?;
+    if !cs_resp.status().is_success() {
+        bail!("Checksum manifest download failed with HTTP {}", cs_resp.status());
+    }
+    let cs_bytes = read_body_capped(cs_resp, MAX_CHECKSUM_MANIFEST_BYTES, "checksum manifest").await?;
+    let cs_text = String::from_utf8_lossy(&cs_bytes);
+    let expected_hex = parse_expected_sha256(&cs_text, asset_name)
+        .context("Release checksum manifest did not contain expected SHA-256 entry")?;
 
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(app_user_agent()));
     headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
-
-    let client = crate::http::build_reqwest_client(Some(std::time::Duration::from_secs(300)));
     let resp = client
         .get(download_url)
         .headers(headers)
@@ -417,36 +498,25 @@ pub async fn download_and_install_app_update(info: &AppUpdateInfo) -> Result<App
         bail!("Download failed with HTTP {}", resp.status());
     }
 
-    let bytes = resp.bytes().await.context("Failed reading update payload")?;
-    if let Some(cs_url) = info.checksum_asset_url.as_deref() {
-        let cs_url = validate_external_http_url(cs_url)?;
-        let mut cs_headers = HeaderMap::new();
-        cs_headers.insert(USER_AGENT, HeaderValue::from_static(app_user_agent()));
-        let cs_resp = client
-            .get(cs_url)
-            .headers(cs_headers)
-            .send()
-            .await
-            .context("Failed downloading release SHA-256 checksum manifest")?;
-        if !cs_resp.status().is_success() {
-            bail!("Checksum manifest download failed with HTTP {}", cs_resp.status());
-        }
-        let cs_text = cs_resp
-            .text()
-            .await
-            .context("Failed reading release SHA-256 checksum manifest")?;
-        let expected_hex = parse_expected_sha256(&cs_text, asset_name)
-            .context("Release checksum manifest did not contain expected SHA-256 entry")?;
-        let actual_hex = sha256_hex(&bytes);
-        if actual_hex != expected_hex {
-            bail!(
-                "Update SHA-256 verification failed for {} (expected {}, got {})",
-                asset_name,
-                expected_hex,
-                actual_hex
-            );
-        }
+    let cap = info
+        .asset_size_bytes
+        .filter(|&n| n > 0)
+        .map_or(MAX_UPDATE_DOWNLOAD_BYTES, |n| n.min(MAX_UPDATE_DOWNLOAD_BYTES));
+    let bytes = read_body_capped(resp, cap, "update payload").await?;
+    let actual_hex = sha256_hex(&bytes);
+    if !actual_hex.eq_ignore_ascii_case(&expected_hex) {
+        bail!(
+            "Update SHA-256 verification failed for {} (expected {}, got {})",
+            asset_name,
+            expected_hex,
+            actual_hex
+        );
     }
+    Ok((asset_name, bytes))
+}
+
+pub async fn download_and_install_app_update(info: &AppUpdateInfo) -> Result<AppUpdateApplyResult> {
+    let (asset_name, bytes) = download_verified_update(info).await?;
     let safe_asset_name = Path::new(asset_name)
         .file_name()
         .and_then(|n| n.to_str())
@@ -551,6 +621,8 @@ fn apply_windows_update(
         let _ = std::fs::rename(&backup_exe, &current_exe);
         return Err(err).context("Failed writing updated executable");
     }
+    // The new binary is in place; the staged download/extraction is no longer needed.
+    let _ = std::fs::remove_dir_all(updates_dir);
 
     let mut relaunch = Command::new(&current_exe);
     relaunch
@@ -615,6 +687,7 @@ fn apply_macos_update(updates_dir: &Path, archive_path: &Path) -> Result<AppUpda
         return Ok(AppUpdateApplyResult::Revealed(new_app));
     }
 
+    let _ = std::fs::remove_dir_all(updates_dir);
     let _ = Command::new("open").args(["-n"]).arg(&target_app).spawn();
     Ok(AppUpdateApplyResult::Restarting)
 }
@@ -627,9 +700,33 @@ pub fn cleanup_old_updater_files() {
         };
         #[cfg(target_os = "windows")]
         {
+            let updates_dir = crate::backend::cache::default_cache_dir().join("updates");
             let old = cur.with_extension("exe.old");
-            if old.exists() {
+            let just_updated = old.exists();
+            if just_updated {
                 let _ = std::fs::remove_file(old);
+            }
+            // A staged copy identical in size to the running binary is the update we are already
+            // running (left behind by builds before the post-install cleanup existed).
+            let staged_is_current = || {
+                let cur_len = std::fs::metadata(&cur).map(|m| m.len()).ok();
+                ["CrustyFin.exe", "extracted/CrustyFin.exe"].iter().any(|rel| {
+                    std::fs::metadata(updates_dir.join(rel)).map(|m| m.len()).ok() == cur_len
+                        && cur_len.is_some()
+                })
+            };
+            // A staged update nobody installed for a week is stale (the next update check downloads
+            // a fresh, re-verified copy anyway). Younger ones are kept: when replacing the running
+            // exe fails, the folder is revealed for a manual install.
+            let staged_is_stale = || {
+                std::fs::metadata(&updates_dir)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(7 * 24 * 3600))
+            };
+            if updates_dir.exists() && (just_updated || staged_is_current() || staged_is_stale()) {
+                let _ = std::fs::remove_dir_all(&updates_dir);
             }
         }
         #[cfg(target_os = "macos")]
@@ -659,6 +756,80 @@ mod tests {
         assert!(is_newer_semver("v0.43.0", "mpv v0.42.0"));
         assert!(!is_newer_semver("v0.2.0", "0.2.0"));
         assert!(!is_newer_semver("v0.1.9", "0.2.0"));
+        // Non-semver tags must never be offered as an "update".
+        assert!(!is_newer_semver("nightly", "1.1.0"));
+        assert!(!is_newer_semver("v1.1.0", "dev-build"));
+    }
+
+    #[test]
+    fn release_downloads_are_pinned_to_https_github_hosts() {
+        let ok = [
+            "https://github.com/denindavis01/CrustyFin/releases/download/v1.2.0/CrustyFin.exe",
+            "https://objects.githubusercontent.com/github-production-release-asset/1/2?x=1",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/2",
+        ];
+        for u in ok {
+            assert!(validate_release_asset_url(u).is_ok(), "{u}");
+        }
+        let bad = [
+            "http://github.com/denindavis01/CrustyFin/releases/download/v1.2.0/CrustyFin.exe",
+            "https://example.com/CrustyFin.exe",
+            "https://github.com.evil.example/CrustyFin.exe",
+            "https://evilgithub.com/CrustyFin.exe",
+            "https://github.com:8443/x.exe",
+            "https://user@github.com/x.exe",
+            "file:///C:/CrustyFin.exe",
+        ];
+        for u in bad {
+            assert!(validate_release_asset_url(u).is_err(), "{u}");
+        }
+    }
+
+    /// Live check against the real GitHub release (run with `cargo test -- --ignored`): the
+    /// published asset for this platform downloads through the pinned client and matches the
+    /// release's SHA256SUMS.txt, and a swapped payload is rejected. Nothing is installed.
+    #[test]
+    #[ignore = "network: downloads the latest CrustyFin release from GitHub"]
+    fn live_latest_release_downloads_and_verifies() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let info = rt.block_on(check_for_app_update()).expect("release check");
+        assert!(info.checksum_asset_url.is_some(), "latest release must publish SHA256SUMS.txt");
+        let (name, bytes) = rt.block_on(download_verified_update(&info)).expect("verified download");
+        assert!(bytes.len() > 1024 * 1024, "{name} is only {} bytes", bytes.len());
+        #[cfg(target_os = "windows")]
+        if name.ends_with(".exe") {
+            assert!(bytes.starts_with(b"MZ"));
+        }
+
+        // Same release, but the payload URL points at a different asset: must fail the checksum.
+        let release_base = info.asset_download_url.as_deref().unwrap().rsplit_once('/').unwrap().0;
+        let mut swapped = info.clone();
+        swapped.asset_download_url = Some(format!("{release_base}/SHA256SUMS.txt"));
+        swapped.asset_size_bytes = None;
+        let err = rt.block_on(download_verified_update(&swapped)).unwrap_err();
+        assert!(format!("{err:#}").contains("SHA-256 verification failed"), "{err:#}");
+    }
+
+    #[test]
+    fn update_install_refuses_release_without_checksum_manifest() {
+        let info = AppUpdateInfo {
+            current_version: "1.0.0".into(),
+            latest_tag: Some("v9.9.9".into()),
+            update_available: true,
+            release_url: GITHUB_RELEASES_URL.into(),
+            published_at: None,
+            asset_name: Some("CrustyFin.exe".into()),
+            asset_download_url: Some(
+                "https://github.com/denindavis01/CrustyFin/releases/download/v9.9.9/CrustyFin.exe".into(),
+            ),
+            asset_size_bytes: Some(30_000_000),
+            checksum_asset_url: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let err = rt
+            .block_on(download_and_install_app_update(&info))
+            .expect_err("unverifiable update must be refused before any download");
+        assert!(format!("{err:#}").contains("checksum"), "{err:#}");
     }
 
     #[test]

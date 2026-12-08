@@ -2,6 +2,7 @@ use gpui::{
     CursorStyle, Entity, IntoElement, MouseButton, SharedString, div, linear_color_stop,
     linear_gradient, prelude::*, px,
 };
+use crate::ui::widgets::ellipsis_text::ellipsis;
 
 use crate::ui::app_state::{ContextMenuState, CrustyFinState};
 use crate::ui::icons::{IconName, icon};
@@ -483,7 +484,7 @@ pub fn render_youtube_catalog(
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(colors::text_primary())
                                                 .truncate()
-                                                .child(vid.title),
+                                                .child(ellipsis(vid.title)),
                                         )
                                         .child(
                                             div()

@@ -2,6 +2,7 @@ use gpui::{
     AnimationExt, AppContext, Context, CursorStyle, Entity, IntoElement, SharedString,
     Subscription, Window, div, prelude::*, px,
 };
+use crate::ui::widgets::ellipsis_text::ellipsis;
 use std::collections::HashMap;
 
 use crate::backend::{
@@ -42,6 +43,8 @@ pub struct ProfileSwitcherModal {
     error_msg: Option<String>,
     ping_states: HashMap<String, ServerPingState>,
     delete_confirm_server_id: Option<String>,
+    /// First click on "Sign Out" arms this; a second click within a few seconds signs out.
+    sign_out_armed: bool,
 
     pass_input: Entity<TextInput>,
     manual_user_input: Entity<TextInput>,
@@ -179,6 +182,7 @@ impl ProfileSwitcherModal {
             error_msg: None,
             ping_states: HashMap::new(),
             delete_confirm_server_id: None,
+            sign_out_armed: false,
             pass_input,
             manual_user_input,
             manual_pass_input,
@@ -271,7 +275,7 @@ impl ProfileSwitcherModal {
                     }
                     Err(e) => {
                         this.public_users.clear();
-                        this.error_msg = Some(format!("Could not load profiles: {:#}", e));
+                        this.error_msg = Some(format!("Could not load profiles: {}", crate::backend::jellyfin::user_facing_error(&e)));
                     }
                 }
                 cx.notify();
@@ -321,7 +325,7 @@ impl ProfileSwitcherModal {
                             this.app_state.update(cx, |s, cx| s.activate_session(sess, cx));
                         }
                         Err(e) => {
-                            this.error_msg = Some(format!("{:#}", e));
+                            this.error_msg = Some(crate::backend::jellyfin::user_facing_error(&e));
                         }
                     }
                     cx.notify();
@@ -378,7 +382,7 @@ impl ProfileSwitcherModal {
                         this.app_state.update(cx, |s, cx| s.activate_session(sess, cx));
                     }
                     Err(e) => {
-                        this.error_msg = Some(format!("{:#}", e));
+                        this.error_msg = Some(crate::backend::jellyfin::user_facing_error(&e));
                     }
                 }
                 cx.notify();
@@ -507,7 +511,7 @@ impl ProfileSwitcherModal {
                         this.ping_all_servers(cx);
                     }
                     Err(e) => {
-                        this.error_msg = Some(format!("{:#}", e));
+                        this.error_msg = Some(crate::backend::jellyfin::user_facing_error(&e));
                     }
                 }
                 cx.notify();
@@ -624,14 +628,14 @@ impl Render for ProfileSwitcherModal {
                                                     .font_weight(gpui::FontWeight::BLACK)
                                                     .text_color(colors::text_primary())
                                                     .truncate()
-                                                    .child(title),
+                                                    .child(ellipsis(title)),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(12.))
                                                     .text_color(colors::text_muted())
                                                     .truncate()
-                                                    .child(subtitle),
+                                                    .child(ellipsis(subtitle)),
                                             ),
                                     ),
                             )
@@ -805,6 +809,7 @@ impl Render for ProfileSwitcherModal {
                                     .child("Settings & Preferences"),
                             )
                             .when(has_session, |r| {
+                                let armed = self.sign_out_armed;
                                 r.child(
                                     div()
                                         .id("pm-footer-signout")
@@ -822,11 +827,36 @@ impl Render for ProfileSwitcherModal {
                                         .text_size(px(12.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(colors::red_light())
+                                        .when(armed, |b| b.bg(colors::with_alpha(colors::red(), 0.26)))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.app_state.update(cx, |s, cx| s.sign_out(cx));
+                                            if this.sign_out_armed {
+                                                this.sign_out_armed = false;
+                                                this.app_state.update(cx, |s, cx| s.sign_out(cx));
+                                                return;
+                                            }
+                                            // Signing out revokes the token and forgets the saved
+                                            // profile, so ask for a second click.
+                                            this.sign_out_armed = true;
+                                            cx.notify();
+                                            cx.spawn(async move |this: gpui::WeakEntity<Self>, cx| {
+                                                cx.background_executor()
+                                                    .timer(std::time::Duration::from_secs(4))
+                                                    .await;
+                                                let _ = this.update(cx, |this, cx| {
+                                                    if this.sign_out_armed {
+                                                        this.sign_out_armed = false;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
                                         }))
                                         .child(icon(IconName::LogOut, 14., colors::red_light()))
-                                        .child("Sign Out Current Profile"),
+                                        .child(if armed {
+                                            "Click again to sign out"
+                                        } else {
+                                            "Sign Out Current Profile"
+                                        }),
                                 )
                             }),
                     )
@@ -1000,7 +1030,7 @@ impl ProfileSwitcherModal {
                                                 .text_size(px(11.))
                                                 .text_color(colors::text_muted())
                                                 .truncate()
-                                                .child(format!("LAN   {}", l)),
+                                                .child(ellipsis(format!("LAN   {}", l))),
                                         )
                                     })
                                     .when_some(remote_ep, |col, r| {
@@ -1010,7 +1040,7 @@ impl ProfileSwitcherModal {
                                                 .text_size(px(11.))
                                                 .text_color(colors::text_muted())
                                                 .truncate()
-                                                .child(format!("HTTPS {}", r)),
+                                                .child(ellipsis(format!("HTTPS {}", r))),
                                         )
                                     })
                                     .when(!srv_profiles.is_empty(), |col| {
@@ -1265,7 +1295,7 @@ impl ProfileSwitcherModal {
                                 .text_size(px(11.))
                                 .text_color(colors::text_muted())
                                 .truncate()
-                                .child(srv_url.clone()),
+                                .child(ellipsis(srv_url.clone())),
                         ),
                 )
             })
@@ -1423,7 +1453,7 @@ impl ProfileSwitcherModal {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(colors::text_primary())
                                     .truncate()
-                                    .child(u.name.clone()),
+                                    .child(ellipsis(u.name.clone())),
                             )
                     })),
             )

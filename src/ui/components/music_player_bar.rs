@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use crate::ui::widgets::ellipsis_text::ellipsis;
 use std::rc::Rc;
 
 use gpui::{
@@ -214,14 +215,14 @@ pub fn render_music_player_bar(
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(colors::text_primary())
                                 .truncate()
-                                .child(item.title.clone()),
+                                .child(ellipsis(item.title.clone())),
                         )
                         .child(
                             div()
                                 .text_size(px(metrics.s(11.5)))
                                 .text_color(colors::text_muted())
                                 .truncate()
-                                .child(artist_txt),
+                                .child(ellipsis(artist_txt)),
                         ),
                 )
                 .child(
@@ -723,7 +724,9 @@ pub fn render_music_queue_overlay(
         .w(px(metrics.s(340.0)))
         .max_h(px(metrics.s(380.0)))
         .rounded(radii::modal())
-        .bg(colors::popover_bg())
+        // A dense list floating over another list (the album tracks) is unreadable through
+        // glass, so this panel is always opaque regardless of the theme's glass opacity.
+        .bg(gpui::Hsla { a: 1.0, ..colors::popover_bg() })
         .border_1()
         .border_color(colors::border_medium())
         .shadow_xl()
@@ -845,7 +848,7 @@ pub fn render_music_queue_overlay(
                                                 colors::text_primary()
                                             })
                                             .truncate()
-                                            .child(tr.title.clone()),
+                                            .child(ellipsis(tr.title.clone())),
                                     )
                                     .when(!artist.is_empty(), |col| {
                                         col.child(
@@ -853,7 +856,7 @@ pub fn render_music_queue_overlay(
                                                 .text_size(px(metrics.s(11.0)))
                                                 .text_color(colors::text_muted())
                                                 .truncate()
-                                                .child(artist),
+                                                .child(ellipsis(artist)),
                                         )
                                     }),
                             ),

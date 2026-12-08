@@ -2,6 +2,7 @@ use gpui::{
     CursorStyle, Entity, IntoElement, IsZero, MouseButton, ScrollHandle, SharedString, div,
     linear_color_stop, linear_gradient, prelude::*, px,
 };
+use crate::ui::widgets::ellipsis_text::ellipsis;
 
 use crate::ui::app_state::{ContextMenuState, CrustyFinState};
 use crate::ui::icons::{IconName, icon};
@@ -486,14 +487,14 @@ pub fn render_continue_watching(
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(colors::text_primary())
                                         .truncate()
-                                        .child(item.title.clone()),
+                                        .child(ellipsis(item.title.clone())),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(metrics.card_sub_px))
                                         .text_color(colors::text_muted())
                                         .truncate()
-                                        .child(subtitle),
+                                        .child(ellipsis(subtitle)),
                                 ),
                         )
                 })),

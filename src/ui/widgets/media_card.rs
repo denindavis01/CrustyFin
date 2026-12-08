@@ -4,6 +4,7 @@ use gpui::{
     CursorStyle, Entity, IntoElement, MouseButton, SharedString, div, linear_color_stop,
     linear_gradient, prelude::*, px,
 };
+use crate::ui::widgets::ellipsis_text::ellipsis;
 
 use crate::backend::models::MediaItem;
 use crate::ui::app_state::{ContextMenuState, CrustyFinState};
@@ -379,7 +380,7 @@ pub fn render_poster_card_scaled(
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(gpui::rgba(0xFFFFFFD6))
                             .when(!genre.is_empty(), |r| {
-                                r.child(div().truncate().child(genre.clone()))
+                                r.child(div().truncate().child(ellipsis(genre.clone())))
                             })
                             .when(!genre.is_empty() && score_opt.is_some(), |r| {
                                 r.child("•")
@@ -425,7 +426,7 @@ pub fn render_poster_card_scaled(
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(colors::text_primary())
                         .truncate()
-                        .child(title),
+                        .child(ellipsis(title)),
                 )
                 .child(
                     div()

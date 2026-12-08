@@ -1,4 +1,5 @@
 use std::time::Duration;
+use crate::ui::widgets::ellipsis_text::ellipsis;
 
 use gpui::{
     Animation, AnimationExt, Context, CursorStyle, Entity, IntoElement, SharedString, Window, div,
@@ -398,7 +399,7 @@ impl EditMetadataModal {
         let Some(edited) = self.collect_edited_metadata(cx) else {
             return;
         };
-        if let Err(validation_err) = edited.into_patched_dto() {
+        if let Err(validation_err) = edited.to_patched_dto() {
             self.error_message = Some(validation_err);
             cx.notify();
             return;
@@ -752,7 +753,7 @@ impl Render for EditMetadataModal {
                                                     .text_size(px(16.))
                                                     .font_weight(gpui::FontWeight::BLACK)
                                                     .text_color(colors::text_primary())
-                                                    .child(self.item_name.clone()),
+                                                    .child(ellipsis(self.item_name.clone())),
                                             )
                                             .child(
                                                 div()

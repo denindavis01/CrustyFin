@@ -2,6 +2,7 @@ use gpui::{
     Animation, AnimationExt, CursorStyle, Entity, IntoElement, IsZero, MouseButton, ObjectFit,
     SharedString, SharedUri, div, img, linear_color_stop, linear_gradient, prelude::*, px,
 };
+use crate::ui::widgets::ellipsis_text::ellipsis;
 use std::time::Duration;
 
 use crate::backend::audio_ranker;
@@ -217,6 +218,8 @@ pub fn render_details_page(
     let st_fav = entity.clone();
     let st_info = entity.clone();
     let st_refresh = entity.clone();
+    // Metadata/image editing needs an administrator (the server answers 403 otherwise).
+    let show_admin = state.user_is_admin != Some(false);
     let st_more = entity.clone();
     let st_more_edit = entity.clone();
     let st_more_info = entity.clone();
@@ -637,7 +640,7 @@ pub fn render_details_page(
                                     ))
                                 })
                                 // Refresh Metadata circle
-                                .child(circle_action_btn(
+                                .when(show_admin, |row| row.child(circle_action_btn(
                                     "det-refresh-btn",
                                     circle_sz,
                                     ui_scale,
@@ -650,9 +653,9 @@ pub fn render_details_page(
                                             s.refresh_metadata_for(item_meta.clone(), cx);
                                         });
                                     },
-                                ))
+                                )))
                                 // 3-dots More button
-                                .child(
+                                .when(show_admin, |row| row.child(
                                     div()
                                         .relative()
                                         .when(state.details_more_menu_open, |d| {
@@ -804,7 +807,7 @@ pub fn render_details_page(
                                                 .with_priority(10),
                                             )
                                         }),
-                                ),
+                                )),
                         )
                         // Tagline & Overview & Genre pills
                         .when_some(item.tagline.clone().filter(|t| !t.is_empty()), |col, tag| {
@@ -1326,7 +1329,7 @@ pub fn render_details_page(
                                                                                         } else {
                                                                                             colors::ink_alpha(0.85)
                                                                                         })
-                                                                                        .child(season.name.clone()),
+                                                                                        .child(ellipsis(season.name.clone())),
                                                                                 )
                                                                                 .child(
                                                                                     div()
@@ -1819,7 +1822,7 @@ pub fn render_details_page(
                                                                     .flex()
                                                                     .items_center()
                                                                     .gap(px(5.))
-                                                                    .child({
+                                                                    .when(show_admin, |d| d.child({
                                                                         let sid2 = season.id.clone();
                                                                         let sname2 = sname.clone();
                                                                         mini_badge_btn(
@@ -1844,8 +1847,8 @@ pub fn render_details_page(
                                                                                 });
                                                                             },
                                                                         )
-                                                                    })
-                                                                    .child({
+                                                                    }))
+                                                                    .when(show_admin, |d| d.child({
                                                                         let sid_m = season.id.clone();
                                                                         let sname_m = sname.clone();
                                                                         mini_badge_btn(
@@ -1871,8 +1874,8 @@ pub fn render_details_page(
                                                                                 });
                                                                             },
                                                                         )
-                                                                    })
-                                                                    .child({
+                                                                    }))
+                                                                    .when(show_admin, |d| d.child({
                                                                         let sid_i = season.id.clone();
                                                                         let sname_i = sname.clone();
                                                                         mini_badge_btn(
@@ -1898,7 +1901,7 @@ pub fn render_details_page(
                                                                                 });
                                                                             },
                                                                         )
-                                                                    })
+                                                                    }))
                                                                     .when(is_s_played, |d| {
                                                                         d.child(
                                                                             div()
@@ -1927,7 +1930,7 @@ pub fn render_details_page(
                                                 if selected { 1.0 } else { season_hover_t },
                                             ))
                                             .truncate()
-                                            .child(sname),
+                                            .child(ellipsis(sname)),
                                     )
                             })),
                     ),
@@ -2574,7 +2577,7 @@ pub fn render_details_page(
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(colors::text_primary())
                                                     .truncate()
-                                                    .child(ep.title.clone()),
+                                                    .child(ellipsis(ep.title.clone())),
                                             )
                                             .when(!ep.overview.is_empty(), |d| {
                                                 let ep_line_h = (card_sub_px * 1.42).round();
@@ -2727,7 +2730,7 @@ pub fn render_details_page(
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(colors::text_primary())
                                                     .truncate()
-                                                    .child(person.name.clone()),
+                                                    .child(ellipsis(person.name.clone())),
                                             )
                                             .when(!role.is_empty(), |d| {
                                                 d.child(
@@ -2736,7 +2739,7 @@ pub fn render_details_page(
                                                         .text_size(px(11.))
                                                         .text_color(colors::text_muted())
                                                         .truncate()
-                                                        .child(role),
+                                                        .child(ellipsis(role)),
                                                 )
                                             }),
                                     )
@@ -2966,7 +2969,7 @@ fn track_select_row(
                     colors::text_secondary()
                 })
                 .truncate()
-                .child(label),
+                .child(ellipsis(label)),
         )
         .when_some(badge, |r, (btxt, is_emerald)| {
             r.child(

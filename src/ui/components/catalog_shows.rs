@@ -2,6 +2,7 @@ use gpui::{
     CursorStyle, Entity, IntoElement, MouseButton, SharedString, div, linear_color_stop,
     linear_gradient, prelude::*, px,
 };
+use crate::ui::widgets::ellipsis_text::ellipsis;
 
 use crate::ui::app_state::{
     CatalogFilterMode, ContextMenuState, CrustyFinState, collect_sorted_genres,
@@ -362,9 +363,9 @@ pub fn render_shows_catalog(
                                                     .text_color(colors::text_primary())
                                                     .truncate()
                                                     .child(
-                                                        ep.series_title
+                                                        ellipsis(ep.series_title
                                                             .clone()
-                                                            .unwrap_or_else(|| ep.title.clone()),
+                                                            .unwrap_or_else(|| ep.title.clone())),
                                                     ),
                                             )
                                             .child(
@@ -372,7 +373,7 @@ pub fn render_shows_catalog(
                                                     .text_size(px(card_sub_px))
                                                     .text_color(colors::text_muted())
                                                     .truncate()
-                                                    .child(ep.title.clone()),
+                                                    .child(ellipsis(ep.title.clone())),
                                             ),
                                     )
                             })),

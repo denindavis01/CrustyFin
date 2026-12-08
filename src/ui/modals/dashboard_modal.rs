@@ -1,4 +1,5 @@
 use chrono::Local;
+use crate::ui::widgets::ellipsis_text::ellipsis;
 use gpui::{AnimationExt, Context, CursorStyle, Entity, IntoElement, SharedString, Window, div, prelude::*, px};
 use std::time::Duration;
 
@@ -100,27 +101,27 @@ impl ServerDashboardModal {
                 let mut first_err: Option<String> = None;
                 match s_r {
                     Ok(list) => this.sessions = list,
-                    Err(e) if first_err.is_none() => first_err = Some(format!("{:#}", e)),
+                    Err(e) if first_err.is_none() => first_err = Some(crate::backend::jellyfin::user_facing_error(&e)),
                     Err(_) => {}
                 }
                 match t_r {
                     Ok(list) => this.tasks = list,
-                    Err(e) if first_err.is_none() => first_err = Some(format!("{:#}", e)),
+                    Err(e) if first_err.is_none() => first_err = Some(crate::backend::jellyfin::user_facing_error(&e)),
                     Err(_) => {}
                 }
                 match a_r {
                     Ok(list) => this.logs = list,
-                    Err(e) if first_err.is_none() => first_err = Some(format!("{:#}", e)),
+                    Err(e) if first_err.is_none() => first_err = Some(crate::backend::jellyfin::user_facing_error(&e)),
                     Err(_) => {}
                 }
                 match i_r {
                     Ok(info) => this.system_info = Some(info),
-                    Err(e) if first_err.is_none() => first_err = Some(format!("{:#}", e)),
+                    Err(e) if first_err.is_none() => first_err = Some(crate::backend::jellyfin::user_facing_error(&e)),
                     Err(_) => {}
                 }
                 match v_r {
                     Ok(vf) => this.virtual_folders = vf,
-                    Err(e) if first_err.is_none() => first_err = Some(format!("{:#}", e)),
+                    Err(e) if first_err.is_none() => first_err = Some(crate::backend::jellyfin::user_facing_error(&e)),
                     Err(_) => {}
                 }
                 this.last_refreshed = Local::now().format("%-I:%M:%S %p").to_string();
@@ -164,7 +165,7 @@ impl ServerDashboardModal {
                     }
                     Err(e) => {
                         app_state.update(cx, |st, cx| {
-                            st.show_toast(format!("{:#}", e), true, cx);
+                            st.show_toast(crate::backend::jellyfin::user_facing_error(&e), true, cx);
                         });
                     }
                 }
@@ -200,7 +201,7 @@ impl ServerDashboardModal {
             .await;
             if let Err(e) = res {
                 let _ = app_state.update(cx, |st, cx| {
-                    st.show_toast(format!("Task control failed: {:#}", e), true, cx);
+                    st.show_toast(format!("Task control failed: {}", crate::backend::jellyfin::user_facing_error(&e)), true, cx);
                 });
             }
             let _ = this.update(cx, |this, cx| this.refresh_all(cx));
@@ -309,7 +310,7 @@ impl Render for ServerDashboardModal {
                                                             .text_size(px(17.))
                                                             .font_weight(gpui::FontWeight::BLACK)
                                                             .text_color(colors::text_primary())
-                                                            .child(server_name),
+                                                            .child(ellipsis(server_name)),
                                                     )
                                                     .child(
                                                         div()
@@ -570,7 +571,7 @@ impl ServerDashboardModal {
                                                     .font_weight(gpui::FontWeight::BOLD)
                                                     .text_color(colors::text_primary())
                                                     .truncate()
-                                                    .child(format!("{} • {}", user, device)),
+                                                    .child(ellipsis(format!("{} • {}", user, device))),
                                             )
                                             .child(
                                                 div()
@@ -578,10 +579,10 @@ impl ServerDashboardModal {
                                                     .text_size(px(10.))
                                                     .text_color(colors::text_muted())
                                                     .truncate()
-                                                    .child(match activity_hint {
+                                                    .child(ellipsis(match activity_hint {
                                                         Some(ago) => format!("{} • {} • {}", client, ip, ago),
                                                         None => format!("{} • {}", client, ip),
-                                                    }),
+                                                    })),
                                             ),
                                     ),
                             )
@@ -693,7 +694,7 @@ impl ServerDashboardModal {
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(colors::text_primary())
                                                 .truncate()
-                                                .child(now.title.clone()),
+                                                .child(ellipsis(now.title.clone())),
                                         )
                                         .child(
                                             div()
@@ -803,7 +804,7 @@ impl ServerDashboardModal {
                                         .text_size(px(11.))
                                         .text_color(colors::text_muted())
                                         .truncate()
-                                        .child(d.clone()),
+                                        .child(ellipsis(d.clone())),
                                 )
                             }),
                     )
@@ -895,7 +896,7 @@ impl ServerDashboardModal {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(colors::text_primary())
                                     .truncate()
-                                    .child(entry.name.clone()),
+                                    .child(ellipsis(entry.name.clone())),
                             )
                             .when_some(
                                 entry.overview.as_ref().or(entry.short_overview.as_ref()),
@@ -905,7 +906,7 @@ impl ServerDashboardModal {
                                             .text_size(px(11.))
                                             .text_color(colors::text_muted())
                                             .truncate()
-                                            .child(ov.clone()),
+                                            .child(ellipsis(ov.clone())),
                                     )
                                 },
                             ),
@@ -1006,7 +1007,7 @@ impl ServerDashboardModal {
                                             .text_size(px(11.))
                                             .text_color(colors::text_secondary())
                                             .truncate()
-                                            .child(loc.clone())
+                                            .child(ellipsis(loc.clone()))
                                     }))
                             })),
                     ),
@@ -1063,6 +1064,6 @@ fn stat_card(label: &'static str, value: &str) -> impl IntoElement {
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(colors::text_primary())
                 .truncate()
-                .child(value.to_string()),
+                .child(ellipsis(value.to_string())),
         )
 }

@@ -91,11 +91,10 @@ pub fn validate_dual_endpoints(
     } else {
         (None, Some(clean_remote))
     };
-    if let (Some(l), Some(r)) = (&local_ep, &remote_ep) {
-        if server_urls_equal(l, r) {
+    if let (Some(l), Some(r)) = (&local_ep, &remote_ep)
+        && server_urls_equal(l, r) {
             remote_ep = None;
         }
-    }
     Ok((local_ep, remote_ep))
 }
 
@@ -131,11 +130,10 @@ pub fn validate_remote_image_url(raw: &str) -> Result<String, String> {
     {
         return Err("Refusing loopback or metadata image URL host".to_string());
     }
-    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
-        if is_blocked_ssrf_ip(ip) {
+    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>()
+        && is_blocked_ssrf_ip(ip) {
             return Err("Refusing loopback, link-local, or unspecified IP image URL".to_string());
         }
-    }
     Ok(parsed.to_string())
 }
 
@@ -150,14 +148,51 @@ fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Strip sensitive `api_key` / `token` query parameters from a URL string.
+/// Redact anything that looks like a Jellyfin access token in free-form text (log lines, panic
+/// messages): values following `api_key=`, `ApiKey=`, `token=`, `Token="` and `X-Emby-Token:`.
+pub fn redact_secrets_in_text(text: &str) -> String {
+    const MARKERS: &[&str] = &["api_key=", "apikey=", "token=\"", "token=", "x-emby-token:"];
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if let Some(m) = MARKERS.iter().find(|m| lower[i..].starts_with(**m)) {
+            out.push_str(&text[i..i + m.len()]);
+            i += m.len();
+            while i < text.len() && bytes[i] == b' ' {
+                out.push(' ');
+                i += 1;
+            }
+            let start = i;
+            while i < text.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+                i += 1;
+            }
+            if i > start {
+                out.push_str("[REDACTED]");
+            }
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Query parameters that carry a Jellyfin access token (`api_key`, `ApiKey`, `token`).
+pub fn is_token_query_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("api_key") || key.eq_ignore_ascii_case("apikey") || key.eq_ignore_ascii_case("token")
+}
+
+/// Strip sensitive `api_key` / `ApiKey` / `token` query parameters from a URL string.
 pub fn strip_url_api_key(raw: &str) -> String {
     let Ok(mut parsed) = url::Url::parse(raw) else {
         return raw.to_string();
     };
     let kept: Vec<(String, String)> = parsed
         .query_pairs()
-        .filter(|(k, _)| !k.eq_ignore_ascii_case("api_key") && !k.eq_ignore_ascii_case("token"))
+        .filter(|(k, _)| !is_token_query_key(k))
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     if kept.is_empty() {
@@ -173,7 +208,7 @@ pub fn strip_url_api_key(raw: &str) -> String {
     parsed.to_string()
 }
 
-/// Redact `api_key` / `token` query parameters for UI display, clipboard copy, or logs.
+/// Redact `api_key` / `ApiKey` / `token` query parameters for UI display, clipboard copy, or logs.
 pub fn redact_url_token(raw: &str) -> String {
     let Ok(mut parsed) = url::Url::parse(raw) else {
         return raw.to_string();
@@ -182,7 +217,7 @@ pub fn redact_url_token(raw: &str) -> String {
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
         .map(|(k, v)| {
-            if k.eq_ignore_ascii_case("api_key") || k.eq_ignore_ascii_case("token") {
+            if is_token_query_key(&k) {
                 changed = true;
                 (k.into_owned(), "[REDACTED]".to_string())
             } else {
@@ -293,11 +328,10 @@ pub fn client_host_label() -> Option<String> {
 /// server URLs (LAN and remote HTTPS) so switching endpoints reuses one session
 /// instead of registering duplicate Jellyfin devices.
 pub fn client_device_id(fallback_server_url: &str) -> String {
-    if let Some(id) = CLIENT_DEVICE_ID.get() {
-        if !id.is_empty() {
+    if let Some(id) = CLIENT_DEVICE_ID.get()
+        && !id.is_empty() {
             return id.clone();
         }
-    }
     if let Some(host) = client_host_label() {
         return format!(
             "{}-{}",
@@ -361,6 +395,11 @@ pub fn device_id_for_server(server_url: &str) -> String {
     format!("{}-{}", client_device_prefix(), fnv1a64_hex(origin.as_bytes()))
 }
 
+/// Build a Jellyfin item image URL.
+///
+/// Image endpoints are anonymous on Jellyfin, so the access token is deliberately never placed in
+/// the URL: URLs end up in logs (GPUI logs failed asset loads verbatim), caches and proxy access
+/// logs, and modern servers ignore the legacy `api_key` parameter anyway.
 pub fn build_image_url(
     server_url: &str,
     item_id: &str,
@@ -368,7 +407,6 @@ pub fn build_image_url(
     tag: Option<&str>,
     max_width: Option<u32>,
     quality: Option<u32>,
-    token: Option<&str>,
 ) -> String {
     let clean = normalize_server_url(server_url);
     if clean.is_empty() || item_id.is_empty() {
@@ -387,11 +425,6 @@ pub fn build_image_url(
     }
     if let Some(w) = max_width {
         query.push(format!("maxWidth={}", w));
-    }
-    if let Some(tok) = token {
-        if !tok.is_empty() {
-            query.push(format!("api_key={}", urlencoding::encode(tok)));
-        }
     }
     format!("{}?{}", url, query.join("&"))
 }
@@ -413,34 +446,23 @@ pub fn build_user_avatar_url(server_url: &str, user_id: &str, tag: Option<&str>)
     ))
 }
 
+/// Build a static (DirectPlay) stream URL. The token is never embedded here: mpv authenticates with
+/// an `Authorization` header, and only header-less external players get a query token, added at
+/// spawn time (see `mpv_runner::spawn_external_player`).
 pub fn build_stream_url_with_options(
     server_url: &str,
     item_id: &str,
     media_source_id: Option<&str>,
-    token: Option<&str>,
     is_audio: bool,
 ) -> String {
     let clean = normalize_server_url(server_url);
     let enc_id = encode_path_segment(item_id);
     let kind = if is_audio { "Audio" } else { "Videos" };
     let mut query = vec!["Static=true".to_string()];
-    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
-        query.push(format!("api_key={}", urlencoding::encode(tok)));
-    }
     if let Some(src_id) = media_source_id.filter(|s| !s.is_empty()) {
         query.push(format!("MediaSourceId={}", urlencoding::encode(src_id)));
     }
     format!("{}/{}/{}/stream?{}", clean, kind, enc_id, query.join("&"))
-}
-
-#[allow(dead_code)]
-pub fn build_stream_url(
-    server_url: &str,
-    item_id: &str,
-    media_source_id: Option<&str>,
-    token: &str,
-) -> String {
-    build_stream_url_with_options(server_url, item_id, media_source_id, Some(token), false)
 }
 
 pub fn resolution_rank(res: &str) -> i32 {
@@ -456,7 +478,72 @@ pub fn resolution_rank(res: &str) -> i32 {
     }
 }
 
-pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&str>) -> MediaItem {
+/// Overviews from some metadata providers (AniDB, TVDB) carry HTML such as `<br>` and `&amp;`,
+/// and AniDB adds BBCode like `[i]…[/i]`. The UI renders plain text, so turn line-break tags into
+/// newlines, drop other tags and decode the common entities. Display only: the edit-metadata
+/// modal reads the raw value separately.
+pub fn plain_text_overview(raw: &str) -> String {
+    if !raw.contains(['<', '&', '[']) {
+        return raw.trim().to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let after = &rest[lt + 1..];
+        let is_tag = after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!');
+        match after.find('>').filter(|&gt| is_tag && gt <= 200 && !after[..gt].contains('<')) {
+            Some(gt) => {
+                let name = after[..gt]
+                    .trim_start_matches('/')
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if matches!(name.as_str(), "br" | "p" | "div" | "li") {
+                    out.push('\n');
+                }
+                rest = &after[gt + 1..];
+            }
+            None => {
+                out.push('<');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    let decoded = out
+        .replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let decoded = ["[i]", "[/i]", "[b]", "[/b]", "[u]", "[/u]", "[I]", "[/I]", "[B]", "[/B]", "[U]", "[/U]"]
+        .iter()
+        .fold(decoded, |s, tag| s.replace(tag, ""));
+    // Trim each line and allow at most one blank line between paragraphs.
+    let mut cleaned = String::with_capacity(decoded.len());
+    let mut blank_run = 0;
+    for line in decoded.lines().map(str::trim) {
+        if line.is_empty() {
+            blank_run += 1;
+            if blank_run > 1 || cleaned.is_empty() {
+                continue;
+            }
+        } else {
+            blank_run = 0;
+        }
+        if !cleaned.is_empty() {
+            cleaned.push('\n');
+        }
+        cleaned.push_str(line);
+    }
+    cleaned.trim_end().to_string()
+}
+
+pub fn normalize_jellyfin_item(item: &Value, server_url: &str) -> MediaItem {
     let clean_server = normalize_server_url(server_url);
     let id = item["Id"].as_str().or(item["id"].as_str()).unwrap_or_default().to_string();
     let name = item["Name"].as_str().or(item["name"].as_str()).unwrap_or("Untitled").to_string();
@@ -472,7 +559,7 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
     let episode_number = item["IndexNumber"].as_i64().or(item["episode_number"].as_i64()).map(|n| n as i32);
     let album_artist = item["AlbumArtist"].as_str().or(item["album_artist"].as_str()).map(|s| s.to_string());
     let year = item["ProductionYear"].as_i64().or(item["year"].as_i64()).unwrap_or(0) as i32;
-    let overview = item["Overview"].as_str().or(item["overview"].as_str()).unwrap_or_default().to_string();
+    let overview = plain_text_overview(item["Overview"].as_str().or(item["overview"].as_str()).unwrap_or_default());
     let original_title = item["OriginalTitle"].as_str().or(item["original_title"].as_str()).map(|s| s.to_string());
     let date_created = item["DateCreated"].as_str().or(item["date_created"].as_str()).map(|s| s.to_string());
     let premiere_date = item["PremiereDate"].as_str().or(item["premiere_date"].as_str()).map(|s| s.to_string());
@@ -551,9 +638,9 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
     let album_primary_tag = item["AlbumPrimaryImageTag"].as_str();
 
     let poster_url = if let Some(tag) = primary_tag {
-        build_image_url(&clean_server, &id, "Primary", Some(tag), Some(340), Some(90), token)
+        build_image_url(&clean_server, &id, "Primary", Some(tag), Some(340), Some(90))
     } else if let Some(sid) = &series_id {
-        build_image_url(&clean_server, sid, "Primary", None, Some(340), Some(90), token)
+        build_image_url(&clean_server, sid, "Primary", None, Some(340), Some(90))
     } else if let Some(aid) = album_id_ref {
         build_image_url(
             &clean_server,
@@ -562,14 +649,13 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
             album_primary_tag,
             Some(340),
             Some(90),
-            token,
         )
     } else {
-        build_image_url(&clean_server, &id, "Primary", None, Some(340), Some(90), token)
+        build_image_url(&clean_server, &id, "Primary", None, Some(340), Some(90))
     };
 
     let backdrop_url = if let Some(tag) = first_backdrop_tag {
-        build_image_url(&clean_server, &id, "Backdrop/0", Some(tag), Some(1920), Some(85), token)
+        build_image_url(&clean_server, &id, "Backdrop/0", Some(tag), Some(1920), Some(85))
     } else if let Some(p_id) = parent_backdrop_id {
         build_image_url(
             &clean_server,
@@ -578,7 +664,6 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
             first_parent_backdrop_tag,
             Some(1920),
             Some(85),
-            token,
         )
     } else if let Some(sid) = &series_id {
         build_image_url(
@@ -588,32 +673,27 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
             first_parent_backdrop_tag,
             Some(1920),
             Some(85),
-            token,
         )
     } else if let Some(tag) = thumb_tag {
-        build_image_url(&clean_server, &id, "Thumb", Some(tag), Some(1920), Some(85), token)
+        build_image_url(&clean_server, &id, "Thumb", Some(tag), Some(1920), Some(85))
     } else if !is_episode && !has_empty_backdrop_tags {
         // Movies & TV series with omitted BackdropImageTags may still have Backdrop/0
-        build_image_url(&clean_server, &id, "Backdrop/0", None, Some(1920), Some(85), token)
+        build_image_url(&clean_server, &id, "Backdrop/0", None, Some(1920), Some(85))
     } else {
         poster_url.clone()
     };
 
     let logo_url = if let Some(tag) = logo_tag {
-        Some(build_image_url(&clean_server, &id, "Logo", Some(tag), Some(800), Some(90), token))
-    } else if let Some(p_id) = parent_logo_id {
-        Some(build_image_url(&clean_server, p_id, "Logo", None, Some(800), Some(90), token))
-    } else {
-        None
-    };
+        Some(build_image_url(&clean_server, &id, "Logo", Some(tag), Some(800), Some(90)))
+    } else { parent_logo_id.map(|p_id| build_image_url(&clean_server, p_id, "Logo", None, Some(800), Some(90))) };
 
     let thumb_url = if let Some(tag) = thumb_tag {
-        Some(build_image_url(&clean_server, &id, "Thumb", Some(tag), Some(1920), Some(90), token))
+        Some(build_image_url(&clean_server, &id, "Thumb", Some(tag), Some(1920), Some(90)))
     } else if is_episode && primary_tag.is_some() {
         // In Jellyfin, an Episode's Primary image IS the 16:9 episode thumbnail frame!
-        Some(build_image_url(&clean_server, &id, "Primary", primary_tag, Some(800), Some(90), token))
+        Some(build_image_url(&clean_server, &id, "Primary", primary_tag, Some(800), Some(90)))
     } else if let Some(p_id) = parent_thumb_id {
-        Some(build_image_url(&clean_server, p_id, "Thumb", parent_thumb_tag, Some(1920), Some(90), token))
+        Some(build_image_url(&clean_server, p_id, "Thumb", parent_thumb_tag, Some(1920), Some(90)))
     } else if is_episode {
         Some(poster_url.clone())
     } else {
@@ -722,14 +802,13 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
                     String::new()
                 };
 
-                if !candidate_res.is_empty() {
-                    if resolution.is_empty()
+                if !candidate_res.is_empty()
+                    && (resolution.is_empty()
                         || candidate_res.starts_with("4K")
-                        || (candidate_res.starts_with("1080p") && !resolution.starts_with("4K"))
+                        || (candidate_res.starts_with("1080p") && !resolution.starts_with("4K")))
                     {
                         resolution = candidate_res;
                     }
-                }
             }
 
             if stream_type.eq_ignore_ascii_case("Audio") && audio_codec == "AAC Stereo" {
@@ -805,13 +884,11 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
         }
     }
 
-    if media_streams.is_empty() && !media_sources.is_empty() {
-        if let Some(first_src) = media_sources.first() {
-            if !first_src.media_streams.is_empty() {
+    if media_streams.is_empty() && !media_sources.is_empty()
+        && let Some(first_src) = media_sources.first()
+            && !first_src.media_streams.is_empty() {
                 media_streams = first_src.media_streams.clone();
             }
-        }
-    }
 
     if resolution.is_empty() && (is_episode || media_type.as_deref().map(|t| t.eq_ignore_ascii_case("Movie")).unwrap_or(false)) {
         let top_w = item["Width"].as_i64().map(|w| w as i32);
@@ -843,17 +920,17 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
             let prole = p["Role"].as_str().map(|s| s.to_string());
             let ptype = p["Type"].as_str().map(|s| s.to_string());
             let ptag = p["PrimaryImageTag"].as_str().map(|s| s.to_string());
-            let fallback = format!(
-                "{}/Persons/{}/Images/Primary?quality=90&maxWidth=400",
-                clean_server,
-                urlencoding::encode(&pname)
-            );
-            let pimg = if let Some(t) = ptag.as_ref() {
-                Some(format!("{}/Items/{}/Images/Primary?tag={}&quality=90&maxWidth=400", clean_server, pid, t))
-            } else if !pname.is_empty() {
-                Some(fallback.clone())
-            } else {
-                None
+            // Jellyfin only lists a PrimaryImageTag when the person has a photo. Without one, a
+            // by-name /Persons/{name}/Images request is a guaranteed 404 (and an error log line),
+            // so the card shows initials instead.
+            let pimg = match ptag.as_deref() {
+                Some(t) if !pid.is_empty() && !t.is_empty() => Some(format!(
+                    "{}/Items/{}/Images/Primary?tag={}&quality=90&maxWidth=400",
+                    clean_server,
+                    urlencoding::encode(&pid),
+                    urlencoding::encode(t)
+                )),
+                _ => None,
             };
 
             people.push(CastMember {
@@ -863,7 +940,7 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
                 member_type: ptype,
                 primary_image_tag: ptag,
                 image_url: pimg,
-                fallback_image_url: Some(fallback),
+                fallback_image_url: None,
             });
         }
     }
@@ -926,18 +1003,18 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str, token: Option<&st
     }
 }
 
-pub fn normalize_season_item(season: &Value, server_url: &str, token: Option<&str>) -> SeasonItem {
+pub fn normalize_season_item(season: &Value, server_url: &str) -> SeasonItem {
     let clean = normalize_server_url(server_url);
     let id = season["Id"].as_str().unwrap_or_default().to_string();
     let name = season["Name"].as_str().unwrap_or("Season").to_string();
     let series_id = season["SeriesId"].as_str().unwrap_or_default().to_string();
     let series_name = season["SeriesName"].as_str().map(|s| s.to_string());
     let season_number = season["IndexNumber"].as_i64().unwrap_or(1) as i32;
-    let overview = season["Overview"].as_str().map(|s| s.to_string());
+    let overview = season["Overview"].as_str().map(plain_text_overview);
     let is_played = season["UserData"]["Played"].as_bool();
     let primary_image_tag = season["ImageTags"]["Primary"].as_str().map(|s| s.to_string());
-    let poster_url = Some(build_image_url(&clean, &id, "Primary", primary_image_tag.as_deref(), Some(600), Some(90), token));
-    let backdrop_url = Some(build_image_url(&clean, &series_id, "Backdrop/0", None, Some(1920), Some(85), token));
+    let poster_url = Some(build_image_url(&clean, &id, "Primary", primary_image_tag.as_deref(), Some(600), Some(90)));
+    let backdrop_url = Some(build_image_url(&clean, &series_id, "Backdrop/0", None, Some(1920), Some(85)));
 
     SeasonItem {
         id,
@@ -1028,6 +1105,18 @@ mod tests {
         let stripped = strip_url_api_key("http://192.168.2.104:8096/Videos/1/stream?Static=true&api_key=SECRET123");
         assert!(!stripped.contains("SECRET123"));
         assert!(!stripped.contains("api_key"));
+        let line = r#"GET http://h/Items/1/Images/Primary?tag=a&api_key=0123abcdEF&x=1 Authorization: MediaBrowser Token="deadbeef99" X-Emby-Token: cafe01 é"#;
+        let red = redact_secrets_in_text(line);
+        assert!(!red.contains("0123abcdEF") && !red.contains("deadbeef99") && !red.contains("cafe01"), "{red}");
+        assert!(red.contains("tag=a&api_key=[REDACTED]&x=1") && red.ends_with(" é"), "{red}");
+        // Modern `ApiKey` spelling is treated as a secret too.
+        assert!(!redact_url_token("http://h:8096/Videos/1/stream?ApiKey=SECRET123").contains("SECRET123"));
+        assert!(!strip_url_api_key("http://h:8096/Videos/1/stream?apikey=SECRET123").contains("SECRET123"));
+        // Image and stream URLs never embed the access token.
+        let img = build_image_url("http://h:8096", "abc", "Primary", Some("t1"), Some(300), Some(90));
+        assert_eq!(img, "http://h:8096/Items/abc/Images/Primary?quality=90&tag=t1&maxWidth=300");
+        let stream = build_stream_url_with_options("http://h:8096", "abc", Some("ms1"), false);
+        assert_eq!(stream, "http://h:8096/Videos/abc/stream?Static=true&MediaSourceId=ms1");
 
         // Ensure "DVD" / "DVDRip" doesn't trigger false HDR badge and missing dimensions stay empty
         let dvd_item = serde_json::json!({
@@ -1042,7 +1131,7 @@ mod tests {
                 }]
             }]
         });
-        let norm = normalize_jellyfin_item(&dvd_item, "http://192.168.2.104:8096", None);
+        let norm = normalize_jellyfin_item(&dvd_item, "http://192.168.2.104:8096");
         assert_eq!(norm.resolution, "480p");
 
         let unknown_dims = serde_json::json!({
@@ -1050,7 +1139,7 @@ mod tests {
             "Name": "Unprobed Movie",
             "Type": "Movie"
         });
-        let norm_unknown = normalize_jellyfin_item(&unknown_dims, "http://192.168.2.104:8096", None);
+        let norm_unknown = normalize_jellyfin_item(&unknown_dims, "http://192.168.2.104:8096");
         assert_eq!(norm_unknown.resolution, "");
 
         let dv_item = serde_json::json!({
@@ -1067,7 +1156,22 @@ mod tests {
                 }]
             }]
         });
-        let norm_dv = normalize_jellyfin_item(&dv_item, "http://192.168.2.104:8096", None);
+        let norm_dv = normalize_jellyfin_item(&dv_item, "http://192.168.2.104:8096");
         assert_eq!(norm_dv.resolution, "4K HDR");
+    }
+
+    #[test]
+    fn overview_html_becomes_plain_text() {
+        assert_eq!(
+            plain_text_overview("as \"cowboys\".<br>Meet Spike.<br/>Source: AnimeNfo<br />Note"),
+            "as \"cowboys\".\nMeet Spike.\nSource: AnimeNfo\nNote"
+        );
+        assert_eq!(plain_text_overview("<p>One</p><p>Two &amp; three</p>"), "One\n\nTwo & three");
+        assert_eq!(plain_text_overview("Tom &amp; Jerry <i>classic</i>"), "Tom & Jerry classic");
+        assert_eq!(plain_text_overview("words: \"[i]Not The End.[/i]\""), "words: \"Not The End.\"");
+        assert_eq!(plain_text_overview("Track [1] stays"), "Track [1] stays");
+        // Not tags: comparisons and stray brackets survive.
+        assert_eq!(plain_text_overview("x < y and 3<4 > 2"), "x < y and 3<4 > 2");
+        assert_eq!(plain_text_overview("  plain text  "), "plain text");
     }
 }

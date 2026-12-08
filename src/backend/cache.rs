@@ -248,7 +248,17 @@ impl CacheManager {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
         }
+        Self::init_connection(conn, dir)
+    }
 
+    /// Fallback cache that lives only for this run, used when the on-disk database can't be opened
+    /// (locked by another instance, corrupt, or unwritable) so the app can still start.
+    pub fn new_in_memory<P: AsRef<Path>>(cache_dir: P) -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_connection(conn, cache_dir.as_ref().to_path_buf())
+    }
+
+    fn init_connection(conn: Connection, dir: PathBuf) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -329,13 +339,12 @@ impl CacheManager {
             self.get_saved_profiles()
                 .ok()
                 .and_then(|mut list| list.drain(..).next())
-        }) {
-            if !sess.server_url.trim().is_empty() {
+        })
+            && !sess.server_url.trim().is_empty() {
                 let migrated = super::normalizer::device_id_for_server(&sess.server_url);
                 let _ = self.set_setting("client_device_id", &migrated);
                 return migrated;
             }
-        }
         let host = super::normalizer::client_host_label()
             .unwrap_or_else(|| "desktop".to_string());
         let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
@@ -637,22 +646,19 @@ impl CacheManager {
         let mut profile_urls = Vec::new();
         if let Ok(mut stmt) =
             conn.prepare("SELECT server_url FROM server_profiles WHERE lower(server_id) = lower(?1)")
-        {
-            if let Ok(rows) = stmt.query_map(params![clean_sid], |row| row.get::<_, String>(0)) {
+            && let Ok(rows) = stmt.query_map(params![clean_sid], |row| row.get::<_, String>(0)) {
                 for r in rows.flatten() {
                     profile_urls.push(r);
                 }
             }
-        }
-        if !profile_urls.is_empty() {
-            if let Ok(all) = Self::load_servers_with_conn(conn) {
+        if !profile_urls.is_empty()
+            && let Ok(all) = Self::load_servers_with_conn(conn) {
                 for srv in all {
                     if srv.id == clean_sid || profile_urls.iter().any(|u| srv.matches_url(u)) {
                         return Some(srv.id);
                     }
                 }
             }
-        }
         None
     }
 
@@ -667,7 +673,7 @@ impl CacheManager {
     ) -> Result<JellyfinServer> {
         let (clean_active, req_local, req_remote) =
             resolve_endpoints_for_write(server, &normalize_server_url(&server.url));
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_lock();
         let all = Self::load_servers_with_conn(&conn)?;
         let sid_hint = jellyfin_server_id
             .map(str::trim)
@@ -705,11 +711,10 @@ impl CacheManager {
             let (prev_local, prev_remote) = prev.normalized_endpoints();
             let merged_local = req_local.or(prev_local);
             let mut merged_remote = req_remote.or(prev_remote);
-            if let (Some(l), Some(r)) = (&merged_local, &merged_remote) {
-                if server_urls_equal(l, r) {
+            if let (Some(l), Some(r)) = (&merged_local, &merged_remote)
+                && server_urls_equal(l, r) {
                     merged_remote = None;
                 }
-            }
             let active_url = if !clean_active.is_empty() {
                 clean_active
             } else if let Some(ref l) = merged_local {
@@ -786,11 +791,10 @@ impl CacheManager {
             .as_deref()
             .map(normalize_server_url)
             .filter(|u| !u.is_empty());
-        if let (Some(l), Some(r)) = (&clean_local, &clean_remote) {
-            if server_urls_equal(l, r) {
+        if let (Some(l), Some(r)) = (&clean_local, &clean_remote)
+            && server_urls_equal(l, r) {
                 clean_remote = None;
             }
-        }
         let fallback_url = normalize_server_url(&server.url);
         let (final_local, final_remote, clean_url) = if clean_local.is_some() || clean_remote.is_some() {
             let active = if !fallback_url.is_empty()
@@ -814,7 +818,7 @@ impl CacheManager {
             )
         };
 
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_lock();
         let all = Self::load_servers_with_conn(&conn)?;
         let prev = all.iter().find(|s| s.id == existing_id).cloned();
 
@@ -1074,8 +1078,8 @@ impl CacheManager {
         if !clean.is_empty() {
             urls.push(clean.clone());
         }
-        if let Ok(servers) = self.get_saved_servers() {
-            if let Some(srv) = servers.into_iter().find(|s| s.matches_url(server_url)) {
+        if let Ok(servers) = self.get_saved_servers()
+            && let Some(srv) = servers.into_iter().find(|s| s.matches_url(server_url)) {
                 let mut extra = vec![srv.url.clone()];
                 if let Some(l) = srv.local_url {
                     extra.push(l);
@@ -1090,7 +1094,6 @@ impl CacheManager {
                     }
                 }
             }
-        }
         urls
     }
 
@@ -1206,6 +1209,16 @@ mod tests {
     use crate::backend::models::{HomeSectionConfig, HomeSectionKind, UiScaleMode};
 
     #[test]
+    fn in_memory_fallback_cache_has_full_schema() {
+        let c = CacheManager::new_in_memory(std::env::temp_dir()).expect("in-memory cache");
+        c.set_setting("k", "v").unwrap();
+        assert_eq!(c.get_setting("k").unwrap().as_deref(), Some("v"));
+        assert!(c.get_saved_servers().unwrap().is_empty());
+        assert!(c.get_saved_profiles().unwrap().is_empty());
+        assert!(c.get_active_session().is_none());
+    }
+
+    #[test]
     fn per_user_home_and_media_prefs_persist_independently() {
         let temp_dir = std::env::temp_dir().join(format!(
             "crustyfin_cache_test_{}_{}",
@@ -1214,8 +1227,10 @@ mod tests {
         ));
         let cache = CacheManager::new(&temp_dir).expect("create temp CacheManager");
 
-        let mut denin_home = UserHomePreferences::default();
-        denin_home.ui_scale = UiScaleMode::Large;
+        let mut denin_home = UserHomePreferences {
+            ui_scale: UiScaleMode::Large,
+            ..Default::default()
+        };
         denin_home.sections = vec![
             HomeSectionConfig {
                 kind: HomeSectionKind::ContinueWatching,
@@ -1238,8 +1253,10 @@ mod tests {
         assert_eq!(loaded_denin.sections[0].kind, HomeSectionKind::ContinueWatching);
         assert_eq!(loaded_denin.sections.len(), HomeSectionKind::all().len());
 
-        let mut denin_media = UserMediaPreferences::default();
-        denin_media.preferred_audio_language = "mal".into();
+        let denin_media = UserMediaPreferences {
+            preferred_audio_language: "mal".into(),
+            ..Default::default()
+        };
         cache
             .set_user_media_prefs("http://192.168.2.104:8096", "user-denin", &denin_media)
             .unwrap();
@@ -1333,8 +1350,10 @@ mod tests {
         assert_eq!(all.len(), 2);
 
         // User prefs saved while on LAN follow the user seamlessly when switching to Remote HTTPS
-        let mut custom_home = UserHomePreferences::default();
-        custom_home.ui_scale = UiScaleMode::Large;
+        let custom_home = UserHomePreferences {
+            ui_scale: UiScaleMode::Large,
+            ..Default::default()
+        };
         cache
             .set_user_home_prefs("http://192.168.2.104:8096", "user-1", &custom_home)
             .unwrap();

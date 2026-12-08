@@ -1414,7 +1414,7 @@ mod tests {
     fn ambient_palette_extracts_warm_amber_olive_and_neutral() {
         // Warm amber BGRA frame (Griselda style: R=215, G=120, B=24 -> [B, G, R, A])
         let mut amber = vec![0u8; 48 * 27 * 4];
-        for px in amber.chunks_exact_mut(4) {
+        for px in amber.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[24, 120, 215, 255]);
         }
         let p_amber = extract_ambient_palette_from_bgra(&amber, 48, 27);
@@ -1425,7 +1425,7 @@ mod tests {
 
         // Dark forest olive BGRA frame (MobLand style: R=44, G=56, B=34)
         let mut olive = vec![0u8; 48 * 27 * 4];
-        for px in olive.chunks_exact_mut(4) {
+        for px in olive.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[34, 56, 44, 255]);
         }
         let p_olive = extract_ambient_palette_from_bgra(&olive, 48, 27);
@@ -1435,7 +1435,7 @@ mod tests {
 
         // Grayscale / monochrome frame -> neutral fallback
         let mut gray = vec![0u8; 48 * 27 * 4];
-        for px in gray.chunks_exact_mut(4) {
+        for px in gray.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[90, 90, 90, 255]);
         }
         let p_gray = extract_ambient_palette_from_bgra(&gray, 48, 27);

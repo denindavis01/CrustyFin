@@ -7,6 +7,7 @@ use std::process::Command;
 
 use super::app_updater::{
     GhReleaseAsset, GhReleaseResponse, app_user_agent, configure_hidden_command, is_newer_semver,
+    read_body_capped, release_download_client, validate_release_asset_url,
 };
 use super::models::MpvEngineSettings;
 
@@ -155,11 +156,10 @@ fn find_system_mpv_binary() -> Option<String> {
     let mut cmd = Command::new("mpv");
     cmd.arg("--version");
     configure_hidden_command(&mut cmd);
-    if let Ok(output) = cmd.output() {
-        if output.status.success() {
+    if let Ok(output) = cmd.output()
+        && output.status.success() {
             return Some("mpv".to_string());
         }
-    }
 
     None
 }
@@ -612,44 +612,115 @@ fn pick_libmpv_windows_asset(assets: &[GhReleaseAsset]) -> Option<&GhReleaseAsse
         })
 }
 
+/// Hard ceiling for an mpv / libmpv release archive (current assets are ~30-70 MB).
+const MAX_MPV_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Download a GitHub release asset: https GitHub hosts only (every redirect hop included) and the
+/// body is never buffered past the size GitHub advertised or [`MAX_MPV_ARCHIVE_BYTES`].
+async fn download_release_archive(release: &MpvReleaseInfo, what: &str) -> Result<Vec<u8>> {
+    let url = validate_release_asset_url(&release.download_url)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(USER_AGENT, HeaderValue::from_static(app_user_agent()));
+    let resp = release_download_client(std::time::Duration::from_secs(300))
+        .get(&url)
+        .headers(headers)
+        .send()
+        .await
+        .with_context(|| format!("Failed downloading {}", what))?;
+    if !resp.status().is_success() {
+        bail!("{} download failed (HTTP {})", what, resp.status());
+    }
+    let cap = release
+        .size_bytes
+        .filter(|n| *n > 0)
+        .map_or(MAX_MPV_ARCHIVE_BYTES, |n| n.min(MAX_MPV_ARCHIVE_BYTES));
+    read_body_capped(resp, cap, what).await
+}
+
+/// True when `head` (the first bytes of a file) is a PE image flagged as a DLL.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_pe_dll_image(head: &[u8]) -> bool {
+    const IMAGE_FILE_DLL: u16 = 0x2000;
+    if head.len() < 0x40 || &head[..2] != b"MZ" {
+        return false;
+    }
+    let pe = u32::from_le_bytes([head[0x3C], head[0x3D], head[0x3E], head[0x3F]]) as usize;
+    let Some(coff_end) = pe.checked_add(24) else {
+        return false;
+    };
+    if head.len() < coff_end || &head[pe..pe + 4] != b"PE\0\0" {
+        return false;
+    }
+    let characteristics = u16::from_le_bytes([head[pe + 22], head[pe + 23]]);
+    characteristics & IMAGE_FILE_DLL != 0
+}
+
+/// Move a fully written and verified `staged` file over `dest` without ever leaving `dest`
+/// truncated. If `dest` is in use (a loaded DLL or running exe can be renamed but not replaced on
+/// Windows) it is moved aside to `<dest>.old` first; the new file takes effect on next load.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn replace_file_atomically(staged: &Path, dest: &Path) -> Result<()> {
+    if std::fs::rename(staged, dest).is_ok() {
+        return Ok(());
+    }
+    let mut old = dest.as_os_str().to_owned();
+    old.push(".old");
+    let old = PathBuf::from(old);
+    let _ = std::fs::remove_file(&old);
+    if dest.exists() {
+        std::fs::rename(dest, &old).with_context(|| {
+            format!("Failed replacing {} (close any player using it and retry)", dest.display())
+        })?;
+    }
+    if let Err(e) = std::fs::rename(staged, dest) {
+        // Put the previous file back so the player keeps working.
+        let _ = std::fs::rename(&old, dest);
+        return Err(e).with_context(|| format!("Failed installing {}", dest.display()));
+    }
+    Ok(())
+}
+
 pub async fn install_or_update_libmpv(release: &MpvReleaseInfo) -> Result<InbuiltLibMpvStatus> {
     #[cfg(target_os = "windows")]
     {
-        let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static(app_user_agent()));
-        let client = crate::http::build_reqwest_client(Some(std::time::Duration::from_secs(300)));
-        let resp = client
-            .get(&release.download_url)
-            .headers(headers)
-            .send()
-            .await
-            .context("Failed downloading official libmpv package")?;
-        if !resp.status().is_success() {
-            bail!("libmpv download failed (HTTP {})", resp.status());
-        }
-        let bytes = resp.bytes().await.context("Failed reading libmpv download")?;
-        let cursor = std::io::Cursor::new(bytes.as_ref());
+        let bytes = download_release_archive(release, "official libmpv package").await?;
+        let cursor = std::io::Cursor::new(bytes.as_slice());
         let mut archive = zip::ZipArchive::new(cursor).context("Invalid libmpv zip archive")?;
 
         let target_dir = managed_mpv_dir();
         std::fs::create_dir_all(&target_dir)?;
+        let out_path = target_dir.join("libmpv-2.dll");
+        let part_path = target_dir.join("libmpv-2.dll.part");
         let mut extracted_dll = false;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
             let name = entry.name().to_string();
             if name.eq_ignore_ascii_case("libmpv-2.dll") || name.ends_with("/libmpv-2.dll") {
-                let out_path = target_dir.join("libmpv-2.dll");
-                let mut f = std::fs::File::create(&out_path).with_context(|| {
-                    format!(
-                        "Failed writing {} (stop inbuilt video playback first and retry)",
-                        out_path.display()
-                    )
-                })?;
                 const MAX_LIBMPV_BYTES: u64 = 256 * 1024 * 1024;
-                let mut limited = (&mut entry).take(MAX_LIBMPV_BYTES + 1);
-                let copied = std::io::copy(&mut limited, &mut f)?;
-                if copied > MAX_LIBMPV_BYTES {
-                    bail!("libmpv archive entry exceeds size safety limit");
+                let staged = (|| -> Result<()> {
+                    let mut f = std::fs::File::create(&part_path)
+                        .with_context(|| format!("Failed writing {}", part_path.display()))?;
+                    let mut limited = (&mut entry).take(MAX_LIBMPV_BYTES + 1);
+                    let copied = std::io::copy(&mut limited, &mut f)?;
+                    if copied > MAX_LIBMPV_BYTES {
+                        bail!("libmpv archive entry exceeds size safety limit");
+                    }
+                    f.sync_all()?;
+                    drop(f);
+                    let mut head = vec![0u8; 4096];
+                    let n = std::fs::File::open(&part_path)?.read(&mut head)?;
+                    if !is_pe_dll_image(&head[..n]) {
+                        bail!("Downloaded libmpv-2.dll is not a valid Windows DLL");
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = staged {
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(e);
+                }
+                if let Err(e) = replace_file_atomically(&part_path, &out_path) {
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(e);
                 }
                 extracted_dll = true;
                 break;
@@ -659,7 +730,7 @@ pub async fn install_or_update_libmpv(release: &MpvReleaseInfo) -> Result<Inbuil
             bail!("Official archive did not contain libmpv-2.dll");
         }
         let _ = std::fs::write(target_dir.join(".libmpv-version"), &release.tag_name);
-        return Ok(detect_libmpv_status());
+        Ok(detect_libmpv_status())
     }
 
     #[cfg(target_os = "macos")]
@@ -741,22 +812,7 @@ pub async fn check_latest_mpv_release() -> Result<MpvReleaseInfo> {
 }
 
 pub async fn install_or_update_mpv(release: &MpvReleaseInfo) -> Result<MpvLocalStatus> {
-    let mut headers = HeaderMap::new();
-    headers.insert(USER_AGENT, HeaderValue::from_static(app_user_agent()));
-
-    let client = crate::http::build_reqwest_client(Some(std::time::Duration::from_secs(300)));
-    let resp = client
-        .get(&release.download_url)
-        .headers(headers)
-        .send()
-        .await
-        .context("Failed downloading MPV archive")?;
-
-    if !resp.status().is_success() {
-        bail!("MPV download failed (HTTP {})", resp.status());
-    }
-
-    let bytes = resp.bytes().await.context("Failed reading MPV download")?;
+    let bytes = download_release_archive(release, "MPV archive").await?;
     let cache_root = crate::backend::cache::default_cache_dir();
     let tmp_dir = cache_root.join("mpv_tmp");
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -837,12 +893,23 @@ fn install_windows_mpv_zip(zip_path: &Path, tmp_dir: &Path) -> Result<()> {
         let src = entry.path();
         let dst = target_dir.join(entry.file_name());
         if src.is_file() {
-            std::fs::copy(&src, &dst).with_context(|| {
-                format!(
-                    "Failed updating {} (close any running MPV player window and retry)",
-                    dst.display()
-                )
-            })?;
+            // Copy next to the destination first so a failed or interrupted update never leaves a
+            // truncated mpv.exe / DLL behind; then swap it in.
+            let mut part = dst.as_os_str().to_owned();
+            part.push(".part");
+            let part = PathBuf::from(part);
+            let res = std::fs::copy(&src, &part)
+                .with_context(|| format!("Failed writing {}", part.display()))
+                .and_then(|_| replace_file_atomically(&part, &dst));
+            if let Err(e) = res {
+                let _ = std::fs::remove_file(&part);
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed updating {} (close any running MPV player window and retry)",
+                        dst.display()
+                    )
+                });
+            }
         }
     }
     Ok(())
@@ -1135,10 +1202,17 @@ pub fn spawn_external_player(
         return Err("Unsupported stream URL scheme for external player".to_string());
     }
     let safe_url = parsed_stream_url.as_str();
+    // Players that can't send HTTP headers (VLC, MPC-HC, PotPlayer, IINA) get the token as a query
+    // parameter. Jellyfin 10.11+/12 only accepts `ApiKey` (the legacy `api_key` returns 401 when
+    // legacy authorization is disabled), so use that spelling. mpv gets an auth header instead.
     let authed_url_for_legacy = match token.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(t) if !parsed_stream_url.query_pairs().any(|(k, _)| k.eq_ignore_ascii_case("api_key")) => {
+        Some(t)
+            if !parsed_stream_url
+                .query_pairs()
+                .any(|(k, _)| crate::backend::normalizer::is_token_query_key(&k)) =>
+        {
             let mut u = parsed_stream_url.clone();
-            u.query_pairs_mut().append_pair("api_key", t);
+            u.query_pairs_mut().append_pair("ApiKey", t);
             u.to_string()
         }
         _ => safe_url.to_string(),
@@ -1163,11 +1237,10 @@ pub fn spawn_external_player(
         "vlc" => {
             let mut cmd = Command::new(&player.path);
             cmd.arg(format!("--meta-title=CrustyFin - {}", title));
-            if let Some(sec) = start_seconds {
-                if sec > 0 {
+            if let Some(sec) = start_seconds
+                && sec > 0 {
                     cmd.arg(format!("--start-time={}", sec));
                 }
-            }
             cmd.arg("--");
             cmd.arg(legacy_url);
             let child = cmd
@@ -1184,12 +1257,11 @@ pub fn spawn_external_player(
         "mpc-hc" => {
             let mut cmd = Command::new(&player.path);
             cmd.arg(legacy_url);
-            if let Some(sec) = start_seconds {
-                if sec > 0 {
+            if let Some(sec) = start_seconds
+                && sec > 0 {
                     cmd.arg("/start");
                     cmd.arg((sec * 1000).to_string());
                 }
-            }
             let child = cmd
                 .spawn()
                 .map_err(|e| format!("Failed launching MPC-HC: {:#}", e))?;
@@ -1231,11 +1303,10 @@ pub fn spawn_external_player(
             } else {
                 let mut cmd = Command::new(&player.path);
                 cmd.arg("--no-stdin");
-                if let Some(sec) = start_seconds {
-                    if sec > 0 {
+                if let Some(sec) = start_seconds
+                    && sec > 0 {
                         cmd.arg(format!("--mpv-start={}", sec));
                     }
-                }
                 cmd.arg("--");
                 cmd.arg(legacy_url);
                 let child = cmd
@@ -1328,6 +1399,8 @@ fn spawn_mpv_at(
     };
     cmd.arg(format!("--hwdec={}", resolved_hwdec));
     cmd.arg(format!("--input-ipc-server={}", ipc_path));
+    // Only Jellyfin streams are ever passed in; never let the ytdl hook spawn yt-dlp from PATH.
+    cmd.arg("--ytdl=no");
     cmd.arg("--cache=yes");
 
     let cache_mb = cache_size.unwrap_or("512");
@@ -1338,35 +1411,30 @@ fn spawn_mpv_at(
         cmd.arg("--audio-spdif=ac3,dts,eac3,truehd,dtshd");
     }
 
-    if let Some(sec) = start_seconds {
-        if sec > 0 {
+    if let Some(sec) = start_seconds
+        && sec > 0 {
             cmd.arg(format!("--start={}", sec));
         }
-    }
 
-    if let Some(aid) = audio_id {
-        if !aid.trim().is_empty() {
+    if let Some(aid) = audio_id
+        && !aid.trim().is_empty() {
             cmd.arg(format!("--aid={}", aid.trim()));
         }
-    }
 
-    if let Some(sid) = subtitle_id {
-        if !sid.trim().is_empty() {
+    if let Some(sid) = subtitle_id
+        && !sid.trim().is_empty() {
             cmd.arg(format!("--sid={}", sid.trim()));
         }
-    }
 
-    if let Some(alang) = audio_lang {
-        if !alang.trim().is_empty() {
+    if let Some(alang) = audio_lang
+        && !alang.trim().is_empty() {
             cmd.arg(format!("--alang={}", alang.trim()));
         }
-    }
 
-    if let Some(slang) = subtitle_lang {
-        if !slang.trim().is_empty() {
+    if let Some(slang) = subtitle_lang
+        && !slang.trim().is_empty() {
             cmd.arg(format!("--slang={}", slang.trim()));
         }
-    }
 
     if let Some(hdr) = header_field {
         cmd.arg(format!("--http-header-fields={}", hdr));
@@ -1391,6 +1459,70 @@ fn spawn_mpv_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_pe(characteristics: u16) -> Vec<u8> {
+        let mut img = vec![0u8; 512];
+        img[..2].copy_from_slice(b"MZ");
+        img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        img[0x80 + 22..0x80 + 24].copy_from_slice(&characteristics.to_le_bytes());
+        img
+    }
+
+    #[test]
+    fn pe_dll_check_accepts_only_dll_images() {
+        assert!(is_pe_dll_image(&fake_pe(0x2022)));
+        assert!(!is_pe_dll_image(&fake_pe(0x0022)), "an exe is not a DLL");
+        assert!(!is_pe_dll_image(b"<html>404</html>"));
+        assert!(!is_pe_dll_image(&[]));
+        let mut bad_offset = fake_pe(0x2022);
+        bad_offset[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(!is_pe_dll_image(&bad_offset), "e_lfanew past the buffer must not panic");
+        let mut truncated = fake_pe(0x2022);
+        truncated.truncate(0x90);
+        assert!(!is_pe_dll_image(&truncated));
+    }
+
+    #[test]
+    fn replace_file_atomically_swaps_in_staged_file() {
+        let dir = std::env::temp_dir().join(format!("crustyfin-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("libmpv-2.dll");
+        let staged = dir.join("libmpv-2.dll.part");
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::write(&staged, b"new").unwrap();
+        replace_file_atomically(&staged, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert!(!staged.exists());
+        // Fresh install (no previous file) works too.
+        std::fs::remove_file(&dest).unwrap();
+        std::fs::write(&staged, b"first").unwrap();
+        replace_file_atomically(&staged, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mpv_downloads_refuse_untrusted_hosts() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for url in [
+            "http://github.com/mpv-player/mpv/releases/download/v1/mpv.zip",
+            "https://evil.example/mpv.zip",
+            "https://user:pw@github.com/mpv.zip",
+        ] {
+            let release = MpvReleaseInfo {
+                tag_name: "v1".into(),
+                asset_name: "mpv.zip".into(),
+                download_url: url.into(),
+                size_bytes: Some(10),
+            };
+            let err = rt
+                .block_on(download_release_archive(&release, "MPV archive"))
+                .expect_err(url);
+            assert!(!format!("{err:#}").contains("HTTP"), "{url} must be refused before any request: {err:#}");
+        }
+    }
 
     #[test]
     fn parses_mpv_version_output() {

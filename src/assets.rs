@@ -49,11 +49,10 @@ pub fn load_bundled_fonts(cx: &mut gpui::App) {
             log::warn!("Missing embedded font: {}", path);
         }
     }
-    if !fonts.is_empty() {
-        if let Err(err) = cx.text_system().add_fonts(fonts) {
+    if !fonts.is_empty()
+        && let Err(err) = cx.text_system().add_fonts(fonts) {
             log::warn!("Failed to register bundled fonts: {err:#}");
         }
-    }
 }
 
 #[cfg(test)]

@@ -263,7 +263,7 @@ impl EditableItemMetadata {
         }
     }
 
-    pub fn into_patched_dto(&self) -> Result<Value, String> {
+    pub fn to_patched_dto(&self) -> Result<Value, String> {
         let trimmed_name = self.name.trim();
         if trimmed_name.is_empty() {
             return Err("Title / Name cannot be empty".to_string());
@@ -476,7 +476,9 @@ pub fn remote_search_target<'a>(
 /// Truncate prose cleanly at a word boundary with `...` so multi-line cards
 /// show complete words without right-edge mid-glyph clipping.
 pub fn truncate_text_at_word(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
+    // Snippets are one paragraph: fold overview line breaks into spaces.
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = flat.as_str();
     if trimmed.chars().count() <= max_chars || max_chars < 8 {
         return trimmed.to_string();
     }
@@ -494,11 +496,10 @@ pub fn parse_remote_search_results(arr: &[Value]) -> Vec<RemoteMetadataSearchRes
             let mut provider_ids = HashMap::new();
             if let Some(obj) = v.get("ProviderIds").and_then(|p| p.as_object()) {
                 for (k, val) in obj {
-                    if let Some(s) = val.as_str() {
-                        if !s.trim().is_empty() {
+                    if let Some(s) = val.as_str()
+                        && !s.trim().is_empty() {
                             provider_ids.insert(k.clone(), s.to_string());
                         }
-                    }
                 }
             }
             RemoteMetadataSearchResult {
@@ -912,7 +913,7 @@ mod tests {
         meta.genres_csv = "Drama, History, War".to_string();
         meta.lock_data = true;
 
-        let patched = meta.into_patched_dto().expect("patch succeeds");
+        let patched = meta.to_patched_dto().expect("patch succeeds");
         assert_eq!(patched["Name"], "Day of Days (Edited)");
         assert_eq!(patched["PremiereDate"], "2001-09-09T00:00:00.0000000Z");
         assert_eq!(patched["ProviderIds"]["Imdb"], "tt9999999");

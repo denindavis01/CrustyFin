@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use crate::ui::widgets::ellipsis_text::ellipsis;
 
 use gpui::{
     CursorStyle, Entity, Hsla, IntoElement, MouseButton, SharedString, div, linear_color_stop,
@@ -503,6 +504,11 @@ fn render_album_grid(
                 )
                 .child(
                     div()
+                        // Definite width: GPUI 0.2.2 caches a nowrap text's first (unbounded)
+                        // measurement, so `truncate()` only gets its ellipsis when the width is
+                        // known up front. Otherwise long titles are hard-clipped mid-glyph.
+                        .w(px(sq_h))
+                        .max_w_full()
                         .flex()
                         .flex_col()
                         .gap(px(2.))
@@ -512,14 +518,14 @@ fn render_album_grid(
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(colors::text_primary())
                                 .truncate()
-                                .child(item.title.clone()),
+                                .child(ellipsis(item.title.clone())),
                         )
                         .child(
                             div()
                                 .text_size(px(11.))
                                 .text_color(colors::text_muted())
                                 .truncate()
-                                .child(subtitle),
+                                .child(ellipsis(subtitle)),
                         ),
                 )
         }))
@@ -635,7 +641,7 @@ fn render_artist_grid(
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(colors::text_primary())
                         .truncate()
-                        .child(artist.name.clone()),
+                        .child(ellipsis(artist.name.clone())),
                 )
         }))
         .into_any_element()
@@ -701,7 +707,7 @@ fn render_genres_grid(
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(colors::text_primary())
                         .truncate()
-                        .child(g.name.clone()),
+                        .child(ellipsis(g.name.clone())),
                 )
                 .child(
                     div()
@@ -857,7 +863,7 @@ fn render_songs_table(
                                     colors::text_primary()
                                 })
                                 .truncate()
-                                .child(track.title.clone()),
+                                .child(ellipsis(track.title.clone())),
                         ),
                 )
                 .when(show_album_col, |row| {
@@ -867,7 +873,7 @@ fn render_songs_table(
                             .text_size(px(12.))
                             .text_color(colors::text_secondary())
                             .truncate()
-                            .child(album_txt),
+                            .child(ellipsis(album_txt)),
                     )
                 })
                 .when(show_artist_col, |row| {
@@ -877,7 +883,7 @@ fn render_songs_table(
                             .text_size(px(12.))
                             .text_color(colors::text_muted())
                             .truncate()
-                            .child(artist_txt),
+                            .child(ellipsis(artist_txt)),
                     )
                 })
                 .child(
@@ -1607,7 +1613,6 @@ mod tests {
                     "AlbumArtist": artist
                 }),
                 "http://127.0.0.1:8096",
-                None,
             )
         };
         let uniform = vec![track("t1", "TOOL"), track("t2", "TOOL")];

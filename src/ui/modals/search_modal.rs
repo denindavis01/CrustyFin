@@ -2,6 +2,7 @@ use gpui::{
     AnimationExt, AppContext, Context, CursorStyle, Entity, Focusable, IntoElement, KeyDownEvent,
     ObjectFit, SharedString, SharedUri, Subscription, Window, div, img, prelude::*, px,
 };
+use crate::ui::widgets::ellipsis_text::ellipsis;
 use std::collections::HashSet;
 
 use crate::backend::models::MediaItem;
@@ -127,8 +128,8 @@ impl Render for QuickSearchModal {
                         this.selected_idx = (this.selected_idx + 1) % count;
                         cx.notify();
                     }
-                } else if k == "up" || k == "ArrowUp" {
-                    if count > 0 {
+                } else if (k == "up" || k == "ArrowUp")
+                    && count > 0 {
                         this.selected_idx = if this.selected_idx == 0 {
                             count - 1
                         } else {
@@ -136,7 +137,6 @@ impl Render for QuickSearchModal {
                         };
                         cx.notify();
                     }
-                }
             }))
             .child(
                 div()
@@ -303,7 +303,7 @@ impl Render for QuickSearchModal {
                                                     .font_weight(gpui::FontWeight::BOLD)
                                                     .text_color(colors::text_primary())
                                                     .truncate()
-                                                    .child(item.title.clone()),
+                                                    .child(ellipsis(item.title.clone())),
                                             )
                                             .when(!item.genres.is_empty(), |col| {
                                                 col.child(
@@ -311,7 +311,7 @@ impl Render for QuickSearchModal {
                                                         .text_size(px(11.))
                                                         .text_color(colors::text_muted())
                                                         .truncate()
-                                                        .child(item.genres.join(" • ")),
+                                                        .child(ellipsis(item.genres.join(" • "))),
                                                 )
                                             }),
                                     )

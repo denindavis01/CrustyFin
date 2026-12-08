@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use std::cell::Cell;
+use crate::ui::widgets::ellipsis_text::ellipsis;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -279,7 +280,7 @@ impl InbuiltPlayerView {
                         return;
                     }
 
-                    if new_seq != this.last_frame_seq || pos_changed || ticks % 15 == 0 {
+                    if new_seq != this.last_frame_seq || pos_changed || ticks.is_multiple_of(15) {
                         cx.notify();
                     }
                 });
@@ -422,11 +423,10 @@ impl InbuiltPlayerView {
         cx: &mut Context<Self>,
     ) {
         self.touch_activity();
-        if let Some(cur) = self.session.as_ref() {
-            if cur.item.id == ep.id {
+        if let Some(cur) = self.session.as_ref()
+            && cur.item.id == ep.id {
                 return;
             }
-        }
 
         let req_opt = self.app_state.read(cx).build_inbuilt_playback_request(
             &ep,
@@ -484,7 +484,7 @@ impl InbuiltPlayerView {
             }
             Err(e) => {
                 self.app_state.update(cx, |s, cx| {
-                    s.show_toast(format!("Failed switching episode: {:#}", e), true, cx);
+                    s.show_toast(format!("Failed switching episode: {}", crate::backend::jellyfin::user_facing_error(&e)), true, cx);
                 });
                 self.close_player(Some(window), cx);
             }
@@ -524,7 +524,7 @@ impl InbuiltPlayerView {
             if let Err(err) = open_pip_window(state_entity.clone(), sess.clone(), main_handle, app)
             {
                 state_entity.update(app, |s, cx| {
-                    s.show_toast(format!("Failed opening PiP: {:#}", err), true, cx);
+                    s.show_toast(format!("Failed opening PiP: {}", crate::backend::jellyfin::user_facing_error(&err)), true, cx);
                     s.activate_inbuilt_session(sess, cx);
                 });
             }
@@ -619,14 +619,13 @@ impl InbuiltPlayerView {
         if let Some(sess) = self.session.as_ref() {
             sess.player.set_target_size(vp_w, vp_h);
             let seq = sess.player.frame_seq();
-            if seq != self.last_frame_seq {
-                if let Some(RawVideoFrame {
+            if seq != self.last_frame_seq
+                && let Some(RawVideoFrame {
                     width,
                     height,
                     bgra,
                 }) = sess.player.take_latest_frame()
-                {
-                    if let Some(buf) =
+                    && let Some(buf) =
                         ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, bgra)
                     {
                         let next_img =
@@ -636,8 +635,6 @@ impl InbuiltPlayerView {
                         }
                         self.last_frame_seq = seq;
                     }
-                }
-            }
         }
     }
 
@@ -649,11 +646,10 @@ impl InbuiltPlayerView {
         }
         let rel = ((f32::from(mouse_x - bounds.origin.x)) / w).clamp(0.0, 1.0) as f64;
         let dur = self.snapshot.duration_secs.max(0.0);
-        if dur > 0.1 {
-            if let Some(sess) = self.session.as_ref() {
+        if dur > 0.1
+            && let Some(sess) = self.session.as_ref() {
                 sess.player.seek_absolute(rel * dur);
             }
-        }
     }
 
     fn hover_time_at_mouse_x(&self, mouse_x: Pixels) -> Option<f64> {
@@ -838,10 +834,9 @@ impl Focusable for InbuiltPlayerView {
 
 impl Render for InbuiltPlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.focus_handle.is_focused(window) {
-            if self.app_state.read(cx).active_modal.is_none() {
+        if !self.focus_handle.is_focused(window)
+            && self.app_state.read(cx).active_modal.is_none() {
             self.focus_handle.focus(window);
-        }
         }
 
         self.pull_pending_frame(window, cx);
@@ -959,11 +954,10 @@ impl Render for InbuiltPlayerView {
                             this.touch_activity();
                             this.focus_handle.focus(window);
                             if ev.click_count >= 2 {
-                                if let Some(was_paused) = this.pre_dblclick_paused.take() {
-                                    if let Some(sess) = this.session.as_ref() {
+                                if let Some(was_paused) = this.pre_dblclick_paused.take()
+                                    && let Some(sess) = this.session.as_ref() {
                                         sess.player.set_paused(was_paused);
                                     }
-                                }
                                 window.toggle_fullscreen();
                             } else if this.subtitles_menu_open
                                 || this.audio_menu_open
@@ -1180,7 +1174,7 @@ impl Render for InbuiltPlayerView {
                                         .text_size(px(metrics.s(19.)))
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(colors::white())
-                                        .child(top_title),
+                                        .child(ellipsis(top_title)),
                                 )
                                 .when_some(top_subtitle, |col, sub| {
                                     col.child(
@@ -1189,7 +1183,7 @@ impl Render for InbuiltPlayerView {
                                             .text_size(px(metrics.s(14.5)))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(gpui::rgba(0xFFFFFFB8))
-                                            .child(sub),
+                                            .child(ellipsis(sub)),
                                     )
                                 }),
                         )
@@ -1863,7 +1857,7 @@ impl InbuiltPlayerView {
                                 }
                                 cx.notify();
                             }))
-                            .child(div().min_w_0().truncate().child(label))
+                            .child(div().min_w_0().truncate().child(ellipsis(label)))
                             .when(active, |d| {
                                 d.child(icon(IconName::Check, 13., colors::white()))
                             })
@@ -2228,7 +2222,7 @@ impl InbuiltPlayerView {
                                 }
                                 cx.notify();
                             }))
-                            .child(div().min_w_0().truncate().child(label))
+                            .child(div().min_w_0().truncate().child(ellipsis(label)))
                             .when(active, |d| {
                                 d.child(icon(IconName::Check, 13., colors::white()))
                             })
@@ -2449,7 +2443,7 @@ impl InbuiltPlayerView {
                                                 this.touch_activity();
                                                 this.load_drawer_season(sid.clone(), cx);
                                             }))
-                                            .child(div().truncate().child(s.name.clone()))
+                                            .child(div().truncate().child(ellipsis(s.name.clone())))
                                             .when(is_cur, |d| {
                                                 d.child(icon(IconName::Check, 12., colors::white()))
                                             })
@@ -2647,7 +2641,7 @@ impl InbuiltPlayerView {
                                             .text_size(px(metrics.s(13.)))
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(colors::white())
-                                            .child(ep.title),
+                                            .child(ellipsis(ep.title)),
                                     )
                                     .child(
                                         div()
@@ -2736,7 +2730,6 @@ fn render_paused_showcase(
                     None,
                     Some(900),
                     Some(92),
-                    Some(&sess.token),
                 ))
             } else {
                 None
@@ -3175,7 +3168,7 @@ fn render_stream_info_popover(
                         .text_size(px(10.5))
                         .text_color(colors::text_muted())
                         .truncate()
-                        .child(file_path),
+                        .child(ellipsis(file_path)),
                 )
                 .child(
                     div()
@@ -3278,7 +3271,7 @@ impl InbuiltPipView {
                         return;
                     }
 
-                    if new_seq != this.last_frame_seq || pos_changed || ticks % 20 == 0 {
+                    if new_seq != this.last_frame_seq || pos_changed || ticks.is_multiple_of(20) {
                         cx.notify();
                     }
                 });
@@ -3314,14 +3307,13 @@ impl InbuiltPipView {
         if let Some(sess) = self.session.as_ref() {
             sess.player.set_target_size(vp_w, vp_h);
             let seq = sess.player.frame_seq();
-            if seq != self.last_frame_seq {
-                if let Some(RawVideoFrame {
+            if seq != self.last_frame_seq
+                && let Some(RawVideoFrame {
                     width,
                     height,
                     bgra,
                 }) = sess.player.take_latest_frame()
-                {
-                    if let Some(buf) =
+                    && let Some(buf) =
                         ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, bgra)
                     {
                         let next_img =
@@ -3331,8 +3323,6 @@ impl InbuiltPipView {
                         }
                         self.last_frame_seq = seq;
                     }
-                }
-            }
         }
     }
 
@@ -3372,8 +3362,8 @@ impl InbuiltPipView {
             cx.drop_image(img, window);
         }
         let mut stale_win = self.app_state.read(cx).active_pip_window;
-        if !self.transferred_back {
-            if let Some(sess) = self.session.take() {
+        if !self.transferred_back
+            && let Some(sess) = self.session.take() {
                 let live_snap = merge_player_snapshot(&self.snapshot, &sess);
                 stale_win = self.app_state.update(cx, |state, cx| {
                     state.active_pip_session = None;
@@ -3385,14 +3375,12 @@ impl InbuiltPipView {
                     w
                 });
             }
-        }
-        if !has_win {
-            if let Some(h) = stale_win {
+        if !has_win
+            && let Some(h) = stale_win {
                 cx.defer(move |app| {
                     let _ = h.update(app, |_, win, _| win.remove_window());
                 });
             }
-        }
     }
 
     pub fn on_external_window_release(&mut self, state: &mut CrustyFinState, cx: &mut Context<CrustyFinState>) {
@@ -3416,11 +3404,10 @@ impl InbuiltPipView {
         let w = f32::from(bounds.size.width).max(1.0);
         let rel = ((f32::from(mouse_x - bounds.origin.x)) / w).clamp(0.0, 1.0) as f64;
         let dur = self.snapshot.duration_secs.max(0.0);
-        if dur > 0.1 {
-            if let Some(sess) = self.session.as_ref() {
+        if dur > 0.1
+            && let Some(sess) = self.session.as_ref() {
                 sess.player.seek_absolute(rel * dur);
             }
-        }
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -3579,7 +3566,7 @@ impl Render for InbuiltPipView {
                                         .text_size(px(11.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(gpui::rgba(0xFFFFFFD8))
-                                        .child(compact_title),
+                                        .child(ellipsis(compact_title)),
                                 )
                             }),
                     )
@@ -3976,7 +3963,7 @@ fn info_cell(label: &'static str, value: String) -> impl IntoElement {
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(colors::white())
                 .truncate()
-                .child(value),
+                .child(ellipsis(value)),
         )
 }
 
@@ -4177,12 +4164,12 @@ impl Element for BoundsTracker {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.position = gpui::Position::Absolute;
-        style.inset.top = px(0.).into();
-        style.inset.bottom = px(0.).into();
-        style.inset.left = px(0.).into();
-        style.inset.right = px(0.).into();
+        let zero: gpui::Length = px(0.).into();
+        let style = Style {
+            position: gpui::Position::Absolute,
+            inset: gpui::Edges { top: zero, right: zero, bottom: zero, left: zero },
+            ..Default::default()
+        };
         (window.request_layout(style, [], cx), ())
     }
 

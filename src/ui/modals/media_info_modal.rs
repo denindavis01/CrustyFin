@@ -1,4 +1,5 @@
 use gpui::{AnimationExt, ClipboardItem, Context, CursorStyle, Entity, IntoElement, Window, div, prelude::*, px};
+use crate::ui::widgets::ellipsis_text::ellipsis;
 
 use crate::backend::models::MediaItem;
 use crate::ui::app_state::CrustyFinState;
@@ -60,7 +61,7 @@ impl MediaInfoModal {
                         this.error_msg = None;
                     }
                     Err(e) => {
-                        this.error_msg = Some(format!("Failed loading media info: {:#}", e));
+                        this.error_msg = Some(format!("Failed loading media info: {}", crate::backend::jellyfin::user_facing_error(&e)));
                     }
                 }
                 cx.notify();
@@ -131,10 +132,10 @@ impl Render for MediaInfoModal {
                                             .font_weight(gpui::FontWeight::BLACK)
                                             .text_color(colors::text_primary())
                                             .child(
-                                                self.details
+                                                ellipsis(self.details
                                                     .as_ref()
                                                     .map(|d| format!("Media Info — {}", d.title))
-                                                    .unwrap_or_else(|| "Media Info".into()),
+                                                    .unwrap_or_else(|| "Media Info".into())),
                                             ),
                                     ),
                             )
@@ -293,7 +294,7 @@ impl Render for MediaInfoModal {
                                                             .text_size(px(11.))
                                                             .text_color(colors::text_secondary())
                                                             .truncate()
-                                                            .child(path_str),
+                                                            .child(ellipsis(path_str)),
                                                     )
                                                     .when_some(path_copy, |row, p_copy| {
                                                         row.child(
@@ -358,9 +359,9 @@ impl Render for MediaInfoModal {
                                                                 .font_weight(gpui::FontWeight::BOLD)
                                                                 .text_color(colors::text_primary())
                                                                 .child(
-                                                                    v.display_title
+                                                                    ellipsis(v.display_title
                                                                         .clone()
-                                                                        .unwrap_or_else(|| v.codec.to_uppercase()),
+                                                                        .unwrap_or_else(|| v.codec.to_uppercase())),
                                                                 ),
                                                         )
                                                         .child(
@@ -415,9 +416,9 @@ impl Render for MediaInfoModal {
                                                                         .text_color(colors::text_primary())
                                                                         .truncate()
                                                                         .child(
-                                                                            a.display_title
+                                                                            ellipsis(a.display_title
                                                                                 .clone()
-                                                                                .unwrap_or_else(|| a.codec.to_uppercase()),
+                                                                                .unwrap_or_else(|| a.codec.to_uppercase())),
                                                                         ),
                                                                 )
                                                                 .child(
@@ -472,10 +473,10 @@ impl Render for MediaInfoModal {
                                                                         .text_color(colors::text_primary())
                                                                         .truncate()
                                                                         .child(
-                                                                            s.display_title
+                                                                            ellipsis(s.display_title
                                                                                 .clone()
                                                                                 .or(s.language.clone())
-                                                                                .unwrap_or_else(|| "Subtitle".into()),
+                                                                                .unwrap_or_else(|| "Subtitle".into())),
                                                                         ),
                                                                 )
                                                                 .child(

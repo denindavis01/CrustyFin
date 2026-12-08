@@ -48,8 +48,11 @@ pub fn render_context_menu(
         })
         .unwrap_or(false);
     let menu_w = px(224.);
-    let optional_rows = (show_media_info as u8) + (!hide_copy_url as u8);
-    let menu_h = px(168. + f32::from(optional_rows) * 40.);
+    // Editing images/metadata, Identify and Refresh need an administrator; for other users the
+    // server answers 403, so only offer them when the account isn't known to be a regular user.
+    let show_admin = state.user_is_admin != Some(false);
+    let rows = if show_admin { 4u8 } else { 0 } + (show_media_info as u8) + (!hide_copy_url as u8);
+    let menu_h = px(8. + f32::from(rows.max(1)) * 40.);
     let panel_bg = ambient
         .map(|a| a.popover_bg())
         .unwrap_or_else(colors::popover_bg);
@@ -71,7 +74,6 @@ pub fn render_context_menu(
                 .as_ref()
                 .and_then(|s| s.first())
                 .map(|s| s.id.as_str()),
-            None,
             is_audio,
         )
     });
@@ -118,7 +120,17 @@ pub fn render_context_menu(
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-            .child(ctx_row(
+                .when(rows == 0, |col| {
+                    col.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(9.))
+                            .text_size(px(12.))
+                            .text_color(colors::text_muted())
+                            .child("No actions available"),
+                    )
+                })
+                .when(show_admin, |col| col.child(ctx_row(
                     "ctx-edit-images",
                     IconName::Image,
                     "Edit images",
@@ -139,8 +151,8 @@ pub fn render_context_menu(
                             });
                         }
                     },
-                ))
-                .child(ctx_row(
+                )))
+                .when(show_admin, |col| col.child(ctx_row(
                     "ctx-edit-metadata",
                     IconName::Edit3,
                     "Edit metadata",
@@ -162,8 +174,8 @@ pub fn render_context_menu(
                             });
                         }
                     },
-                ))
-                .child(ctx_row(
+                )))
+                .when(show_admin, |col| col.child(ctx_row(
                     "ctx-identify",
                     IconName::Search,
                     "Identify",
@@ -185,7 +197,7 @@ pub fn render_context_menu(
                             });
                         }
                     },
-                ))
+                )))
                 .when(show_media_info, |col| {
                     let st = entity.clone();
                     let item_id = item.id.clone();
@@ -202,7 +214,7 @@ pub fn render_context_menu(
                         },
                     ))
                 })
-                .child(ctx_row(
+                .when(show_admin, |col| col.child(ctx_row(
                     "ctx-refresh-meta",
                     IconName::RefreshCw,
                     "Refresh metadata",
@@ -216,9 +228,11 @@ pub fn render_context_menu(
                             });
                         }
                     },
-                ))
+                )))
                 .when(!hide_copy_url, |col| {
-                    col.child(div().h(px(1.)).my(px(4.)).bg(colors::border_subtle()))
+                    col.when(show_admin || show_media_info, |col| {
+                        col.child(div().h(px(1.)).my(px(4.)).bg(colors::border_subtle()))
+                    })
                         .child(ctx_row(
                             "ctx-copy-url",
                             IconName::Copy,

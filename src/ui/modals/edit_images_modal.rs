@@ -2,6 +2,7 @@ use gpui::{
     AnimationExt, AppContext, Context, CursorStyle, Entity, IntoElement, ObjectFit, SharedString,
     SharedUri, Window, div, img, prelude::*, px,
 };
+use crate::ui::widgets::ellipsis_text::ellipsis;
 use std::collections::HashSet;
 
 use crate::backend::{
@@ -121,7 +122,7 @@ impl EditImagesModal {
                     }
                     Err(e) => {
                         this.app_state.update(cx, |s, cx| {
-                            s.show_toast(format!("Failed loading local images: {:#}", e), true, cx);
+                            s.show_toast(format!("Failed loading local images: {}", crate::backend::jellyfin::user_facing_error(&e)), true, cx);
                         });
                     }
                 }
@@ -181,7 +182,7 @@ impl EditImagesModal {
                     Err(e) => {
                         this.remote_images.clear();
                         this.app_state.update(cx, |s, cx| {
-                            s.show_toast(format!("Failed searching remote artwork: {:#}", e), true, cx);
+                            s.show_toast(format!("Failed searching remote artwork: {}", crate::backend::jellyfin::user_facing_error(&e)), true, cx);
                         });
                     }
                 }
@@ -279,7 +280,7 @@ impl EditImagesModal {
                     }
                     Err(e) => {
                         this.app_state.update(cx, |s, cx| {
-                            s.show_toast(format!("Failed deleting image: {:#}", e), true, cx);
+                            s.show_toast(format!("Failed deleting image: {}", crate::backend::jellyfin::user_facing_error(&e)), true, cx);
                         });
                     }
                 }
@@ -370,7 +371,7 @@ impl Render for EditImagesModal {
                                             .text_size(px(17.))
                                             .font_weight(gpui::FontWeight::BLACK)
                                             .text_color(colors::text_primary())
-                                            .child(format!("Edit Images — {}", self.item_name)),
+                                            .child(ellipsis(format!("Edit Images — {}", self.item_name))),
                                     ),
                             )
                             .child(
@@ -604,8 +605,8 @@ impl EditImagesModal {
                             .children(standard.into_iter().map(|img_item| {
                                 let itype = img_item.image_type.clone();
                                 let preview = format!(
-                                    "{}/Items/{}/Images/{}?quality=90&maxWidth=600&api_key={}&v={}",
-                                    clean, self.item_id, itype, sess.token, self.cache_bust
+                                    "{}/Items/{}/Images/{}?quality=90&maxWidth=600&v={}",
+                                    clean, self.item_id, itype, self.cache_bust
                                 );
                                 let itype_s = itype.clone();
                                 let itype_d = itype.clone();
@@ -748,8 +749,8 @@ impl EditImagesModal {
                             .children(backdrops.into_iter().map(|bd| {
                                 let b_idx = bd.image_index.unwrap_or(0);
                                 let preview = format!(
-                                    "{}/Items/{}/Images/Backdrop/{}?quality=85&maxWidth=800&api_key={}&v={}",
-                                    clean, self.item_id, b_idx, sess.token, self.cache_bust
+                                    "{}/Items/{}/Images/Backdrop/{}?quality=85&maxWidth=800&v={}",
+                                    clean, self.item_id, b_idx, self.cache_bust
                                 );
                                 div()
                                     .p(px(10.))
@@ -973,7 +974,7 @@ impl EditImagesModal {
                                                             .font_weight(gpui::FontWeight::BOLD)
                                                             .text_color(colors::text_primary())
                                                             .truncate()
-                                                            .child(prov.clone().unwrap_or_else(|| "Provider".into())),
+                                                            .child(ellipsis(prov.clone().unwrap_or_else(|| "Provider".into()))),
                                                     )
                                                     .child(
                                                         div()

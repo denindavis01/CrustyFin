@@ -39,14 +39,55 @@ pub fn build_reqwest_client_with_redirect(
     request_timeout: Option<Duration>,
     follow_redirects: bool,
 ) -> reqwest::Client {
+    let policy = if follow_redirects {
+        reqwest::redirect::Policy::default()
+    } else {
+        reqwest::redirect::Policy::none()
+    };
+    build_reqwest_client_with_policy(request_timeout, policy)
+}
+
+/// Client for credentialed Jellyfin API calls.
+///
+/// Redirects are followed only within the same host (an `http`→`https` upgrade is fine) and never
+/// from `https` down to `http`. reqwest strips the standard `Authorization` header on cross-host
+/// redirects but not custom headers such as `X-Emby-Authorization`, which also carries the token,
+/// so cross-host hops are refused outright.
+pub fn build_api_client(request_timeout: Option<Duration>) -> reqwest::Client {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let Some(prev) = attempt.previous().last() else {
+            return attempt.follow();
+        };
+        let next = attempt.url();
+        let same_host = match (next.host_str(), prev.host_str()) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+        let downgrade = prev.scheme() == "https" && next.scheme() != "https";
+        if same_host && !downgrade {
+            attempt.follow()
+        } else {
+            attempt.error("refusing cross-origin redirect for an authenticated request")
+        }
+    });
+    build_reqwest_client_with_policy(request_timeout, policy)
+}
+
+/// Like [`build_reqwest_client`] but with an explicit redirect policy, e.g. one that refuses
+/// cross-origin hops (API calls carrying credentials) or pins trusted hosts (updater downloads).
+pub fn build_reqwest_client_with_policy(
+    request_timeout: Option<Duration>,
+    redirect_policy: reqwest::redirect::Policy,
+) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("CrustyFin/", env!("CARGO_PKG_VERSION")))
         .pool_max_idle_per_host(16)
         .connect_timeout(Duration::from_secs(5))
-        .dns_resolver(Arc::new(PreferIpv4Resolver));
-    if !follow_redirects {
-        builder = builder.redirect(reqwest::redirect::Policy::none());
-    }
+        .dns_resolver(Arc::new(PreferIpv4Resolver))
+        .redirect(redirect_policy);
     if let Some(t) = request_timeout {
         builder = builder.timeout(t);
     }
@@ -54,6 +95,66 @@ pub fn build_reqwest_client_with_redirect(
         log::error!("Failed constructing hardened reqwest client ({err:#}); falling back");
         reqwest::Client::new()
     })
+}
+
+// --- Transient image failure tracking ---------------------------------------------------------
+//
+// GPUI's image caches memoise failed loads for the life of the cache, so an image that failed
+// while the server was briefly unreachable would stay blank until restart. The image client
+// records URIs that failed for transient reasons (network error, 5xx, 408, 429; never 404), and
+// once any request to a server succeeds again the UI evicts those entries so they reload.
+
+const MAX_TRACKED_IMAGE_FAILURES: usize = 4096;
+static TRANSIENT_IMAGE_FAILURES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+static IMAGE_RETRY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn is_transient_status(code: u16) -> bool {
+    code >= 500 || code == 408 || code == 429
+}
+
+fn record_transient_image_failure(uri: &str) {
+    let mut set = TRANSIENT_IMAGE_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    if set.len() < MAX_TRACKED_IMAGE_FAILURES {
+        set.insert(uri.to_string());
+    }
+}
+
+static NETWORK_TROUBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record that a request failed at the transport level (refused, timed out, DNS...). The UI's
+/// connectivity monitor then probes the active server to decide whether it is really offline.
+pub fn note_network_trouble() {
+    NETWORK_TROUBLE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Return (and clear) whether any transport failure was seen since the last call.
+pub fn take_network_trouble() -> bool {
+    NETWORK_TROUBLE.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// Call after any successful server response: arms a retry of images that failed transiently.
+pub fn note_server_reachable() {
+    let pending = !TRANSIENT_IMAGE_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty();
+    if pending {
+        IMAGE_RETRY_READY.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// If the server has been reachable again since images failed, return (and forget) their URIs so
+/// the caller can evict them from the image caches.
+pub fn take_retryable_image_failures() -> Vec<String> {
+    if !IMAGE_RETRY_READY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return Vec::new();
+    }
+    TRANSIENT_IMAGE_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain()
+        .collect()
 }
 
 pub struct ReqwestHttpClient {
@@ -112,11 +213,10 @@ impl HttpClient for ReqwestHttpClient {
 
             let mut builder = client.request(method, &uri);
             for (name, val) in req.headers() {
-                if let Ok(rn) = reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()) {
-                    if let Ok(rv) = reqwest::header::HeaderValue::from_bytes(val.as_bytes()) {
+                if let Ok(rn) = reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes())
+                    && let Ok(rv) = reqwest::header::HeaderValue::from_bytes(val.as_bytes()) {
                         builder = builder.header(rn, rv);
                     }
-                }
             }
 
             let mut body_bytes = Vec::new();
@@ -134,7 +234,19 @@ impl HttpClient for ReqwestHttpClient {
                 builder = builder.body(body_bytes);
             }
 
-            let resp = builder.send().await?;
+            let resp = match builder.send().await {
+                Ok(r) => r,
+                Err(err) => {
+                    record_transient_image_failure(&uri);
+                    note_network_trouble();
+                    return Err(err.into());
+                }
+            };
+            if is_transient_status(resp.status().as_u16()) {
+                record_transient_image_failure(&uri);
+            } else if resp.status().is_success() {
+                note_server_reachable();
+            }
             let status = http_client::StatusCode::from_u16(resp.status().as_u16())?;
             let mut resp_builder = Response::builder().status(status);
             for (k, v) in resp.headers() {
@@ -168,5 +280,61 @@ mod tests {
         sort_addrs_prefer_ipv4(&mut addrs);
 
         assert_eq!(addrs, vec![v4_a, v4_b, v6_a, v6_b]);
+    }
+
+    /// Minimal one-shot HTTP server on 127.0.0.1: replies with `response` and reports the request head.
+    fn one_shot_server(response: String) -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+                let _ = sock.write_all(response.as_bytes());
+            }
+        });
+        (port, rx)
+    }
+
+    fn redirect_to(location: &str) -> String {
+        format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    const OK_RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+    #[test]
+    fn api_client_follows_same_host_but_refuses_cross_host_redirects() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let send = |url: String| {
+            rt.block_on(async {
+                build_api_client(Some(Duration::from_secs(5)))
+                    .get(url)
+                    .header("X-Emby-Authorization", "MediaBrowser Token=\"secret\"")
+                    .send()
+                    .await
+            })
+        };
+
+        // Same host (different port): followed, and the target sees the request.
+        let (b_port, b_rx) = one_shot_server(OK_RESPONSE.to_string());
+        let (a_port, _a_rx) = one_shot_server(redirect_to(&format!("http://127.0.0.1:{b_port}/next")));
+        let resp = send(format!("http://127.0.0.1:{a_port}/start")).expect("same-host redirect followed");
+        assert_eq!(resp.status().as_u16(), 200);
+        assert!(b_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+
+        // Different host name: refused before the token header can reach the other host.
+        let (c_port, c_rx) = one_shot_server(OK_RESPONSE.to_string());
+        let (d_port, _d_rx) = one_shot_server(redirect_to(&format!("http://localhost:{c_port}/steal")));
+        assert!(send(format!("http://127.0.0.1:{d_port}/start")).is_err());
+        assert!(c_rx.recv_timeout(Duration::from_millis(500)).is_err(), "cross-host target was contacted");
     }
 }

@@ -14,7 +14,10 @@ pub fn runtime() -> &'static Runtime {
     })
 }
 
-pub async fn run_tokio<F, T>(future: F) -> T
+/// Run `future` on the shared Tokio runtime and await its output from any executor.
+///
+/// Returns `Err` if the task panicked (the panic itself is reported by the panic hook).
+pub async fn try_run_tokio<F, T>(future: F) -> anyhow::Result<T>
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
@@ -25,5 +28,44 @@ where
         let out = future.await;
         let _ = tx.send(out);
     });
-    rx.await.expect("Tokio worker task panicked or dropped")
+    rx.await
+        .map_err(|_| anyhow::anyhow!("background task panicked or was cancelled"))
+}
+
+/// Like [`try_run_tokio`], for callers that have no error path.
+///
+/// A panic in a backend task must not take the UI down with it: instead of re-panicking on the UI
+/// thread (which aborts the whole app on Windows), the awaiting task is parked forever and dropped
+/// with its owner. The operation simply never completes; the panic is logged and written to
+/// `crash.log` by the panic hook installed in `main`.
+pub async fn run_tokio<F, T>(future: F) -> T
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    match try_run_tokio(future).await {
+        Ok(out) => out,
+        Err(err) => {
+            log::error!("{err}; abandoning the dependent UI task");
+            std::future::pending::<T>().await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panicking_task_surfaces_as_error_instead_of_panicking_the_caller() {
+        let res = futures::executor::block_on(try_run_tokio(async {
+            if std::hint::black_box(true) {
+                panic!("boom from a backend task");
+            }
+            1u8
+        }));
+        assert!(res.is_err());
+        let ok = futures::executor::block_on(try_run_tokio(async { 7u8 }));
+        assert_eq!(ok.unwrap(), 7);
+    }
 }

@@ -6,24 +6,30 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+# Build jobs only read the repo and public mpv releases; only publish-release may write.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # Bundled mpv is pinned and verified. To bump, update the tag and every SHA-256 below from
+  # `gh api repos/mpv-player/mpv/releases/tags/<tag> --jq '.assets[] | {name, digest}'`.
+  MPV_TAG: v0.42.0
+  MPV_WIN_SHA256: 8dd69cbab079086765fa5d873c09513b2834b85d146c1301718a757e8c0595ef
 
 jobs:
   build-windows:
     name: Windows (x86_64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run unit tests
         run: cargo test --locked
@@ -36,9 +42,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           New-Item -ItemType Directory -Path dist\mpv_win\extracted -Force | Out-Null
-          gh release download --repo mpv-player/mpv --pattern "mpv-v*-x86_64-pc-windows-msvc.zip" --dir dist\mpv_win --clobber
-          $zip = Get-ChildItem dist\mpv_win\*.zip | Where-Object { $_.Name -notmatch "pdb" } | Select-Object -First 1
-          if (-not $zip) { throw "Failed to locate Windows MPV archive" }
+          $asset = "mpv-$($env:MPV_TAG)-x86_64-pc-windows-msvc.zip"
+          gh release download $env:MPV_TAG --repo mpv-player/mpv --pattern $asset --dir dist\mpv_win --clobber
+          $zip = Get-Item (Join-Path dist\mpv_win $asset)
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zip.FullName).Hash.ToLowerInvariant()
+          if ($hash -ne $env:MPV_WIN_SHA256) { throw "SHA-256 mismatch for ${asset}: got $hash" }
           Expand-Archive -Path $zip.FullName -DestinationPath dist\mpv_win\extracted -Force
 
       - name: Package Windows artifacts
@@ -53,7 +61,7 @@ jobs:
           }
           Compress-Archive -Path dist\win_pkg\* -DestinationPath dist\CrustyFin-windows-x86_64.zip -Force
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: CrustyFin-windows-x86_64
           path: |
@@ -69,14 +77,16 @@ jobs:
         include:
           - rust_target: aarch64-apple-darwin
             arch_label: arm64
-            mpv_pattern: "mpv-v*-macos-15-arm.zip"
+            mpv_asset_suffix: macos-15-arm
+            mpv_sha256: be1b8d2445e6880860869c080b8710dee189721f1fa4689840db6a2c10d7be69
           - rust_target: x86_64-apple-darwin
             arch_label: x64
-            mpv_pattern: "mpv-v*-macos-15-intel.zip"
+            mpv_asset_suffix: macos-15-intel
+            mpv_sha256: 2d2f34350ff844b6014c35f21ca142937275e19c0c673150a8564fcd2f3bfa14
     env:
       MACOSX_DEPLOYMENT_TARGET: '12.0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Ensure Xcode Metal toolchain is active
         run: |
@@ -86,11 +96,12 @@ jobs:
           fi
           xcrun -sdk macosx --find metal
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
+          toolchain: stable
           targets: ${{ matrix.rust_target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run unit tests (Apple Silicon host)
         if: matrix.arch_label == 'arm64'
@@ -104,9 +115,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p dist/mpv_dl dist/mpv_extracted
-          gh release download --repo mpv-player/mpv --pattern "${{ matrix.mpv_pattern }}" --dir dist/mpv_dl --clobber
-          ZIP_FILE=$(ls dist/mpv_dl/*.zip | head -n 1)
-          unzip -q -o "$ZIP_FILE" -d dist/mpv_dl
+          ASSET="mpv-${MPV_TAG}-${{ matrix.mpv_asset_suffix }}.zip"
+          gh release download "$MPV_TAG" --repo mpv-player/mpv --pattern "$ASSET" --dir dist/mpv_dl --clobber
+          echo "${{ matrix.mpv_sha256 }}  dist/mpv_dl/$ASSET" | shasum -a 256 -c -
+          unzip -q -o "dist/mpv_dl/$ASSET" -d dist/mpv_dl
           tar -xzf dist/mpv_dl/mpv.tar.gz -C dist/mpv_extracted
           test -d dist/mpv_extracted/mpv.app
 
@@ -154,7 +166,7 @@ jobs:
             -ov -format UDZO \
             "$DMG_OUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: CrustyFin-macos-${{ matrix.arch_label }}
           path: |
@@ -165,7 +177,7 @@ jobs:
     name: Linux (x86_64)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Linux build dependencies
         run: |
@@ -188,11 +200,12 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
+          toolchain: stable
           targets: x86_64-unknown-linux-gnu
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run unit tests
         run: cargo test --locked
@@ -221,7 +234,7 @@ jobs:
           EOF
           tar -czf dist/CrustyFin-linux-x86_64.tar.gz -C dist/linux_pkg .
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: CrustyFin-linux-x86_64
           path: |
@@ -232,8 +245,10 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: release-assets
           merge-multiple: true
@@ -245,7 +260,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           generate_release_notes: true
           body: |

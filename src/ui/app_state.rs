@@ -257,7 +257,15 @@ pub struct CrustyFinState {
     pub public_users_cache: Vec<JellyfinPublicUser>,
     pub is_initializing: bool,
     pub session_auth_failed: bool,
+    /// From the signed-in user's policy; `None` until known (admin-only actions stay visible).
+    pub user_is_admin: Option<bool>,
     pub server_online: bool,
+    connectivity_probe_in_flight: bool,
+    /// The last `load_content` could not reach the server; reload once it is back.
+    content_load_failed: bool,
+    /// The open details page could not be fetched; re-fetch once the server is back.
+    details_fetch_failed: bool,
+    last_connectivity_probe: Option<std::time::Instant>,
     pub server_ping_ms: Option<u64>,
     pub server_version: Option<String>,
 
@@ -368,9 +376,18 @@ pub struct CrustyFinState {
 impl CrustyFinState {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let cache_dir = default_cache_dir();
-        let cache = Arc::new(
-            CacheManager::new(&cache_dir).expect("Failed to open CrustyFin SQLite cache"),
-        );
+        let mut cache_open_error: Option<String> = None;
+        let cache = Arc::new(match CacheManager::new(&cache_dir) {
+            Ok(c) => c,
+            Err(err) => {
+                // Don't brick startup on a locked/corrupt/unwritable database: run with a
+                // temporary in-memory cache and tell the user their settings won't persist.
+                log::error!("Failed to open CrustyFin cache database: {err:#}");
+                cache_open_error = Some(format!("{err}"));
+                CacheManager::new_in_memory(&cache_dir)
+                    .expect("in-memory SQLite cache must always be constructible")
+            }
+        });
         let client_dev_id = cache.get_or_create_device_id();
         set_client_device_id(&client_dev_id);
         let jellyfin = Arc::new(JellyfinService::new());
@@ -416,7 +433,12 @@ impl CrustyFinState {
             public_users_cache: Vec::new(),
             is_initializing: true,
             session_auth_failed: false,
+            user_is_admin: None,
             server_online: false,
+            connectivity_probe_in_flight: false,
+            content_load_failed: false,
+            details_fetch_failed: false,
+            last_connectivity_probe: None,
             server_ping_ms: None,
             server_version: None,
             media_prefs,
@@ -513,6 +535,15 @@ impl CrustyFinState {
         };
 
         state.start_background_tasks(cx);
+        if let Some(err) = cache_open_error {
+            state.show_toast(
+                format!(
+                    "Couldn't open the CrustyFin database ({err}). Running with a temporary cache, so sign-ins and settings won't be saved this session."
+                ),
+                true,
+                cx,
+            );
+        }
         state
     }
 
@@ -523,6 +554,18 @@ impl CrustyFinState {
         } else {
             self.is_initializing = false;
         }
+
+        // Connectivity monitor. Free while everything works: it only probes the server after a
+        // transport failure was reported, or every 10 s while the server is marked offline.
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                if this.update(cx, |state, cx| state.tick_connectivity_monitor(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         // Start Hero auto-advance timer (50ms tick ensures smooth transitions without end-of-slide stall)
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -575,6 +618,85 @@ impl CrustyFinState {
             let _ = this.update(cx, |state, cx| {
                 if state.toast.as_ref().map(|t| t.id) == Some(toast_id) {
                     state.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn tick_connectivity_monitor(&mut self, cx: &mut Context<Self>) {
+        if self.connectivity_probe_in_flight || self.is_initializing {
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let min_gap = Duration::from_secs(if self.server_online { 5 } else { 10 });
+        if self.last_connectivity_probe.is_some_and(|t| t.elapsed() < min_gap) {
+            return;
+        }
+        // Image or API transport failures may come from a third-party host, so they only trigger a
+        // probe of the actual server; `server_online` reflects that probe alone.
+        if self.server_online && !crate::http::take_network_trouble() {
+            return;
+        }
+        self.connectivity_probe_in_flight = true;
+        self.last_connectivity_probe = Some(std::time::Instant::now());
+        let jf = self.jellyfin.clone();
+        let current = sess.server_url.clone();
+        let (local_ep, remote_ep) = self.endpoints_for_session(&sess);
+        let req_gen = self.content_generation;
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let probe = crate::tokio_rt::run_tokio(async move {
+                match jf.ping_server_with_timeout(&current, Duration::from_secs(4)).await {
+                    Ok((_, ms)) => Some((current, ms)),
+                    Err(_) => jf
+                        .resolve_best_endpoint(local_ep.as_deref(), remote_ep.as_deref())
+                        .await
+                        .ok()
+                        .map(|ep| (ep.url, ep.ping_ms)),
+                }
+            })
+            .await;
+            let _ = this.update(cx, |state, cx| {
+                state.connectivity_probe_in_flight = false;
+                if state.content_generation != req_gen {
+                    return;
+                }
+                let was_online = state.server_online;
+                match probe {
+                    Some((url, ms)) => {
+                        state.server_online = true;
+                        state.server_ping_ms = Some(ms);
+                        let same_endpoint = state
+                            .active_session
+                            .as_ref()
+                            .is_some_and(|s| server_urls_equal(&s.server_url, &url));
+                        if !was_online {
+                            log::info!("Server reachable again");
+                            crate::http::note_server_reachable();
+                            // Network changed (e.g. left home), or the last load came back empty
+                            // because the server was down: reload with endpoint failover.
+                            if !same_endpoint || state.content_load_failed {
+                                state.load_content(cx);
+                            }
+                            if state.details_fetch_failed
+                                && let Some(item) = state.selected_media_for_details.clone()
+                            {
+                                state.open_details(item, cx);
+                            }
+                        }
+                    }
+                    None => {
+                        if was_online {
+                            log::warn!("Server unreachable; showing cached library");
+                        }
+                        state.server_online = false;
+                        state.server_ping_ms = None;
+                    }
+                }
+                if was_online != state.server_online {
                     cx.notify();
                 }
             });
@@ -636,6 +758,7 @@ impl CrustyFinState {
                         match auth_res {
                             Ok(Some(user)) => {
                                 state.session_auth_failed = false;
+                                state.user_is_admin = user.is_administrator();
                                 let mut updated = session.clone();
                                 updated.server_url = active_url.clone();
                                 updated.local_url = local_ep.clone().or(updated.local_url);
@@ -699,7 +822,15 @@ impl CrustyFinState {
                             }
                             Err(e) => {
                                 state.server_online = false;
-                                state.show_toast(format!("Server unreachable: {:#}", e), true, cx);
+                                state.content_load_failed = true;
+                                state.show_toast(
+                                    format!(
+                                        "Server unreachable: {}",
+                                        crate::backend::jellyfin::user_facing_error(&e)
+                                    ),
+                                    true,
+                                    cx,
+                                );
                             }
                         }
                         cx.notify();
@@ -712,7 +843,9 @@ impl CrustyFinState {
                         }
                         state.is_initializing = false;
                         state.server_online = false;
-                        state.show_toast(format!("{:#}", e), true, cx);
+                        // Booted offline: the connectivity monitor loads content once it is back.
+                        state.content_load_failed = true;
+                        state.show_toast(crate::backend::jellyfin::user_facing_error(&e), true, cx);
                         cx.notify();
                     });
                 }
@@ -779,27 +912,24 @@ impl CrustyFinState {
         if candidates.is_empty() {
             return None;
         }
-        if let Some(active) = self.active_session.as_ref() {
-            if let Some(m) = candidates
+        if let Some(active) = self.active_session.as_ref()
+            && let Some(m) = candidates
                 .iter()
                 .find(|p| p.username.eq_ignore_ascii_case(&active.username))
             {
                 return Some((*m).clone());
             }
-        }
-        if let Some(uid) = server.last_user_id.as_deref() {
-            if let Some(m) = candidates.iter().find(|p| p.user_id == uid) {
+        if let Some(uid) = server.last_user_id.as_deref()
+            && let Some(m) = candidates.iter().find(|p| p.user_id == uid) {
                 return Some((*m).clone());
             }
-        }
-        if let Some(uname) = server.last_username.as_deref() {
-            if let Some(m) = candidates
+        if let Some(uname) = server.last_username.as_deref()
+            && let Some(m) = candidates
                 .iter()
                 .find(|p| p.username.eq_ignore_ascii_case(uname))
             {
                 return Some((*m).clone());
             }
-        }
         Some(candidates[0].clone())
     }
 
@@ -939,6 +1069,7 @@ impl CrustyFinState {
 
     pub fn activate_session(&mut self, session: JellyfinSession, cx: &mut Context<Self>) {
         self.content_generation = self.content_generation.wrapping_add(1);
+        self.user_is_admin = None;
         let clean_url = normalize_server_url(&session.server_url);
         let switching_endpoint = self
             .active_session
@@ -1026,13 +1157,12 @@ impl CrustyFinState {
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.content_generation = self.content_generation.wrapping_add(1);
         self.pip_release_sub = None;
-        if let Some(prev_player) = self.active_inbuilt_player.take() {
-            if let Some((prev_sess, live_snap)) =
+        if let Some(prev_player) = self.active_inbuilt_player.take()
+            && let Some((prev_sess, live_snap)) =
                 prev_player.update(cx, |v, cx| v.close_from_state(cx))
             {
                 self.stop_inbuilt_session(&prev_sess, &live_snap, false, cx);
             }
-        }
         if let Some(prev_pip) = self.active_pip_session.take() {
             let live_snap = prev_pip.player.snapshot();
             prev_pip.player.shutdown();
@@ -1061,6 +1191,7 @@ impl CrustyFinState {
         let _ = self.cache.set_active_session(None);
         self.active_session = None;
         self.session_auth_failed = false;
+        self.user_is_admin = None;
         self.server_ping_ms = None;
         self.server_version = None;
         self.is_loading_content = false;
@@ -1098,14 +1229,13 @@ impl CrustyFinState {
                 } else {
                     Duration::from_secs(6)
                 };
-                if jf.ping_server_with_timeout(&url, initial_timeout).await.is_err() {
-                    if let Ok(resolved) = jf
+                if jf.ping_server_with_timeout(&url, initial_timeout).await.is_err()
+                    && let Ok(resolved) = jf
                         .resolve_best_endpoint(local_ep.as_deref(), remote_ep.as_deref())
                         .await
                     {
                         url = resolved.url;
                     }
-                }
 
                 let auth_fut = jf.validate_session(&url, &tok);
                 let views_fut = jf.get_user_views(&url, &uid, &tok);
@@ -1114,15 +1244,15 @@ impl CrustyFinState {
                 let rec_fut = jf.fetch_library_media(&url, &uid, &tok, None, Some("recently_added"), Some(32));
                 let rec_m_fut = jf.fetch_library_media(&url, &uid, &tok, None, Some("recently_added_movies"), Some(24));
                 let rec_s_fut = jf.fetch_library_media(&url, &uid, &tok, None, Some("recently_added_shows"), Some(24));
-                let mov_fut = jf.fetch_library_media(&url, &uid, &tok, None, Some("movies"), Some(500));
-                let shw_fut = jf.fetch_library_media(&url, &uid, &tok, None, Some("tvshows"), Some(500));
+                let mov_fut = jf.fetch_library_media(&url, &uid, &tok, None, Some("movies"), None);
+                let shw_fut = jf.fetch_library_media(&url, &uid, &tok, None, Some("tvshows"), None);
                 let ping_fut = jf.ping_server(&url);
 
                 let (auth_r, views_r, cw_r, next_r, rec_r, rec_m_r, rec_s_r, mov_r, shw_r, ping_r) = tokio::join!(
                     auth_fut, views_fut, cw_fut, next_fut, rec_fut, rec_m_fut, rec_s_fut, mov_fut, shw_fut, ping_fut
                 );
 
-                let views_err = views_r.as_ref().err().map(|e| format!("{:#}", e));
+                let views_err = views_r.as_ref().err().map(crate::backend::jellyfin::user_facing_error);
                 let views: Vec<LibraryView> = views_r
                     .unwrap_or_default()
                     .into_iter()
@@ -1139,16 +1269,18 @@ impl CrustyFinState {
                     .map(|v| v.id.clone());
 
                 let youtube_items = if let Some(pid) = yt_view_id.as_deref() {
-                    jf.fetch_library_media(&url, &uid, &tok, Some(pid), Some("youtube"), Some(500))
+                    jf.fetch_library_media(&url, &uid, &tok, Some(pid), Some("youtube"), None)
                         .await
                         .unwrap_or_default()
                 } else {
                     Vec::new()
                 };
 
+                let is_admin = auth_r.as_ref().ok().and_then(|u| u.as_ref()).and_then(|u| u.is_administrator());
                 (
                     url,
                     matches!(auth_r, Ok(None)),
+                    is_admin,
                     views_err,
                     views,
                     cw_r.unwrap_or_default(),
@@ -1159,7 +1291,7 @@ impl CrustyFinState {
                     mov_r.unwrap_or_default(),
                     shw_r.unwrap_or_default(),
                     youtube_items,
-                    ping_r.map_err(|e| format!("{:#}", e)),
+                    ping_r.map_err(|e| crate::backend::jellyfin::user_facing_error(&e)),
                 )
             })
             .await;
@@ -1171,6 +1303,7 @@ impl CrustyFinState {
                 let (
                     loaded_url,
                     auth_unauthorized,
+                    is_admin,
                     views_err,
                     views,
                     cw,
@@ -1184,12 +1317,31 @@ impl CrustyFinState {
                     ping_res,
                 ) = result;
 
+                state.content_load_failed = views_err.is_some();
+                if auth_unauthorized {
+                    state.session_auth_failed = true;
+                }
+                if views_err.is_some() && !state.library_views.is_empty() {
+                    // Every fetch failed together, so the results are empty, not real. Keep what is
+                    // already on screen; the connectivity monitor reloads once the server is back.
+                    if ping_res.is_err() {
+                        state.server_online = false;
+                        state.server_ping_ms = None;
+                    }
+                    state.is_loading_content = false;
+                    cx.notify();
+                    return;
+                }
+
                 let yt_ids: HashSet<String> = youtube.iter().map(|y| y.id.clone()).collect();
                 let movies: Vec<MediaItem> = raw_movies
                     .into_iter()
                     .filter(|m| !yt_ids.contains(&m.id))
                     .collect();
 
+                if is_admin.is_some() {
+                    state.user_is_admin = is_admin;
+                }
                 state.library_views = views;
                 state.continue_watching = cw;
                 state.next_up_shows = next_up;
@@ -1230,17 +1382,12 @@ impl CrustyFinState {
                 {
                     state.prev_hero_index = None;
                 }
-                if auth_unauthorized {
-                    state.session_auth_failed = true;
-                }
-                if !loaded_url.is_empty() {
-                    if let Some(ref mut sess) = state.active_session {
-                        if !server_urls_equal(&sess.server_url, &loaded_url) {
+                if !loaded_url.is_empty()
+                    && let Some(ref mut sess) = state.active_session
+                        && !server_urls_equal(&sess.server_url, &loaded_url) {
                             sess.server_url = loaded_url.clone();
                             let _ = state.cache.set_active_session(Some(sess));
                         }
-                    }
-                }
                 match ping_res {
                     Ok((info, ms)) => {
                         state.server_online = true;
@@ -1293,14 +1440,14 @@ impl CrustyFinState {
             let pid = music_view_id.as_deref().map(|s| s.to_string());
             let out = crate::tokio_rt::run_tokio(async move {
                 let p = pid.as_deref();
-                let albums_f = jf.fetch_library_media(&url, &uid, &tok, p, Some("music_albums"), Some(2000));
+                let albums_f = jf.fetch_library_media(&url, &uid, &tok, p, Some("music_albums"), None);
                 let sug_f = jf.fetch_latest_media(&url, &uid, &tok, p, 32);
                 let art_f = jf.fetch_music_artists_typed(&url, &uid, p, false, &tok);
                 let aart_f = jf.fetch_music_artists_typed(&url, &uid, p, true, &tok);
-                let pl_f = jf.fetch_library_media(&url, &uid, &tok, None, Some("playlists"), Some(200));
-                let song_f = jf.fetch_library_media(&url, &uid, &tok, p, Some("music_songs"), Some(2000));
+                let pl_f = jf.fetch_library_media(&url, &uid, &tok, None, Some("playlists"), None);
+                let song_f = jf.fetch_library_media(&url, &uid, &tok, p, Some("music_songs"), None);
                 let gen_f = jf.fetch_music_genres(&url, &uid, p, &tok);
-                let col_f = jf.fetch_library_media(&url, &uid, &tok, None, Some("collections"), Some(200));
+                let col_f = jf.fetch_library_media(&url, &uid, &tok, None, Some("collections"), None);
 
                 let (albums, sug, art, aart, pl, songs, genres, cols) =
                     tokio::join!(albums_f, sug_f, art_f, aart_f, pl_f, song_f, gen_f, col_f);
@@ -1372,7 +1519,7 @@ impl CrustyFinState {
                     &tok,
                     pl_view_id.as_deref(),
                     Some("playlists"),
-                    Some(200),
+                    None,
                 )
                 .await
                 .unwrap_or_default()
@@ -1557,7 +1704,7 @@ impl CrustyFinState {
                     &tok,
                     Some(&vid),
                     yt_fallback.as_deref(),
-                    Some(500),
+                    None,
                 )
                 .await
                 .unwrap_or_default()
@@ -1973,6 +2120,7 @@ impl CrustyFinState {
         self.details_episodes.clear();
         self.selected_season_id = None;
         self.details_loading = true;
+        self.details_fetch_failed = false;
         cx.notify();
 
         let Some(sess) = self.active_session.clone() else {
@@ -2020,8 +2168,15 @@ impl CrustyFinState {
 
             let _ = this.update(cx, |state, cx| {
                 state.details_loading = false;
-                if let Ok((details, seasons, first_sid, episodes)) = fetched {
-                    if state
+                let still_open = state
+                    .selected_media_for_details
+                    .as_ref()
+                    .is_some_and(|m| m.id == target_id);
+                if fetched.is_err() && still_open {
+                    state.details_fetch_failed = true;
+                }
+                if let Ok((details, seasons, first_sid, episodes)) = fetched
+                    && state
                         .selected_media_for_details
                         .as_ref()
                         .map(|m| m.id == target_id)
@@ -2068,7 +2223,6 @@ impl CrustyFinState {
                         );
                         state.selected_subtitle_stream_index = Some(sub_idx);
                     }
-                }
                 cx.notify();
             });
         })
@@ -2198,8 +2352,8 @@ impl CrustyFinState {
             .await;
 
             let _ = this.update(cx, |state, cx| {
-                if let Ok((details, seasons, sid, episodes)) = fetched {
-                    if state
+                if let Ok((details, seasons, sid, episodes)) = fetched
+                    && state
                         .selected_media_for_details
                         .as_ref()
                         .map(|m| m.id == details.id)
@@ -2213,7 +2367,6 @@ impl CrustyFinState {
                         }
                         cx.notify();
                     }
-                }
             });
         })
         .detach();
@@ -2335,14 +2488,13 @@ impl CrustyFinState {
         update_vec(&mut self.music_songs);
         update_vec(&mut self.music_collections);
         update_vec(&mut self.music_drill_items);
-        if let Some(m) = self.music_drill_item.as_mut() {
-            if m.id == item_id {
+        if let Some(m) = self.music_drill_item.as_mut()
+            && m.id == item_id {
                 m.is_played = Some(is_played);
                 if is_played {
                     m.playback_position_seconds = Some(0);
                 }
             }
-        }
         if let Some(mp) = self.music_player.as_mut() {
             if mp.current_item.id == item_id {
                 mp.current_item.is_played = Some(is_played);
@@ -2357,14 +2509,13 @@ impl CrustyFinState {
                 s.is_played = Some(is_played);
             }
         }
-        if let Some(d) = self.selected_media_for_details.as_mut() {
-            if d.id == item_id {
+        if let Some(d) = self.selected_media_for_details.as_mut()
+            && d.id == item_id {
                 d.is_played = Some(is_played);
                 if is_played {
                     d.playback_position_seconds = Some(0);
                 }
             }
-        }
     }
 
     pub fn update_local_playback_position(&mut self, item_id: &str, secs: i64) {
@@ -2391,11 +2542,10 @@ impl CrustyFinState {
         update_vec(&mut self.music_songs);
         update_vec(&mut self.music_collections);
         update_vec(&mut self.music_drill_items);
-        if let Some(m) = self.music_drill_item.as_mut() {
-            if m.id == item_id {
+        if let Some(m) = self.music_drill_item.as_mut()
+            && m.id == item_id {
                 m.playback_position_seconds = Some(secs.max(0));
             }
-        }
         if let Some(mp) = self.music_player.as_mut() {
             if mp.current_item.id == item_id {
                 mp.current_item.playback_position_seconds = Some(secs.max(0));
@@ -2405,11 +2555,10 @@ impl CrustyFinState {
         for list in self.library_items.values_mut() {
             update_vec(list);
         }
-        if let Some(d) = self.selected_media_for_details.as_mut() {
-            if d.id == item_id {
+        if let Some(d) = self.selected_media_for_details.as_mut()
+            && d.id == item_id {
                 d.playback_position_seconds = Some(secs.max(0));
             }
-        }
     }
 
     fn apply_favorite_locally(&mut self, item_id: &str, is_favorite: bool) {
@@ -2436,11 +2585,10 @@ impl CrustyFinState {
         update_vec(&mut self.music_songs);
         update_vec(&mut self.music_collections);
         update_vec(&mut self.music_drill_items);
-        if let Some(m) = self.music_drill_item.as_mut() {
-            if m.id == item_id {
+        if let Some(m) = self.music_drill_item.as_mut()
+            && m.id == item_id {
                 m.is_favorite = Some(is_favorite);
             }
-        }
         if let Some(mp) = self.music_player.as_mut() {
             if mp.current_item.id == item_id {
                 mp.current_item.is_favorite = Some(is_favorite);
@@ -2450,11 +2598,10 @@ impl CrustyFinState {
         for list in self.library_items.values_mut() {
             update_vec(list);
         }
-        if let Some(d) = self.selected_media_for_details.as_mut() {
-            if d.id == item_id {
+        if let Some(d) = self.selected_media_for_details.as_mut()
+            && d.id == item_id {
                 d.is_favorite = Some(is_favorite);
             }
-        }
     }
 
     pub fn play_item(
@@ -2489,21 +2636,20 @@ impl CrustyFinState {
 
             cx.spawn(async move |this: WeakEntity<Self>, cx| {
                 let target_ep: anyhow::Result<MediaItem> = crate::tokio_rt::run_tokio(async move {
-                    if let Ok(next_eps) = jf.fetch_next_up(&url, &uid, &tok).await {
-                        if let Some(found) = next_eps
+                    if let Ok(next_eps) = jf.fetch_next_up(&url, &uid, &tok).await
+                        && let Some(found) = next_eps
                             .into_iter()
                             .find(|e| e.series_id.as_deref() == Some(series_id.as_str()))
                         {
                             return Ok(found);
                         }
-                    }
                     let all_eps = jf
                         .get_series_episodes(&url, &series_id, &uid, &tok)
                         .await?;
                     let normalized: Vec<MediaItem> = all_eps
                         .into_iter()
                         .filter_map(|e| serde_json::to_value(e).ok())
-                        .map(|v| normalize_jellyfin_item(&v, &url, Some(&tok)))
+                        .map(|v| normalize_jellyfin_item(&v, &url))
                         .collect();
                     let first = normalized
                         .iter()
@@ -2693,11 +2839,10 @@ impl CrustyFinState {
                     g.finished,
                 )
             });
-            if let Some((reporter, pos, paused, observed, finished)) = snapshot {
-                if !finished && observed {
+            if let Some((reporter, pos, paused, observed, finished)) = snapshot
+                && !finished && observed {
                     reporter.report_progress_blocking(pos, paused, Duration::from_millis(1200));
                 }
-            }
         }
     }
 
@@ -2707,13 +2852,12 @@ impl CrustyFinState {
         cx: &mut Context<Self>,
     ) {
         self.pip_release_sub = None;
-        if let Some(prev_pip) = self.active_pip_session.take() {
-            if !Arc::ptr_eq(&prev_pip.player, &session.player) {
+        if let Some(prev_pip) = self.active_pip_session.take()
+            && !Arc::ptr_eq(&prev_pip.player, &session.player) {
                 let snap = prev_pip.player.snapshot();
                 prev_pip.player.shutdown();
                 self.stop_inbuilt_session(&prev_pip, &snap, false, cx);
             }
-        }
         if let Some(prev_win) = self.active_pip_window.take() {
             cx.defer(move |app| {
                 let _ = prev_win.update(app, |_, win, _| {
@@ -2721,13 +2865,12 @@ impl CrustyFinState {
                 });
             });
         }
-        if let Some(prev_player) = self.active_inbuilt_player.take() {
-            if let Some((prev_sess, live_snap)) =
+        if let Some(prev_player) = self.active_inbuilt_player.take()
+            && let Some((prev_sess, live_snap)) =
                 prev_player.update(cx, |v, cx| v.close_from_state(cx))
             {
                 self.stop_inbuilt_session(&prev_sess, &live_snap, false, cx);
             }
-        }
         let state_entity = cx.entity();
         let view = cx.new(|p_cx| InbuiltPlayerView::open(state_entity, session, p_cx));
         self.active_inbuilt_player = Some(view);
@@ -2852,7 +2995,6 @@ impl CrustyFinState {
             &sess.server_url,
             &item.id,
             resolved_source_id.as_deref(),
-            None,
             is_audio,
         );
 
@@ -2979,13 +3121,12 @@ impl CrustyFinState {
         }
 
         // Stop any fullscreen/PiP video session cleanly before starting inbuilt audio playback.
-        if let Some(prev_player) = self.active_inbuilt_player.take() {
-            if let Some((prev_sess, live_snap)) =
+        if let Some(prev_player) = self.active_inbuilt_player.take()
+            && let Some((prev_sess, live_snap)) =
                 prev_player.update(cx, |v, cx| v.close_from_state(cx))
             {
                 self.stop_inbuilt_session(&prev_sess, &live_snap, false, cx);
             }
-        }
         if self.active_pip_session.is_some() || self.active_pip_window.is_some() {
             self.close_active_pip_window(true, cx);
         }
@@ -3023,7 +3164,7 @@ impl CrustyFinState {
                 cx.notify();
             }
             Err(e) => {
-                self.show_toast(format!("Failed playing music track: {:#}", e), true, cx);
+                self.show_toast(format!("Failed playing music track: {}", crate::backend::jellyfin::user_facing_error(&e)), true, cx);
             }
         }
     }
@@ -3286,13 +3427,12 @@ impl CrustyFinState {
                 );
                 return;
             }
-            if let Some(prev_player) = self.active_inbuilt_player.take() {
-                if let Some((prev_sess, live_snap)) =
+            if let Some(prev_player) = self.active_inbuilt_player.take()
+                && let Some((prev_sess, live_snap)) =
                     prev_player.update(cx, |v, cx| v.close_from_state(cx))
                 {
                     self.stop_inbuilt_session(&prev_sess, &live_snap, false, cx);
                 }
-            }
             if self.active_pip_session.is_some() || self.active_pip_window.is_some() {
                 self.close_active_pip_window(true, cx);
             }
@@ -3329,7 +3469,7 @@ impl CrustyFinState {
                     self.activate_inbuilt_session(playback_sess, cx);
                 }
                 Err(e) => {
-                    self.show_toast(format!("Failed starting inbuilt player: {:#}", e), true, cx);
+                    self.show_toast(format!("Failed starting inbuilt player: {}", crate::backend::jellyfin::user_facing_error(&e)), true, cx);
                 }
             }
             return;
@@ -3734,10 +3874,10 @@ pub fn filter_and_sort_catalog(
 
     match sort {
         CatalogSortBy::TitleAsc => {
-            out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+            out.sort_by_key(|a| a.title.to_lowercase());
         }
         CatalogSortBy::TitleDesc => {
-            out.sort_by(|a, b| b.title.to_lowercase().cmp(&a.title.to_lowercase()));
+            out.sort_by_key(|a| std::cmp::Reverse(a.title.to_lowercase()));
         }
         CatalogSortBy::RatingDesc => {
             out.sort_by(|a, b| {
@@ -3748,13 +3888,13 @@ pub fn filter_and_sort_catalog(
             });
         }
         CatalogSortBy::YearDesc => {
-            out.sort_by(|a, b| b.year.cmp(&a.year));
+            out.sort_by_key(|a| std::cmp::Reverse(a.year));
         }
         CatalogSortBy::YearAsc => {
-            out.sort_by(|a, b| a.year.cmp(&b.year));
+            out.sort_by_key(|a| a.year);
         }
         CatalogSortBy::DurationDesc => {
-            out.sort_by(|a, b| b.duration_minutes.cmp(&a.duration_minutes));
+            out.sort_by_key(|a| std::cmp::Reverse(a.duration_minutes));
         }
     }
 
@@ -3793,7 +3933,7 @@ pub fn collect_sorted_genres(items: &[MediaItem]) -> Vec<String> {
         }
     }
     let mut list: Vec<String> = by_lower.into_values().collect();
-    list.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    list.sort_by_key(|a| a.to_lowercase());
     list
 }
 

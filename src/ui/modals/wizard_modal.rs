@@ -4,6 +4,7 @@ use gpui::{
     AnimationExt, AppContext, Context, CursorStyle, Entity, Focusable, IntoElement, SharedString,
     Subscription, Window, div, linear_color_stop, linear_gradient, prelude::*, px,
 };
+use crate::ui::widgets::ellipsis_text::ellipsis;
 
 use crate::backend::{
     jellyfin::PublicServerInfo,
@@ -222,7 +223,7 @@ impl StartupWizardModal {
                         }
                     }
                     Err(e) => {
-                        this.test_error = Some(format!("{:#}", e));
+                        this.test_error = Some(crate::backend::jellyfin::user_facing_error(&e));
                     }
                 }
                 cx.notify();
@@ -306,7 +307,7 @@ impl StartupWizardModal {
                         this.step = WizardStep::Ready;
                     }
                     Err(e) => {
-                        this.auth_error = Some(format!("{:#}", e));
+                        this.auth_error = Some(crate::backend::jellyfin::user_facing_error(&e));
                     }
                 }
                 cx.notify();
@@ -1201,7 +1202,7 @@ impl StartupWizardModal {
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(colors::text_primary())
                                             .truncate()
-                                            .child(u.name.clone()),
+                                            .child(ellipsis(u.name.clone())),
                                     )
                             })),
                     )

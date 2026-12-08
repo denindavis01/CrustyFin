@@ -269,11 +269,10 @@ pub fn animate_horizontal_scroll(
 
                 if raw_t >= 1.0 {
                     let mut store = HSCROLL_STORE.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(e) = store.get_mut(&key_owned) {
-                        if e.generation == my_gen {
+                    if let Some(e) = store.get_mut(&key_owned)
+                        && e.generation == my_gen {
                             e.duration_ms = 0;
                         }
-                    }
                     let _ = cx.update(|w, _| w.refresh());
                     break;
                 }

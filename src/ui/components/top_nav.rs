@@ -1,6 +1,7 @@
 use gpui::{
     CursorStyle, Entity, Hsla, IntoElement, MouseButton, SharedString, div, prelude::*, px,
 };
+use crate::ui::widgets::ellipsis_text::ellipsis;
 
 use crate::backend::normalizer::build_user_avatar_url;
 use crate::ui::app_state::{ActiveModal, CrustyFinState, ViewCategory, classify_library};
@@ -47,6 +48,8 @@ pub fn render_top_nav(
     );
 
     let server_name = state.active_server_display_label();
+    // Set by the connectivity monitor after a failed probe of the active server.
+    let offline = state.active_session.is_some() && !state.server_online && !state.is_initializing;
 
     let username = state
         .active_session
@@ -247,7 +250,7 @@ pub fn render_top_nav(
                                 div()
                                     .max_w(px(metrics.s(150.)))
                                     .truncate()
-                                    .child("Resume Full Player"),
+                                    .child(ellipsis("Resume Full Player")),
                             ),
                     )
                 })
@@ -368,7 +371,23 @@ pub fn render_top_nav(
                             metrics.s(13.),
                             lerp_hsla(colors::text_muted(), colors::text_primary(), srv_hover),
                         ))
-                        .child(div().max_w(px(metrics.s(if compact { 88. } else { 210. }))).truncate().child(server_name))
+                        .child(div().max_w(px(metrics.s(if compact { 88. } else { 210. }))).truncate().child(ellipsis(server_name)))
+                        .when(offline, |b| {
+                            b.child(
+                                div()
+                                    .id("nav-offline-badge")
+                                    .px(px(metrics.s(7.)))
+                                    .py(px(metrics.s(1.5)))
+                                    .rounded(radii::pill())
+                                    .bg(colors::amber_tint())
+                                    .border_1()
+                                    .border_color(colors::amber_border())
+                                    .text_size(px(metrics.s(10.)))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(colors::amber_light())
+                                    .child("Offline"),
+                            )
+                        })
                 })
                 .child({
                     let st = entity.clone();
@@ -449,7 +468,7 @@ pub fn render_top_nav(
                                     }
                                 }),
                         )
-                        .child(div().max_w(px(metrics.s(if compact { 70. } else { 110. }))).truncate().child(username))
+                        .child(div().max_w(px(metrics.s(if compact { 70. } else { 110. }))).truncate().child(ellipsis(username)))
                 })
                 .child({
                     let st = entity;

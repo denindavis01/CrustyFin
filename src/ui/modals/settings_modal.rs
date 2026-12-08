@@ -4,6 +4,7 @@ use gpui::{
     SharedString, Style, Subscription, Window, div, linear_color_stop, linear_gradient,
     prelude::*, px,
 };
+use crate::ui::widgets::ellipsis_text::ellipsis;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -362,7 +363,7 @@ impl SettingsModal {
                             this.app_state.update(cx, |s, cx| s.activate_session(sess, cx));
                         }
                         Err(e) => {
-                            this.connect_error = Some(format!("{:#}", e));
+                            this.connect_error = Some(crate::backend::jellyfin::user_facing_error(&e));
                         }
                     }
                     cx.notify();
@@ -447,7 +448,7 @@ impl SettingsModal {
                         this.app_state.update(cx, |s, cx| s.activate_session(sess, cx));
                     }
                     Err(e) => {
-                        this.connect_error = Some(format!("{:#}", e));
+                        this.connect_error = Some(crate::backend::jellyfin::user_facing_error(&e));
                     }
                 }
                 cx.notify();
@@ -545,7 +546,7 @@ impl SettingsModal {
                         this.libmpv_msg = Some((msg, false));
                     }
                     Err(e) => {
-                        this.libmpv_msg = Some((format!("{:#}", e), true));
+                        this.libmpv_msg = Some((crate::backend::jellyfin::user_facing_error(&e), true));
                     }
                 }
                 cx.notify();
@@ -588,7 +589,7 @@ impl SettingsModal {
                     }
                     Err(e) => {
                         this.libmpv_status = mpv_runner::detect_libmpv_status();
-                        this.libmpv_msg = Some((format!("{:#}", e), true));
+                        this.libmpv_msg = Some((crate::backend::jellyfin::user_facing_error(&e), true));
                     }
                 }
                 cx.notify();
@@ -629,7 +630,7 @@ impl SettingsModal {
                         this.mpv_msg = Some((msg, false));
                     }
                     Err(e) => {
-                        this.mpv_msg = Some((format!("{:#}", e), true));
+                        this.mpv_msg = Some((crate::backend::jellyfin::user_facing_error(&e), true));
                     }
                 }
                 cx.notify();
@@ -672,7 +673,7 @@ impl SettingsModal {
                     }
                     Err(e) => {
                         this.mpv_status = mpv_runner::detect_mpv_status();
-                        this.mpv_msg = Some((format!("{:#}", e), true));
+                        this.mpv_msg = Some((crate::backend::jellyfin::user_facing_error(&e), true));
                     }
                 }
                 cx.notify();
@@ -702,7 +703,7 @@ impl SettingsModal {
                         this.app_update = Some(info);
                     }
                     Err(e) => {
-                        this.app_msg = Some((format!("{:#}", e), true));
+                        this.app_msg = Some((crate::backend::jellyfin::user_facing_error(&e), true));
                     }
                 }
                 cx.notify();
@@ -750,7 +751,7 @@ impl SettingsModal {
                         ));
                     }
                     Err(e) => {
-                        this.app_msg = Some((format!("{:#}", e), true));
+                        this.app_msg = Some((crate::backend::jellyfin::user_facing_error(&e), true));
                     }
                 }
                 cx.notify();
@@ -1676,7 +1677,7 @@ impl SettingsModal {
                                                                     .font_weight(gpui::FontWeight::BOLD)
                                                                     .text_color(colors::text_primary())
                                                                     .truncate()
-                                                                    .child(card.name.clone()),
+                                                                    .child(ellipsis(card.name.clone())),
                                                             )
                                                             .when_some(card.tag, |r, tag| {
                                                                 r.child(
@@ -2393,7 +2394,7 @@ impl SettingsModal {
                                                     colors::text_muted()
                                                 })
                                                 .truncate()
-                                                .child(view.name),
+                                                .child(ellipsis(view.name)),
                                         )
                                         .child(
                                             div()
@@ -2667,7 +2668,9 @@ impl Render for SettingsModal {
                     .id("settings-panel")
                     .w(px(metrics.s(740.).min((metrics.vw - metrics.s(48.)).max(420.))))
                     .max_w_full()
-                    .max_h(px(metrics.s(800.).min((metrics.vh - metrics.s(48.)).max(400.))))
+                    // Fixed (not content-sized) height: a centred, content-sized panel moved the
+                    // tab bar every time a tab was switched. The body below scrolls instead.
+                    .h(px(metrics.s(800.).min((metrics.vh - metrics.s(48.)).max(400.))))
                     .rounded(radii::modal())
                     .bg(colors::surface())
                     .font_family(theme::interface_font())
@@ -3108,7 +3111,7 @@ impl Render for SettingsModal {
                                                                         .text_size(px(11.))
                                                                         .text_color(colors::text_muted())
                                                                         .truncate()
-                                                                        .child(format!("LAN   {}", l)),
+                                                                        .child(ellipsis(format!("LAN   {}", l))),
                                                                 )
                                                             })
                                                             .when_some(remote_ep, |col, r| {
@@ -3118,7 +3121,7 @@ impl Render for SettingsModal {
                                                                         .text_size(px(11.))
                                                                         .text_color(colors::text_muted())
                                                                         .truncate()
-                                                                        .child(format!("HTTPS {}", r)),
+                                                                        .child(ellipsis(format!("HTTPS {}", r))),
                                                                 )
                                                             }),
                                                     )
@@ -4487,13 +4490,16 @@ impl Render for SettingsModal {
                                                     .text_size(px(metrics.s(11.)))
                                                     .text_color(colors::text_muted())
                                                     .truncate()
-                                                    .child(match &libmpv_status.path {
-                                                        Some(p) => format!("Library: {}", p),
-                                                        None => format!(
-                                                            "Not installed — installs to {}",
-                                                            libmpv_status.managed_dir.display()
-                                                        ),
-                                                    }),
+                                                    .child(ellipsis(ellipsize_middle(
+                                                        &match &libmpv_status.path {
+                                                            Some(p) => format!("Library: {}", p),
+                                                            None => format!(
+                                                                "Not installed — installs to {}",
+                                                                libmpv_status.managed_dir.display()
+                                                            ),
+                                                        },
+                                                        engine_card_path_chars(&metrics),
+                                                    ))),
                                             )
                                             .when_some(libmpv_msg.or_else(|| {
                                                 libmpv_latest.as_ref().map(|rel| {
@@ -4816,13 +4822,16 @@ impl Render for SettingsModal {
                                                     .text_size(px(metrics.s(11.)))
                                                     .text_color(colors::text_muted())
                                                     .truncate()
-                                                    .child(match &mpv_status.path {
-                                                        Some(p) => format!("Binary: {}", p),
-                                                        None => format!(
-                                                            "Not installed — will install to {}",
-                                                            mpv_status.managed_dir.display()
-                                                        ),
-                                                    }),
+                                                    .child(ellipsis(ellipsize_middle(
+                                                        &match &mpv_status.path {
+                                                            Some(p) => format!("Binary: {}", p),
+                                                            None => format!(
+                                                                "Not installed — will install to {}",
+                                                                mpv_status.managed_dir.display()
+                                                            ),
+                                                        },
+                                                        engine_card_path_chars(&metrics),
+                                                    ))),
                                             )
                                             .when_some(mpv_msg.or_else(|| {
                                                 mpv_latest.as_ref().map(|rel| {
@@ -5401,6 +5410,32 @@ impl gpui::Render for DragHomeSectionGhost {
     }
 }
 
+/// How many 11px JetBrains Mono characters fit on one line inside an engine card. GPUI's
+/// `truncate()` can't be relied on there (a nowrap label measured without a width first is never
+/// ellipsized), so long paths are shortened up front instead.
+fn engine_card_path_chars(metrics: &DisplayMetrics) -> usize {
+    let panel_w = metrics.s(740.).min((metrics.vw - metrics.s(48.)).max(420.));
+    // Body padding (2 x 24) + card padding (2 x 16) + scrollbar and rounding slack.
+    let avail = panel_w - metrics.s(48. + 32. + 24.);
+    let advance = metrics.s(11.) * 0.6;
+    (avail / advance).floor().max(16.0) as usize
+}
+
+/// Shorten `text` to at most `max_chars` characters by replacing its middle with an ellipsis,
+/// keeping more of the end (for a path, the file name).
+fn ellipsize_middle(text: &str, max_chars: usize) -> String {
+    let n = text.chars().count();
+    if n <= max_chars || max_chars < 5 {
+        return text.to_string();
+    }
+    let keep = max_chars - 1;
+    let tail = keep * 3 / 5;
+    let head = keep - tail;
+    let head_s: String = text.chars().take(head).collect();
+    let tail_s: String = text.chars().skip(n - tail).collect();
+    format!("{head_s}…{tail_s}")
+}
+
 fn settings_tab_btn(
     id: &'static str,
     label: &'static str,
@@ -5581,4 +5616,22 @@ fn sub_mode_card(
                 .text_color(colors::text_muted())
                 .child(desc),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ellipsize_middle;
+
+    #[test]
+    fn ellipsize_middle_keeps_head_and_file_name() {
+        assert_eq!(ellipsize_middle("short", 20), "short");
+        let p = "Library: C:/Users/Someone Long/AppData/Local/CrustyFin/bin/libmpv-2.dll";
+        let out = ellipsize_middle(p, 40);
+        assert_eq!(out.chars().count(), 40);
+        assert!(out.starts_with("Library: C:"));
+        assert!(out.ends_with("bin/libmpv-2.dll"));
+        assert!(out.contains('…'));
+        // Multi-byte input never splits a character.
+        assert_eq!(ellipsize_middle("ééééééééééé", 6).chars().count(), 6);
+    }
 }

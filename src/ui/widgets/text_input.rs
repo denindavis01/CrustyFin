@@ -685,7 +685,7 @@ impl EntityInputHandler for TextInput {
         self.content = format!(
             "{}{}{}",
             &self.content[..range.start],
-            &clean_insert,
+            clean_insert,
             &self.content[range.end..]
         );
         let cursor = range.start + clean_insert.len();
@@ -719,7 +719,7 @@ impl EntityInputHandler for TextInput {
         self.content = format!(
             "{}{}{}",
             &self.content[..range.start],
-            &clean_insert,
+            clean_insert,
             &self.content[range.end..]
         );
         if !clean_insert.is_empty() {
@@ -978,7 +978,10 @@ impl Element for TextInputCanvas {
         };
 
         let (selection, cursor) = if is_focused && input.selected_range.is_empty() {
-            let cx_pos = if is_empty && input.centered {
+            let cx_pos = if is_empty && input.centered && !input.placeholder.is_empty() {
+                // Sit just before the centred placeholder instead of striking through it.
+                (origin_x - px(3.)).max(bounds.left())
+            } else if is_empty && input.centered {
                 bounds.left() + view_w * 0.5
             } else if is_empty {
                 bounds.left()
@@ -1064,11 +1067,10 @@ impl Element for TextInputCanvas {
 
         let _ = line.paint(line_origin, line_height, window, cx);
 
-        if let Some(cursor) = prepaint.cursor.take() {
-            if !is_empty || is_focused {
+        if let Some(cursor) = prepaint.cursor.take()
+            && (!is_empty || is_focused) {
                 window.paint_quad(cursor);
             }
-        }
 
         self.entity.update(cx, |this, _| {
             this.last_layout = Some(line);
@@ -1083,7 +1085,11 @@ pub fn build_masked_text(content: &str) -> String {
 }
 
 pub fn content_offset_to_display_offset(content: &str, content_offset: usize, is_password: bool) -> usize {
-    let clamped = content_offset.min(content.len());
+    let mut clamped = content_offset.min(content.len());
+    // Never slice inside a multi-byte character (a stale offset after an edit would panic).
+    while clamped > 0 && !content.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
     if !is_password {
         return clamped;
     }
@@ -1208,14 +1214,12 @@ pub fn word_range_at(content: &str, offset: usize) -> Range<usize> {
     };
     let mut ch_at = content[anchor_idx..].chars().next().unwrap_or(' ');
     let mut start = anchor_idx;
-    if ch_at.is_whitespace() && anchor_idx > 0 {
-        if let Some((prev_i, prev_ch)) = content[..anchor_idx].char_indices().next_back() {
-            if !prev_ch.is_whitespace() {
+    if ch_at.is_whitespace() && anchor_idx > 0
+        && let Some((prev_i, prev_ch)) = content[..anchor_idx].char_indices().next_back()
+            && !prev_ch.is_whitespace() {
                 start = prev_i;
                 ch_at = prev_ch;
             }
-        }
-    }
     if ch_at.is_whitespace() {
         while start > 0 {
             let Some((pi, pch)) = content[..start].char_indices().next_back() else {
@@ -1259,6 +1263,18 @@ pub fn word_range_at(content: &str, offset: usize) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_offset_never_splits_a_multibyte_char() {
+        let s = "aé🎬b"; // 'é' = 2 bytes, '🎬' = 4 bytes
+        for off in 0..=s.len() + 2 {
+            let masked = content_offset_to_display_offset(s, off, true);
+            assert_eq!(masked % '•'.len_utf8(), 0);
+            let plain = content_offset_to_display_offset(s, off, false);
+            assert!(s.is_char_boundary(plain), "offset {off} -> {plain}");
+        }
+        assert_eq!(content_offset_to_display_offset(s, 2, true), '•'.len_utf8());
+    }
 
     #[test]
     fn utf16_roundtrip_ascii_and_unicode() {

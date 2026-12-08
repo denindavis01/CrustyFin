@@ -223,7 +223,7 @@ pub fn score_and_rank_audio_tracks(
         })
         .collect();
 
-    ranked.sort_by(|a, b| b.score.cmp(&a.score));
+    ranked.sort_by_key(|r| std::cmp::Reverse(r.score));
     ranked
 }
 
@@ -259,7 +259,7 @@ pub fn score_audio_track(
 
     // 1. Language matching
     if pref_norm == "original" {
-        if native_codes.iter().any(|c| *c == track_lang) {
+        if native_codes.contains(&track_lang) {
             score += 1000;
         }
     } else if pref_norm != "any" && !pref_norm.is_empty() && track_lang == pref_norm {
@@ -380,8 +380,8 @@ pub fn select_preferred_subtitle_track(
     }
 
     // If audio is in a foreign language and user prefers English/native, pick first default sub
-    if let Some(alang) = audio_lang_norm {
-        if alang != pref_norm {
+    if let Some(alang) = audio_lang_norm
+        && alang != pref_norm {
             for t in &sub_tracks {
                 if t.is_default.unwrap_or(false) {
                     return Some(t.index);
@@ -389,7 +389,6 @@ pub fn select_preferred_subtitle_track(
             }
             return Some(sub_tracks[0].index);
         }
-    }
 
     None
 }

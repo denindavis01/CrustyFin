@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -38,6 +38,21 @@ pub struct JellyfinUser {
     pub name: String,
     #[serde(rename = "PrimaryImageTag")]
     pub primary_image_tag: Option<String>,
+    #[serde(rename = "Policy", default)]
+    pub policy: Option<JellyfinUserPolicy>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JellyfinUserPolicy {
+    #[serde(rename = "IsAdministrator", default)]
+    pub is_administrator: bool,
+}
+
+impl JellyfinUser {
+    /// `None` when the server didn't include a policy (unknown, so admin-only UI stays visible).
+    pub fn is_administrator(&self) -> Option<bool> {
+        self.policy.as_ref().map(|p| p.is_administrator)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -501,8 +516,92 @@ impl PlaybackSessionReporter {
     }
 }
 
+/// `RequestBuilder::send` that also tells the UI's connectivity monitor about transport failures
+/// (refused, timed out, DNS...), so an unreachable server is noticed even when only cached data
+/// is on screen.
+trait SendTracked {
+    async fn send_tracked(self) -> reqwest::Result<reqwest::Response>;
+}
+
+impl SendTracked for reqwest::RequestBuilder {
+    async fn send_tracked(self) -> reqwest::Result<reqwest::Response> {
+        let res = self.send().await;
+        if res.is_err() {
+            crate::http::note_network_trouble();
+        }
+        res
+    }
+}
+
 pub struct JellyfinService {
     client: reqwest::Client,
+}
+
+/// Short, user-facing description of a network failure (the full chain goes to the log).
+fn describe_net_error(err: &anyhow::Error) -> String {
+    if let Some(re) = err.chain().find_map(|e| e.downcast_ref::<reqwest::Error>()) {
+        if re.is_timeout() {
+            return "timed out".into();
+        }
+        if re.is_connect() {
+            return "couldn't connect".into();
+        }
+        if let Some(status) = re.status() {
+            return format!("HTTP {}", status.as_u16());
+        }
+        if re.is_decode() {
+            return "unexpected response".into();
+        }
+        return "network error".into();
+    }
+    let msg = err.to_string();
+    if msg.chars().count() > 80 {
+        format!("{}…", msg.chars().take(80).collect::<String>())
+    } else {
+        msg
+    }
+}
+
+/// Message to show in the UI for `err`: the outermost (our own) message plus a short network
+/// reason, never serde/reqwest internals or request URLs. The full chain is logged instead.
+pub fn user_facing_error(err: &anyhow::Error) -> String {
+    log::warn!("{:#}", err);
+    let net = err.chain().find_map(|e| e.downcast_ref::<reqwest::Error>());
+    let top_is_net = err
+        .chain()
+        .next()
+        .and_then(|e| e.downcast_ref::<reqwest::Error>())
+        .is_some();
+    let top = err.to_string();
+    let msg = match net {
+        Some(re) if top_is_net && re.is_decode() => "The server sent an unexpected response".to_string(),
+        Some(_) if top_is_net => format!("Can't reach the server ({})", describe_net_error(err)),
+        Some(_) if !top.contains("unexpected response") => format!("{} ({})", top, describe_net_error(err)),
+        _ => top,
+    };
+    if msg.chars().count() > 200 {
+        format!("{}…", msg.chars().take(200).collect::<String>())
+    } else {
+        msg
+    }
+}
+
+/// Whether another `StartIndex` page should be requested after receiving `page_len` items for a
+/// page of `page_limit`, with `fetched` items accumulated so far.
+fn library_page_has_more(
+    fetched: usize,
+    page_len: usize,
+    page_limit: usize,
+    total: Option<usize>,
+    wanted: usize,
+) -> bool {
+    if page_len == 0 || fetched >= wanted {
+        return false;
+    }
+    match total {
+        Some(t) => fetched < t,
+        None => page_len >= page_limit,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -516,7 +615,7 @@ pub struct ResolvedServerEndpoint {
 impl JellyfinService {
     pub fn new() -> Self {
         Self {
-            client: crate::http::build_reqwest_client(Some(Duration::from_secs(20))),
+            client: crate::http::build_api_client(Some(Duration::from_secs(20))),
         }
     }
 
@@ -539,7 +638,11 @@ impl JellyfinService {
             }
             anyhow::bail!("{} failed (HTTP {}): {}", op, status, snippet);
         }
-        Ok(resp.json().await?)
+        crate::http::note_server_reachable();
+        // Keep serde's message in the error chain (for logs) but lead with something readable.
+        resp.json()
+            .await
+            .with_context(|| format!("{} failed: the server sent an unexpected response", op))
     }
 
     fn auth_headers(server_url: &str, token: Option<&str>) -> HeaderMap {
@@ -582,13 +685,14 @@ impl JellyfinService {
             .get(&url)
             .timeout(timeout)
             .headers(Self::auth_headers(&clean, None))
-            .send()
+            .send_tracked()
             .await?;
         let ms = started.elapsed().as_millis().max(1) as u64;
         if !resp.status().is_success() {
             anyhow::bail!("Server returned HTTP {}", resp.status());
         }
         let res: PublicServerInfo = resp.json().await?;
+        crate::http::note_server_reachable();
         Ok((res, ms))
     }
 
@@ -620,7 +724,10 @@ impl JellyfinService {
                         is_local: true,
                     });
                 }
-                Err(e) => errors.push(format!("Local ({}): {}", l, e)),
+                Err(e) => {
+                    log::warn!("Local endpoint {} unreachable: {:#}", l, e);
+                    errors.push(format!("local {} ({})", l, describe_net_error(&e)));
+                }
             }
         }
         if let Some(ref r) = remote {
@@ -641,14 +748,17 @@ impl JellyfinService {
                             is_local: crate::backend::normalizer::is_probable_local_url(r),
                         });
                     }
-                    Err(e) => errors.push(format!("Remote ({}): {}", r, e)),
+                    Err(e) => {
+                        log::warn!("Remote endpoint {} unreachable: {:#}", r, e);
+                        errors.push(format!("remote {} ({})", r, describe_net_error(&e)));
+                    }
                 }
             }
         }
         if errors.is_empty() {
             anyhow::bail!("No Local or Remote URL configured for server.");
         }
-        anyhow::bail!("Unable to reach server — {}", errors.join(" | "));
+        anyhow::bail!("Can't reach the server: {}.", errors.join("; "));
     }
 
     /// Ping Jellyfin public info to verify server is reachable
@@ -674,7 +784,7 @@ impl JellyfinService {
             .post(&url)
             .timeout(Duration::from_secs(4))
             .headers(Self::auth_headers(&clean, Some(token)))
-            .send()
+            .send_tracked()
             .await;
         Ok(())
     }
@@ -694,7 +804,7 @@ impl JellyfinService {
             .query(&[("id", device_id)])
             .timeout(Duration::from_secs(8))
             .headers(Self::auth_headers(&clean, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
@@ -717,7 +827,7 @@ impl JellyfinService {
             .get(&url)
             .timeout(Duration::from_secs(8))
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED
             || resp.status() == reqwest::StatusCode::FORBIDDEN
@@ -738,7 +848,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, None))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Server returned HTTP {}", resp.status());
@@ -777,7 +887,7 @@ impl JellyfinService {
             .post(&url)
             .headers(Self::auth_headers(server_url, None))
             .json(&body)
-            .send()
+            .send_tracked()
             .await?;
 
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -808,7 +918,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         let res: JellyfinViewsResult = Self::send_json(resp, "Fetch user views").await?;
         Ok(res.items)
@@ -830,7 +940,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         let res: JellyfinItemsResult = Self::send_json(resp, "Fetch resume items").await?;
         Ok(res.items)
@@ -852,7 +962,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         let res: JellyfinItemsResult = Self::send_json(resp, "Fetch Next Up").await?;
         Ok(res.items)
@@ -958,7 +1068,7 @@ impl JellyfinService {
             .get(&url)
             .query(&query_params)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         let res: JellyfinItemsResult = Self::send_json(resp, "Fetch library items").await?;
 
@@ -983,7 +1093,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         let res: JellyfinItemsResult = Self::send_json(resp, "Fetch series episodes").await?;
         Ok(res.items)
@@ -1010,7 +1120,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         let res: serde_json::Value = Self::send_json(resp, "Fetch series episodes preview").await?;
         let items = res["Items"].as_array().cloned().unwrap_or_default();
@@ -1036,7 +1146,7 @@ impl JellyfinService {
             .post(&url)
             .timeout(Duration::from_secs(60))
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to mark item played: HTTP {}", resp.status());
@@ -1062,7 +1172,7 @@ impl JellyfinService {
             .client
             .delete(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to mark item unplayed: HTTP {}", resp.status());
@@ -1088,7 +1198,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to fetch item details: HTTP {}", resp.status());
@@ -1115,7 +1225,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to fetch show seasons: HTTP {}", resp.status());
@@ -1145,7 +1255,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to fetch season episodes: HTTP {}", resp.status());
@@ -1172,11 +1282,10 @@ impl JellyfinService {
             ("SortBy", "SortName".to_string()),
             ("SortOrder", "Ascending".to_string()),
         ];
-        if let Some(pid) = parent_id {
-            if !pid.is_empty() {
+        if let Some(pid) = parent_id
+            && !pid.is_empty() {
                 query.push(("ParentId", pid.to_string()));
             }
-        }
         let url = format!("{}/{}", server_url.trim_end_matches('/'), endpoint);
         let resp = self
             .client
@@ -1184,7 +1293,7 @@ impl JellyfinService {
             .timeout(Duration::from_secs(45))
             .query(&query)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to fetch music artists: HTTP {}", resp.status());
@@ -1213,13 +1322,13 @@ impl JellyfinService {
             self.client
                 .post(&url)
                 .headers(Self::auth_headers(server_url, Some(token)))
-                .send()
+                .send_tracked()
                 .await?
         } else {
             self.client
                 .delete(&url)
                 .headers(Self::auth_headers(server_url, Some(token)))
-                .send()
+                .send_tracked()
                 .await?
         };
         if !resp.status().is_success() {
@@ -1240,7 +1349,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to fetch item images: HTTP {}", resp.status());
@@ -1269,11 +1378,10 @@ impl JellyfinService {
         if let Some(t) = image_type {
             query.push(("type", t.to_string()));
         }
-        if let Some(p) = provider_name {
-            if !p.is_empty() && p != "all" {
+        if let Some(p) = provider_name
+            && !p.is_empty() && p != "all" {
                 query.push(("providerName", p.to_string()));
             }
-        }
         let url = format!("{}/Items/{}/RemoteImages", server_url.trim_end_matches('/'), item_id);
         let resp = self
             .client
@@ -1281,7 +1389,7 @@ impl JellyfinService {
             .timeout(Duration::from_secs(45))
             .query(&query)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to fetch remote images: HTTP {}", resp.status());
@@ -1333,18 +1441,17 @@ impl JellyfinService {
     ) -> Result<()> {
         let url = format!("{}/Items/{}/RemoteImages/Download", server_url.trim_end_matches('/'), item_id);
         let mut query = vec![("Type", image_type), ("ImageUrl", image_url)];
-        if let Some(p) = provider_name {
-            if !p.is_empty() {
+        if let Some(p) = provider_name
+            && !p.is_empty() {
                 query.push(("ProviderName", p));
             }
-        }
         let resp = self
             .client
             .post(&url)
             .timeout(Duration::from_secs(60))
             .query(&query)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to download remote image: HTTP {}", resp.status());
@@ -1369,7 +1476,7 @@ impl JellyfinService {
             .client
             .delete(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to delete image: HTTP {}", resp.status());
@@ -1392,7 +1499,7 @@ impl JellyfinService {
             .post(&url)
             .headers(Self::auth_headers(&clean, Some(token)))
             .json(body)
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
@@ -1520,7 +1627,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(&clean, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to fetch server sessions: HTTP {}", resp.status());
@@ -1540,7 +1647,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to fetch scheduled tasks: HTTP {}", resp.status());
@@ -1562,7 +1669,7 @@ impl JellyfinService {
             .post(&url)
             .timeout(Duration::from_secs(60))
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to start scheduled task: HTTP {}", resp.status());
@@ -1582,7 +1689,7 @@ impl JellyfinService {
             .client
             .delete(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to stop scheduled task: HTTP {}", resp.status());
@@ -1603,7 +1710,7 @@ impl JellyfinService {
             .get(&url)
             .query(&[("Limit", limit.to_string())])
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to fetch activity logs: HTTP {}", resp.status());
@@ -1624,7 +1731,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to fetch system info: HTTP {}", resp.status());
@@ -1644,7 +1751,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to fetch virtual folders: HTTP {}", resp.status());
@@ -1684,7 +1791,7 @@ impl JellyfinService {
             .post(&url)
             .timeout(Duration::from_secs(60))
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Failed to refresh library: HTTP {}", resp.status());
@@ -1712,14 +1819,14 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         let res: serde_json::Value = Self::send_json(resp, "Fetch resume media").await?;
         let items = res["Items"]
             .as_array()
             .map(|arr| {
                 arr.iter()
-                    .map(|v| normalize_jellyfin_item(v, &clean, Some(token)))
+                    .map(|v| normalize_jellyfin_item(v, &clean))
                     .collect()
             })
             .unwrap_or_default();
@@ -1744,21 +1851,29 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         let res: serde_json::Value = Self::send_json(resp, "Fetch next up media").await?;
         let items = res["Items"]
             .as_array()
             .map(|arr| {
                 arr.iter()
-                    .map(|v| normalize_jellyfin_item(v, &clean, Some(token)))
+                    .map(|v| normalize_jellyfin_item(v, &clean))
                     .collect()
             })
             .unwrap_or_default();
         Ok(items)
     }
 
-    /// Normalized library items (full JSON normalization so ratings/codecs/metadata aren't stripped)
+    /// Page size used when walking a library with `StartIndex`.
+    const LIBRARY_PAGE_SIZE: usize = 500;
+    /// Safety ceiling for "fetch everything" library walks.
+    const LIBRARY_MAX_ITEMS: usize = 100_000;
+
+    /// Normalized library items (full JSON normalization so ratings/codecs/metadata aren't stripped).
+    ///
+    /// `limit: None` fetches the whole library, paging with `StartIndex` until the server's
+    /// `TotalRecordCount` is reached; `Some(n)` returns at most `n` items (also paged when large).
     pub async fn fetch_library_media(
         &self,
         server_url: &str,
@@ -1771,7 +1886,6 @@ impl JellyfinService {
         let clean = normalize_server_url(server_url);
         let mut query_params = vec![
             ("Recursive", "true".to_string()),
-            ("Limit", limit.unwrap_or(500).to_string()),
             ("Fields", Self::RICH_FIELDS.to_string()),
         ];
 
@@ -1858,23 +1972,37 @@ impl JellyfinService {
             clean,
             crate::backend::normalizer::encode_path_segment(user_id)
         );
-        let resp = self
-            .client
-            .get(&url)
-            .query(&query_params)
-            .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
-            .await?;
-        let res: serde_json::Value = Self::send_json(resp, "Fetch library media").await?;
-
-        let items = res["Items"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|v| normalize_jellyfin_item(v, &clean, Some(token)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let wanted = limit.map_or(Self::LIBRARY_MAX_ITEMS, |n| (n as usize).min(Self::LIBRARY_MAX_ITEMS));
+        let mut items: Vec<MediaItem> = Vec::new();
+        while items.len() < wanted {
+            let page_limit = (wanted - items.len()).min(Self::LIBRARY_PAGE_SIZE);
+            let mut page_params = query_params.clone();
+            page_params.push(("StartIndex", items.len().to_string()));
+            page_params.push(("Limit", page_limit.to_string()));
+            let resp = self
+                .client
+                .get(&url)
+                .query(&page_params)
+                .headers(Self::auth_headers(server_url, Some(token)))
+                .send_tracked()
+                .await?;
+            let res: serde_json::Value = Self::send_json(resp, "Fetch library media").await?;
+            let page = res["Items"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let page_len = page.len();
+            items.extend(page.iter().map(|v| normalize_jellyfin_item(v, &clean)));
+            let total = res["TotalRecordCount"].as_u64().map(|t| t as usize);
+            if !library_page_has_more(items.len(), page_len, page_limit, total, wanted) {
+                if let Some(t) = total.filter(|&t| limit.is_none() && t > items.len()) {
+                    log::warn!(
+                        "Library {:?} truncated at {} of {} items",
+                        collection_type,
+                        items.len(),
+                        t
+                    );
+                }
+                break;
+            }
+        }
         Ok(items)
     }
 
@@ -1892,11 +2020,10 @@ impl JellyfinService {
             ("Limit", limit.to_string()),
             ("Fields", Self::RICH_FIELDS.to_string()),
         ];
-        if let Some(pid) = parent_id {
-            if !pid.is_empty() {
+        if let Some(pid) = parent_id
+            && !pid.is_empty() {
                 query.push(("ParentId", pid.to_string()));
             }
-        }
         let url = format!("{}/Users/{}/Items/Latest", clean, user_id);
         let resp = self
             .client
@@ -1904,7 +2031,7 @@ impl JellyfinService {
             .timeout(Duration::from_secs(45))
             .query(&query)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Latest items HTTP {}", resp.status());
@@ -1912,7 +2039,7 @@ impl JellyfinService {
         let arr: Vec<serde_json::Value> = resp.json().await?;
         Ok(arr
             .iter()
-            .map(|v| normalize_jellyfin_item(v, &clean, Some(token)))
+            .map(|v| normalize_jellyfin_item(v, &clean))
             .collect())
     }
 
@@ -1948,14 +2075,14 @@ impl JellyfinService {
             .get(&url)
             .query(&query)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         let res: serde_json::Value = Self::send_json(resp, "Fetch child items").await?;
         Ok(res["Items"]
             .as_array()
             .map(|arr| {
                 arr.iter()
-                    .map(|v| normalize_jellyfin_item(v, &clean, Some(token)))
+                    .map(|v| normalize_jellyfin_item(v, &clean))
                     .collect()
             })
             .unwrap_or_default())
@@ -2043,15 +2170,14 @@ impl JellyfinService {
                     ("Limit", "500"),
                 ])
                 .headers(Self::auth_headers(server_url, Some(token)))
-                .send()
+                .send_tracked()
                 .await
-            {
-                if let Ok(res) = Self::send_json::<serde_json::Value>(resp, "Fetch playlist items").await {
+                && let Ok(res) = Self::send_json::<serde_json::Value>(resp, "Fetch playlist items").await {
                     let items: Vec<MediaItem> = res["Items"]
                         .as_array()
                         .map(|arr| {
                             arr.iter()
-                                .map(|v| normalize_jellyfin_item(v, &clean, Some(token)))
+                                .map(|v| normalize_jellyfin_item(v, &clean))
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -2059,7 +2185,6 @@ impl JellyfinService {
                         return Ok(items);
                     }
                 }
-            }
             let fallback = self
                 .query_user_items(
                     server_url,
@@ -2168,8 +2293,8 @@ impl JellyfinService {
                 .collect();
         }
 
-        if tracks.is_empty() && !container.title.trim().is_empty() {
-            if let Ok(candidates) = self
+        if tracks.is_empty() && !container.title.trim().is_empty()
+            && let Ok(candidates) = self
                 .query_user_items(
                     server_url,
                     user_id,
@@ -2187,7 +2312,6 @@ impl JellyfinService {
                     .filter(|t| track_matches_album(t, container))
                     .collect();
             }
-        }
 
         sort_music_tracks(&mut tracks);
         Ok(tracks)
@@ -2239,8 +2363,8 @@ impl JellyfinService {
                 .unwrap_or_default();
         }
 
-        if tracks.is_empty() && !artist_name.trim().is_empty() {
-            if let Ok(candidates) = self
+        if tracks.is_empty() && !artist_name.trim().is_empty()
+            && let Ok(candidates) = self
                 .query_user_items(
                     server_url,
                     user_id,
@@ -2258,7 +2382,6 @@ impl JellyfinService {
                     .filter(|t| track_matches_artist(t, artist_name))
                     .collect();
             }
-        }
 
         Ok(tracks)
     }
@@ -2289,7 +2412,6 @@ impl JellyfinService {
                     tag.as_deref(),
                     Some(600),
                     Some(90),
-                    Some(token),
                 ));
                 let btag = v["BackdropImageTags"]
                     .as_array()
@@ -2302,7 +2424,6 @@ impl JellyfinService {
                     btag,
                     Some(1280),
                     Some(85),
-                    Some(token),
                 ));
                 let genres = v["Genres"]
                     .as_array()
@@ -2338,11 +2459,10 @@ impl JellyfinService {
     ) -> Result<Vec<MusicGenreItem>> {
         let clean = normalize_server_url(server_url);
         let mut query = vec![("userId", user_id.to_string()), ("Recursive", "true".to_string())];
-        if let Some(pid) = parent_id {
-            if !pid.is_empty() {
+        if let Some(pid) = parent_id
+            && !pid.is_empty() {
                 query.push(("ParentId", pid.to_string()));
             }
-        }
         let url = format!("{}/MusicGenres", clean);
         let resp = self
             .client
@@ -2350,7 +2470,7 @@ impl JellyfinService {
             .timeout(Duration::from_secs(45))
             .query(&query)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("Music genres HTTP {}", resp.status());
@@ -2382,15 +2502,15 @@ impl JellyfinService {
     ) -> Result<MediaItem> {
         let clean = normalize_server_url(server_url);
         let raw = self.get_item_details(&clean, user_id, item_id, token).await?;
-        let mut details = normalize_jellyfin_item(&raw, &clean, Some(token));
+        let mut details = normalize_jellyfin_item(&raw, &clean);
 
         let is_series = details
             .media_type
             .as_deref()
             .map(|t| t.eq_ignore_ascii_case("Series"))
             .unwrap_or(false);
-        if is_series {
-            if let Ok(eps) = self
+        if is_series
+            && let Ok(eps) = self
                 .get_series_episodes_preview(&clean, item_id, user_id, token, Some(10))
                 .await
             {
@@ -2401,7 +2521,7 @@ impl JellyfinService {
                 let mut run_count: i64 = 0;
 
                 for ep_raw in &eps {
-                    let ep = normalize_jellyfin_item(ep_raw, &clean, Some(token));
+                    let ep = normalize_jellyfin_item(ep_raw, &clean);
                     let r = resolution_rank(&ep.resolution);
                     if r > best_rank {
                         best_rank = r;
@@ -2413,12 +2533,11 @@ impl JellyfinService {
                     {
                         picked_audio = Some(ep.audio_codec.clone());
                     }
-                    if let Some(secs) = ep.total_duration_seconds {
-                        if secs > 0 {
+                    if let Some(secs) = ep.total_duration_seconds
+                        && secs > 0 {
                             run_sum += secs;
                             run_count += 1;
                         }
-                    }
                 }
                 if !best_res.is_empty() {
                     details.resolution = best_res;
@@ -2432,7 +2551,6 @@ impl JellyfinService {
                     details.duration_minutes = avg_secs / 60;
                 }
             }
-        }
         Ok(details)
     }
 
@@ -2449,7 +2567,7 @@ impl JellyfinService {
             .await?;
         Ok(raw
             .iter()
-            .map(|s| normalize_season_item(s, &clean, Some(token)))
+            .map(|s| normalize_season_item(s, &clean))
             .collect())
     }
 
@@ -2467,7 +2585,7 @@ impl JellyfinService {
             .await?;
         Ok(raw
             .iter()
-            .map(|ep| normalize_jellyfin_item(ep, &clean, Some(token)))
+            .map(|ep| normalize_jellyfin_item(ep, &clean))
             .collect())
     }
 
@@ -2504,7 +2622,6 @@ impl JellyfinService {
                     Some(normalize_jellyfin_item(
                         &v["NowPlayingItem"],
                         &clean,
-                        Some(token),
                     ))
                 } else {
                     None
@@ -2695,7 +2812,7 @@ impl JellyfinService {
             .client
             .get(&url)
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         let status = resp.status();
         if !status.is_success() {
@@ -2716,7 +2833,7 @@ impl JellyfinService {
     ) -> Result<()> {
         let clean = normalize_server_url(server_url);
         let patched = metadata
-            .into_patched_dto()
+            .to_patched_dto()
             .map_err(|e| anyhow::anyhow!(e))?;
         let url = format!("{}/Items/{}", clean, item_id);
         let resp = self
@@ -2725,7 +2842,7 @@ impl JellyfinService {
             .timeout(Duration::from_secs(45))
             .headers(Self::auth_headers(server_url, Some(token)))
             .json(&patched)
-            .send()
+            .send_tracked()
             .await?;
         let status = resp.status();
         if !status.is_success() {
@@ -2790,7 +2907,7 @@ impl JellyfinService {
             .post(&url)
             .timeout(Duration::from_secs(60))
             .headers(Self::auth_headers(server_url, Some(token)))
-            .send()
+            .send_tracked()
             .await?;
         let status = resp.status();
         if !status.is_success() {
@@ -2858,7 +2975,7 @@ impl JellyfinService {
             .timeout(Duration::from_secs(45))
             .headers(Self::auth_headers(server_url, Some(token)))
             .json(&body)
-            .send()
+            .send_tracked()
             .await
             .map_err(|e| {
                 if e.is_timeout() {
@@ -2904,7 +3021,7 @@ impl JellyfinService {
             .timeout(Duration::from_secs(120))
             .headers(Self::auth_headers(server_url, Some(token)))
             .json(&result.raw_json)
-            .send()
+            .send_tracked()
             .await
             .map_err(|e| {
                 if e.is_timeout() {
@@ -3021,6 +3138,110 @@ mod tests {
             }
         });
         (format!("http://{}", addr), handle)
+    }
+
+    #[test]
+    fn user_facing_errors_hide_urls_and_parser_internals() {
+        // Bare transport error: reqwest's Display includes the URL; the UI text must not.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let refused = rt
+            .block_on(reqwest::Client::new().get("http://127.0.0.1:1/Users/Me?x=1").send())
+            .unwrap_err();
+        let msg = user_facing_error(&anyhow::Error::new(refused));
+        assert!(msg.starts_with("Can't reach the server ("), "{msg}");
+        assert!(!msg.contains("127.0.0.1"), "{msg}");
+
+        // Our own context wins; serde detail stays in the log.
+        let serde_err = serde_json::from_str::<JellyfinUser>("{}").unwrap_err();
+        let wrapped = anyhow::Error::new(serde_err)
+            .context("Authenticate failed: the server sent an unexpected response");
+        assert_eq!(
+            user_facing_error(&wrapped),
+            "Authenticate failed: the server sent an unexpected response"
+        );
+
+        // Plain messages pass through.
+        assert_eq!(
+            user_facing_error(&anyhow::anyhow!("Invalid username or password.")),
+            "Invalid username or password."
+        );
+    }
+
+    #[test]
+    fn user_policy_admin_flag_is_parsed_and_optional() {
+        let admin: JellyfinUser = serde_json::from_value(serde_json::json!({
+            "Id": "u1", "Name": "a", "Policy": { "IsAdministrator": true, "IsDisabled": false }
+        }))
+        .unwrap();
+        assert_eq!(admin.is_administrator(), Some(true));
+        let user: JellyfinUser = serde_json::from_value(serde_json::json!({
+            "Id": "u2", "Name": "b", "Policy": { "EnableAllFolders": true }
+        }))
+        .unwrap();
+        assert_eq!(user.is_administrator(), Some(false));
+        let unknown: JellyfinUser =
+            serde_json::from_value(serde_json::json!({ "Id": "u3", "Name": "c" })).unwrap();
+        assert_eq!(unknown.is_administrator(), None);
+    }
+
+    #[test]
+    fn library_paging_stops_at_total_wanted_or_short_page() {
+        assert!(library_page_has_more(500, 500, 500, Some(1203), 100_000));
+        assert!(!library_page_has_more(1203, 203, 500, Some(1203), 100_000));
+        assert!(!library_page_has_more(500, 500, 500, Some(1203), 500));
+        assert!(!library_page_has_more(500, 0, 500, Some(1203), 100_000));
+        assert!(library_page_has_more(500, 500, 500, None, 100_000));
+        assert!(!library_page_has_more(620, 120, 500, None, 100_000));
+    }
+
+    /// Mock `/Users/{id}/Items` that honours StartIndex/Limit over `total` synthetic movies.
+    async fn spawn_mock_library_server(total: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16 * 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let target = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let q = url::Url::parse(&format!("http://x{}", target)).unwrap();
+                let get = |k: &str| {
+                    q.query_pairs().find(|(kk, _)| kk == k).and_then(|(_, v)| v.parse::<usize>().ok())
+                };
+                let start = get("StartIndex").unwrap_or(0);
+                let limit = get("Limit").unwrap_or(100).min(500);
+                let end = (start + limit).min(total);
+                let items: Vec<String> = (start..end)
+                    .map(|i| format!(r#"{{"Id":"m{:05}","Name":"Movie {}","Type":"Movie"}}"#, i, i))
+                    .collect();
+                let body = format!(r#"{{"Items":[{}],"TotalRecordCount":{}}}"#, items.join(","), total);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    #[tokio::test]
+    async fn fetch_library_media_pages_past_first_page() {
+        let jf = JellyfinService::new();
+        let url = spawn_mock_library_server(1203).await;
+        let all = jf
+            .fetch_library_media(&url, "u1", "tok", None, Some("movies"), None)
+            .await
+            .expect("paged fetch");
+        assert_eq!(all.len(), 1203);
+        assert_eq!(all.first().map(|m| m.id.as_str()), Some("m00000"));
+        assert_eq!(all.last().map(|m| m.id.as_str()), Some("m01202"));
+        let capped = jf
+            .fetch_library_media(&url, "u1", "tok", None, Some("movies"), Some(700))
+            .await
+            .expect("capped fetch");
+        assert_eq!(capped.len(), 700);
     }
 
     #[tokio::test]
@@ -3240,7 +3461,6 @@ mod tests {
                 "AlbumArtist": "Radiohead"
             }),
             &format!("http://{}", addr),
-            Some("tok"),
         );
 
         let tracks = jf
@@ -3266,7 +3486,6 @@ mod tests {
                 "AlbumArtist": "Radiohead"
             }),
             "http://127.0.0.1:8096",
-            None,
         );
         let matching_by_id = normalize_jellyfin_item(
             &serde_json::json!({
@@ -3278,7 +3497,6 @@ mod tests {
                 "AlbumArtist": "Radiohead"
             }),
             "http://127.0.0.1:8096",
-            None,
         );
         let matching_by_tag = normalize_jellyfin_item(
             &serde_json::json!({
@@ -3289,7 +3507,6 @@ mod tests {
                 "Artists": ["Radiohead"]
             }),
             "http://127.0.0.1:8096",
-            None,
         );
         let wrong_artist = normalize_jellyfin_item(
             &serde_json::json!({
@@ -3300,7 +3517,6 @@ mod tests {
                 "AlbumArtist": "Other Band"
             }),
             "http://127.0.0.1:8096",
-            None,
         );
 
         assert!(track_matches_album(&matching_by_id, &album));

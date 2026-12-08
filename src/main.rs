@@ -26,8 +26,39 @@ actions!(
     ]
 );
 
+/// Release builds have no console (`windows_subsystem = "windows"`), so without this a panic would
+/// vanish without a trace. Append a token-redacted report to `<cache dir>/crash.log`, then defer
+/// to the default hook.
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let report = format!(
+            "[{}] CrustyFin {} panic on thread '{}': {}\n",
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            env!("CARGO_PKG_VERSION"),
+            thread.name().unwrap_or("<unnamed>"),
+            info
+        );
+        let report = backend::normalizer::redact_secrets_in_text(&report);
+        let dir = backend::cache::default_cache_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("crash.log");
+        // Keep the log bounded: start over once it grows past 1 MB.
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
+            let _ = std::fs::remove_file(&path);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write as _;
+            let _ = f.write_all(report.as_bytes());
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    install_panic_hook();
     backend::app_updater::cleanup_old_updater_files();
 
     Application::new()

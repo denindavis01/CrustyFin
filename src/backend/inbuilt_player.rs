@@ -638,11 +638,10 @@ impl InbuiltMpvPlayer {
 
     fn send_cmd(&self, cmd: PlayerCmd) {
         let _ = self.cmd_tx.send(cmd);
-        if let Ok(guard) = self.mpv_cell.0.lock() {
-            if let Some(handle) = guard.as_ref() {
+        if let Ok(guard) = self.mpv_cell.0.lock()
+            && let Some(handle) = guard.as_ref() {
                 unsafe { (self.api.wakeup)(handle.0) };
             }
-        }
     }
 
     pub fn toggle_pause(&self) {
@@ -1029,6 +1028,13 @@ fn run_mpv_session(
             api.set_opt(mpv, "input-vo-keyboard", "no")?;
             api.set_opt(mpv, "terminal", "no")?;
             api.set_opt(mpv, "msg-level", "all=warn")?;
+            // Hardening: this embedded instance only ever plays Jellyfin streams. Never run the
+            // ytdl hook (it would spawn yt-dlp/youtube-dl from PATH on a load failure), user
+            // scripts, mpv.conf or auto-profiles from the user's mpv config dir.
+            let _ = api.set_opt(mpv, "ytdl", "no");
+            let _ = api.set_opt(mpv, "load-scripts", "no");
+            let _ = api.set_opt(mpv, "config", "no");
+            let _ = api.set_opt(mpv, "load-auto-profiles", "no");
             api.set_opt(mpv, "cache", "yes")?;
             let cache_mb = req.cache_size.trim();
             if !cache_mb.is_empty() {
@@ -1038,31 +1044,26 @@ fn run_mpv_session(
             if req.audio_passthrough {
                 let _ = api.set_opt(mpv, "audio-spdif", "ac3,dts,eac3,truehd,dtshd");
             }
-            if let Some(sec) = req.start_seconds {
-                if sec > 0 {
+            if let Some(sec) = req.start_seconds
+                && sec > 0 {
                     let _ = api.set_opt(mpv, "start", &sec.to_string());
                 }
-            }
-            if let Some(aid) = req.audio_id.as_deref() {
-                if !aid.trim().is_empty() {
+            if let Some(aid) = req.audio_id.as_deref()
+                && !aid.trim().is_empty() {
                     let _ = api.set_opt(mpv, "aid", aid.trim());
                 }
-            }
-            if let Some(sid) = req.subtitle_id.as_deref() {
-                if !sid.trim().is_empty() {
+            if let Some(sid) = req.subtitle_id.as_deref()
+                && !sid.trim().is_empty() {
                     let _ = api.set_opt(mpv, "sid", sid.trim());
                 }
-            }
-            if let Some(alang) = req.audio_lang.as_deref() {
-                if !alang.trim().is_empty() {
+            if let Some(alang) = req.audio_lang.as_deref()
+                && !alang.trim().is_empty() {
                     let _ = api.set_opt(mpv, "alang", alang.trim());
                 }
-            }
-            if let Some(slang) = req.subtitle_lang.as_deref() {
-                if !slang.trim().is_empty() {
+            if let Some(slang) = req.subtitle_lang.as_deref()
+                && !slang.trim().is_empty() {
                     let _ = api.set_opt(mpv, "slang", slang.trim());
                 }
-            }
             let (sub_bstyle, sub_back, sub_bsize, sub_shadow) = req.subtitle_style.background.mpv_params();
             let _ = api.set_opt(mpv, "sub-scale", &format!("{:.2}", req.subtitle_style.size.scale()));
             let _ = api.set_opt(mpv, "sub-color", req.subtitle_style.color.mpv_hex());
@@ -1070,21 +1071,19 @@ fn run_mpv_session(
             let _ = api.set_opt(mpv, "sub-back-color", sub_back);
             let _ = api.set_opt(mpv, "sub-border-size", sub_bsize);
             let _ = api.set_opt(mpv, "sub-shadow-offset", sub_shadow);
-            if let Some(tok) = req.token.as_deref() {
-                if let Some(headers) = build_mpv_http_header_fields(tok) {
+            if let Some(tok) = req.token.as_deref()
+                && let Some(headers) = build_mpv_http_header_fields(tok) {
                     let _ = api.set_opt(mpv, "http-header-fields", &headers);
                 }
-            }
 
             let rc = (api.initialize)(mpv);
             if rc < 0 {
                 bail!("mpv_initialize failed: {}", api.err_msg(rc));
             }
-            if req.audio_passthrough {
-                if let Ok(lvl) = CString::new("v") {
+            if req.audio_passthrough
+                && let Ok(lvl) = CString::new("v") {
                     (api.request_log_messages)(mpv, lvl.as_ptr());
                 }
-            }
 
             api.observe(mpv, 1, "time-pos", MPV_FORMAT_DOUBLE);
             api.observe(mpv, 2, "duration", MPV_FORMAT_DOUBLE);
@@ -1500,7 +1499,7 @@ fn run_mpv_session(
         let ev_ptr = unsafe { (api.wait_event)(mpv, 0.25) };
         if ev_ptr.is_null() {
             stats_poll_counter = stats_poll_counter.wrapping_add(1);
-            if stats_poll_counter % 3 == 0 {
+            if stats_poll_counter.is_multiple_of(3) {
                 refresh_stream_stats(&api, mpv, &snapshot);
             }
             continue;
@@ -1520,7 +1519,7 @@ fn run_mpv_session(
             }
             MPV_EVENT_NONE => {
                 stats_poll_counter = stats_poll_counter.wrapping_add(1);
-                if stats_poll_counter % 3 == 0 {
+                if stats_poll_counter.is_multiple_of(3) {
                     refresh_stream_stats(&api, mpv, &snapshot);
                 }
             }
@@ -1563,19 +1562,17 @@ fn run_mpv_session(
                 match ev.reply_userdata {
                     1 if prop.format == MPV_FORMAT_DOUBLE => {
                         let val = unsafe { *(prop.data as *const c_double) };
-                        if val.is_finite() {
-                            if let Ok(mut s) = snapshot.lock() {
+                        if val.is_finite()
+                            && let Ok(mut s) = snapshot.lock() {
                                 s.position_secs = val.max(0.0);
                             }
-                        }
                     }
                     2 if prop.format == MPV_FORMAT_DOUBLE => {
                         let val = unsafe { *(prop.data as *const c_double) };
-                        if val.is_finite() {
-                            if let Ok(mut s) = snapshot.lock() {
+                        if val.is_finite()
+                            && let Ok(mut s) = snapshot.lock() {
                                 s.duration_secs = val.max(0.0);
                             }
-                        }
                     }
                     3 if prop.format == MPV_FORMAT_FLAG => {
                         let val = unsafe { *(prop.data as *const c_int) } != 0;
@@ -1585,11 +1582,10 @@ fn run_mpv_session(
                     }
                     4 if prop.format == MPV_FORMAT_DOUBLE => {
                         let val = unsafe { *(prop.data as *const c_double) };
-                        if val.is_finite() {
-                            if let Ok(mut s) = snapshot.lock() {
+                        if val.is_finite()
+                            && let Ok(mut s) = snapshot.lock() {
                                 s.volume = val;
                             }
-                        }
                     }
                     5 if prop.format == MPV_FORMAT_FLAG => {
                         let val = unsafe { *(prop.data as *const c_int) } != 0;
@@ -1605,11 +1601,10 @@ fn run_mpv_session(
                     }
                     7 if prop.format == MPV_FORMAT_DOUBLE => {
                         let val = unsafe { *(prop.data as *const c_double) };
-                        if val.is_finite() {
-                            if let Ok(mut s) = snapshot.lock() {
+                        if val.is_finite()
+                            && let Ok(mut s) = snapshot.lock() {
                                 s.speed = val;
                             }
-                        }
                     }
                     8 if prop.format == MPV_FORMAT_STRING => {
                         let cptr = unsafe { *(prop.data as *const *const c_char) };
@@ -1638,33 +1633,29 @@ fn run_mpv_session(
                     }
                     11 if prop.format == MPV_FORMAT_DOUBLE => {
                         let val = unsafe { *(prop.data as *const c_double) };
-                        if val.is_finite() {
-                            if let Ok(mut s) = snapshot.lock() {
+                        if val.is_finite()
+                            && let Ok(mut s) = snapshot.lock() {
                                 s.cache_duration_secs = val.max(0.0);
                                 let computed_end = s.position_secs + s.cache_duration_secs;
                                 if s.cache_end_secs < computed_end {
                                     s.cache_end_secs = computed_end;
                                 }
                             }
-                        }
                     }
                     12 if prop.format == MPV_FORMAT_DOUBLE => {
                         let val = unsafe { *(prop.data as *const c_double) };
-                        if val.is_finite() {
-                            if let Ok(mut s) = snapshot.lock() {
+                        if val.is_finite()
+                            && let Ok(mut s) = snapshot.lock() {
                                 s.cache_end_secs = val.max(s.position_secs);
                             }
-                        }
                     }
                     13 if prop.format == MPV_FORMAT_FLAG => {
                         let val = unsafe { *(prop.data as *const c_int) } != 0;
-                        if val {
-                            if let Ok(mut s) = snapshot.lock() {
-                                if s.file_loaded {
+                        if val
+                            && let Ok(mut s) = snapshot.lock()
+                                && s.file_loaded {
                                     s.eof_reached = true;
                                 }
-                            }
-                        }
                     }
                     _ => {}
                 }
@@ -1701,16 +1692,22 @@ fn run_mpv_session(
     }
 }
 
+/// Value for mpv's `http-header-fields` option that authenticates stream requests.
+///
+/// Uses the modern `Authorization: MediaBrowser Token="…"` scheme: Jellyfin 10.11+/12 rejects the
+/// legacy `X-Emby-Token` header (401) when legacy authorization is disabled. The token-only form
+/// is required because mpv splits this option on commas, so the full
+/// `Client=…, Device=…` string can't be passed.
 pub fn build_mpv_http_header_fields(token: &str) -> Option<String> {
     let trimmed = token.trim();
     if trimmed.is_empty()
         || trimmed
             .chars()
-            .any(|c| c == '\r' || c == '\n' || c == '\0' || c == ',' || c.is_control())
+            .any(|c| c == '\r' || c == '\n' || c == '\0' || c == ',' || c == '"' || c == '\\' || c.is_control())
     {
         return None;
     }
-    Some(format!("X-Emby-Token: {}", trimmed))
+    Some(format!("Authorization: MediaBrowser Token=\"{}\"", trimmed))
 }
 
 pub fn is_spdif_pcm_fallback_log(line: &str) -> bool {
@@ -2012,11 +2009,12 @@ mod tests {
     fn builds_http_headers_without_comma_splitting() {
         assert_eq!(
             build_mpv_http_header_fields("secret123"),
-            Some("X-Emby-Token: secret123".to_string())
+            Some("Authorization: MediaBrowser Token=\"secret123\"".to_string())
         );
         assert_eq!(build_mpv_http_header_fields("   "), None);
         assert_eq!(build_mpv_http_header_fields("tok\r\nEvil: 1"), None);
         assert_eq!(build_mpv_http_header_fields("tok,Host: evil.com"), None);
+        assert_eq!(build_mpv_http_header_fields("tok\"evil"), None);
     }
 
     #[test]

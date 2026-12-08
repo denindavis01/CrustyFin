@@ -549,15 +549,14 @@ impl CrustyFinApp {
                     return;
                 }
             }
-            if let Some(mp) = s.music_player.as_mut() {
-                if mp.art_expanded || mp.queue_open {
+            if let Some(mp) = s.music_player.as_mut()
+                && (mp.art_expanded || mp.queue_open) {
                     mp.art_expanded = false;
                     mp.queue_open = false;
                     closed_something = true;
                     cx.notify();
                     return;
                 }
-            }
             if s.selected_media_for_details.is_some() {
                 s.close_details(cx);
                 closed_something = true;
@@ -567,7 +566,6 @@ impl CrustyFinApp {
                 s.clear_music_drill();
                 closed_something = true;
                 cx.notify();
-                return;
             }
         });
         if closed_something && self.state.read(cx).active_modal.is_none() {
@@ -674,8 +672,8 @@ impl CrustyFinApp {
                 }
             }
             "i" => {
-                if let Some(it) = self.state.read(cx).current_details_or_hero_item() {
-                    if crate::ui::components::context_menu::supports_media_info(
+                if let Some(it) = self.state.read(cx).current_details_or_hero_item()
+                    && crate::ui::components::context_menu::supports_media_info(
                         it.media_type.as_deref(),
                     ) {
                         self.state.update(cx, |s, cx| {
@@ -684,7 +682,6 @@ impl CrustyFinApp {
                         });
                         cx.stop_propagation();
                     }
-                }
             }
             "[" | "," => {
                 if !show_details && active_cat == ViewCategory::Home {
@@ -711,12 +708,11 @@ impl CrustyFinApp {
                 }
             }
             "enter" => {
-                if !show_details && active_cat == ViewCategory::Home {
-                    if let Some(hero) = self.state.read(cx).current_details_or_hero_item() {
+                if !show_details && active_cat == ViewCategory::Home
+                    && let Some(hero) = self.state.read(cx).current_details_or_hero_item() {
                         self.state.update(cx, |s, cx| s.open_details(hero, cx));
                         cx.stop_propagation();
                     }
-                }
             }
             _ => {}
         }
@@ -731,6 +727,25 @@ impl Focusable for CrustyFinApp {
 
 impl Render for CrustyFinApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Images that failed while the server was unreachable are cached as failures by GPUI; once
+        // the server answers again, evict them from every image cache so they reload.
+        let retry = crate::http::take_retryable_image_failures();
+        if !retry.is_empty() {
+            let resources: Vec<Resource> = retry
+                .into_iter()
+                .map(|u| Resource::Uri(SharedUri::from(u)))
+                .collect();
+            self.main_image_cache.update(cx, |c, cx| {
+                for res in &resources {
+                    c.remove(res, window, cx);
+                }
+            });
+            crate::ui::widgets::cover_image::evict_cover_uris(&resources, window, cx);
+            for res in &resources {
+                cx.remove_asset::<gpui::ImgResourceLoader>(res);
+            }
+            log::info!("Retrying {} image(s) that failed while the server was unreachable", resources.len());
+        }
         if !self.appearance_observed {
             self.appearance_observed = true;
             let sub = cx.observe_window_appearance(window, |this, win, cx| {
@@ -972,12 +987,11 @@ impl Render for CrustyFinApp {
                                 s.details_season_dropdown_open = false;
                                 changed = true;
                             }
-                            if let Some(mp) = s.music_player.as_mut() {
-                                if mp.queue_open {
+                            if let Some(mp) = s.music_player.as_mut()
+                                && mp.queue_open {
                                     mp.queue_open = false;
                                     changed = true;
                                 }
-                            }
                             if changed {
                                 cx.notify();
                             }
@@ -1019,12 +1033,11 @@ impl Render for CrustyFinApp {
                                                     cx.notify();
                                                 }
                                             }
-                                            ViewCategory::TvShows => {
-                                                if s.shows_visible_limit < s.shows_catalog.len() {
+                                            ViewCategory::TvShows
+                                                if s.shows_visible_limit < s.shows_catalog.len() => {
                                                     s.shows_visible_limit += 80;
                                                     cx.notify();
                                                 }
-                                            }
                                             _ => {}
                                         }
                                     });
@@ -1281,7 +1294,6 @@ impl Render for CrustyFinApp {
                             )),
                             ViewCategory::Music => {
                                 let pal = details_ambient
-                                    .clone()
                                     .unwrap_or_else(AmbientPagePalette::neutral);
                                 scroll_body.child(render_music_catalog(
                                     state,

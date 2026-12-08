@@ -89,11 +89,10 @@ impl JellyfinServer {
             }
         }
 
-        if let (Some(l), Some(r)) = (&local, &remote) {
-            if super::normalizer::server_urls_equal(l, r) {
+        if let (Some(l), Some(r)) = (&local, &remote)
+            && super::normalizer::server_urls_equal(l, r) {
                 remote = None;
             }
-        }
 
         (local, remote)
     }
