@@ -6,7 +6,9 @@ use crate::ui::widgets::ellipsis_text::ellipsis;
 use std::collections::HashSet;
 
 use crate::backend::{
-    models::{LocalImageItem, RemoteImageItem},
+    models::{
+        LocalImageItem, RemoteImageItem, RemoteImageSort, preview_aspect_ratio, sort_remote_images,
+    },
     normalizer::normalize_server_url,
 };
 use crate::ui::app_state::{ActiveModal, CrustyFinState};
@@ -26,6 +28,9 @@ const IMAGE_TYPES: &[&str] = &[
     "Screenshot",
     "Menu",
 ];
+
+/// Remote results drawn per "Show more" step; fills whole rows at 2, 3, 4 or 5 columns.
+const REMOTE_PAGE: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditImagesView {
@@ -48,6 +53,8 @@ pub struct EditImagesModal {
     search_provider: String,
     include_all_languages: bool,
     remote_images: Vec<RemoteImageItem>,
+    remote_sort: RemoteImageSort,
+    remote_visible: usize,
     available_providers: Vec<String>,
     loading_remote: bool,
     downloading_urls: HashSet<String>,
@@ -84,6 +91,8 @@ impl EditImagesModal {
             search_provider: "all".into(),
             include_all_languages: false,
             remote_images: Vec::new(),
+            remote_sort: RemoteImageSort::default(),
+            remote_visible: REMOTE_PAGE,
             available_providers: Vec::new(),
             loading_remote: false,
             downloading_urls: HashSet::new(),
@@ -175,6 +184,8 @@ impl EditImagesModal {
                 match res {
                     Ok(r) => {
                         this.remote_images = r.images;
+                        sort_remote_images(&mut this.remote_images, this.remote_sort);
+                        this.remote_visible = REMOTE_PAGE;
                         if !r.providers.is_empty() {
                             this.available_providers = r.providers;
                         }
@@ -190,6 +201,16 @@ impl EditImagesModal {
             });
         })
         .detach();
+    }
+
+    fn set_remote_sort(&mut self, sort: RemoteImageSort, cx: &mut Context<Self>) {
+        if self.remote_sort == sort {
+            return;
+        }
+        self.remote_sort = sort;
+        sort_remote_images(&mut self.remote_images, sort);
+        self.remote_visible = REMOTE_PAGE;
+        cx.notify();
     }
 
     fn download_image(
@@ -626,19 +647,7 @@ impl EditImagesModal {
                                     .flex()
                                     .flex_col()
                                     .gap(px(10.))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(180.))
-                                            .rounded(px(8.))
-                                            .bg(colors::canvas())
-                                            .overflow_hidden()
-                                            .child(
-                                                img(SharedUri::from(preview))
-                                                    .size_full()
-                                                    .object_fit(ObjectFit::Contain),
-                                            ),
-                                    )
+                                    .child(art_frame(preview, None).h(px(180.)))
                                     .child(
                                         div()
                                             .flex()
@@ -814,10 +823,13 @@ impl EditImagesModal {
     }
 
     fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let cols: u16 = if self.search_type == "Backdrop" || self.search_type == "Logo" {
-            3
-        } else {
-            4
+        let frame_ratio = preview_aspect_ratio(&self.remote_images, &self.search_type);
+        // Narrow art gets more columns so posters stay a readable size.
+        let cols: u16 = match frame_ratio {
+            r if r < 0.9 => 5,
+            r if r < 1.3 => 4,
+            r if r < 4.0 => 3,
+            _ => 2,
         };
 
         div()
@@ -913,26 +925,32 @@ impl EditImagesModal {
                             .child("No remote artwork found for this type."),
                     )
                 } else {
-                    col.child(
+                    let total = self.remote_images.len();
+                    let shown = total.min(self.remote_visible);
+                    let hidden = total - shown;
+                    col.child(self.render_sort_bar(total, shown, cx))
+                    .child(
                         div()
                             .grid()
                             .grid_cols(cols)
                             .gap(px(14.))
-                            .children(self.remote_images.iter().enumerate().map(|(i, r)| {
+                            .children(self.remote_images.iter().take(shown).enumerate().map(|(i, r)| {
                                 let url = r.url.clone();
+                                let preview = r.preview_url();
                                 let itype = r.image_type.clone();
                                 let prov = r.provider_name.clone();
                                 let is_dl = self.downloading_urls.contains(&url);
                                 let is_done = self.downloaded_urls.contains(&url);
-                                let dims = format!(
-                                    "{}×{}{}",
-                                    r.width.unwrap_or(0),
-                                    r.height.unwrap_or(0),
-                                    r.language
-                                        .as_deref()
-                                        .map(|l| format!(" • {}", l))
-                                        .unwrap_or_default()
-                                );
+                                let rating = r.rating_label();
+                                let size = if r.pixel_count() > 0 {
+                                    format!("{}×{}", r.width.unwrap_or(0), r.height.unwrap_or(0))
+                                } else {
+                                    "Size unknown".to_string()
+                                };
+                                let dims = match r.language.as_deref() {
+                                    Some(lang) => format!("{} • {}", size, lang),
+                                    None => size,
+                                };
 
                                 div()
                                     .p(px(10.))
@@ -943,19 +961,7 @@ impl EditImagesModal {
                                     .flex()
                                     .flex_col()
                                     .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(170.))
-                                            .rounded(px(8.))
-                                            .bg(colors::canvas())
-                                            .overflow_hidden()
-                                            .child(
-                                                img(SharedUri::from(url.clone()))
-                                                    .size_full()
-                                                    .object_fit(ObjectFit::Contain),
-                                            ),
-                                    )
+                                    .child(art_frame(preview, Some(frame_ratio)))
                                     .child(
                                         div()
                                             .flex()
@@ -982,6 +988,22 @@ impl EditImagesModal {
                                                             .text_size(px(10.))
                                                             .text_color(colors::text_muted())
                                                             .child(dims),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .text_size(px(10.))
+                                                            .text_color(colors::text_secondary())
+                                                            .map(|row| match rating {
+                                                                Some(label) => row
+                                                                    .child(icon(IconName::StarFilled, 10., colors::amber_light()))
+                                                                    .child(ellipsis(label)),
+                                                                None => row
+                                                                    .text_color(colors::text_subtle())
+                                                                    .child("No votes"),
+                                                            }),
                                                     ),
                                             )
                                             .child(
@@ -1027,9 +1049,125 @@ impl EditImagesModal {
                                     )
                             })),
                     )
+                    .when(hidden > 0, |col| {
+                        col.child(
+                            div().flex().justify_center().child(
+                                div()
+                                    .id("ei-show-more")
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px(px(16.))
+                                    .py(px(8.))
+                                    .rounded(radii::pill())
+                                    .bg(colors::pill_surface())
+                                    .border_1()
+                                    .border_color(colors::border_subtle())
+                                    .hover(|s| s.bg(colors::pill_hover()).border_color(colors::border_medium()))
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(colors::text_primary())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.remote_visible = this.remote_visible.saturating_add(REMOTE_PAGE);
+                                        cx.notify();
+                                    }))
+                                    .child(format!("Show {} more", hidden.min(REMOTE_PAGE))),
+                            ),
+                        )
+                    })
                 }
             })
     }
+
+    fn render_sort_bar(&self, total: usize, shown: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = if shown < total {
+            format!("Showing {} of {} images", shown, total)
+        } else if total == 1 {
+            "1 image".to_string()
+        } else {
+            format!("{} images", total)
+        };
+        let segment = |id: &'static str, label: &'static str, sort: RemoteImageSort| {
+            let active = self.remote_sort == sort;
+            div()
+                .id(id)
+                .cursor(CursorStyle::PointingHand)
+                .px(px(12.))
+                .py(px(4.))
+                .rounded(radii::pill())
+                .when(active, |s| s.bg(colors::accent()))
+                .when(!active, |s| s.hover(|h| h.bg(colors::pill_hover())))
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(if active { colors::on_accent() } else { colors::text_secondary() })
+                .on_click(cx.listener(move |this, _, _, cx| this.set_remote_sort(sort, cx)))
+                .child(label)
+        };
+
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(colors::text_muted())
+                    .child(count),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon(IconName::ArrowUpDown, 12., colors::text_muted()))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(colors::text_muted())
+                            .child("Sort by"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .p(px(2.))
+                            .rounded(radii::pill())
+                            .bg(colors::pill_surface())
+                            .border_1()
+                            .border_color(colors::border_subtle())
+                            .child(segment("ei-sort-res", "Resolution", RemoteImageSort::Resolution))
+                            .child(segment("ei-sort-votes", "Votes", RemoteImageSort::Votes)),
+                    ),
+            )
+    }
+}
+
+/// Preview box that shows the whole image, letterboxed, never cropped.
+///
+/// With `ratio`, the box takes that width ÷ height shape at the card's width;
+/// without it the caller sets a height. The image is absolutely positioned so it
+/// fills the finished box: a plain `size_full()` child resolved its height from
+/// the image's own aspect ratio instead, overflowed, and got clipped.
+fn art_frame(src: String, ratio: Option<f32>) -> gpui::Div {
+    let mut frame = div()
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .rounded(px(8.))
+        .bg(colors::canvas())
+        .overflow_hidden();
+    if let Some(ratio) = ratio {
+        frame.style().aspect_ratio = Some(ratio);
+    }
+    frame.child(
+        img(SharedUri::from(src))
+            .absolute()
+            .inset_0()
+            .size_full()
+            .object_fit(ObjectFit::Contain),
+    )
 }
 
 fn missing_art_slot(itype: &'static str, cx: &mut Context<EditImagesModal>) -> impl IntoElement {

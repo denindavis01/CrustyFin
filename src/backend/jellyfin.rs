@@ -1368,13 +1368,12 @@ impl JellyfinService {
         provider_name: Option<&str>,
         token: &str,
     ) -> Result<RemoteImagesResponse> {
-        let mut query = vec![
-            (
-                "includeAllLanguages",
-                if include_all_languages { "true" } else { "false" }.to_string(),
-            ),
-            ("limit", "40".to_string()),
-        ];
+        // No `limit`: the server has already collected every provider result by
+        // the time it pages, and the picker sorts the whole set by resolution or votes.
+        let mut query = vec![(
+            "includeAllLanguages",
+            if include_all_languages { "true" } else { "false" }.to_string(),
+        )];
         if let Some(t) = image_type {
             query.push(("type", t.to_string()));
         }
@@ -1399,15 +1398,26 @@ impl JellyfinService {
             .as_array()
             .map(|arr| {
                 arr.iter()
-                    .map(|img| RemoteImageItem {
-                        provider_name: img["ProviderName"].as_str().map(|s| s.to_string()),
-                        url: img["Url"].as_str().unwrap_or_default().to_string(),
-                        height: img["Height"].as_i64().map(|v| v as i32),
-                        width: img["Width"].as_i64().map(|v| v as i32),
-                        community_rating: img["CommunityRating"].as_f64().map(|v| v as f32),
-                        vote_count: img["VoteCount"].as_i64().map(|v| v as i32),
-                        language: img["Language"].as_str().map(|s| s.to_string()),
-                        image_type: img["Type"].as_str().unwrap_or("Primary").to_string(),
+                    .filter_map(|img| {
+                        let non_empty = |key: &str| {
+                            img[key]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        };
+                        Some(RemoteImageItem {
+                            url: non_empty("Url")?,
+                            provider_name: non_empty("ProviderName"),
+                            thumbnail_url: non_empty("ThumbnailUrl"),
+                            height: img["Height"].as_i64().and_then(|v| i32::try_from(v).ok()),
+                            width: img["Width"].as_i64().and_then(|v| i32::try_from(v).ok()),
+                            community_rating: img["CommunityRating"].as_f64().map(|v| v as f32),
+                            vote_count: img["VoteCount"].as_i64().and_then(|v| i32::try_from(v).ok()),
+                            rating_type: non_empty("RatingType"),
+                            language: non_empty("Language"),
+                            image_type: non_empty("Type").unwrap_or_else(|| "Primary".to_string()),
+                        })
                     })
                     .collect()
             })

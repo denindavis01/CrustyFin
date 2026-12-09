@@ -751,12 +751,144 @@ pub struct ServerVirtualFolder {
 pub struct RemoteImageItem {
     pub provider_name: Option<String>,
     pub url: String,
+    /// Smaller preview the provider offers, when it offers one.
+    pub thumbnail_url: Option<String>,
     pub height: Option<i32>,
     pub width: Option<i32>,
     pub community_rating: Option<f32>,
     pub vote_count: Option<i32>,
+    /// "Score" (TheMovieDb: rating out of 10 plus a vote count) or
+    /// "Likes" (Fanart: `community_rating` holds the like count).
+    pub rating_type: Option<String>,
     pub language: Option<String>,
     pub image_type: String,
+}
+
+impl RemoteImageItem {
+    pub fn pixel_count(&self) -> i64 {
+        i64::from(self.width.unwrap_or(0).max(0)) * i64::from(self.height.unwrap_or(0).max(0))
+    }
+
+    fn is_likes(&self) -> bool {
+        self.rating_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("Likes"))
+    }
+
+    /// How many people endorsed the image: TheMovieDb votes, or Fanart likes.
+    pub fn votes(&self) -> i64 {
+        if self.is_likes() {
+            self.community_rating.map(|r| r.max(0.0).round() as i64).unwrap_or(0)
+        } else {
+            i64::from(self.vote_count.unwrap_or(0).max(0))
+        }
+    }
+
+    /// Average score out of 10, when the provider gives one (Fanart only gives likes).
+    pub fn score(&self) -> Option<f32> {
+        if self.is_likes() {
+            None
+        } else {
+            self.community_rating.filter(|r| r.is_finite() && *r > 0.0)
+        }
+    }
+
+    /// The vote line Jellyfin's web client shows, e.g. "7.3 • 12 votes" or "4 likes".
+    pub fn rating_label(&self) -> Option<String> {
+        let plural = |n: i64, one: &str, many: &str| {
+            format!("{} {}", n, if n == 1 { one } else { many })
+        };
+        if self.is_likes() {
+            return self.community_rating.map(|_| plural(self.votes(), "like", "likes"));
+        }
+        let votes = self.votes();
+        match (self.score(), votes) {
+            (Some(score), 0) => Some(format!("{:.1}", score)),
+            (Some(score), n) => Some(format!("{:.1} • {}", score, plural(n, "vote", "votes"))),
+            (None, 0) => None,
+            (None, n) => Some(plural(n, "vote", "votes")),
+        }
+    }
+
+    /// URL to draw in the picker grid; downloads still use the full-size `url`.
+    pub fn preview_url(&self) -> String {
+        if let Some(thumb) = self.thumbnail_url.as_deref().filter(|t| !t.trim().is_empty()) {
+            return thumb.to_string();
+        }
+        // TheMovieDb serves every image at fixed widths; "original" can be 4K+.
+        const TMDB_ORIGINAL: &str = "://image.tmdb.org/t/p/original/";
+        if let Some(pos) = self.url.find(TMDB_ORIGINAL) {
+            let (scheme, rest) = self.url.split_at(pos);
+            return format!(
+                "{}://image.tmdb.org/t/p/w500/{}",
+                scheme,
+                &rest[TMDB_ORIGINAL.len()..]
+            );
+        }
+        self.url.clone()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RemoteImageSort {
+    /// Largest image first.
+    #[default]
+    Resolution,
+    /// Most votes (or Fanart likes) first.
+    Votes,
+}
+
+/// Width ÷ height of the preview frame for one image type in the picker.
+///
+/// Every card in a grid shares one frame so the grid stays even. The frame takes
+/// the typical shape of the results (posters for a movie's Primary, stills for an
+/// episode's, squares for an album's), snapped to the standard 2:3, 1:1 or 16:9
+/// when it is close, so slightly-off images letterbox instead of reshaping the grid.
+pub fn preview_aspect_ratio(images: &[RemoteImageItem], image_type: &str) -> f32 {
+    const POSTER: f32 = 2.0 / 3.0;
+    const SQUARE: f32 = 1.0;
+    const WIDE: f32 = 16.0 / 9.0;
+
+    let mut ratios: Vec<f32> = images
+        .iter()
+        .filter(|i| i.pixel_count() > 0)
+        .map(|i| i.width.unwrap_or(0) as f32 / i.height.unwrap_or(1) as f32)
+        .collect();
+    if ratios.is_empty() {
+        return match image_type {
+            "Primary" | "Box" => POSTER,
+            "Disc" => SQUARE,
+            "Banner" => 1000.0 / 185.0,
+            "Logo" => 2.5,
+            _ => WIDE,
+        };
+    }
+    ratios.sort_by(f32::total_cmp);
+    let median = ratios[ratios.len() / 2];
+    [POSTER, SQUARE, WIDE]
+        .into_iter()
+        .find(|standard| (median / standard - 1.0).abs() <= 0.15)
+        .unwrap_or_else(|| median.clamp(0.5, 6.0))
+}
+
+/// Orders remote artwork for the image picker. Ties fall back to the other key,
+/// then to the score, so the order is stable between refreshes.
+pub fn sort_remote_images(images: &mut [RemoteImageItem], sort: RemoteImageSort) {
+    let score = |i: &RemoteImageItem| i.score().unwrap_or(0.0);
+    images.sort_by(|a, b| {
+        let primary = match sort {
+            RemoteImageSort::Resolution => b
+                .pixel_count()
+                .cmp(&a.pixel_count())
+                .then_with(|| b.votes().cmp(&a.votes())),
+            RemoteImageSort::Votes => b
+                .votes()
+                .cmp(&a.votes())
+                .then_with(|| score(b).total_cmp(&score(a)))
+                .then_with(|| b.pixel_count().cmp(&a.pixel_count())),
+        };
+        primary.then_with(|| score(b).total_cmp(&score(a)))
+    });
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1395,6 +1527,80 @@ impl ThemePreferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn remote(url: &str, w: i32, h: i32, rating: Option<f32>, votes: Option<i32>, kind: Option<&str>) -> RemoteImageItem {
+        RemoteImageItem {
+            provider_name: Some("TheMovieDb".into()),
+            url: url.into(),
+            thumbnail_url: None,
+            height: Some(h),
+            width: Some(w),
+            community_rating: rating,
+            vote_count: votes,
+            rating_type: kind.map(str::to_string),
+            language: None,
+            image_type: "Primary".into(),
+        }
+    }
+
+    #[test]
+    fn remote_images_sort_by_resolution_then_votes() {
+        let mut images = vec![
+            remote("a", 500, 750, Some(5.0), Some(40), Some("Score")),
+            remote("b", 2000, 3000, Some(5.2), Some(2), Some("Score")),
+            remote("c", 1000, 1500, Some(5.5), Some(9), Some("Score")),
+            remote("d", 2000, 3000, Some(5.3), Some(7), Some("Score")),
+        ];
+        sort_remote_images(&mut images, RemoteImageSort::Resolution);
+        let order: Vec<_> = images.iter().map(|i| i.url.as_str()).collect();
+        assert_eq!(order, ["d", "b", "c", "a"]);
+
+        sort_remote_images(&mut images, RemoteImageSort::Votes);
+        let order: Vec<_> = images.iter().map(|i| i.url.as_str()).collect();
+        assert_eq!(order, ["a", "c", "d", "b"]);
+    }
+
+    #[test]
+    fn fanart_likes_count_as_votes() {
+        let likes = remote("f", 1000, 1426, Some(12.0), None, Some("Likes"));
+        assert_eq!(likes.votes(), 12);
+        assert_eq!(likes.score(), None);
+        assert_eq!(likes.rating_label().as_deref(), Some("12 likes"));
+
+        let score = remote("t", 1000, 1500, Some(5.318), Some(1), Some("Score"));
+        assert_eq!(score.rating_label().as_deref(), Some("5.3 • 1 vote"));
+        assert_eq!(remote("u", 1, 1, Some(0.0), Some(0), None).rating_label(), None);
+    }
+
+    #[test]
+    fn preview_frames_follow_the_artwork_shape() {
+        let posters = vec![
+            remote("a", 2000, 3000, None, None, None),
+            remote("b", 1000, 1426, None, None, None),
+            remote("c", 750, 1061, None, None, None),
+            remote("d", 0, 0, None, None, None),
+        ];
+        assert_eq!(preview_aspect_ratio(&posters, "Primary"), 2.0 / 3.0);
+
+        let stills = vec![remote("e", 1920, 1080, None, None, None), remote("f", 1280, 720, None, None, None)];
+        assert_eq!(preview_aspect_ratio(&stills, "Primary"), 16.0 / 9.0);
+
+        let banners = vec![remote("g", 1000, 185, None, None, None)];
+        assert!((preview_aspect_ratio(&banners, "Banner") - 1000.0 / 185.0).abs() < 1e-4);
+
+        assert_eq!(preview_aspect_ratio(&[], "Primary"), 2.0 / 3.0);
+        assert_eq!(preview_aspect_ratio(&[], "Backdrop"), 16.0 / 9.0);
+    }
+
+    #[test]
+    fn tmdb_previews_use_a_smaller_size() {
+        let item = remote("https://image.tmdb.org/t/p/original/abc.jpg", 2000, 3000, None, None, None);
+        assert_eq!(item.preview_url(), "https://image.tmdb.org/t/p/w500/abc.jpg");
+        let other = remote("https://assets.fanart.tv/fanart/movies/1/a.jpg", 1000, 1426, None, None, None);
+        assert_eq!(other.preview_url(), other.url);
+        let thumbed = RemoteImageItem { thumbnail_url: Some("https://x/preview.jpg".into()), ..other };
+        assert_eq!(thumbed.preview_url(), "https://x/preview.jpg");
+    }
 
     #[test]
     fn default_home_prefs_show_requested_three_sliders_plus_hero() {
