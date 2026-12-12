@@ -50,7 +50,7 @@ jobs:
           path: mobile/android/app/build/outputs/apk/debug/*.apk
 
   ios:
-    name: iOS simulator build
+    name: iOS build
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -62,7 +62,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
 
-      - name: Build iOS app
+      - name: Validate iOS simulator build
         working-directory: mobile/ios
         run: |
           xcodebuild \
@@ -72,3 +72,39 @@ jobs:
             -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO \
             build
+
+      - name: Build unsigned iOS device app
+        working-directory: mobile/ios
+        run: |
+          xcodebuild \
+            -project CrustyFin.xcodeproj \
+            -scheme CrustyFin \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        working-directory: mobile/ios
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/CrustyFin.app"
+          OUTPUT_PATH="$PWD/CrustyFin-ios-unsigned.ipa"
+          test -d "$APP_PATH"
+          rm -rf build/ipa
+          rm -f "$OUTPUT_PATH"
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          test -f "build/ipa/Payload/CrustyFin.app/CrustyFin"
+          test -f "build/ipa/Payload/CrustyFin.app/Info.plist"
+          (cd build/ipa && zip -qry "$OUTPUT_PATH" Payload)
+          test -s "$OUTPUT_PATH"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: CrustyFin-ios-unsigned-ipa
+          path: mobile/ios/CrustyFin-ios-unsigned.ipa
+          if-no-files-found: error

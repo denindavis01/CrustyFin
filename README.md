@@ -249,7 +249,7 @@ Android sends Jellyfin authentication in request headers. iOS uses Jellyfin's su
 
 Pushing a version tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) automatically publishes a GitHub Release with all Windows, macOS, and Linux downloads attached.
 
-[`.github/workflows/mobile.yml`](.github/workflows/mobile.yml) builds the Android APK and validates an unsigned iOS simulator build on pull requests and pushed branches. Device distribution still needs normal Android or Apple signing credentials.
+[`.github/workflows/mobile.yml`](.github/workflows/mobile.yml) builds the Android APK, validates an unsigned iOS simulator build, and uploads an unsigned iOS IPA on pull requests and pushed branches. The unsigned IPA must be signed before installation on a device. Device distribution still needs normal Android or Apple signing credentials.
 
 ## App Data Location
 

@@ -35,4 +35,5 @@ mobile/android/app/src/main/jniLibs/
 mobile/ios/Frameworks/
 mobile/ios/DerivedData/
 mobile/ios/build/
+mobile/ios/*.ipa
 mobile/ios/**/xcuserdata/
