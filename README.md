@@ -4,7 +4,7 @@
 
 # CrustyFin
 
-A lightweight, fast native Jellyfin desktop client built in Rust—designed to give you control over how your media plays without losing progression tracking.
+A lightweight, fast native Jellyfin client for desktop, Android, and iOS, built in Rust. It gives you control over how your media plays without losing progression tracking.
 
 ![CrustyFin Home Spotlight (Grove Dark)](docs/screenshots/home-spotlight.png)
 
@@ -167,7 +167,7 @@ cargo run
 #### Windows (`x86_64`)
 
 ```bash
-cargo build --release
+cargo build --release --bin crustyfin
 ```
 
 The compiled binary is written to `target/release/crustyfin.exe`.
@@ -175,7 +175,7 @@ The compiled binary is written to `target/release/crustyfin.exe`.
 #### Linux (`x86_64`)
 
 ```bash
-cargo build --release
+cargo build --release --bin crustyfin
 ```
 
 The compiled binary is written to `target/release/crustyfin`.
@@ -184,12 +184,12 @@ The compiled binary is written to `target/release/crustyfin`.
 
 ```bash
 # Native host architecture
-cargo build --release
+cargo build --release --bin crustyfin
 
 # Or build a Universal Binary (Apple Silicon + Intel)
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
-cargo build --release --target aarch64-apple-darwin
-cargo build --release --target x86_64-apple-darwin
+cargo build --release --bin crustyfin --target aarch64-apple-darwin
+cargo build --release --bin crustyfin --target x86_64-apple-darwin
 lipo -create \
   target/aarch64-apple-darwin/release/crustyfin \
   target/x86_64-apple-darwin/release/crustyfin \
@@ -200,6 +200,46 @@ The native release binary is written to `target/release/crustyfin`.
 
 > **macOS Gatekeeper Note:** Ad-hoc signed macOS `.app` builds from CI must be opened via **Right-Click → Open** on first launch (or cleared with `xattr -cr /Applications/CrustyFin.app`).
 
+### Android App
+
+The Android client in `mobile/android` is a native Kotlin and Jetpack Compose app. It shares the Jellyfin catalog, session, resume, search, and playback-reporting logic with the desktop app through the Rust core, then plays media with Media3 ExoPlayer.
+
+Prerequisites:
+
+- Java 21
+- Android SDK platform 37.1
+- Android NDK 28.2.13676358
+- `cargo-ndk` 4.1.2
+
+```bash
+cargo install cargo-ndk --version 4.1.2 --locked
+cd mobile/android
+ANDROID_NDK_HOME=/path/to/android-sdk/ndk/28.2.13676358 ./gradlew :app:assembleDebug
+```
+
+Gradle builds the Rust core for `arm64-v8a`, `armeabi-v7a`, and `x86_64`, packages it as a JNI library, and writes the APK to `app/build/outputs/apk/debug`. Release builds use `CRUSTYFIN_RELEASE_STORE_FILE`, `CRUSTYFIN_RELEASE_STORE_PASSWORD`, `CRUSTYFIN_RELEASE_KEY_ALIAS`, and `CRUSTYFIN_RELEASE_KEY_PASSWORD` when all four are set.
+
+### iOS App
+
+The iOS client in `mobile/ios` is a native SwiftUI app. It uses the same Rust core through a small C FFI layer, stores its session in Keychain, and plays media with AVPlayer.
+
+Open `mobile/ios/CrustyFin.xcodeproj` in Xcode on macOS, select a development team for device builds, and run the `CrustyFin` target. Rust must be installed through `rustup`. The Xcode build phase installs the needed iOS Rust targets and compiles the core automatically.
+
+A simulator build can also be validated from the command line:
+
+```bash
+cd mobile/ios
+xcodebuild \
+  -project CrustyFin.xcodeproj \
+  -scheme CrustyFin \
+  -configuration Debug \
+  -destination 'generic/platform=iOS Simulator' \
+  CODE_SIGNING_ALLOWED=NO \
+  build
+```
+
+Android sends Jellyfin authentication in request headers. iOS uses Jellyfin's supported `ApiKey` playback URLs because AVPlayer has no public per-request header API, so HTTPS should be used for remote servers.
+
 ### Automated CI & Releases
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs tests and builds release artifacts on pushes to `main` or manual **workflow_dispatch**:
@@ -208,6 +248,8 @@ The native release binary is written to `target/release/crustyfin`.
 - **Linux (`x86_64`)**: `CrustyFin-linux-x86_64.tar.gz` *(uses system `mpv` / `libmpv2`)*
 
 Pushing a version tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) automatically publishes a GitHub Release with all Windows, macOS, and Linux downloads attached.
+
+[`.github/workflows/mobile.yml`](.github/workflows/mobile.yml) builds the Android APK and validates an unsigned iOS simulator build on pull requests and pushed branches. Device distribution still needs normal Android or Apple signing credentials.
 
 ## App Data Location
 

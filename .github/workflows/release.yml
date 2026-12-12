@@ -35,7 +35,7 @@ jobs:
         run: cargo test --locked
 
       - name: Build Windows release binary
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+        run: cargo build --release --locked --bin crustyfin --target x86_64-pc-windows-msvc
 
       - name: Download Windows MPV bundle
         env:
@@ -108,7 +108,7 @@ jobs:
         run: cargo test --locked
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.rust_target }}
+        run: cargo build --release --locked --bin crustyfin --target ${{ matrix.rust_target }}
 
       - name: Download macOS MPV bundle
         env:
@@ -211,7 +211,7 @@ jobs:
         run: cargo test --locked
 
       - name: Build Linux release binary
-        run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+        run: cargo build --release --locked --bin crustyfin --target x86_64-unknown-linux-gnu
 
       - name: Package Linux artifacts
         run: |

@@ -294,7 +294,20 @@ pub fn client_device_name() -> &'static str {
     {
         "Windows Desktop"
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        "Android"
+    }
+    #[cfg(target_os = "ios")]
+    {
+        "iOS"
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios"
+    )))]
     {
         "Desktop"
     }
@@ -309,7 +322,20 @@ pub fn client_device_prefix() -> &'static str {
     {
         "crustyfin-win"
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        "crustyfin-android"
+    }
+    #[cfg(target_os = "ios")]
+    {
+        "crustyfin-ios"
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios"
+    )))]
     {
         "crustyfin-desktop"
     }

@@ -1,12 +1,18 @@
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use anyhow::Result;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use futures::{FutureExt, future::BoxFuture};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use gpui::http_client::{self, AsyncBody, HttpClient, RedirectPolicy, Response};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tokio::sync::Semaphore;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MAX_CONCURRENT_IMAGE_HTTP: usize = 16;
 
 fn sort_addrs_prefer_ipv4(addrs: &mut [SocketAddr]) {
@@ -104,15 +110,18 @@ pub fn build_reqwest_client_with_policy(
 // records URIs that failed for transient reasons (network error, 5xx, 408, 429; never 404), and
 // once any request to a server succeeds again the UI evicts those entries so they reload.
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MAX_TRACKED_IMAGE_FAILURES: usize = 4096;
 static TRANSIENT_IMAGE_FAILURES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 static IMAGE_RETRY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn is_transient_status(code: u16) -> bool {
     code >= 500 || code == 408 || code == 429
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn record_transient_image_failure(uri: &str) {
     let mut set = TRANSIENT_IMAGE_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     if set.len() < MAX_TRACKED_IMAGE_FAILURES {
@@ -157,6 +166,7 @@ pub fn take_retryable_image_failures() -> Vec<String> {
         .collect()
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub struct ReqwestHttpClient {
     client: reqwest::Client,
     no_redirect_client: reqwest::Client,
@@ -164,6 +174,7 @@ pub struct ReqwestHttpClient {
     semaphore: Arc<Semaphore>,
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl ReqwestHttpClient {
     pub fn new() -> Arc<Self> {
         let client = build_reqwest_client(Some(Duration::from_secs(15)));
@@ -180,6 +191,7 @@ impl ReqwestHttpClient {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl HttpClient for ReqwestHttpClient {
     fn type_name(&self) -> &'static str {
         "ReqwestHttpClient"

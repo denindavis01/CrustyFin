@@ -645,8 +645,7 @@ impl JellyfinService {
             .with_context(|| format!("{} failed: the server sent an unexpected response", op))
     }
 
-    fn auth_headers(server_url: &str, token: Option<&str>) -> HeaderMap {
-        let mut headers = HeaderMap::new();
+    pub fn authorization_header_value(server_url: &str, token: Option<&str>) -> String {
         let dev_id = Self::sanitize_header_val(&crate::backend::normalizer::client_device_id(server_url));
         let dev_name = Self::sanitize_header_val(crate::backend::normalizer::client_device_name());
         let token_part = token
@@ -654,13 +653,18 @@ impl JellyfinService {
             .filter(|t| !t.is_empty())
             .map(|t| format!(", Token=\"{}\"", t))
             .unwrap_or_default();
-        let auth_str = format!(
+        format!(
             "MediaBrowser Client=\"CrustyFin\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\"{}",
             dev_name,
             dev_id,
             env!("CARGO_PKG_VERSION"),
             token_part
-        );
+        )
+    }
+
+    fn auth_headers(server_url: &str, token: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        let auth_str = Self::authorization_header_value(server_url, token);
         if let Ok(val) = HeaderValue::from_str(&auth_str) {
             headers.insert("Authorization", val.clone());
             headers.insert("X-Emby-Authorization", val);
@@ -2096,6 +2100,24 @@ impl JellyfinService {
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    pub async fn search_media(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        token: &str,
+        search_term: &str,
+        limit: u32,
+    ) -> Result<Vec<MediaItem>> {
+        self.query_user_items(
+            server_url,
+            user_id,
+            token,
+            &[("searchTerm", search_term)],
+            limit,
+        )
+        .await
     }
 
     /// Fetch items belonging to a parent (e.g. album songs, playlist tracks, boxset items, artist albums)

@@ -1,0 +1,2 @@
+-keep class com.crustyfin.mobile.CoreBridge { *; }
+-keepclasseswithmembernames class * { native <methods>; }

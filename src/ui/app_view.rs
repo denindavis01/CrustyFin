@@ -754,7 +754,7 @@ impl Render for CrustyFinApp {
                     gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
                 );
                 this.state.update(cx, |s, cx| s.set_system_is_light(is_light, cx));
-                crate::update_native_window_theme(win, !theme::is_light_mode());
+                crate::desktop_window::update_native_window_theme(win, !theme::is_light_mode());
                 cx.notify();
             });
             self._subs.push(sub);
@@ -769,7 +769,7 @@ impl Render for CrustyFinApp {
         let cur_light = theme::is_light_mode();
         if self.last_applied_is_light != Some(cur_light) {
             self.last_applied_is_light = Some(cur_light);
-            crate::update_native_window_theme(window, !cur_light);
+            crate::desktop_window::update_native_window_theme(window, !cur_light);
         }
 
         if self.pending_modal_focus {

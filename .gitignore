@@ -24,3 +24,15 @@ Thumbs.db
 audit*.html
 preview.html
 top_crop.png
+
+# Mobile build artifacts
+mobile/android/.gradle/
+mobile/android/local.properties
+mobile/android/**/*.keystore
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/app/src/main/jniLibs/
+mobile/ios/Frameworks/
+mobile/ios/DerivedData/
+mobile/ios/build/
+mobile/ios/**/xcuserdata/
