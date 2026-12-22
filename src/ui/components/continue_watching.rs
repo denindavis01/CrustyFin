@@ -11,32 +11,7 @@ use crate::ui::theme::{DisplayMetrics, colors, hover_glow, hover_pill_layer, ler
 use crate::ui::transitions;
 use crate::ui::widgets::cover_image::cover_img;
 use crate::ui::widgets::scroll_controls::horizontal_scroll_arrows;
-
-/// Choose a 16:9 landscape thumbnail URI and fallback URI for horizontal card strips.
-///
-/// Episodes without their own `Thumb` or `Primary` still may receive `thumb_url = Some(poster_url)`
-/// (the series vertical poster) from normalization; prefer `backdrop_url` when available so
-/// landscape cards avoid cropping a vertical series poster.
-pub(crate) fn landscape_thumbnail_urls(item: &MediaItem) -> (String, String) {
-    let primary_thumb = item
-        .thumb_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| !u.is_empty() && (*u != item.poster_url.trim() || item.backdrop_url.trim().is_empty()));
-    let primary = primary_thumb
-        .or_else(|| {
-            let bd = item.backdrop_url.trim();
-            (!bd.is_empty()).then_some(bd)
-        })
-        .unwrap_or_else(|| item.poster_url.trim())
-        .to_string();
-    let fallback = if !item.poster_url.trim().is_empty() {
-        item.poster_url.clone()
-    } else {
-        item.backdrop_url.clone()
-    };
-    (primary, fallback)
-}
+use crustyfin_core::library::landscape_thumbnail_urls;
 
 pub fn render_continue_watching(
     state: &CrustyFinState,

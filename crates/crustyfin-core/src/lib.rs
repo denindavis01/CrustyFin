@@ -1,0 +1,26 @@
+//! Everything CrustyFin does that isn't on screen: talking to Jellyfin, the saved data, and
+//! turning what servers return into what the app shows. The desktop and Android apps share it.
+
+pub mod audio_ranker;
+pub mod cache;
+pub mod cues;
+pub mod federation;
+pub mod host_policy;
+pub mod http;
+pub mod jellyfin;
+pub mod library;
+pub mod metadata;
+pub mod models;
+pub mod normalizer;
+mod platform;
+pub mod playback;
+pub mod reporter;
+pub mod secrets;
+pub mod store;
+pub mod theme;
+pub mod tokio_rt;
+
+pub use platform::{ClientIdentity, CorePlatform, init, platform};
+
+#[cfg(test)]
+mod reporter_tests;

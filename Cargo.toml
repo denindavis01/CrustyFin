@@ -4,26 +4,48 @@ version = "0.9.6"
 description = "CrustyFin — Fast Native Jellyfin Desktop Client with GPUI & MPV Engine"
 edition = "2024"
 
-[dependencies]
-gpui = "0.2.2"
+[workspace]
+members = ["crates/*"]
+exclude = ["spike"]
+
+# Shared by the desktop app and the core, so both use one version.
+[workspace.dependencies]
 tokio = { version = "1.43", features = ["rt-multi-thread", "sync", "time", "macros"] }
-reqwest = { version = "0.12", features = ["json", "stream"] }
+# Default features stay off here because a member can't turn them off again: Android brings its own
+# TLS setup. Desktop asks for them below.
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 rusqlite = { version = "0.33", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0"
-thiserror = "2.0"
 futures = "0.3"
+log = "0.4"
+chrono = "0.4"
+urlencoding = "2.1"
+url = "2.5"
+# Android only.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = { version = "0.7.1", default-features = false }
+
+[dependencies]
+crustyfin-core = { path = "crates/crustyfin-core" }
+gpui = "0.2.2"
+tokio = { workspace = true }
+reqwest = { workspace = true, features = ["default"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = "2.0"
+futures = { workspace = true }
 bytes = "1"
 http = "1"
-log = "0.4"
+log = { workspace = true }
 env_logger = "0.11"
 rust-embed = { version = "8", features = ["include-exclude"] }
 unicode-segmentation = "1.10"
-chrono = "0.4"
+chrono = { workspace = true }
 raw-window-handle = "0.6"
-urlencoding = "2.1"
-url = "2.5"
+url = { workspace = true }
 sha2 = "0.10"
 base64 = "0.22"
 # Already in the tree through gpui's rand 0.9; OS randomness for per-launch player secrets.
@@ -62,6 +84,10 @@ windows = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# The test that reads an encrypted row straight from the database.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+rusqlite = { workspace = true }
+
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winresource = "0.1"
 
@@ -79,3 +105,11 @@ wayland-client = "0.31"
 # run every frame). Slower release builds, faster app.
 lto = "fat"
 codegen-units = 1
+
+# The Android library: smaller, and quicker to build for several processors than `release`.
+[profile.android-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 16
+strip = "none" # Gradle strips what it packages.

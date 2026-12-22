@@ -1,0 +1,129 @@
+{
+  "CodecProfiles": [
+    {
+      "Codec": "h264",
+      "Conditions": [
+        {
+          "Condition": "LessThanEqual",
+          "IsRequired": false,
+          "Property": "VideoBitDepth",
+          "Value": "8"
+        },
+        {
+          "Condition": "EqualsAny",
+          "IsRequired": false,
+          "Property": "VideoProfile",
+          "Value": "high|main|baseline|constrained baseline|constrained high|high 10"
+        },
+        {
+          "Condition": "LessThanEqual",
+          "IsRequired": false,
+          "Property": "VideoLevel",
+          "Value": "41"
+        },
+        {
+          "Condition": "LessThanEqual",
+          "IsRequired": false,
+          "Property": "Width",
+          "Value": "1920"
+        },
+        {
+          "Condition": "LessThanEqual",
+          "IsRequired": false,
+          "Property": "Height",
+          "Value": "1920"
+        },
+        {
+          "Condition": "EqualsAny",
+          "IsRequired": false,
+          "Property": "VideoRangeType",
+          "Value": "SDR"
+        }
+      ],
+      "Type": "Video"
+    }
+  ],
+  "ContainerProfiles": [],
+  "DirectPlayProfiles": [
+    {
+      "AudioCodec": "aac,mp3,pcm_s16le,pcm_s24le",
+      "Container": "mp4,m4v,mov,mkv,webm,ts,mpegts",
+      "Type": "Video",
+      "VideoCodec": "h264"
+    }
+  ],
+  "MaxStaticBitrate": 120000000,
+  "MaxStreamingBitrate": 120000000,
+  "Name": "CrustyFin Android",
+  "SubtitleProfiles": [
+    {
+      "Format": "srt",
+      "Method": "Embed"
+    },
+    {
+      "Format": "srt",
+      "Method": "External"
+    },
+    {
+      "Format": "subrip",
+      "Method": "Embed"
+    },
+    {
+      "Format": "subrip",
+      "Method": "External"
+    },
+    {
+      "Format": "vtt",
+      "Method": "Embed"
+    },
+    {
+      "Format": "vtt",
+      "Method": "External"
+    },
+    {
+      "Format": "webvtt",
+      "Method": "Embed"
+    },
+    {
+      "Format": "webvtt",
+      "Method": "External"
+    },
+    {
+      "Format": "ass",
+      "Method": "Embed"
+    },
+    {
+      "Format": "ass",
+      "Method": "External"
+    },
+    {
+      "Format": "ssa",
+      "Method": "Embed"
+    },
+    {
+      "Format": "ssa",
+      "Method": "External"
+    },
+    {
+      "Format": "mov_text",
+      "Method": "Embed"
+    },
+    {
+      "Format": "pgssub",
+      "Method": "Embed"
+    }
+  ],
+  "TranscodingProfiles": [
+    {
+      "AudioCodec": "aac,mp3",
+      "BreakOnNonKeyFrames": true,
+      "Container": "ts",
+      "Context": "Streaming",
+      "MaxAudioChannels": "2",
+      "MinSegments": 1,
+      "Protocol": "hls",
+      "Type": "Video",
+      "VideoCodec": "h264"
+    }
+  ]
+}

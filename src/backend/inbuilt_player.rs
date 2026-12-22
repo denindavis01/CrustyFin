@@ -1203,8 +1203,7 @@ fn run_mpv_session(
                 api.set_opt(mpv, "vo", "null")?;
                 api.set_opt(mpv, "keep-open", "no")?;
             } else {
-                let resolved_hwdec =
-                    crate::backend::models::HwdecCapabilities::detect().resolve_hwdec(&req.hwdec);
+                let resolved_hwdec = crate::platform::hwdec::detect().resolve_hwdec(&req.hwdec);
                 api.set_opt(mpv, "vo", "libmpv")?;
                 if d3d11_dev.is_some() {
                     #[cfg(target_os = "windows")]

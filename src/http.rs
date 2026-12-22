@@ -2,153 +2,13 @@ use anyhow::Result;
 use futures::{FutureExt, future::BoxFuture};
 use gpui::http_client::{self, AsyncBody, HttpClient, RedirectPolicy, Response};
 use std::io::Read;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+pub use crustyfin_core::http::*;
+
 const MAX_CONCURRENT_IMAGE_HTTP: usize = 16;
-
-fn sort_addrs_prefer_ipv4(addrs: &mut [SocketAddr]) {
-    // Prefer IPv4 on dual-stack hosts so broken/blackholed IPv6 doesn't stall connections
-    // (IPv6 addresses are retained after IPv4 as a fallback).
-    addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
-}
-
-#[derive(Debug)]
-struct PreferIpv4Resolver;
-
-impl reqwest::dns::Resolve for PreferIpv4Resolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        Box::pin(async move {
-            let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
-                .await?
-                .collect();
-            sort_addrs_prefer_ipv4(&mut addrs);
-            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
-            Ok(iter)
-        })
-    }
-}
-
-pub fn build_reqwest_client(request_timeout: Option<Duration>) -> reqwest::Client {
-    build_reqwest_client_with_redirect(request_timeout, true)
-}
-
-pub fn build_reqwest_client_with_redirect(
-    request_timeout: Option<Duration>,
-    follow_redirects: bool,
-) -> reqwest::Client {
-    let policy = if follow_redirects {
-        reqwest::redirect::Policy::default()
-    } else {
-        reqwest::redirect::Policy::none()
-    };
-    build_reqwest_client_with_policy(request_timeout, policy)
-}
-
-/// Client for credentialed Jellyfin API calls.
-///
-/// Redirects are followed only within the same origin, including scheme and port. reqwest strips the standard `Authorization` header on cross-host
-/// redirects but not custom headers such as `X-Emby-Authorization`, which also carries the token,
-/// so cross-host hops are refused outright.
-pub fn build_api_client(request_timeout: Option<Duration>) -> reqwest::Client {
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 10 {
-            return attempt.error("too many redirects");
-        }
-        let Some(prev) = attempt.previous().last() else {
-            return attempt.follow();
-        };
-        let next = attempt.url();
-        if next.origin() == prev.origin() {
-            attempt.follow()
-        } else {
-            attempt.error("refusing cross-origin redirect for an authenticated request")
-        }
-    });
-    build_reqwest_client_with_policy(request_timeout, policy)
-}
-
-/// Like [`build_reqwest_client`] but with an explicit redirect policy, e.g. one that refuses
-/// cross-origin hops (API calls carrying credentials) or pins trusted hosts (updater downloads).
-pub fn build_reqwest_client_with_policy(
-    request_timeout: Option<Duration>,
-    redirect_policy: reqwest::redirect::Policy,
-) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder()
-        .user_agent(concat!("CrustyFin/", env!("CARGO_PKG_VERSION")))
-        .pool_max_idle_per_host(16)
-        .connect_timeout(Duration::from_secs(5))
-        .dns_resolver(Arc::new(PreferIpv4Resolver))
-        .redirect(redirect_policy);
-    if let Some(t) = request_timeout {
-        builder = builder.timeout(t);
-    }
-    builder
-        .build()
-        .expect("Could not construct the HTTP client with the specified redirect policy")
-}
-
-// --- Transient image failure tracking ---------------------------------------------------------
-//
-// GPUI's image caches memoise failed loads for the life of the cache, so an image that failed
-// while the server was briefly unreachable would stay blank until restart. The image client
-// records URIs that failed for transient reasons (network error, 5xx, 408, 429; never 404), and
-// once any request to a server succeeds again the UI evicts those entries so they reload.
-
-const MAX_TRACKED_IMAGE_FAILURES: usize = 4096;
-static TRANSIENT_IMAGE_FAILURES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(Default::default);
-static IMAGE_RETRY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn is_transient_status(code: u16) -> bool {
-    code >= 500 || code == 408 || code == 429
-}
-
-fn record_transient_image_failure(uri: &str) {
-    let mut set = TRANSIENT_IMAGE_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
-    if set.len() < MAX_TRACKED_IMAGE_FAILURES {
-        set.insert(uri.to_string());
-    }
-}
-
-static NETWORK_TROUBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Record that a request failed at the transport level (refused, timed out, DNS...). The UI's
-/// connectivity monitor then probes the active server to decide whether it is really offline.
-pub fn note_network_trouble() {
-    NETWORK_TROUBLE.store(true, std::sync::atomic::Ordering::Release);
-}
-
-/// Return (and clear) whether any transport failure was seen since the last call.
-pub fn take_network_trouble() -> bool {
-    NETWORK_TROUBLE.swap(false, std::sync::atomic::Ordering::AcqRel)
-}
-
-/// Call after any successful server response: arms a retry of images that failed transiently.
-pub fn note_server_reachable() {
-    let pending = !TRANSIENT_IMAGE_FAILURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_empty();
-    if pending {
-        IMAGE_RETRY_READY.store(true, std::sync::atomic::Ordering::Release);
-    }
-}
-
-/// If the server has been reachable again since images failed, return (and forget) their URIs so
-/// the caller can evict them from the image caches.
-pub fn take_retryable_image_failures() -> Vec<String> {
-    if !IMAGE_RETRY_READY.swap(false, std::sync::atomic::Ordering::AcqRel) {
-        return Vec::new();
-    }
-    TRANSIENT_IMAGE_FAILURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .drain()
-        .collect()
-}
 
 pub struct ReqwestHttpClient {
     client: reqwest::Client,
@@ -259,21 +119,7 @@ impl HttpClient for ReqwestHttpClient {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-    #[test]
-    fn sort_addrs_prefer_ipv4_places_ipv4_before_ipv6() {
-        let v6_a = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
-        let v6_b = SocketAddr::new(IpAddr::V6("2606:4700:3036::ac43:a8b4".parse().unwrap()), 443);
-        let v4_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(104, 21, 79, 22)), 443);
-        let v4_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 67, 168, 180)), 443);
-
-        let mut addrs = vec![v6_a, v4_a, v6_b, v4_b];
-        sort_addrs_prefer_ipv4(&mut addrs);
-
-        assert_eq!(addrs, vec![v4_a, v4_b, v6_a, v6_b]);
-    }
+    use std::time::Duration;
 
     /// Minimal one-shot HTTP server on 127.0.0.1: replies with `response` and reports the request head.
     fn one_shot_server(response: String) -> (u16, std::sync::mpsc::Receiver<String>) {
@@ -298,43 +144,45 @@ mod tests {
         (port, rx)
     }
 
-    fn redirect_to(location: &str) -> String {
-        format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-    }
-
     const OK_RESPONSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
 
+    /// Jellyfin rewrites a signed-in device's row when any of these change.
     #[test]
-    fn api_client_refuses_cross_origin_redirects() {
+    fn requests_keep_naming_this_app_version_and_device() {
+        crate::platform::init_core();
+        let (port, rx) = one_shot_server(OK_RESPONSE.to_string());
+        let url = format!("http://127.0.0.1:{port}");
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let send = |url: String| {
-            rt.block_on(async {
-                build_api_client(Some(Duration::from_secs(5)))
-                    .get(url)
-                    .header("X-Emby-Authorization", "MediaBrowser Token=\"secret\"")
-                    .send()
-                    .await
-            })
+        let jf = crate::backend::jellyfin::JellyfinService::new();
+        let _ = rt.block_on(jf.ping_server_with_timeout(&url, Duration::from_secs(5)));
+        let head = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let header = |name: &str| {
+            head.lines()
+                .find_map(|l| {
+                    l.split_once(": ")
+                        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                })
+                .map(|(_, v)| v.trim().to_string())
+                .unwrap_or_default()
         };
-
-        // Different ports on one host may belong to different servers.
-        let (b_port, b_rx) = one_shot_server(OK_RESPONSE.to_string());
-        let (a_port, _a_rx) =
-            one_shot_server(redirect_to(&format!("http://127.0.0.1:{b_port}/next")));
-        assert!(send(format!("http://127.0.0.1:{a_port}/start")).is_err());
-        assert!(b_rx.recv_timeout(Duration::from_millis(500)).is_err());
-
-        // Different host name: refused before the token header can reach the other host.
-        let (c_port, c_rx) = one_shot_server(OK_RESPONSE.to_string());
-        let (d_port, _d_rx) =
-            one_shot_server(redirect_to(&format!("http://localhost:{c_port}/steal")));
-        assert!(send(format!("http://127.0.0.1:{d_port}/start")).is_err());
-        assert!(
-            c_rx.recv_timeout(Duration::from_millis(500)).is_err(),
-            "cross-host target was contacted"
+        let version = env!("CARGO_PKG_VERSION");
+        let device = if cfg!(target_os = "windows") {
+            "Windows Desktop"
+        } else if cfg!(target_os = "macos") {
+            "macOS Desktop"
+        } else {
+            "Desktop"
+        };
+        let id = crate::backend::normalizer::client_device_id(&url);
+        let expected = format!(
+            "MediaBrowser Client=\"CrustyFin\", Device=\"{device}\", DeviceId=\"{id}\", Version=\"{version}\""
         );
+        assert_eq!(header("Authorization"), expected);
+        assert_eq!(header("X-Emby-Authorization"), expected);
+        assert_eq!(header("User-Agent"), format!("CrustyFin/{version}"));
+        assert!(id.starts_with("crustyfin-"));
     }
 }

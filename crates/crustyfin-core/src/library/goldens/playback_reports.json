@@ -1,0 +1,298 @@
+{
+  "live tv": [
+    [
+      "POST /Sessions/Playing",
+      {
+        "CanSeek": true,
+        "IsMuted": false,
+        "IsPaused": false,
+        "ItemId": "channel",
+        "LiveStreamId": "live",
+        "MediaSourceId": "tuner",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "opened",
+        "PositionTicks": 0
+      }
+    ],
+    [
+      "POST /Sessions/Playing/Progress",
+      {
+        "CanSeek": true,
+        "EventName": "timeupdate",
+        "IsMuted": false,
+        "IsPaused": false,
+        "ItemId": "channel",
+        "LiveStreamId": "live",
+        "MediaSourceId": "tuner",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "opened",
+        "PositionTicks": 50000000
+      }
+    ],
+    [
+      "POST /Sessions/Playing/Stopped",
+      {
+        "Failed": false,
+        "ItemId": "channel",
+        "LiveStreamId": "live",
+        "MediaSourceId": "tuner",
+        "PlaySessionId": "opened",
+        "PositionTicks": 60000000
+      }
+    ]
+  ],
+  "no media source": [
+    [
+      "POST /Sessions/Playing",
+      {
+        "CanSeek": true,
+        "IsMuted": false,
+        "IsPaused": false,
+        "ItemId": "song",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "session",
+        "PositionTicks": 0
+      }
+    ],
+    [
+      "POST /Sessions/Playing/Stopped",
+      {
+        "Failed": false,
+        "ItemId": "song",
+        "PlaySessionId": "session",
+        "PositionTicks": 0
+      }
+    ]
+  ],
+  "only stopped": [
+    [
+      "POST /Sessions/Playing",
+      {
+        "CanSeek": true,
+        "IsMuted": false,
+        "IsPaused": false,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "session",
+        "PositionTicks": 120000000
+      }
+    ],
+    [
+      "POST /Sessions/Playing/Stopped",
+      {
+        "Failed": false,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlaySessionId": "session",
+        "PositionTicks": 120000000
+      }
+    ]
+  ],
+  "progress before start": [
+    [
+      "POST /Sessions/Playing",
+      {
+        "CanSeek": true,
+        "IsMuted": false,
+        "IsPaused": true,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "session",
+        "PositionTicks": 100000000
+      }
+    ],
+    [
+      "POST /Sessions/Playing/Progress",
+      {
+        "CanSeek": true,
+        "EventName": "timeupdate",
+        "IsMuted": false,
+        "IsPaused": true,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "session",
+        "PositionTicks": 100000000
+      }
+    ],
+    [
+      "POST /Sessions/Playing/Stopped",
+      {
+        "Failed": false,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlaySessionId": "session",
+        "PositionTicks": 110000000
+      }
+    ]
+  ],
+  "start refused once": [
+    [
+      "POST /Sessions/Playing",
+      {
+        "CanSeek": true,
+        "IsMuted": false,
+        "IsPaused": true,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "session",
+        "PositionTicks": 10000000
+      }
+    ],
+    [
+      "POST /Sessions/Playing",
+      {
+        "CanSeek": true,
+        "IsMuted": false,
+        "IsPaused": false,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "session",
+        "PositionTicks": 20000000
+      }
+    ],
+    [
+      "POST /Sessions/Playing/Progress",
+      {
+        "CanSeek": true,
+        "EventName": "timeupdate",
+        "IsMuted": false,
+        "IsPaused": false,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "session",
+        "PositionTicks": 20000000
+      }
+    ],
+    [
+      "POST /Sessions/Playing/Stopped",
+      {
+        "Failed": false,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlaySessionId": "session",
+        "PositionTicks": 30000000
+      }
+    ]
+  ],
+  "start refused twice and stop once": [
+    [
+      "POST /Sessions/Playing",
+      {
+        "CanSeek": true,
+        "IsMuted": false,
+        "IsPaused": false,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "session",
+        "PositionTicks": 10000000
+      }
+    ],
+    [
+      "POST /Sessions/Playing",
+      {
+        "CanSeek": true,
+        "IsMuted": false,
+        "IsPaused": false,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "session",
+        "PositionTicks": 30000000
+      }
+    ],
+    [
+      "POST /Sessions/Playing/Stopped",
+      {
+        "Failed": false,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlaySessionId": "session",
+        "PositionTicks": 30000000
+      }
+    ],
+    [
+      "POST /Sessions/Playing/Stopped",
+      {
+        "Failed": false,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlaySessionId": "session",
+        "PositionTicks": 30000000
+      }
+    ]
+  ],
+  "watched part way": [
+    [
+      "POST /Sessions/Playing",
+      {
+        "CanSeek": true,
+        "IsMuted": false,
+        "IsPaused": false,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "session",
+        "PositionTicks": 0
+      }
+    ],
+    [
+      "POST /Sessions/Playing/Progress",
+      {
+        "CanSeek": true,
+        "EventName": "timeupdate",
+        "IsMuted": false,
+        "IsPaused": false,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "session",
+        "PositionTicks": 105000000
+      }
+    ],
+    [
+      "POST /Sessions/Playing/Progress",
+      {
+        "CanSeek": true,
+        "EventName": "pause",
+        "IsMuted": false,
+        "IsPaused": true,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "session",
+        "PositionTicks": 200000000
+      }
+    ],
+    [
+      "POST /Sessions/Playing/Progress",
+      {
+        "CanSeek": true,
+        "EventName": "unpause",
+        "IsMuted": false,
+        "IsPaused": false,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlayMethod": "DirectPlay",
+        "PlaySessionId": "session",
+        "PositionTicks": 200000000
+      }
+    ],
+    [
+      "POST /Sessions/Playing/Stopped",
+      {
+        "Failed": false,
+        "ItemId": "movie",
+        "MediaSourceId": "file",
+        "PlaySessionId": "session",
+        "PositionTicks": 952500000
+      }
+    ]
+  ]
+}

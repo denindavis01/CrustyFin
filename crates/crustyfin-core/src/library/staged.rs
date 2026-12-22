@@ -1,0 +1,398 @@
+//! Loading one server in stages, so a phone or TV can show Home before the whole library arrives.
+//!
+//! The lists match what [`load_member_snapshot`](super::load_member_snapshot) returns in one go.
+//! Unlike it, each stage keeps every list's own error, so the caller can tell an expired sign-in
+//! from a slow server and keep the last good list.
+
+use std::collections::HashSet;
+
+use super::catalog::{ViewCategory, classify_library};
+use super::pool::MemberTarget;
+use crate::federation::{self, OriginTag};
+use crate::jellyfin::{JellyfinService, PublicServerInfo};
+use crate::models::{JellyfinSession, LibraryView, MediaItem};
+
+/// A server whose address and sign-in were just checked. `session.server_url` is the address that
+/// answered.
+#[derive(Debug, Clone)]
+pub struct ValidatedMember {
+    pub tag: OriginTag,
+    pub session: JellyfinSession,
+    pub is_admin: Option<bool>,
+    pub info: PublicServerInfo,
+    pub ping_ms: u64,
+    pub next_up_limit: usize,
+}
+
+#[derive(Debug)]
+pub enum MemberUnavailable {
+    /// The server no longer accepts this profile, or it was never verified.
+    NeedsSignIn,
+    /// It didn't answer, or not usefully.
+    Unreachable(anyhow::Error),
+}
+
+/// Find the address that answers and check the profile still works there.
+pub async fn validate_member(
+    jf: &JellyfinService,
+    target: MemberTarget,
+) -> Result<ValidatedMember, MemberUnavailable> {
+    let MemberTarget {
+        tag,
+        mut session,
+        local_url,
+        remote_url,
+        next_up_limit,
+    } = target;
+    let Some(expected) = session.server_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(MemberUnavailable::NeedsSignIn);
+    };
+    let endpoint = jf
+        .resolve_verified_endpoint(local_url.as_deref(), remote_url.as_deref(), Some(expected))
+        .await
+        .map_err(MemberUnavailable::Unreachable)?;
+    let user = jf
+        .validate_session(&endpoint.url, &session.token)
+        .await
+        .map_err(MemberUnavailable::Unreachable)?
+        .filter(|user| !session.user_id.is_empty() && user.id == session.user_id)
+        .ok_or(MemberUnavailable::NeedsSignIn)?;
+    session.server_url = endpoint.url;
+    Ok(ValidatedMember {
+        tag,
+        session,
+        is_admin: user.is_administrator(),
+        info: endpoint.info,
+        ping_ms: endpoint.ping_ms,
+        next_up_limit,
+    })
+}
+
+type Loaded<T> = anyhow::Result<Vec<T>>;
+
+/// One server's Home rows and library tabs.
+#[derive(Debug)]
+pub struct HomeLists {
+    pub views: Loaded<LibraryView>,
+    pub continue_watching: Loaded<MediaItem>,
+    pub next_up: Loaded<MediaItem>,
+    pub recent: Loaded<MediaItem>,
+    pub recent_movies: Loaded<MediaItem>,
+    pub recent_shows: Loaded<MediaItem>,
+    /// Empty without a YouTube library. Its videos are left out of the other lists.
+    pub youtube: Loaded<MediaItem>,
+}
+
+/// One server's whole movie and show libraries.
+#[derive(Debug)]
+pub struct CatalogLists {
+    pub movies: Loaded<MediaItem>,
+    pub shows: Loaded<MediaItem>,
+}
+
+/// The first stage: everything Home shows.
+pub async fn load_home_snapshot(jf: &JellyfinService, member: &ValidatedMember) -> HomeLists {
+    let (url, uid, tok) = member.credentials();
+    let recent = |kind, limit| jf.fetch_library_media(url, uid, tok, None, Some(kind), Some(limit));
+    let (views, continue_watching, next_up, recent, recent_movies, recent_shows) = tokio::join!(
+        jf.get_user_views(url, uid, tok),
+        jf.fetch_continue_watching(url, uid, tok),
+        jf.fetch_next_up(url, uid, tok, member.next_up_limit, None),
+        recent("recently_added", 32),
+        recent("recently_added_movies", 24),
+        recent("recently_added_shows", 24),
+    );
+    let views = views.map(|views| {
+        let mut views: Vec<LibraryView> = views
+            .into_iter()
+            .map(|v| LibraryView {
+                id: v.id,
+                name: v.name,
+                collection_type: v.collection_type,
+                origin_server_id: None,
+                origin_server_name: None,
+                federated_sources: Vec::new(),
+            })
+            .collect();
+        federation::tag_views(&mut views, &member.tag);
+        views
+    });
+    let youtube_view = views
+        .iter()
+        .flatten()
+        .find(|v| classify_library(v) == ViewCategory::YouTube);
+    let youtube = match youtube_view {
+        Some(view) => {
+            jf.fetch_library_media(url, uid, tok, Some(&view.id), Some("youtube"), None)
+                .await
+        }
+        None => Ok(Vec::new()),
+    };
+    let youtube_ids = item_ids(&youtube);
+    HomeLists {
+        views,
+        continue_watching: member.tagged(continue_watching),
+        next_up: member.tagged(next_up),
+        recent: member.tagged(without(recent, &youtube_ids)),
+        recent_movies: member.tagged(without(recent_movies, &youtube_ids)),
+        recent_shows: member.tagged(recent_shows),
+        youtube: member.tagged(youtube),
+    }
+}
+
+/// The second stage: the full libraries, leaving out the YouTube videos the first one found.
+pub async fn load_catalogs(
+    jf: &JellyfinService,
+    member: &ValidatedMember,
+    youtube: &[MediaItem],
+) -> CatalogLists {
+    let (url, uid, tok) = member.credentials();
+    let (movies, shows) = tokio::join!(
+        jf.fetch_library_media(url, uid, tok, None, Some("movies"), None),
+        jf.fetch_library_media(url, uid, tok, None, Some("tvshows"), None),
+    );
+    let youtube_ids = youtube.iter().map(|m| m.id.clone()).collect();
+    CatalogLists {
+        movies: member.tagged(without(movies, &youtube_ids)),
+        shows: member.tagged(shows),
+    }
+}
+
+impl ValidatedMember {
+    fn credentials(&self) -> (&str, &str, &str) {
+        let s = &self.session;
+        (&s.server_url, &s.user_id, &s.token)
+    }
+
+    fn tagged(&self, list: Loaded<MediaItem>) -> Loaded<MediaItem> {
+        list.map(|mut items| {
+            federation::tag_items(&mut items, &self.tag);
+            items
+        })
+    }
+}
+
+fn item_ids(list: &Loaded<MediaItem>) -> HashSet<String> {
+    list.iter().flatten().map(|m| m.id.clone()).collect()
+}
+
+fn without(list: Loaded<MediaItem>, ids: &HashSet<String>) -> Loaded<MediaItem> {
+    list.map(|items| items.into_iter().filter(|m| !ids.contains(&m.id)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
+
+    use super::super::pool::tests::{member, serve, target};
+    use super::super::{MemberSnapshot, load_member_snapshot};
+    use super::*;
+    use crate::jellyfin::{is_unauthorized, user_facing_error};
+
+    /// Library ids are only sent on when they look like Jellyfin's.
+    const YOUTUBE_VIEW: &str = "0123456789abcdef0123456789abcdef";
+
+    /// A server with a YouTube library whose videos also turn up among the movies. Requests whose
+    /// path contains `failing` get a 500, and the sign-in check is refused if `signed_out`.
+    async fn library(failing: &'static str, signed_out: bool) -> (String, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let items = |ids: &[&str], kind: &str| {
+            let list: Vec<Value> = ids
+                .iter()
+                .map(|id| json!({ "Id": id, "Name": id, "Type": kind }))
+                .collect();
+            json!({ "Items": list })
+        };
+        let url = serve(move |path| {
+            log.lock().unwrap().push(path.to_string());
+            if !failing.is_empty() && path.contains(failing) {
+                return ("500 Internal Server Error", Value::Null);
+            }
+            let body = if path.starts_with("/System/Info/Public") {
+                json!({ "ServerName": "Server a", "Version": "12.4.0", "Id": "jf-a" })
+            } else if path.starts_with("/Users/Me") {
+                if signed_out {
+                    return ("401 Unauthorized", Value::Null);
+                }
+                json!({ "Id": "u-a", "Name": "viewer", "Policy": { "IsAdministrator": true } })
+            } else if path.starts_with("/Users/u-a/Views") {
+                json!({ "Items": [
+                    { "Id": "movies-view", "Name": "Movies", "CollectionType": "movies" },
+                    { "Id": YOUTUBE_VIEW, "Name": "YouTube" },
+                ] })
+            } else if path.contains(YOUTUBE_VIEW) {
+                items(&["clip-1", "clip-2"], "Video")
+            } else if path.contains("IncludeItemTypes=Movie%2CSeries") {
+                items(&["clip-2", "heat", "show-1", "clip-1"], "Movie")
+            } else if path.contains("IncludeItemTypes=Movie&SortBy=DateCreated") {
+                items(&["heat", "clip-1", "arrival"], "Movie")
+            } else if path.contains("IncludeItemTypes=Movie&SortBy=SortName") {
+                items(&["arrival", "clip-1", "clip-2", "heat"], "Movie")
+            } else if path.contains("IncludeItemTypes=Series") {
+                items(&["show-1", "show-2"], "Series")
+            } else if path.starts_with("/Shows/NextUp") {
+                items(&["episode-4"], "Episode")
+            } else {
+                items(&["episode-3", "heat"], "Episode")
+            };
+            ("200 OK", body)
+        })
+        .await;
+        (url, seen)
+    }
+
+    /// What both ways of loading must agree on.
+    #[derive(Debug, PartialEq, Default)]
+    struct Summary {
+        signed_out: bool,
+        is_admin: Option<bool>,
+        views_error: Option<String>,
+        lists: Vec<(&'static str, Vec<String>)>,
+    }
+
+    fn rows<'a>(list: impl IntoIterator<Item = &'a MediaItem>) -> Vec<String> {
+        list.into_iter()
+            .map(|m| format!("{:?}/{:?}/{}", m.origin_server_id, m.origin_user_id, m.id))
+            .collect()
+    }
+
+    fn view_rows<'a>(list: impl IntoIterator<Item = &'a LibraryView>) -> Vec<String> {
+        list.into_iter()
+            .map(|v| format!("{:?}/{}/{}", v.origin_server_id, v.id, v.name))
+            .collect()
+    }
+
+    fn at_once(s: &MemberSnapshot) -> Summary {
+        Summary {
+            signed_out: s.auth_unauthorized,
+            is_admin: s.is_admin,
+            views_error: s.views_err.clone(),
+            lists: vec![
+                ("views", view_rows(&s.views)),
+                ("continue watching", rows(&s.continue_watching)),
+                ("next up", rows(&s.next_up)),
+                ("recent", rows(&s.recent)),
+                ("recent movies", rows(&s.recent_movies)),
+                ("recent shows", rows(&s.recent_shows)),
+                ("movies", rows(&s.movies)),
+                ("shows", rows(&s.shows)),
+                ("youtube", rows(&s.youtube)),
+            ],
+        }
+    }
+
+    fn in_stages(m: &ValidatedMember, h: &HomeLists, c: &CatalogLists) -> Summary {
+        Summary {
+            signed_out: false,
+            is_admin: m.is_admin,
+            views_error: h.views.as_ref().err().map(user_facing_error),
+            lists: vec![
+                ("views", view_rows(h.views.iter().flatten())),
+                (
+                    "continue watching",
+                    rows(h.continue_watching.iter().flatten()),
+                ),
+                ("next up", rows(h.next_up.iter().flatten())),
+                ("recent", rows(h.recent.iter().flatten())),
+                ("recent movies", rows(h.recent_movies.iter().flatten())),
+                ("recent shows", rows(h.recent_shows.iter().flatten())),
+                ("movies", rows(c.movies.iter().flatten())),
+                ("shows", rows(c.shows.iter().flatten())),
+                ("youtube", rows(h.youtube.iter().flatten())),
+            ],
+        }
+    }
+
+    async fn staged(url: &str) -> (ValidatedMember, HomeLists, CatalogLists) {
+        let jf = JellyfinService::new();
+        let member = validate_member(&jf, target(&member("a", url)))
+            .await
+            .unwrap();
+        let home = load_home_snapshot(&jf, &member).await;
+        let videos: Vec<MediaItem> = home.youtube.iter().flatten().cloned().collect();
+        let catalogs = load_catalogs(&jf, &member, &videos).await;
+        (member, home, catalogs)
+    }
+
+    /// Requests in a fixed order, since each stage sends several at once.
+    fn requests(seen: &Mutex<Vec<String>>) -> Vec<String> {
+        let mut list = std::mem::take(&mut *seen.lock().unwrap());
+        list.sort();
+        list
+    }
+
+    #[tokio::test]
+    async fn loading_in_stages_gives_what_loading_at_once_does() {
+        for failing in [
+            "",
+            "/Views",
+            "Items/Resume",
+            "/Shows/NextUp",
+            "SortBy=DateCreated",
+            "SortBy=SortName",
+            YOUTUBE_VIEW,
+        ] {
+            let (url, seen) = library(failing, false).await;
+            let whole =
+                load_member_snapshot(Arc::new(JellyfinService::new()), target(&member("a", &url)))
+                    .await;
+            let asked = requests(&seen);
+            assert!(
+                asked.iter().any(|p| p.contains(failing)),
+                "nothing asks for {failing:?}"
+            );
+            let (member, home, catalogs) = staged(&url).await;
+            assert_eq!(
+                in_stages(&member, &home, &catalogs),
+                at_once(&whole),
+                "failing: {failing:?}"
+            );
+            assert_eq!(requests(&seen), asked, "failing: {failing:?}");
+            if failing.is_empty() {
+                assert_eq!(whole.recent.len(), 2, "the YouTube videos are left out");
+                assert_eq!(whole.movies.len(), 2);
+                assert_eq!(whole.youtube.len(), 2);
+                assert!(asked.iter().any(|p| p.contains(YOUTUBE_VIEW)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_sign_in_stops_both_before_any_list() {
+        let (url, seen) = library("", true).await;
+        let whole =
+            load_member_snapshot(Arc::new(JellyfinService::new()), target(&member("a", &url)))
+                .await;
+        assert!(whole.auth_unauthorized && whole.views.is_empty());
+        let asked = requests(&seen);
+        assert_eq!(asked.len(), 2);
+        let result = validate_member(&JellyfinService::new(), target(&member("a", &url))).await;
+        assert!(matches!(result, Err(MemberUnavailable::NeedsSignIn)));
+        assert_eq!(requests(&seen), asked);
+    }
+
+    #[tokio::test]
+    async fn each_list_keeps_its_own_error() {
+        let url = serve(|path| {
+            if path.starts_with("/System/Info/Public") {
+                (
+                    "200 OK",
+                    json!({ "ServerName": "Server a", "Version": "12.4.0", "Id": "jf-a" }),
+                )
+            } else if path.starts_with("/Users/Me") {
+                ("200 OK", json!({ "Id": "u-a", "Name": "viewer" }))
+            } else if path.contains("IncludeItemTypes=Series&SortBy=SortName") {
+                ("401 Unauthorized", Value::Null)
+            } else {
+                ("200 OK", json!({ "Items": [] }))
+            }
+        })
+        .await;
+        let (_, home, catalogs) = staged(&url).await;
+        assert!(home.views.is_ok() && catalogs.movies.is_ok());
+        assert!(is_unauthorized(&catalogs.shows.unwrap_err()));
+    }
+}

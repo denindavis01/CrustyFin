@@ -1,0 +1,305 @@
+package io.github.denindavis01.crustyfin.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.dropUnlessResumed
+import androidx.lifecycle.viewModelScope
+import io.github.denindavis01.crustyfin.AppCore
+import io.github.denindavis01.crustyfin.R
+import io.github.denindavis01.crustyfin.core.CoreEvent
+import io.github.denindavis01.crustyfin.core.Details
+import io.github.denindavis01.crustyfin.core.Episode
+import io.github.denindavis01.crustyfin.core.ItemKey
+import io.github.denindavis01.crustyfin.core.Person
+import io.github.denindavis01.crustyfin.core.VersionKey
+import io.github.denindavis01.crustyfin.forPeople
+import io.github.denindavis01.crustyfin.player.PlayOrder
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+
+private const val SEASON = "season"
+
+class DetailsModel(private val core: AppCore, private val key: ItemKey, private val saved: SavedStateHandle) : ViewModel() {
+    var page by mutableStateOf<Details?>(null)
+        private set
+    var problem by mutableStateOf<String?>(null)
+        private set
+
+    /** The file picked by hand. Until then it's the one the core starts with. */
+    var picked by mutableStateOf<VersionKey?>(null)
+    private val stillThere get() = picked?.takeIf { pick -> page?.versions?.any { it.key == pick } == true }
+    val version get() = stillThere ?: page?.version
+    private var loading: Job? = null
+
+    init {
+        load()
+        viewModelScope.launch {
+            // A mark made here or elsewhere shows on the page.
+            core.events.changes.collect { event ->
+                if (event is CoreEvent.ItemChanged && loading?.isActive != true) refresh()
+            }
+        }
+    }
+
+    fun load() {
+        problem = null
+        loading?.cancel()
+        loading = viewModelScope.launch {
+            refresh()
+            try {
+                val season = saved.get<String>(SEASON)
+                var loaded = core.ask { details(key, season, false) }
+                page = loaded
+                if (loaded.moreCopies) {
+                    // Other servers' copies follow, so a slow server doesn't hold up the page.
+                    loaded = core.ask { details(key, loaded.season, true) }
+                    page = loaded
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (page?.versions.isNullOrEmpty()) problem = e.forPeople() else core.events.say(e.forPeople(), isError = true)
+            }
+        }
+    }
+
+    private suspend fun refresh() {
+        core.events.attempt { core.ask { knownDetails(key) }?.let { page = it } }
+    }
+
+    fun select(season: String) {
+        val before = page ?: return
+        if (before.season == season) return
+        page = before.copy(season = season, episodes = emptyList())
+        loading?.cancel()
+        loading = viewModelScope.launch {
+            val worked = core.events.attempt {
+                page = core.ask { selectSeason(key, season) }
+                saved[SEASON] = season
+            }
+            if (!worked) page = before
+        }
+    }
+
+    /** Only a file picked by hand is named, so the core can take another server's when this one is down. */
+    fun order(fromStart: Boolean) = page?.let { PlayOrder(key, stillThere, it.generation, fromStart) }
+
+    fun setWatched(watched: Boolean) = page?.card?.key?.let { core.act { setWatched(it, watched) } }
+    fun setFavorite(favorite: Boolean) = page?.card?.key?.let { core.act { setFavorite(it, favorite) } }
+}
+
+@Composable
+fun DetailsScreen(model: DetailsModel) {
+    val navigator = LocalNavigator.current
+    val page = model.page
+    val problem = model.problem
+    if (page == null || (problem != null && page.card.title.isEmpty())) {
+        if (problem == null) Loading() else {
+            Notice("This title didn't load", problem) { PillButton("Try again", model::load, icon = R.drawable.ic_refresh_cw, filled = true) }
+        }
+        return
+    }
+    val focus = rememberFocusKeeper(page)
+    Box(Modifier.fillMaxSize()) {
+        val art = page.facts.backdrop ?: page.card.wide
+        // On a TV the picture stays behind the page; on a phone it scrolls away with the title.
+        if (sizes.isTv) Backdrop(art, Modifier.fillMaxSize())
+        val list = rememberLazyListState()
+        LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 40.dp), verticalArrangement = Arrangement.spacedBy(sizes.rowGap)) {
+            item("title") {
+                val window = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
+                Box(Modifier.fillMaxWidth()) {
+                    if (!sizes.isTv) Backdrop(art, Modifier.fillMaxWidth().aspectRatio(1.15f).align(Alignment.TopCenter))
+                    Header(model, page, focus, Modifier.padding(top = if (sizes.isTv) window * 0.3f else window * 0.2f))
+                }
+            }
+            if (page.versions.size > 1) item("versions") { Versions(model, page, focus) }
+            if (page.seasons.isNotEmpty()) seasons(model, page, focus, navigator)
+            if (page.people.isNotEmpty()) item("people") { People(page.people, focus) }
+        }
+        if (!sizes.isTv) {
+            StatusBarShade(list.isPast(120.dp)) {
+                Box(Modifier.height(60.dp).padding(start = 68.dp, end = 16.dp), Alignment.CenterStart) {
+                    Label(page.card.title, style = fonts.label)
+                }
+            }
+            RoundButton(R.drawable.ic_arrow_left, "Back", { navigator.back() }, Modifier.statusBarsPadding().padding(8.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modifier: Modifier) = Column(
+    modifier.padding(horizontal = sizes.sideMargin).widthIn(max = 640.dp), Arrangement.spacedBy(12.dp),
+) {
+    val card = page.card
+    page.show?.let { Label(listOfNotNull(it, page.number).joinToString("  •  "), style = fonts.label, color = colors.textSecondary) }
+    TitleArt(page.facts, card.title)
+    FactsLine(page.facts)
+    // Several versions get a row of their own to choose from.
+    page.versions.singleOrNull()?.detail?.ifEmpty { null }?.let { Label(it, style = fonts.small, color = colors.textMuted) }
+    Row(Modifier.offset(x = (-3).dp), Arrangement.spacedBy(5.dp), Alignment.CenterVertically) {
+        val navigator = LocalNavigator.current
+        fun play(fromStart: Boolean) = model.order(fromStart)?.let(navigator::play)
+        PillButton(
+            card.playName(), dropUnlessResumed { play(false) }, Modifier.keepsFocus(focus, "play", first = true),
+            R.drawable.ic_play_filled, filled = true,
+        )
+        if (card.progress != null) {
+            RoundButton(
+                R.drawable.ic_rotate_ccw, "Play from the start", dropUnlessResumed { play(true) }, Modifier.keepsFocus(focus, "restart"),
+            )
+        }
+        val watched = if (card.played) colors.success else colors.text
+        RoundButton(
+            R.drawable.ic_check, if (card.played) "Mark as unwatched" else "Mark as watched", { model.setWatched(!card.played) },
+            Modifier.keepsFocus(focus, "watched"), watched,
+        )
+        val loved = if (card.favorite) Color(0xFFF43F5E) else colors.text
+        RoundButton(
+            if (card.favorite) R.drawable.ic_heart_filled else R.drawable.ic_heart,
+            if (card.favorite) "Remove from favorites" else "Add to favorites", { model.setFavorite(!card.favorite) },
+            Modifier.keepsFocus(focus, "favorite"), loved,
+        )
+        card.server?.let { Label(it, Modifier.padding(start = 6.dp), fonts.small, colors.textMuted) }
+    }
+    card.progress?.let {
+        Column(Modifier.widthIn(max = 320.dp), Arrangement.spacedBy(6.dp)) {
+            ProgressBar(it)
+            card.minutesLeft?.let { left -> Label("${duration(left)} left", style = fonts.small, color = colors.textMuted) }
+        }
+    }
+    page.facts.tagline?.let { Label(it, style = fonts.label, color = colors.textSecondary, lines = 2) }
+    if (page.facts.overview.isNotEmpty()) {
+        var all by remember { mutableStateOf(false) }
+        val lines = if (all) Int.MAX_VALUE else 4
+        Label(
+            page.facts.overview,
+            Modifier.keepsFocus(focus, "overview").pressable(CardShape, { all = !all }, grow = 1f).padding(vertical = 4.dp),
+            color = colors.textSecondary, lines = lines,
+        )
+    }
+    if (page.facts.genres.isNotEmpty()) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            page.facts.genres.forEach { Label(it, style = fonts.small, color = colors.textMuted) }
+        }
+    }
+}
+
+@Composable
+private fun Versions(model: DetailsModel, page: Details, focus: FocusKeeper) = Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Label("Versions", Modifier.padding(horizontal = sizes.sideMargin), fonts.section)
+    LazyRow(contentPadding = PaddingValues(horizontal = sizes.buttonMargin), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+        itemsIndexed(page.versions) { i, version ->
+            val name = listOfNotNull(version.server, version.detail.ifEmpty { version.name }).joinToString(" • ")
+            Chip(name, version.key == model.version, { model.picked = version.key }, Modifier.keepsFocus(focus, "version/$i"))
+        }
+    }
+}
+
+private fun androidx.compose.foundation.lazy.LazyListScope.seasons(model: DetailsModel, page: Details, focus: FocusKeeper, navigator: Navigator) {
+    item("seasons") {
+        LazyRow(contentPadding = PaddingValues(horizontal = sizes.buttonMargin), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            items(page.seasons, { it.key }) {
+                Chip(it.name, it.key == page.season, { model.select(it.key) }, Modifier.keepsFocus(focus, "season/${it.key}"))
+            }
+        }
+    }
+    if (page.episodes.isEmpty()) {
+        item("episodes") { Loading(Modifier.height(160.dp)) }
+        return
+    }
+    item("strip") {
+        if (sizes.isTv) {
+            val cards = remember(page.episodes) { page.episodes.map { it.card.copy(title = it.name(), subtitle = it.minutes?.let(::duration).orEmpty()) } }
+            CardStrip("Episodes", "episodes", cards, focus, wide = true)
+        }
+    }
+    items(page.episodes, { it.card.id }) { episode ->
+        if (!sizes.isTv) EpisodeLine(episode, navigator)
+    }
+}
+
+private fun Episode.name() = listOfNotNull(number?.toString(), card.title).joinToString(". ")
+
+@Composable
+private fun EpisodeLine(episode: Episode, navigator: Navigator) = Row(
+    Modifier
+        .pressable(CardShape, { navigator.open(episode.card) }, { navigator.openMenu(episode.card) }, grow = 1f)
+        .fillMaxWidth()
+        .padding(horizontal = sizes.sideMargin),
+    Arrangement.spacedBy(12.dp),
+) {
+    Box(Modifier.width(132.dp).aspectRatio(16f / 9f).clip(CardShape)) {
+        Picture(episode.card.wide, 132.dp, Modifier.fillMaxSize(), fallback = episode.card.wideFallback)
+        episode.card.progress?.let { ProgressBar(it, Modifier.align(Alignment.BottomCenter).padding(6.dp)) }
+    }
+    Column(Modifier.weight(1f), Arrangement.spacedBy(3.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Label(episode.name(), Modifier.weight(1f, fill = false), fonts.label)
+            if (episode.card.played) Glyph(R.drawable.ic_check, colors.success, 14.dp)
+        }
+        episode.minutes?.let { Label(duration(it), style = fonts.small, color = colors.textMuted) }
+        Label(episode.overview, style = fonts.small, color = colors.textSecondary, lines = 2)
+    }
+}
+
+@Composable
+private fun People(people: List<Person>, focus: FocusKeeper) = Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Label("Cast and crew", Modifier.padding(horizontal = sizes.sideMargin), fonts.section)
+    LazyRow(contentPadding = PaddingValues(horizontal = sizes.sideMargin), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        itemsIndexed(people) { i, person ->
+            Column(
+                // Nothing to open, but a remote can only scroll to what takes the focus.
+                Modifier.width(84.dp).then(if (sizes.isTv) Modifier.keepsFocus(focus, "person/$i").pressable(CardShape, {}) else Modifier),
+                Arrangement.spacedBy(4.dp),
+                Alignment.CenterHorizontally,
+            ) {
+                Box(Modifier.size(72.dp).clip(CircleShape), Alignment.Center) {
+                    Picture(person.image, 72.dp, Modifier.fillMaxSize())
+                    if (person.image == null) Glyph(R.drawable.ic_user, colors.textFaint, 26.dp)
+                }
+                Label(person.name, style = fonts.small, align = TextAlign.Center)
+                person.role?.let { Label(it, style = fonts.small, color = colors.textMuted, align = TextAlign.Center) }
+            }
+        }
+    }
+}

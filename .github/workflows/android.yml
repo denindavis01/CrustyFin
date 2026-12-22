@@ -1,0 +1,111 @@
+name: Android
+
+# The Android build, for ci.yml and release.yml. The debug APK can reach nothing but the test servers, so
+# it is not kept. "signed" also builds the APKs of a release and keeps those.
+on:
+  workflow_call:
+    inputs:
+      signed:
+        description: Also build the signed APKs of a release
+        type: boolean
+        default: false
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # The versions app/build.gradle.kts asks for.
+      - name: Install the Android SDK and NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-37.2" "build-tools;36.0.0" "ndk;28.2.13676358"
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked --version 4.1.2
+
+      # They would need a C toolchain of their own, or are for the desktop.
+      - name: Check that no unwanted crates got in
+        run: |
+          for target in aarch64-linux-android armv7-linux-androideabi x86_64-linux-android; do
+            tree=$(cargo tree --locked -p crustyfin-ffi --target "$target" -e normal --prefix none)
+            if grep -E '^(aws-lc|native-tls|openssl|gpui)' <<<"$tree"; then
+              echo "::error::Not meant for $target"; exit 1
+            fi
+          done
+
+      # Checks the Gradle wrapper too.
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Lint, test and build
+        working-directory: android
+        run: bash ./gradlew --console=plain :app:lintDebug :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+
+      - name: Check the APK for 16 KB page support
+        run: python3 tools/test-servers/check_16kb.py android/app/build/outputs/apk/debug/app-debug.apk
+
+      # The key is only on disk, and its passwords only known, during this step.
+      - name: Build the signed APKs
+        if: inputs.signed
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          CRUSTYFIN_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          CRUSTYFIN_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          CRUSTYFIN_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CRUSTYFIN_KEYSTORE: ${{ runner.temp }}/release.jks
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::The signing secrets are missing. See docs/android/RELEASING.md."; exit 1
+          fi
+          trap 'rm -f "$CRUSTYFIN_KEYSTORE"' EXIT
+          (umask 077; base64 -d <<<"$KEYSTORE_BASE64" > "$CRUSTYFIN_KEYSTORE")
+          python3 .github/scripts/android_release.py
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: inputs.signed
+        with:
+          name: CrustyFin-android
+          path: dist/android/*.apk
+          if-no-files-found: error
+
+      - name: Keep the lint report
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-lint
+          path: android/app/build/reports/lint-results-debug.html
+          if-no-files-found: ignore
+          retention-days: 7

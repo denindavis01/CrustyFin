@@ -6,9 +6,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
-use crate::backend::models::{
-    ColorSchemeMode, ThemePreferences, ThemePresetDef, built_in_theme_presets,
-};
+use crate::backend::models::{ColorSchemeMode, ThemePreferences};
+use crustyfin_core::theme::{BaseColors, base_colors, luminance, mix_rgb};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedTheme {
@@ -76,31 +75,10 @@ pub struct ResolvedTheme {
     pub rose_border: Hsla,
 }
 
-fn mix_rgb_u32(a: u32, b: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    let ar = ((a >> 16) & 0xFF) as f32;
-    let ag = ((a >> 8) & 0xFF) as f32;
-    let ab = (a & 0xFF) as f32;
-    let br = ((b >> 16) & 0xFF) as f32;
-    let bg = ((b >> 8) & 0xFF) as f32;
-    let bb = (b & 0xFF) as f32;
-    let rr = (ar + (br - ar) * t).round().clamp(0.0, 255.0) as u32;
-    let rg = (ag + (bg - ag) * t).round().clamp(0.0, 255.0) as u32;
-    let rb = (ab + (bb - ab) * t).round().clamp(0.0, 255.0) as u32;
-    (rr << 16) | (rg << 8) | rb
-}
-
 fn rgb_with_alpha(hex: u32, alpha: f32) -> Hsla {
     let mut c: Hsla = rgb(hex).into();
     c.a = alpha.clamp(0.0, 1.0);
     c
-}
-
-fn relative_luminance_u32(hex: u32) -> f32 {
-    let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
-    let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
-    let b = (hex & 0xFF) as f32 / 255.0;
-    0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 pub fn scale_glass_alpha(base_at_default_85: f32, glass_pct: u8) -> f32 {
@@ -118,50 +96,6 @@ pub fn scale_glass_alpha(base_at_default_85: f32, glass_pct: u8) -> f32 {
     }
 }
 
-fn resolve_preset_colors(
-    prefs: &ThemePreferences,
-    is_light: bool,
-) -> (u32, u32, u32, u32, bool) {
-    if let Some(custom) = prefs.custom_themes.iter().find(|c| c.id == prefs.theme_id) {
-        let t = (custom.tint_strength as f32 / 100.0).clamp(0.0, 0.60);
-        if is_light {
-            let lt = (t * 0.60).clamp(0.0, 0.35);
-            let canvas = mix_rgb_u32(0xF4F4F6, custom.tint_rgb, lt);
-            let surface = mix_rgb_u32(0xFFFFFF, custom.tint_rgb, lt * 0.45);
-            let recessed = mix_rgb_u32(0xECECEF, custom.tint_rgb, lt * 0.85);
-            return (canvas, surface, recessed, custom.accent_rgb, false);
-        } else {
-            let canvas = mix_rgb_u32(0x0D0D0F, custom.tint_rgb, t * 0.85);
-            let surface = mix_rgb_u32(0x17171A, custom.tint_rgb, t);
-            let recessed = mix_rgb_u32(0x121215, custom.tint_rgb, t * 0.90);
-            return (canvas, surface, recessed, custom.accent_rgb, false);
-        }
-    }
-
-    let preset: &ThemePresetDef = built_in_theme_presets()
-        .iter()
-        .find(|p| p.id == prefs.theme_id)
-        .unwrap_or(&built_in_theme_presets()[0]);
-
-    if is_light {
-        (
-            preset.light_canvas_rgb,
-            preset.light_surface_rgb,
-            preset.light_recessed_rgb,
-            preset.light_accent_rgb,
-            preset.is_monochrome_default,
-        )
-    } else {
-        (
-            preset.dark_canvas_rgb,
-            preset.dark_surface_rgb,
-            preset.dark_recessed_rgb,
-            preset.dark_accent_rgb,
-            preset.is_monochrome_default,
-        )
-    }
-}
-
 impl ResolvedTheme {
     pub fn default_dark() -> Self {
         Self::from_prefs(&ThemePreferences::default(), false)
@@ -174,8 +108,13 @@ impl ResolvedTheme {
             ColorSchemeMode::Light => true,
             ColorSchemeMode::Dark => false,
         };
-        let (canvas_hex, surface_hex, recessed_hex, accent_hex, is_mono_default) =
-            resolve_preset_colors(&norm, is_light);
+        let BaseColors {
+            canvas: canvas_hex,
+            surface: surface_hex,
+            recessed: recessed_hex,
+            accent: accent_hex,
+            is_monochrome_default: is_mono_default,
+        } = base_colors(&norm, is_light);
 
         let contrast_f = (norm.contrast_pct as f32 / 100.0).clamp(0.50, 1.25);
         let glass_pct = norm.glass_opacity_pct;
@@ -255,33 +194,33 @@ impl ResolvedTheme {
         let (surface_alt_hex, search_hex, footer_hex, placeholder_hex, popover_hex, badge_hex) =
             if is_light {
                 (
-                    mix_rgb_u32(surface_hex, recessed_hex, 0.45),
-                    mix_rgb_u32(surface_hex, recessed_hex, 0.55),
-                    mix_rgb_u32(recessed_hex, canvas_hex, 0.50),
-                    mix_rgb_u32(recessed_hex, 0xDCE0E8, 0.35),
+                    mix_rgb(surface_hex, recessed_hex, 0.45),
+                    mix_rgb(surface_hex, recessed_hex, 0.55),
+                    mix_rgb(recessed_hex, canvas_hex, 0.50),
+                    mix_rgb(recessed_hex, 0xDCE0E8, 0.35),
                     surface_hex,
-                    mix_rgb_u32(recessed_hex, 0xD4D7E0, 0.28),
+                    mix_rgb(recessed_hex, 0xD4D7E0, 0.28),
                 )
             } else {
                 (
-                    mix_rgb_u32(surface_hex, recessed_hex, 0.60),
-                    mix_rgb_u32(recessed_hex, canvas_hex, 0.25),
-                    mix_rgb_u32(canvas_hex, recessed_hex, 0.40),
-                    mix_rgb_u32(surface_hex, 0xFFFFFF, 0.025),
-                    mix_rgb_u32(surface_hex, canvas_hex, 0.15),
-                    mix_rgb_u32(surface_hex, 0x262936, 0.28),
+                    mix_rgb(surface_hex, recessed_hex, 0.60),
+                    mix_rgb(recessed_hex, canvas_hex, 0.25),
+                    mix_rgb(canvas_hex, recessed_hex, 0.40),
+                    mix_rgb(surface_hex, 0xFFFFFF, 0.025),
+                    mix_rgb(surface_hex, canvas_hex, 0.15),
+                    mix_rgb(surface_hex, 0x262936, 0.28),
                 )
             };
 
-        let on_accent_hex = if relative_luminance_u32(accent_hex) > 0.52 {
+        let on_accent_hex = if luminance(accent_hex) > 0.52 {
             0x0B0C10
         } else {
             0xFFFFFF
         };
-        let accent_hover_hex = if relative_luminance_u32(accent_hex) > 0.52 {
-            mix_rgb_u32(accent_hex, 0x000000, 0.08)
+        let accent_hover_hex = if luminance(accent_hex) > 0.52 {
+            mix_rgb(accent_hex, 0x000000, 0.08)
         } else {
-            mix_rgb_u32(accent_hex, 0xFFFFFF, 0.14)
+            mix_rgb(accent_hex, 0xFFFFFF, 0.14)
         };
 
         let backdrop_a = scale_glass_alpha(if is_light { 0.58 } else { 0.859 }, glass_pct);

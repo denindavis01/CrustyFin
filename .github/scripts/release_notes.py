@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Prints the GitHub release body for a version tag, built from CHANGELOG.md.
 
-Usage: release_notes.py <tag>        (for example: release_notes.py v0.9.3)
+Usage: release_notes.py <tag> [--android]        (for example: release_notes.py v0.9.3)
+
+--android adds the Android downloads, for a release that has them.
 
 Exits with an error, and prints nothing, if the tag's version differs from the one in
 Cargo.toml or if CHANGELOG.md has no notes under "## [<version>]". The app compares its
@@ -34,8 +36,9 @@ def fail(message: str) -> int:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        return fail("usage: release_notes.py <tag>")
+    android = argv[2:] == ["--android"]
+    if len(argv) != 2 and not android:
+        return fail("usage: release_notes.py <tag> [--android]")
     tag = argv[1]
     ver = tag.removeprefix("v")
 
@@ -48,8 +51,16 @@ def main(argv: list[str]) -> int:
     if not any(line.strip() and not line.lstrip().startswith("#") for line in sec.splitlines()):
         return fail(f'CHANGELOG.md has no notes under "## [{ver}]"')
 
+    apk = f"CrustyFin-{ver}-android"
+    android_downloads = [
+        f"- **Android and Android TV** (7.1 and later): `{apk}-arm64-v8a.apk` for most phones and newer TVs, `{apk}-armeabi-v7a.apk` for many TV boxes and sticks, or `{apk}-universal.apk` if unsure",
+    ] if android else []
+    android_notes = [
+        "- Android asks once whether your browser or file manager may install apps. The app doesn't update itself: install a newer APK over it, or let [Obtainium](https://github.com/ImranR98/Obtainium) do it.",
+    ] if android else []
     parts = [
-        "Native Jellyfin desktop client built with Rust + GPUI.",
+        "Native Jellyfin client for desktop, Android and Android TV, built with Rust." if android
+        else "Native Jellyfin desktop client built with Rust + GPUI.",
         f"### What's New in v{ver}\n\n{sec}",
         "\n".join([
             "### Downloads",
@@ -57,10 +68,12 @@ def main(argv: list[str]) -> int:
             "- **macOS (Apple Silicon M-series)**: `CrustyFin-macos-arm64.dmg` or `CrustyFin-macos-arm64.app.zip` *(includes MPV and libmpv)*",
             "- **macOS (Intel)**: `CrustyFin-macos-x64.dmg` or `CrustyFin-macos-x64.app.zip` *(includes MPV and libmpv)*",
             "- **Linux (x86_64)**: `CrustyFin-x86_64.AppImage` or `CrustyFin-linux-x86_64.tar.gz` *(both require system `mpv` / `libmpv2` and glibc 2.39+)*",
+            *android_downloads,
             "",
             "### Notes",
             "- The macOS app is ad-hoc signed, not notarized, so macOS blocks the first launch. On macOS 15 and later, try to open it once, then choose **Open Anyway** in System Settings -> Privacy & Security. On macOS 12-14, use Right-Click -> Open. Or run `xattr -cr /Applications/CrustyFin.app` first.",
             "- The external MPV player bundled with the macOS app needs macOS 15 or later. On macOS 12-14, install mpv yourself (for example with MacPorts: `sudo port install mpv`) or use the in-app player, which works without it.",
+            *android_notes,
         ]),
     ]
     sys.stdout.reconfigure(encoding="utf-8")

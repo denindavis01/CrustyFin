@@ -1,0 +1,118 @@
+package io.github.denindavis01.crustyfin
+
+import io.github.denindavis01.crustyfin.core.Accounts
+import io.github.denindavis01.crustyfin.core.Card
+import io.github.denindavis01.crustyfin.core.CardRow
+import io.github.denindavis01.crustyfin.core.CoreEvent
+import io.github.denindavis01.crustyfin.core.CoreException
+import io.github.denindavis01.crustyfin.core.CrustyCoreInterface
+import io.github.denindavis01.crustyfin.core.Details
+import io.github.denindavis01.crustyfin.core.DeviceCaps
+import io.github.denindavis01.crustyfin.core.ErrorKind
+import io.github.denindavis01.crustyfin.core.Facts
+import io.github.denindavis01.crustyfin.core.Home
+import io.github.denindavis01.crustyfin.core.HomeSection
+import io.github.denindavis01.crustyfin.core.ItemKey
+import io.github.denindavis01.crustyfin.core.ItemKind
+import io.github.denindavis01.crustyfin.core.LibraryKind
+import io.github.denindavis01.crustyfin.core.LibraryPart
+import io.github.denindavis01.crustyfin.core.LibraryQuery
+import io.github.denindavis01.crustyfin.core.MediaLibrary
+import io.github.denindavis01.crustyfin.core.Playback
+import io.github.denindavis01.crustyfin.core.Profile
+import io.github.denindavis01.crustyfin.core.SearchResults
+import io.github.denindavis01.crustyfin.core.Server
+import io.github.denindavis01.crustyfin.core.ServerHealth
+import io.github.denindavis01.crustyfin.core.Spotlight
+import io.github.denindavis01.crustyfin.core.VersionKey
+import io.github.denindavis01.crustyfin.core.WatchFilter
+import java.lang.reflect.Proxy
+
+/** Fails for everything a test didn't expect to be asked. */
+private val Nothing = Proxy.newProxyInstance(
+    CrustyCoreInterface::class.java.classLoader, arrayOf(CrustyCoreInterface::class.java),
+) { _, method, _ -> throw AssertionError("The core was asked for ${method.name}") } as CrustyCoreInterface
+
+fun failure(detail: String) = CoreException.Failed(ErrorKind.entries.first(), detail)
+
+fun key(id: String) = ItemKey("server", "user", id, null, null)
+
+fun card(id: String, progress: Float? = null) = Card(
+    key(id), id, ItemKind.MOVIE, "Title $id", "2020", null, null, null, played = false, favorite = false, progress = progress,
+    minutesLeft = null, server = null,
+)
+
+val NoFacts = Facts("", null, null, null, null, null, null, emptyList(), null, null)
+
+fun details(id: String, season: String? = null, more: Boolean = false) =
+    Details(card(id), NoFacts, null, null, emptyList(), emptyList(), null, emptyList(), season, emptyList(), more, 7uL)
+
+/** A core with one server, one library of movies and a few of them half watched. */
+open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : CrustyCoreInterface by Nothing {
+    val movies = (1..movies).map { card("m$it") }.toMutableList()
+    val watching = (1..4).map { card("m$it", 0.5f) }.toMutableList()
+    val watched = mutableSetOf<String>()
+    var version = 1uL
+    private var removed: Pair<Int, Card>? = null
+
+    private val profile = Profile("server", "user", "tester", null, true)
+
+    fun change(event: CoreEvent = CoreEvent.LibraryChanged) {
+        version++
+        events.onEvent(event)
+    }
+
+    override suspend fun accounts() = Accounts(
+        profile, false,
+        listOf(Server("server", "Server", "Server", "http://10.0.2.2:1", null, true, null, ServerHealth.ONLINE)),
+        listOf(profile), false, false, false,
+    )
+
+    override suspend fun libraries() = listOf(MediaLibrary("movies", "Movies", LibraryKind.MOVIES))
+
+    override suspend fun home() = Home(
+        listOf(Spotlight(movies[0], NoFacts), Spotlight(movies[1], NoFacts)),
+        listOf(
+            CardRow(HomeSection.CONTINUE_WATCHING, "Continue Watching", watching.toList()),
+            CardRow(HomeSection.RECENT_MOVIES, "Recently Added Movies", movies.take(20)),
+        ).filter { it.cards.isNotEmpty() },
+        false,
+    )
+
+    override suspend fun library(query: LibraryQuery, offset: UInt, limit: UInt): LibraryPart? {
+        val all = movies.filter { query.filter != WatchFilter.UNWATCHED || it.id !in watched }
+        return LibraryPart(
+            "Movies", all.drop(offset.toInt()).take(limit.toInt()), all.size.toUInt(), emptyList(), version, false,
+        )
+    }
+
+    override suspend fun search(query: String, limit: UInt) =
+        SearchResults(movies.filter { it.title.contains(query, ignoreCase = true) }.take(limit.toInt()), false)
+
+    override suspend fun knownDetails(item: ItemKey): Details? = details(item.itemId)
+
+    override suspend fun details(item: ItemKey, season: String?, merged: Boolean) = details(item.itemId, season)
+
+    var playback = FakePlayback()
+
+    override suspend fun play(item: ItemKey, version: VersionKey?, page: ULong?, fromStart: Boolean, device: DeviceCaps): Playback =
+        playback
+
+    override suspend fun setWatched(item: ItemKey, watched: Boolean) {
+        if (watched) this.watched += item.itemId else this.watched -= item.itemId
+        change()
+    }
+
+    override suspend fun removeFromRow(item: ItemKey, section: HomeSection) {
+        val at = watching.indexOfFirst { it.key == item }
+        removed = at to watching.removeAt(at)
+        change()
+        events.onEvent(CoreEvent.Message("Removed", false, 1uL))
+    }
+
+    override suspend fun undo(id: ULong) {
+        removed?.let { (at, card) -> watching.add(at, card) }
+        removed = null
+        change()
+    }
+}

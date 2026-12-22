@@ -1,0 +1,366 @@
+package io.github.denindavis01.crustyfin.player
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import io.github.denindavis01.crustyfin.AppCore
+import io.github.denindavis01.crustyfin.core.Card
+import io.github.denindavis01.crustyfin.core.DeviceCaps
+import io.github.denindavis01.crustyfin.core.ItemKey
+import io.github.denindavis01.crustyfin.core.NowPlaying
+import io.github.denindavis01.crustyfin.core.PlayChange
+import io.github.denindavis01.crustyfin.core.PlayCue
+import io.github.denindavis01.crustyfin.core.PlayStream
+import io.github.denindavis01.crustyfin.core.PlaybackInterface
+import io.github.denindavis01.crustyfin.core.SeekPicture
+import io.github.denindavis01.crustyfin.core.VersionKey
+import io.github.denindavis01.crustyfin.forPeople
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/** What was chosen to play. [page] is the generation of the details page it was chosen on. */
+class PlayOrder(val item: ItemKey, val version: VersionKey? = null, val page: ULong? = null, val fromStart: Boolean = false)
+
+/** Why nothing plays, and what to do again if that may help. */
+class Problem(val text: String, val again: (() -> Unit)?)
+
+private const val TICK = 250L
+private const val REPORT_TICKS = 40
+private const val LAND = 500L
+
+/** Seeking stops this long before the end, so holding the button doesn't finish the video. */
+private const val END_MARGIN = 5_000L
+
+private fun Long.secs() = this / 1000.0
+private fun Double.millis() = (this * 1000).toLong()
+
+/**
+ * Plays one title and what follows it. Tells the core what happens, which reports it to the server.
+ * It lasts as long as the player's activity, also through rotations.
+ */
+@Stable
+class PlayerModel(
+    private val core: AppCore,
+    private val engine: VideoEngine,
+    private val order: PlayOrder,
+    private val device: () -> DeviceCaps,
+    private val scope: CoroutineScope = MainScope(),
+) : VideoEngine.Listener {
+    /** Nothing until the server has answered. */
+    var playing by mutableStateOf<NowPlaying?>(null)
+        private set
+    var stream by mutableStateOf<PlayStream?>(null)
+        private set
+    var next by mutableStateOf<Card?>(null)
+        private set
+    var paused by mutableStateOf(false)
+        private set
+
+    /** The video is loading. */
+    var waiting by mutableStateOf(true)
+        private set
+    var position by mutableLongStateOf(0)
+        private set
+    var duration by mutableLongStateOf(0)
+        private set
+    var buffered by mutableLongStateOf(0)
+        private set
+
+    /** Where a seek will go when the viewer is done choosing. */
+    var aim by mutableStateOf<Long?>(null)
+        private set
+    var cue by mutableStateOf<PlayCue?>(null)
+        private set
+    var problem by mutableStateOf<Problem?>(null)
+        private set
+    var closed by mutableStateOf(false)
+        private set
+
+    private var playback: PlaybackInterface? = null
+
+    /** The first picture was on screen, so the server knows of it. */
+    private var seen = false
+    private var ended = false
+    private var ticks = 0
+    private var landing: Job? = null
+
+    /** One change of stream at a time. */
+    private val turns = Mutex()
+
+    /** The next episode is being asked for. */
+    private var moving = false
+
+    /** The app isn't on screen. Then nothing plays, and the system may take the decoder away. */
+    private var away = false
+    private var playedBefore = false
+    private var broken = false
+
+    private class Ready(val playback: PlaybackInterface) {
+        val playing = playback.now()
+        val stream = playback.stream()
+    }
+
+    init {
+        engine.listener = this
+        engine.play()
+        begin()
+        scope.launch {
+            while (true) {
+                delay(TICK)
+                tick()
+            }
+        }
+    }
+
+    @Composable
+    fun Picture(modifier: Modifier, raised: Boolean) = engine.Picture(modifier, raised)
+
+    private suspend inline fun trying(work: () -> Unit, failed: (String) -> Unit) = try {
+        work()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        failed(e.forPeople())
+    }
+
+    private fun begin() {
+        problem = null
+        waiting = true
+        scope.launch {
+            trying({
+                show(core.ask { Ready(play(order.item, order.version, order.page, order.fromStart, device())) })
+            }) { problem = Problem(it, ::begin) }
+        }
+    }
+
+    private fun show(ready: Ready) {
+        playback = ready.playback
+        playing = ready.playing
+        seen = false
+        next = null
+        cue = null
+        aim = null
+        duration = ready.playing.durationSecs.millis()
+        open(ready.stream, ready.playing.startSecs.millis())
+    }
+
+    private fun open(stream: PlayStream, from: Long) {
+        this.stream = stream
+        waiting = true
+        ended = false
+        position = from
+        engine.open(playing!!, stream, from)
+    }
+
+    private fun tick() {
+        val playback = playback ?: return
+        if (away || problem != null) return
+        position = engine.position
+        buffered = engine.buffered
+        engine.duration.let { if (it > 0) duration = it }
+        if (!seen || ended) return
+        if (++ticks % REPORT_TICKS == 0) report(PlayChange.TIME)
+        if (paused) return
+        val now = playback.moment(position.secs(), duration.secs())
+        cue = now.cue
+        now.seekTo?.let { goTo(it) }
+        if (now.playNext) playNext()
+    }
+
+    private fun report(change: PlayChange) {
+        if (seen && !ended && problem == null) playback?.progress(engine.position.secs(), paused, change)
+    }
+
+    override fun onPicture() {
+        waiting = false
+        if (seen) return
+        val playback = playback ?: return
+        seen = true
+        playback.started(engine.position.secs(), paused)
+        scope.launch {
+            // The video plays without these.
+            trying({
+                core.ask { playback.loadExtras() }
+                val found = playback.nextEpisode()
+                if (playback === this@PlayerModel.playback) next = found
+            }) {}
+        }
+    }
+
+    override fun onWaiting(waiting: Boolean) {
+        if (problem == null) this.waiting = waiting
+    }
+
+    override fun onPaused(paused: Boolean) {
+        this.paused = paused
+        report(if (paused) PlayChange.PAUSED else PlayChange.RESUMED)
+    }
+
+    override fun onSeeked() {
+        position = engine.position
+        report(PlayChange.TIME)
+    }
+
+    override fun onEnded() {
+        val playback = playback ?: return
+        ended = true
+        if (playback.goesOn()) playNext() else close()
+    }
+
+    override fun onStopped(trouble: Trouble) {
+        val playback = playback ?: return
+        when {
+            away -> broken = true
+            trouble == Trouble.CONNECTION -> offerRetry()
+            trouble == Trouble.SUBTITLES -> scope.launch {
+                core.events.say("The subtitles didn't load", isError = true)
+                pick(stream?.audio, null, drawn = false).join()
+                if (stream?.subtitle == null) engine.retry() else offerRetry()
+            }
+            else -> scope.launch {
+                waiting = true
+                turns.withLock {
+                    val at = engine.position
+                    trying({
+                        val other = core.ask { playback.convert(at.secs()) }
+                        if (other == null) fail("This device can't play this video") else open(other, at)
+                    }, ::fail)
+                }
+            }
+        }
+    }
+
+    private fun offerRetry() {
+        problem = Problem("The server stopped sending the video") {
+            problem = null
+            waiting = true
+            engine.retry()
+        }
+    }
+
+    private fun fail(text: String) {
+        end(failed = true)
+        problem = Problem(text, null)
+    }
+
+    /** Tells the server that this title is over, even when the player is closed meanwhile. */
+    private fun end(failed: Boolean = false) {
+        val playback = playback ?: return
+        this.playback = null
+        val (at, of, watched) = Triple(engine.position.secs(), duration.secs(), ended)
+        core.act { playback.stop(at, of, watched, failed) }
+    }
+
+    fun togglePause() {
+        if (paused) engine.play() else engine.pause()
+    }
+
+    fun goTo(secs: Double) = engine.seekTo(secs.millis())
+
+    /** Moves where a seek will go. It goes there after a moment without another step. */
+    fun aimBy(step: Long) {
+        aimAt((aim ?: engine.position) + step)
+        landing = scope.launch {
+            delay(LAND)
+            land()
+        }
+    }
+
+    fun aimAt(target: Long) {
+        landing?.cancel()
+        if (seen) aim = target.coerceIn(0, maxOf(duration - END_MARGIN, minOf(engine.position, duration), 0))
+    }
+
+    fun land() {
+        landing?.cancel()
+        aim?.let(engine::seekTo)
+        aim = null
+    }
+
+    /** What the video shows at [position], if the server has pictures of it. */
+    fun pictureAt(position: Long): SeekPicture? = playback?.pictureAt(position.secs())
+
+    /** Changes tracks, which takes another stream when the player can't do it by itself. */
+    fun pick(audio: Int?, subtitle: Int?, drawn: Boolean): Job = scope.launch {
+        turns.withLock {
+            val playback = playback ?: return@withLock
+            core.events.attempt {
+                val at = engine.position.secs()
+                val after = core.ask { playback.pick(audio, subtitle, drawn, at) }
+                if (playback !== this@PlayerModel.playback) return@attempt
+                if (after.url == stream?.url) {
+                    stream = after
+                    engine.choose(after)
+                } else {
+                    open(after, engine.position)
+                }
+                report(PlayChange.TIME)
+            }
+        }
+    }
+
+    fun playNext() {
+        if (moving) return
+        moving = true
+        scope.launch {
+            turns.withLock {
+                val before = playback ?: return@withLock
+                trying({
+                    val ready = core.ask { Ready(before.playNext()) }
+                    end()
+                    show(ready)
+                }) {
+                    core.events.say(it, isError = true)
+                    // Without it, the end of this one asks again, and then closes the player.
+                    stay()
+                    if (ended) close()
+                }
+            }
+            moving = false
+        }
+    }
+
+    /** Doesn't go on to the next episode. */
+    fun stay() {
+        playback?.stay()
+        cue = null
+    }
+
+    fun onBackground() {
+        if (away) return
+        playedBefore = !paused
+        // Paused first: that is the last the server hears if the app never comes back.
+        engine.pause()
+        away = true
+    }
+
+    fun onForeground() {
+        if (!away) return
+        away = false
+        if (broken) {
+            broken = false
+            waiting = true
+            engine.retry()
+        }
+        if (playedBefore) engine.play()
+    }
+
+    fun close() {
+        if (closed) return
+        closed = true
+        end()
+        scope.cancel()
+        engine.release()
+    }
+}

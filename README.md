@@ -223,6 +223,20 @@ The native release binary is written to `target/release/crustyfin`.
 
 > **macOS Gatekeeper Note:** macOS `.app` builds from CI are ad-hoc signed, not notarized, so macOS blocks the first launch. On macOS 15 and later, try to open the app once, then choose **Open Anyway** in **System Settings → Privacy & Security**. On macOS 12–14, use **Right-Click → Open**. Or clear the quarantine flag first with `xattr -cr /Applications/CrustyFin.app`.
 
+#### Android and Android TV (in development)
+
+One app for phones and TVs, for Android 7.1 and later. There is no download yet. It lives in [`android/`](android) and shares its core (`crates/crustyfin-core`) with the desktop app.
+
+It needs JDK 21, the Android SDK (platform 37.2, build-tools 36.0.0, NDK 28.2.13676358), `cargo install cargo-ndk --version 4.1.2`, and `rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`.
+
+```bash
+cd android
+./gradlew :app:assembleDebug     # -Pabis=x86_64 is enough for an emulator
+```
+
+- **Debug builds only reach the test servers** in [`tools/test-servers`](tools/test-servers/README.md), so that testing can't change a real library. See [`docs/android/RELEASING.md`](docs/android/RELEASING.md) for real builds.
+- **Servers with their own certificate authority** work once that certificate is installed on the device. Google TV has no way to install one, so use HTTP on your own network there, or a public certificate.
+
 ### Automated CI & Releases
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs tests and builds release artifacts on pushes to `main` or manual **workflow_dispatch**:

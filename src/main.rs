@@ -4,8 +4,10 @@ mod assets;
 mod backend;
 mod http;
 mod perf;
-mod tokio_rt;
+mod platform;
 mod ui;
+
+pub use crustyfin_core::{library, tokio_rt};
 
 use gpui::{
     App, AppContext, Application, Bounds, TitlebarOptions, Window, WindowBounds, WindowOptions,
@@ -63,6 +65,7 @@ fn install_panic_hook() {
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     install_panic_hook();
+    platform::init_core();
     backend::app_updater::cleanup_old_updater_files();
     // Ask the compositor about window decorations before GPUI connects to it: GPUI takes an
     // inherited WAYLAND_SOCKET for itself, and the probe has to see that variable to leave it be.

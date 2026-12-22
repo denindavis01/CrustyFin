@@ -1,0 +1,343 @@
+package io.github.denindavis01.crustyfin.player
+
+import io.github.denindavis01.crustyfin.AppCore
+import io.github.denindavis01.crustyfin.FakeCore
+import io.github.denindavis01.crustyfin.FakeEngine
+import io.github.denindavis01.crustyfin.FakePlayback
+import io.github.denindavis01.crustyfin.core.DeviceCaps
+import io.github.denindavis01.crustyfin.core.ItemKey
+import io.github.denindavis01.crustyfin.core.PlayCue
+import io.github.denindavis01.crustyfin.core.PlayMoment
+import io.github.denindavis01.crustyfin.core.PlayStream
+import io.github.denindavis01.crustyfin.core.Playback
+import io.github.denindavis01.crustyfin.core.VersionKey
+import io.github.denindavis01.crustyfin.failure
+import io.github.denindavis01.crustyfin.key
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class PlayerModelTest {
+    private val main = StandardTestDispatcher()
+    private val engine = FakeEngine()
+    private val core = FakeCore()
+    private val playback get() = core.playback
+    private lateinit var model: PlayerModel
+
+    @Before fun before() = Dispatchers.setMain(main)
+
+    @After fun after() = Dispatchers.resetMain()
+
+    /** Opens the player and runs a test on it. */
+    private fun check(core: FakeCore = this.core, what: suspend TestScope.() -> Unit) = runTest(main) {
+        model = PlayerModel(
+            AppCore(core, core.events, backgroundScope, main), engine, PlayOrder(key("a")), { DeviceCaps(emptyList(), emptyList(), false) },
+            CoroutineScope(main + Job()),
+        )
+        try {
+            runCurrent()
+            what()
+        } finally {
+            model.close()
+        }
+    }
+
+    private fun TestScope.shows() {
+        engine.loaded()
+        runCurrent()
+        playback.told.clear()
+        engine.told.clear()
+    }
+
+    private fun FakeCore.said() = events.messages.tryReceive().getOrNull()?.text
+
+    // What the server hears
+
+    @Test fun `the server hears of it from the first picture`() {
+        core.playback = FakePlayback(start = 40.0)
+        check {
+            assertEquals(listOf("open a/file 40000"), engine.told)
+            engine.pause()
+            engine.play()
+            advanceTimeBy(30_000)
+            assertEquals(emptyList<String>(), playback.told)
+            engine.loaded()
+            assertEquals(listOf("started 40"), playback.told)
+            // As after a change of size, or coming back to the app.
+            engine.loaded()
+            assertEquals(listOf("started 40"), playback.told)
+        }
+    }
+
+    @Test fun `it is told the position every ten seconds and at each change`() = check {
+        shows()
+        engine.position = 9_000
+        advanceTimeBy(10_100)
+        assertEquals(listOf("time 9"), playback.told)
+        engine.pause()
+        model.goTo(50.0)
+        engine.play()
+        assertEquals(listOf("time 9", "paused 9", "time 50", "resumed 50"), playback.told)
+        model.close()
+        runCurrent()
+        assertEquals("stop 50 of 100", playback.told.last())
+        assertEquals("release", engine.told.last())
+    }
+
+    @Test fun `closing before the first picture still ends it on the server`() = check {
+        model.close()
+        runCurrent()
+        assertEquals(listOf("stop 0 of 100"), playback.told)
+        assertTrue(model.closed)
+        model.close()
+        runCurrent()
+        assertEquals(1, playback.told.size)
+    }
+
+    @Test fun `closing while the server is asked plays nothing`() {
+        val gate = CompletableDeferred<Unit>()
+        val slow = object : FakeCore() {
+            override suspend fun play(item: ItemKey, version: VersionKey?, page: ULong?, fromStart: Boolean, device: DeviceCaps): Playback {
+                gate.await()
+                return playback
+            }
+        }
+        check(slow) {
+            model.close()
+            gate.complete(Unit)
+            runCurrent()
+            assertEquals(listOf("release"), engine.told)
+        }
+    }
+
+    // The app goes away and comes back
+
+    @Test fun `it pauses while the app is away`() = check {
+        shows()
+        engine.position = 20_000
+        model.onBackground()
+        assertFalse(engine.playing)
+        assertEquals(listOf("paused 20"), playback.told)
+        advanceTimeBy(60_000)
+        assertEquals(1, playback.told.size)
+        model.onForeground()
+        assertTrue(engine.playing)
+        assertEquals("resumed 20", playback.told.last())
+    }
+
+    @Test fun `what was paused stays paused after coming back`() = check {
+        shows()
+        engine.pause()
+        model.onBackground()
+        model.onForeground()
+        assertFalse(engine.playing)
+    }
+
+    @Test fun `a decoder taken away meanwhile is no problem`() = check {
+        shows()
+        model.onBackground()
+        model.onStopped(Trouble.FORMAT)
+        runCurrent()
+        assertEquals(emptyList<String>(), engine.told)
+        assertNull(model.problem)
+        model.onForeground()
+        assertEquals(listOf("retry"), engine.told)
+        assertFalse(playback.converted)
+    }
+
+    // Trouble
+
+    @Test fun `what this device can't play is converted, once`() = check {
+        engine.position = 7_000
+        model.onStopped(Trouble.FORMAT)
+        runCurrent()
+        assertEquals("open a/converted 7000", engine.told.last())
+        engine.loaded()
+        model.onStopped(Trouble.FORMAT)
+        runCurrent()
+        assertEquals("This device can't play this video", model.problem?.text)
+        assertNull(model.problem?.again)
+        assertEquals("stop 7 of 100 failed", playback.told.last())
+        model.close()
+        runCurrent()
+        assertEquals("stop 7 of 100 failed", playback.told.last())
+    }
+
+    @Test fun `a lost connection waits for the viewer`() = check {
+        shows()
+        model.onStopped(Trouble.CONNECTION)
+        assertNotNull(model.problem)
+        advanceTimeBy(60_000)
+        assertEquals(emptyList<String>(), playback.told + engine.told)
+        model.problem!!.again!!()
+        assertEquals(listOf("retry"), engine.told)
+        assertNull(model.problem)
+        assertTrue(model.waiting)
+    }
+
+    @Test fun `it goes on without subtitles that don't load`() = check {
+        shows()
+        model.pick(1, 4, false)
+        runCurrent()
+        engine.told.clear()
+        model.onStopped(Trouble.SUBTITLES)
+        runCurrent()
+        assertEquals("The subtitles didn't load", core.said())
+        assertEquals(listOf("choose 1 null", "retry"), engine.told)
+        assertNull(model.problem)
+    }
+
+    @Test fun `subtitles that can't be turned off don't make it try forever`() {
+        core.playback = object : FakePlayback() {
+            override suspend fun pick(audio: Int?, subtitle: Int?, drawn: Boolean, positionSecs: Double): PlayStream {
+                if (subtitle == null) throw failure("The server doesn't answer")
+                return super.pick(audio, subtitle, drawn, positionSecs)
+            }
+        }
+        check {
+            shows()
+            model.pick(1, 4, false)
+            runCurrent()
+            engine.told.clear()
+            model.onStopped(Trouble.SUBTITLES)
+            runCurrent()
+            assertEquals(emptyList<String>(), engine.told)
+            assertNotNull(model.problem?.again)
+        }
+    }
+
+    @Test fun `a title that can't start can be tried again`() {
+        var fails = true
+        val flaky = object : FakeCore() {
+            override suspend fun play(item: ItemKey, version: VersionKey?, page: ULong?, fromStart: Boolean, device: DeviceCaps): Playback =
+                if (fails) throw failure("The server doesn't answer") else playback
+        }
+        check(flaky) {
+            assertEquals("The server doesn't answer", model.problem?.text)
+            fails = false
+            model.problem!!.again!!()
+            runCurrent()
+            assertNull(model.problem)
+            assertEquals(listOf("open a/file 0"), engine.told)
+        }
+    }
+
+    // Tracks
+
+    @Test fun `only another address loads the video again`() = check {
+        shows()
+        engine.position = 30_000
+        model.pick(2, 3, false)
+        runCurrent()
+        assertEquals(listOf("choose 2 3"), engine.told)
+        assertEquals(listOf("pick 2 3", "time 30"), playback.told)
+        model.pick(2, 3, true)
+        runCurrent()
+        assertEquals("open a/drawn 30000", engine.told.last())
+        assertTrue(model.waiting)
+        // The same viewing goes on.
+        engine.loaded()
+        assertFalse(playback.told.any { it.startsWith("started") })
+    }
+
+    // Seeking
+
+    @Test fun `steps add up to one seek`() = check {
+        shows()
+        engine.position = 20_000
+        repeat(3) {
+            model.aimBy(10_000)
+            advanceTimeBy(300)
+        }
+        assertEquals(50_000L, model.aim)
+        assertEquals(emptyList<String>(), engine.told)
+        advanceTimeBy(300)
+        assertEquals(listOf("seek 50000"), engine.told)
+        assertNull(model.aim)
+    }
+
+    @Test fun `seeking stays inside the video and never goes the other way`() = check {
+        shows()
+        model.aimBy(-10_000)
+        assertEquals(0L, model.aim)
+        model.aimBy(500_000)
+        assertEquals(95_000L, model.aim)
+        model.land()
+        engine.position = 98_000
+        model.aimBy(10_000)
+        assertEquals(98_000L, model.aim)
+    }
+
+    // Skipping and the next episode
+
+    @Test fun `it skips by itself when told to`() = check {
+        shows()
+        playback.now = PlayMoment(PlayCue.Skipped("Intro skipped", 5.0), 35.0, false)
+        advanceTimeBy(300)
+        assertEquals("seek 35000", engine.told.last())
+        assertTrue(model.cue is PlayCue.Skipped)
+    }
+
+    @Test fun `the end goes on to the next episode`() {
+        val (first, second) = FakePlayback("a") to FakePlayback("b")
+        first.after = second
+        first.goesOn = true
+        core.playback = first
+        check {
+            shows()
+            assertEquals("Title b", model.next?.title)
+            engine.position = 100_000
+            model.onEnded()
+            runCurrent()
+            assertEquals(listOf("stop 100 of 100 ended"), first.told)
+            assertEquals("Title b", model.playing?.title)
+            assertEquals("open b/file 0", engine.told.last())
+            engine.loaded()
+            assertEquals(listOf("started 0"), second.told)
+        }
+    }
+
+    @Test fun `the end closes the player when nothing follows`() = check {
+        shows()
+        engine.position = 100_000
+        model.onEnded()
+        runCurrent()
+        assertEquals(listOf("stop 100 of 100 ended"), playback.told)
+        assertTrue(model.closed)
+    }
+
+    @Test fun `a next episode that fails doesn't stop this one`() {
+        core.playback = FakePlayback().apply { goesOn = true }
+        check {
+            shows()
+            model.playNext()
+            model.playNext()
+            runCurrent()
+            assertEquals(listOf("stay"), playback.told)
+            assertEquals("There is no next episode", core.said())
+            assertNull(core.said())
+            assertFalse(model.closed)
+            model.onEnded()
+            runCurrent()
+            assertTrue(model.closed)
+        }
+    }
+}

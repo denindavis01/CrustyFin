@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::backend::{
     app_updater::{self, AppUpdateApplyResult, AppUpdateInfo, GITHUB_RELEASES_URL},
     models::{
+        AUDIO_LANGS, SUB_LANGS,
         ColorSchemeMode, CustomThemeSpec, FontScaleMode, HERO_HEIGHT_PCT_DEFAULT,
         HERO_HEIGHT_PCT_MAX, HERO_HEIGHT_PCT_MIN, HomeSectionKind, InterfaceFontMode,
         PlaybackEngineMode, UiScaleMode, built_in_theme_presets,
@@ -27,33 +28,6 @@ use crate::ui::icons::{IconName, app_logo, icon};
 use crate::ui::theme::{self, DisplayMetrics, colors, hover_pill_layer, lerp_hsla, radii};
 use crate::ui::transitions;
 use crate::ui::widgets::text_input::{TextInput, TextInputEvent};
-
-const AUDIO_LANGS: &[(&str, &str)] = &[
-    ("original", "Original (Native)"),
-    ("eng", "English"),
-    ("jpn", "Japanese"),
-    ("fre", "French"),
-    ("spa", "Spanish"),
-    ("ger", "German"),
-    ("kor", "Korean"),
-    ("chi", "Chinese"),
-    ("hin", "Hindi"),
-    ("mal", "Malayalam"),
-    ("tam", "Tamil"),
-    ("rus", "Russian"),
-];
-
-const SUB_LANGS: &[(&str, &str)] = &[
-    ("eng", "English"),
-    ("jpn", "Japanese"),
-    ("fre", "French"),
-    ("spa", "Spanish"),
-    ("ger", "German"),
-    ("kor", "Korean"),
-    ("chi", "Chinese"),
-    ("ara", "Arabic"),
-    ("rus", "Russian"),
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ThemeSlider {
@@ -4819,7 +4793,7 @@ impl Render for SettingsModal {
                                                     .flex_wrap()
                                                     .gap(px(8.))
                                                     .children({
-                                                        let caps = crate::backend::models::HwdecCapabilities::detect();
+                                                        let caps = crate::platform::hwdec::detect();
                                                         let active_hwdec = caps.resolve_hwdec(&mpv.hwdec);
                                                         caps.available_options()
                                                             .into_iter()

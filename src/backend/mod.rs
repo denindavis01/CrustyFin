@@ -1,11 +1,6 @@
 pub mod app_updater;
-pub mod audio_ranker;
-pub mod cache;
-pub mod federation;
 pub mod inbuilt_player;
-pub mod jellyfin;
-pub mod metadata;
-pub mod models;
 pub mod mpv_runner;
-pub mod normalizer;
 pub mod wake_lock;
+
+pub use crustyfin_core::{audio_ranker, cache, federation, jellyfin, metadata, models, normalizer};

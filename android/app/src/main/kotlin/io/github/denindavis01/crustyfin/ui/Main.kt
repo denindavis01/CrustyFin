@@ -1,0 +1,432 @@
+package io.github.denindavis01.crustyfin.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.annotation.DrawableRes
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.toRoute
+import io.github.denindavis01.crustyfin.AppCore
+import io.github.denindavis01.crustyfin.R
+import io.github.denindavis01.crustyfin.core.Accounts
+import io.github.denindavis01.crustyfin.core.Card
+import io.github.denindavis01.crustyfin.core.CoreEvent
+import io.github.denindavis01.crustyfin.core.HomeSection
+import io.github.denindavis01.crustyfin.core.ItemKey
+import io.github.denindavis01.crustyfin.core.ItemKind
+import io.github.denindavis01.crustyfin.core.LibraryKind
+import io.github.denindavis01.crustyfin.core.ServerHealth
+import io.github.denindavis01.crustyfin.player.PlayOrder
+import kotlinx.coroutines.delay
+import kotlinx.serialization.Serializable
+
+@Serializable object HomeRoute
+
+/** Without an id, the first library. */
+@Serializable data class LibraryRoute(val id: String? = null)
+
+@Serializable object SearchRoute
+
+@Serializable object SettingsRoute
+
+/** Signing in to another profile, or with [link] adding a server to the Unified Library. */
+@Serializable data class SignInRoute(val serverId: String? = null, val link: Boolean = false)
+
+/** An [ItemKey]: enough to open the page again after the system closed the app. */
+@Serializable data class DetailsRoute(
+    val serverId: String,
+    val userId: String,
+    val itemId: String,
+    val seriesId: String? = null,
+    val seasonId: String? = null,
+) {
+    constructor(key: ItemKey) : this(key.serverId, key.userId, key.itemId, key.seriesId, key.seasonId)
+
+    val key get() = ItemKey(serverId, userId, itemId, seriesId, seasonId)
+}
+
+/** What a card's menu is about. */
+private class MenuFor(val card: Card, val section: HomeSection?)
+
+/** Where cards lead. */
+@Stable
+class Navigator(private val nav: NavHostController, private val onPlay: (PlayOrder) -> Unit) {
+    private var menu by mutableStateOf<Any?>(null)
+
+    fun open(key: ItemKey) = nav.navigate(DetailsRoute(key))
+    fun open(card: Card) = open(card.key)
+    fun play(order: PlayOrder) = onPlay(order)
+    fun openMenu(card: Card, section: HomeSection? = null) {
+        menu = MenuFor(card, section)
+    }
+
+    /** Switches to one of the main screens, all of which go back to Home. */
+    fun top(route: Any) = nav.navigate(route) {
+        popUpTo<HomeRoute> { inclusive = route == HomeRoute }
+        launchSingleTop = true
+    }
+
+    fun signIn(serverId: String? = null, link: Boolean = false) = nav.navigate(SignInRoute(serverId, link))
+    fun back() = nav.popBackStack()
+
+    @Composable
+    fun Menu(core: AppCore) {
+        (menu as? MenuFor)?.let { CardMenu(core, it.card, it.section, this) { menu = null } }
+    }
+}
+
+val LocalNavigator = compositionLocalOf<Navigator> { error("No navigator") }
+
+/** The TV's side menu, which Back leads to. */
+@Stable
+class RailState {
+    val requester = FocusRequester()
+    var focused by mutableStateOf(false)
+}
+
+private class Destination(@param:DrawableRes val icon: Int, val name: String, val route: Any)
+
+@Composable
+fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
+    val core = app.core
+    val nav = rememberNavController()
+    val navigator = remember(nav) { Navigator(nav, onPlay) }
+    val libraries by app.libraries.collectAsStateWithLifecycle()
+    val entry by nav.currentBackStackEntryAsState()
+    val here = entry?.destination
+    val isTop = here != null && !here.hasRoute<DetailsRoute>() && !here.hasRoute<SignInRoute>()
+    val libraryHere = entry?.takeIf { here?.hasRoute<LibraryRoute>() == true }?.toRoute<LibraryRoute>()
+
+    fun isHere(route: Any) = when (route) {
+        HomeRoute -> here?.hasRoute<HomeRoute>() == true
+        SearchRoute -> here?.hasRoute<SearchRoute>() == true
+        SettingsRoute -> here?.hasRoute<SettingsRoute>() == true
+        is LibraryRoute -> libraryHere != null && (route.id == null || route.id == libraryHere.id)
+        else -> false
+    }
+
+    val screens: @Composable (Modifier) -> Unit = { modifier ->
+        NavHost(nav, HomeRoute, modifier, enterTransition = { fadeIn() }, exitTransition = { fadeOut() }) {
+            composable<HomeRoute> { HomeScreen(viewModel { HomeModel(core) }, accounts) }
+            composable<LibraryRoute> { at ->
+                val id = at.toRoute<LibraryRoute>().id
+                LibraryScreen(viewModel { LibraryModel(core, id) }, libraries)
+            }
+            composable<SearchRoute> { SearchScreen(viewModel { SearchModel(core) }) }
+            composable<SettingsRoute> { SettingsScreen(app, accounts) }
+            composable<DetailsRoute> { at ->
+                val key = at.toRoute<DetailsRoute>().key
+                DetailsScreen(viewModel { DetailsModel(core, key, at.savedStateHandle) })
+            }
+            composable<SignInRoute> { at ->
+                val route = at.toRoute<SignInRoute>()
+                SignInScreen(core, accounts, serverId = route.serverId, link = route.link, onDone = navigator::back)
+            }
+        }
+    }
+
+    val reachable = remember(accounts) { accounts.servers.filter { it.health == ServerHealth.ONLINE }.map { it.id }.toSet() }
+    CompositionLocalProvider(LocalNavigator provides navigator, LocalReachable provides reachable) {
+        if (sizes.isTv) {
+            val rail = remember { RailState() }
+            Row(Modifier.fillMaxSize()) {
+                if (isTop) {
+                    val places = buildList {
+                        add(Destination(R.drawable.ic_search, "Search", SearchRoute))
+                        add(Destination(R.drawable.ic_home, "Home", HomeRoute))
+                        libraries.forEach { add(Destination(it.kind.icon(), it.name, LibraryRoute(it.id))) }
+                        add(Destination(R.drawable.ic_settings, "Settings", SettingsRoute))
+                    }
+                    Rail(rail, places, ::isHere, navigator::top)
+                }
+                screens(Modifier.weight(1f).fillMaxHeight().focusGroup())
+            }
+            // Registered after the screens, so it comes before going back a screen.
+            BackHandler(isTop && !rail.focused) { rail.requester.take() }
+        } else {
+            Column(Modifier.fillMaxSize()) {
+                screens(Modifier.weight(1f).fillMaxWidth())
+                val places = listOf(
+                    Destination(R.drawable.ic_home, "Home", HomeRoute),
+                    Destination(R.drawable.ic_film, "Library", LibraryRoute()),
+                    Destination(R.drawable.ic_search, "Search", SearchRoute),
+                    Destination(R.drawable.ic_settings, "Settings", SettingsRoute),
+                )
+                BottomBar(places, ::isHere, navigator::top)
+            }
+        }
+        navigator.Menu(core)
+    }
+}
+
+fun LibraryKind.icon() = when (this) {
+    LibraryKind.MOVIES -> R.drawable.ic_film
+    LibraryKind.SHOWS -> R.drawable.ic_tv
+    LibraryKind.YOU_TUBE -> R.drawable.ic_video
+    LibraryKind.OTHER -> R.drawable.ic_layers
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun Rail(state: RailState, places: List<Destination>, isHere: (Any) -> Boolean, onGo: (Any) -> Unit) {
+    val current = remember { FocusRequester() }
+    val width by animateDpAsState(if (state.focused) 208.dp else 72.dp, label = "rail")
+    Column(
+        Modifier
+            .width(width)
+            .fillMaxHeight()
+            .background(if (state.focused) colors.recessed else colors.canvas)
+            .onFocusChanged { state.focused = it.hasFocus }
+            .focusRequester(state.requester)
+            // Coming in from anywhere lands on the screen that is open.
+            .focusProperties { onEnter = { current.take() } }
+            .focusGroup()
+            .padding(horizontal = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
+    ) {
+        places.forEach { place ->
+            val here = isHere(place.route)
+            val ink = if (here) colors.text else colors.textMuted
+            Row(
+                Modifier
+                    .then(if (here) Modifier.focusRequester(current) else Modifier)
+                    .semantics {
+                        selected = here
+                        contentDescription = place.name
+                    }
+                    .pressable(CircleShape, { onGo(place.route) }, grow = 1f)
+                    .fillMaxWidth()
+                    .height(46.dp)
+                    .background(if (here) colors.pill else colors.canvas.copy(alpha = 0f), CircleShape)
+                    .padding(horizontal = 14.dp),
+                Arrangement.spacedBy(14.dp),
+                Alignment.CenterVertically,
+            ) {
+                Glyph(place.icon, ink, 20.dp)
+                if (state.focused) Label(place.name, style = fonts.label, color = ink)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BottomBar(places: List<Destination>, isHere: (Any) -> Boolean, onGo: (Any) -> Unit) {
+    Column(Modifier.fillMaxWidth().background(colors.recessed)) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(colors.border))
+        Row(Modifier.fillMaxWidth().navigationBarsPadding().height(60.dp)) {
+            places.forEach { place ->
+                val here = isHere(place.route)
+                val ink = if (here) colors.text else colors.textMuted
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .semantics(mergeDescendants = true) { selected = here }
+                        .pressable(RectangleShape, { onGo(place.route) }, grow = 1f),
+                    Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+                    Alignment.CenterHorizontally,
+                ) {
+                    Glyph(place.icon, ink, 20.dp)
+                    Label(place.name, style = fonts.small, color = ink)
+                }
+            }
+        }
+    }
+}
+
+private class Action(@param:DrawableRes val icon: Int, val name: String, val run: () -> Unit)
+
+/** What holding a card, or the remote's menu button, offers. */
+@Composable
+private fun CardMenu(core: AppCore, card: Card, section: HomeSection?, navigator: Navigator, onClose: () -> Unit) {
+    val key = card.key
+    val actions = buildList {
+        add(Action(R.drawable.ic_play_filled, card.playName()) { navigator.play(PlayOrder(key)) })
+        add(Action(R.drawable.ic_info, "Details") { navigator.open(key) })
+        val show = key.seriesId
+        if (card.kind == ItemKind.EPISODE && show != null) {
+            add(Action(R.drawable.ic_tv, "Go to the show") { navigator.open(key.copy(itemId = show, seriesId = null, seasonId = null)) })
+        }
+        add(Action(R.drawable.ic_check, if (card.played) "Mark as unwatched" else "Mark as watched") {
+            core.act { setWatched(key, !card.played) }
+        })
+        val heart = if (card.favorite) R.drawable.ic_heart_filled else R.drawable.ic_heart
+        add(Action(heart, if (card.favorite) "Remove from favorites" else "Add to favorites") {
+            core.act { setFavorite(key, !card.favorite) }
+        })
+        if (section == HomeSection.CONTINUE_WATCHING || section == HomeSection.NEXT_UP) {
+            val row = if (section == HomeSection.NEXT_UP) "Next Up" else "Continue Watching"
+            add(Action(R.drawable.ic_x, "Remove from $row") { core.act { removeFromRow(key, section) } })
+        }
+    }
+    MenuDialog(card.title, onClose) { first ->
+        actions.forEachIndexed { i, action ->
+            MenuLine(action.name, if (i == 0) first else Modifier, action.icon) {
+                onClose()
+                action.run()
+            }
+        }
+    }
+}
+
+fun Card.playName() = if (progress == null) "Play" else "Resume"
+
+/** A short list to choose from. The part given `first` starts with the focus. */
+@Composable
+fun MenuDialog(title: String, onClose: () -> Unit, lines: @Composable (first: Modifier) -> Unit) {
+    Dialog(onClose) {
+        val first = remember { FocusRequester() }
+        LaunchedEffect(Unit) { first.take() }
+        val shape = RoundedCornerShape(20.dp)
+        Column(
+            Modifier
+                .widthIn(max = 380.dp)
+                .fillMaxWidth()
+                .background(colors.raised, shape)
+                .border(1.dp, colors.border, shape)
+                .padding(12.dp),
+        ) {
+            Label(title, Modifier.padding(horizontal = 12.dp, vertical = 10.dp), fonts.section, lines = 2)
+            Column(Modifier.verticalScroll(rememberScrollState())) { lines(Modifier.focusRequester(first)) }
+        }
+    }
+}
+
+@Composable
+fun MenuLine(name: String, modifier: Modifier = Modifier, @DrawableRes icon: Int? = null, onClick: () -> Unit) = Row(
+    modifier
+        .pressable(CardShape, onClick, grow = 1f)
+        .fillMaxWidth()
+        .height(48.dp)
+        .padding(horizontal = 12.dp),
+    Arrangement.spacedBy(12.dp),
+    Alignment.CenterVertically,
+) {
+    icon?.let { Glyph(it, colors.textSecondary) }
+    Label(name, style = fonts.label)
+}
+
+/** Shows what the core and the app have to say, one at a time. */
+@Composable
+fun BoxScope.Messages(core: AppCore) {
+    var shown by remember { mutableStateOf<CoreEvent.Message?>(null) }
+    var visible by remember { mutableStateOf(false) }
+    var undoFocused by remember { mutableStateOf(false) }
+    val undo = remember { FocusRequester() }
+    val isTv = sizes.isTv
+    val place = LocalFocusPlace.current
+    fun hide() {
+        if (undoFocused) place.comeBack()
+        visible = false
+    }
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(Unit) {
+        // While the player is in front, it shows them.
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            visible = false
+            for (message in core.events.messages) {
+                shown = message
+                visible = true
+                if (message.undo != null && isTv) {
+                    // First the screen settles on what has the focus without the title taken off it.
+                    delay(500)
+                    undo.take()
+                }
+                delay(if (message.undo != null) 6_000 else 3_500)
+                hide()
+                delay(200)
+            }
+        }
+    }
+    BackHandler(undoFocused) { hide() }
+    val margin = if (isTv) 28.dp else 76.dp
+    AnimatedVisibility(
+        visible, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(16.dp).padding(bottom = margin),
+        fadeIn(), fadeOut(),
+    ) {
+        val message = shown ?: return@AnimatedVisibility
+        Row(
+            Modifier
+                .semantics { liveRegion = LiveRegionMode.Polite }
+                .background(colors.raised, CircleShape)
+                .border(1.dp, colors.borderStrong, CircleShape)
+                .padding(start = 18.dp, end = 8.dp)
+                .height(52.dp),
+            Arrangement.spacedBy(10.dp),
+            Alignment.CenterVertically,
+        ) {
+            if (message.isError) {
+                Glyph(R.drawable.ic_alert_circle, colors.error)
+            } else {
+                Glyph(R.drawable.ic_check, colors.success)
+            }
+            Label(message.text, Modifier.weight(1f, fill = false), fonts.label, lines = 2)
+            val id = message.undo
+            if (id == null) {
+                Spacer(Modifier.width(8.dp))
+            } else {
+                PillButton("Undo", {
+                    hide()
+                    core.act { undo(id) }
+                }, Modifier.focusRequester(undo).onFocusChanged { undoFocused = it.isFocused }.onArrows { hide() })
+            }
+        }
+    }
+}
