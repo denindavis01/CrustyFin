@@ -59,6 +59,13 @@ def pgs(seconds, width=1280, height=720):
     return bytes(out)
 
 
+def nfo(about, cast, crew):
+    """What a film is about and who made it, as Jellyfin reads it from the film's own folder."""
+    people = "".join(f"  <actor><name>{name}</name><role>{role}</role></actor>\n" for name, role in cast)
+    people += "".join(f"  <{job}>{name}</{job}>\n" for job, name in crew)
+    return f'<?xml version="1.0" encoding="utf-8"?>\n<movie>\n  <plot>{about}</plot>\n{people}</movie>\n'
+
+
 def video(size, seconds, rate=24):
     return ["-f", "lavfi", "-i", f"testsrc2=size={size}:rate={rate}:duration={seconds}"]
 
@@ -142,6 +149,14 @@ def main():
                 print("FAILED ", err, flush=True)
     movie = MOVIES / "Direct Play (2020)"
     (movie / "Direct Play (2020).en.srt").write_text(srt(SECONDS, "SRT"), "utf-8")
+    ana = ("Ana Sample", "The Captain")
+    (movie / "Direct Play (2020).nfo").write_text(nfo(
+        "A test picture counts to forty.",
+        [ana, ("Bo Placeholder", "A Very Patient Lighthouse Keeper"), *((f"Extra Number {n}", f"Guest {n}") for n in range(1, 11))],
+        [("director", "Dee Example"), ("director", "Ana Sample"), ("credits", "Wren Sample")]), "utf-8")
+    multi = MOVIES / "Multi Audio (2020)"
+    (multi / "Multi Audio (2020).nfo").write_text(
+        nfo("One picture, three sounds.", [ana], [("director", "Dee Example")]), "utf-8")
     sys.exit(1 if failed else 0)
 
 

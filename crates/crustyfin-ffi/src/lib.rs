@@ -3,6 +3,7 @@
 
 #[cfg(target_os = "android")]
 mod android;
+mod language;
 mod play;
 mod records;
 mod theme;
@@ -13,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context as _;
 use crustyfin_core::cache::CacheManager;
 use crustyfin_core::host_policy::HostPolicy;
+use crustyfin_core::i18n::{self, tr};
 use crustyfin_core::jellyfin::{
     HttpStatusError, JellyfinService, is_unauthorized, user_facing_error,
 };
@@ -26,6 +28,7 @@ use crustyfin_core::{ClientIdentity, CorePlatform};
 use tokio::task::JoinHandle;
 use url::Url;
 
+pub use language::*;
 pub use play::*;
 pub use records::*;
 pub use theme::*;
@@ -121,6 +124,8 @@ pub struct CoreConfig {
     pub app_version: String,
     /// What the server's device list calls this device.
     pub device_name: String,
+    /// The code of the language the device is set to, as "fr".
+    pub language: String,
     /// Anything unique to this installation; the first start makes the device id from it.
     pub install_seed: String,
     /// Orders the spotlight. A new one each launch keeps it fresh.
@@ -165,7 +170,7 @@ fn crashed(err: tokio::task::JoinError) -> CoreError {
     log::error!("A task failed: {err}");
     CoreError::Failed {
         kind: ErrorKind::Unexpected,
-        detail: "Something went wrong".into(),
+        detail: tr("Something went wrong").into(),
     }
 }
 
@@ -242,6 +247,7 @@ impl CrustyCore {
             }
         };
         set_client_device_id(&cache.get_or_create_device_id());
+        i18n::set_language(language::in_use(&cache, &config.language));
         let listener = events.clone();
         let store = LibraryStore::new(
             Arc::new(JellyfinService::new()),
@@ -252,7 +258,8 @@ impl CrustyCore {
         store.start();
         if unsaved {
             events.on_event(CoreEvent::Message {
-                text: "The saved data couldn't be opened, so nothing will be kept this time".into(),
+                text: tr("The saved data couldn't be opened, so nothing will be kept this time")
+                    .into(),
                 is_error: true,
                 undo: None,
             });
@@ -321,6 +328,8 @@ impl CrustyCore {
                 unified: links.enabled,
                 sync_watched: links.sync_watched,
                 sync_favorites: links.sync_favorites,
+                combine_by_kind: links.combine_libraries_by_type,
+                best_copy_only: links.best_copy_only,
             })
         })
         .await
@@ -435,6 +444,12 @@ impl CrustyCore {
         let store = self.store.clone();
         blocking(move || store.set_sync(watched, favorites)).await
     }
+
+    /// Put all libraries of a kind together, and offer only the best copy of each title.
+    pub async fn set_combining(&self, by_kind: bool, best_only: bool) -> Result<()> {
+        let store = self.store.clone();
+        blocking(move || store.set_combining(by_kind, best_only)).await
+    }
 }
 
 /// A Quick Connect sign-in waiting to be approved on another device.
@@ -473,16 +488,17 @@ impl CrustyCore {
     pub async fn home(&self) -> Result<Home> {
         let store = self.store.clone();
         blocking(move || {
-            let sections = home_sections(&store);
+            let settings = home_settings(&store);
             let shows_servers = store.shows_servers();
             let loading = store.home_loading();
             Ok(store.with_library(|lib| {
                 let mut home = Home {
                     spotlight: Vec::new(),
                     rows: Vec::new(),
+                    card_scale: settings.card_percent as f32 / 100.0,
                     loading,
                 };
-                for section in sections.into_iter().filter(|s| s.enabled) {
+                for section in settings.sections.into_iter().filter(|s| s.enabled) {
                     let list = match section.section {
                         HomeSection::Spotlight => {
                             home.spotlight = lib
@@ -583,6 +599,26 @@ impl CrustyCore {
         .await
     }
 
+    /// A person's page if it was opened lately, with the marks made since.
+    pub async fn known_person(&self, person: PersonKey) -> Result<Option<PersonPage>> {
+        let store = self.store.clone();
+        blocking(move || {
+            let page = store.known_person(&person.into());
+            Ok(page.map(|p| person_page(&p, store.shows_servers())))
+        })
+        .await
+    }
+
+    /// Load who someone is and what they worked on.
+    pub async fn person(&self, person: PersonKey) -> Result<PersonPage> {
+        let store = self.store.clone();
+        run(async move {
+            let page = store.person(&person.into()).await?;
+            Ok(person_page(&page, store.shows_servers()))
+        })
+        .await
+    }
+
     /// Mark a title. How it went arrives as a message.
     pub async fn set_watched(&self, item: ItemKey, watched: bool) -> Result<()> {
         let store = self.store.clone();
@@ -608,7 +644,7 @@ impl CrustyCore {
         finish(async move {
             let row = section
                 .removable()
-                .context("Titles can't be taken off this row")?;
+                .context(tr("Titles can't be taken off this row"))?;
             store.remove_from_row(&item.into(), row).await
         })
         .await
@@ -658,50 +694,49 @@ impl CrustyCore {
         .await
     }
 
-    pub async fn home_sections(&self) -> Result<Vec<HomeSectionChoice>> {
+    pub async fn home_settings(&self) -> Result<HomeSettings> {
         let store = self.store.clone();
-        blocking(move || Ok(home_sections(&store))).await
+        blocking(move || Ok(home_settings(&store))).await
     }
 
-    /// Save the parts of Home in their new order.
-    pub async fn set_home_sections(&self, sections: Vec<HomeSectionChoice>) -> Result<()> {
+    /// Save which parts Home has, their order and how big its cards are.
+    pub async fn set_home_settings(&self, settings: HomeSettings) -> Result<()> {
         let store = self.store.clone();
         blocking(move || {
-            let session = store.active_session().context("Sign in first")?;
-            let (url, user) = (&session.server_url, &session.user_id);
-            let mut prefs = store.cache().get_user_home_prefs(url, user);
-            prefs.sections = sections
+            let mut prefs = store.home_prefs();
+            prefs.home_card_size_pct = settings.card_percent.min(u8::MAX.into()) as u8;
+            prefs.sections = settings
+                .sections
                 .into_iter()
                 .map(|s| HomeSectionConfig {
                     kind: s.section.into(),
                     enabled: s.enabled,
                 })
                 .collect();
-            store.cache().set_user_home_prefs(url, user, &prefs)
+            store.set_home_prefs(&prefs.normalized())
         })
         .await
     }
 }
 
-fn home_sections(store: &LibraryStore) -> Vec<HomeSectionChoice> {
-    let prefs = store.active_session().map_or_else(Default::default, |s| {
-        store.cache().get_user_home_prefs(&s.server_url, &s.user_id)
-    });
-    let sections = prefs.sections.into_iter();
-    sections
-        .map(|HomeSectionConfig { kind, enabled }: HomeSectionConfig| {
-            let section = HomeSection::from(kind);
-            HomeSectionChoice {
-                section,
-                title: match kind {
-                    HomeSectionKind::RecentlyAddedAll => kind.label(),
-                    _ => section.title(),
-                }
-                .into(),
-                enabled,
+fn home_settings(store: &LibraryStore) -> HomeSettings {
+    let prefs = store.home_prefs();
+    let section = |HomeSectionConfig { kind, enabled }| {
+        let section = HomeSection::from(kind);
+        HomeSectionChoice {
+            section,
+            title: match kind {
+                HomeSectionKind::RecentlyAddedAll => kind.label(),
+                _ => section.title(),
             }
-        })
-        .collect()
+            .into(),
+            enabled,
+        }
+    };
+    HomeSettings {
+        sections: prefs.sections.into_iter().map(section).collect(),
+        card_percent: prefs.home_card_size_pct.into(),
+    }
 }
 
 fn library_part(

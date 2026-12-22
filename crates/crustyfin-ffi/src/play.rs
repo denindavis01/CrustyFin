@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use crustyfin_core::cues::Cue;
+use crustyfin_core::i18n::tr;
 use crustyfin_core::models::{
     AUDIO_LANGS, MediaItem, MediaStreamTrack, SUB_LANGS, SubtitleBgStyle, SubtitleColorPreset,
     SubtitleSizePreset, SubtitleStyleSettings, TrickplayInfo,
@@ -464,8 +465,13 @@ pub struct PlaybackSettings {
     pub subtitle_color: Choice,
 }
 
-const SUBTITLE_MODES: [(&str, &str); 3] =
-    [("off", "Off"), ("forced", "Forced only"), ("always", "On")];
+fn subtitle_modes() -> [(&'static str, &'static str); 3] {
+    [
+        ("off", tr("Off")),
+        ("forced", tr("Forced only")),
+        ("always", tr("On")),
+    ]
+}
 
 #[uniffi::export]
 impl CrustyCore {
@@ -474,13 +480,13 @@ impl CrustyCore {
         blocking(move || {
             let prefs = store.media_prefs();
             let style = store.cache().get_subtitle_settings();
-            let by_code = |all: &[(&str, &str)], code: &str| Choice {
-                options: all.iter().map(|(_, name)| (*name).to_owned()).collect(),
+            let by_code = |all: &[(&str, &'static str)], code: &str| Choice {
+                options: all.iter().map(|(_, name)| tr(name).to_owned()).collect(),
                 chosen: all.iter().position(|(c, _)| *c == code).unwrap_or(0) as u32,
             };
             Ok(PlaybackSettings {
                 audio_language: by_code(AUDIO_LANGS, &prefs.preferred_audio_language),
-                subtitle_mode: by_code(&SUBTITLE_MODES, &prefs.default_subtitle_mode),
+                subtitle_mode: by_code(&subtitle_modes(), &prefs.default_subtitle_mode),
                 subtitle_language: by_code(SUB_LANGS, &prefs.preferred_subtitle_language),
                 skip_intros: prefs.auto_skip_intros,
                 play_next: prefs.auto_play_next,
@@ -517,7 +523,7 @@ impl CrustyCore {
             );
             code(
                 &settings.subtitle_mode,
-                &SUBTITLE_MODES,
+                &subtitle_modes(),
                 &mut prefs.default_subtitle_mode,
             );
             code(

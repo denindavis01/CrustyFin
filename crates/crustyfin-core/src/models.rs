@@ -352,21 +352,21 @@ impl MediaSegmentKind {
 
     pub fn skip_label(self) -> &'static str {
         match self {
-            Self::Intro => "Skip Intro",
-            Self::Outro => "Skip Credits",
-            Self::Recap => "Skip Recap",
-            Self::Preview => "Skip Preview",
-            Self::Commercial => "Skip Ad",
+            Self::Intro => tr("Skip Intro"),
+            Self::Outro => tr("Skip Credits"),
+            Self::Recap => tr("Skip Recap"),
+            Self::Preview => tr("Skip Preview"),
+            Self::Commercial => tr("Skip Ad"),
         }
     }
 
     pub fn skipped_label(self) -> &'static str {
         match self {
-            Self::Intro => "Intro skipped",
-            Self::Outro => "Credits skipped",
-            Self::Recap => "Recap skipped",
-            Self::Preview => "Preview skipped",
-            Self::Commercial => "Ad skipped",
+            Self::Intro => tr("Intro skipped"),
+            Self::Outro => tr("Credits skipped"),
+            Self::Recap => tr("Recap skipped"),
+            Self::Preview => tr("Preview skipped"),
+            Self::Commercial => tr("Ad skipped"),
         }
     }
 }

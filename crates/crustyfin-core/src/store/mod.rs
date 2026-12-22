@@ -8,6 +8,7 @@
 mod accounts;
 mod items;
 mod load;
+mod people;
 mod play;
 mod rows;
 #[cfg(test)]
@@ -24,15 +25,17 @@ use reqwest::Url;
 use crate::cache::CacheManager;
 use crate::federation::{self, OriginTag};
 use crate::host_policy::is_under;
+use crate::i18n::{self, tr};
 use crate::jellyfin::JellyfinService;
 use crate::library::{MemberSnapshot, MergedLibrary, PoolView, origin_tag_for_session};
 use crate::models::{
     FederationSettings, HiddenNextUp, JellyfinServer, JellyfinSession, MediaItem, SourceKey,
-    UserMediaPreferences,
+    UserHomePreferences, UserMediaPreferences,
 };
 
 pub use accounts::{QuickConnect, ServerRow};
 pub use items::{DetailsPage, LibraryTab};
+pub use people::{PersonPage, PersonRef};
 pub use play::{PlayRequest, Playback, TrackPick};
 
 /// Names one server's copy of a title. It means the same after the app restarts, so it is what
@@ -152,6 +155,8 @@ struct State {
     tabs: HashMap<String, Vec<MediaItem>>,
     /// Details pages opened lately, the newest last.
     pages: Vec<DetailsPage>,
+    /// People's pages opened lately, the newest last.
+    people: Vec<(PersonRef, PersonPage)>,
     revision: u64,
     removal: Option<rows::RowRemoval>,
     next_removal_id: u64,
@@ -160,6 +165,15 @@ struct State {
 }
 
 type Events = Vec<StoreEvent>;
+
+/// Why work for a screen was dropped.
+fn another_profile() -> &'static str {
+    tr("Another profile was signed in meanwhile")
+}
+
+fn sign_in_first() -> &'static str {
+    tr("Sign in first")
+}
 
 struct Inner {
     jf: Arc<JellyfinService>,
@@ -239,9 +253,36 @@ impl LibraryStore {
     }
 
     pub fn set_media_prefs(&self, prefs: &UserMediaPreferences) -> anyhow::Result<()> {
-        let session = self.active_session().context("Sign in first")?;
+        let session = self.active_session().context(sign_in_first())?;
         let cache = &self.0.cache;
         cache.set_user_media_prefs(&session.server_url, &session.user_id, prefs)
+    }
+
+    /// How the signed-in profile wants Home.
+    pub fn home_prefs(&self) -> UserHomePreferences {
+        self.active_session()
+            .map(|s| self.0.cache.get_user_home_prefs(&s.server_url, &s.user_id))
+            .unwrap_or_default()
+            .normalized()
+    }
+
+    pub fn set_home_prefs(&self, prefs: &UserHomePreferences) -> anyhow::Result<()> {
+        let session = self.active_session().context(sign_in_first())?;
+        let cache = &self.0.cache;
+        cache.set_user_home_prefs(&session.server_url, &session.user_id, prefs)?;
+        // Home is drawn again.
+        self.update(|st, events| {
+            events.push(StoreEvent::LibraryUpdated {
+                revision: st.revision,
+            });
+        });
+        Ok(())
+    }
+
+    /// Change the interface language, also of what is loaded already.
+    pub fn set_language(&self, language: i18n::Language) {
+        i18n::set_language(language);
+        self.update(|st, events| self.rebuild(st, events));
     }
 
     /// Whether the signed-in profile has to sign in again.
@@ -387,6 +428,7 @@ impl State {
             .chain(&lib.recent_movies)
             .chain(&lib.recent_shows)
             .chain(&lib.hero)
+            .chain(self.people.iter().rev().flat_map(|(_, page)| &page.titles))
     }
 
     /// The title `item` names, as the lists show it.

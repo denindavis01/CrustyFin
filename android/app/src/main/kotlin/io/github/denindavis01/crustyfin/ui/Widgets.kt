@@ -62,11 +62,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 import coil3.compose.AsyncImage
 import io.github.denindavis01.crustyfin.R
 import io.github.denindavis01.crustyfin.atWidth
 import io.github.denindavis01.crustyfin.core.Card
 import io.github.denindavis01.crustyfin.core.ItemKind
+import io.github.denindavis01.crustyfin.tr
+import io.github.denindavis01.crustyfin.trf
 
 val CardShape = RoundedCornerShape(12.dp)
 
@@ -79,6 +82,22 @@ fun Label(
     lines: Int = 1,
     align: TextAlign? = null,
 ) = Text(text, modifier, color, style = style, maxLines = lines, overflow = TextOverflow.Ellipsis, textAlign = align)
+
+/** The first [lines] of a longer text, and pressed, all of it. */
+@Composable
+fun LongText(text: String, lines: Int, modifier: Modifier = Modifier) {
+    var all by remember { mutableStateOf(false) }
+    // The frame that shows the focus stands a little outside, so that the text lines up with what is around it.
+    val outside = Modifier.layout { measurable, constraints ->
+        val side = 8.dp.roundToPx()
+        val framed = measurable.measure(constraints.offset(horizontal = 2 * side))
+        layout(framed.width - 2 * side, framed.height) { framed.place(-side, 0) }
+    }
+    Label(
+        text, outside.then(modifier).pressable(CardShape, { all = !all }, grow = 1f).padding(horizontal = 8.dp, vertical = 4.dp),
+        color = colors.textSecondary, lines = if (all) Int.MAX_VALUE else lines,
+    )
+}
 
 @Composable
 fun Glyph(@DrawableRes icon: Int, tint: Color, size: Dp = 18.dp, modifier: Modifier = Modifier) =
@@ -153,6 +172,9 @@ fun ChipRow(chips: LazyListScope.() -> Unit) {
         content = chips,
     )
 }
+
+/** How many titles a list has. */
+fun titleCount(count: Int) = if (count == 1) tr("1 title") else trf("{} titles", count)
 
 /** The main button of a screen is [filled]. */
 @Composable
@@ -288,7 +310,7 @@ private fun BoxScope.CardMarks(card: Card) {
             .padding(8.dp),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            card.minutesLeft?.let { Label("${it}m left", style = fonts.small, color = Color.White) }
+            card.minutesLeft?.let { Label(trf("{}m left", it), style = fonts.small, color = Color.White) }
             ProgressBar(progress)
         }
     }

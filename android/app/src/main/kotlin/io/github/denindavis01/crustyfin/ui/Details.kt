@@ -50,11 +50,17 @@ import io.github.denindavis01.crustyfin.core.Person
 import io.github.denindavis01.crustyfin.core.VersionKey
 import io.github.denindavis01.crustyfin.forPeople
 import io.github.denindavis01.crustyfin.player.PlayOrder
+import io.github.denindavis01.crustyfin.tr
+import io.github.denindavis01.crustyfin.trf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 private const val SEASON = "season"
+
+/** The most names in one line of the credits, and in the cast. */
+private const val MOST_CREDITED = 8
+private const val MOST_CAST = 40
 
 class DetailsModel(private val core: AppCore, private val key: ItemKey, private val saved: SavedStateHandle) : ViewModel() {
     var page by mutableStateOf<Details?>(null)
@@ -132,7 +138,7 @@ fun DetailsScreen(model: DetailsModel) {
     val problem = model.problem
     if (page == null || (problem != null && page.card.title.isEmpty())) {
         if (problem == null) Loading() else {
-            Notice("This title didn't load", problem) { PillButton("Try again", model::load, icon = R.drawable.ic_refresh_cw, filled = true) }
+            Notice(tr("This title didn't load"), problem) { PillButton(tr("Try again"), model::load, icon = R.drawable.ic_refresh_cw, filled = true) }
         }
         return
     }
@@ -152,7 +158,7 @@ fun DetailsScreen(model: DetailsModel) {
             }
             if (page.versions.size > 1) item("versions") { Versions(model, page, focus) }
             if (page.seasons.isNotEmpty()) seasons(model, page, focus, navigator)
-            if (page.people.isNotEmpty()) item("people") { People(page.people, focus) }
+            if (page.cast.isNotEmpty()) item("cast") { Cast(page.cast, focus) }
         }
         if (!sizes.isTv) {
             StatusBarShade(list.isPast(120.dp)) {
@@ -160,7 +166,7 @@ fun DetailsScreen(model: DetailsModel) {
                     Label(page.card.title, style = fonts.label)
                 }
             }
-            RoundButton(R.drawable.ic_arrow_left, "Back", { navigator.back() }, Modifier.statusBarsPadding().padding(8.dp))
+            RoundButton(R.drawable.ic_arrow_left, tr("Back"), { navigator.back() }, Modifier.statusBarsPadding().padding(8.dp))
         }
     }
 }
@@ -185,18 +191,18 @@ private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modif
         )
         if (card.progress != null) {
             RoundButton(
-                R.drawable.ic_rotate_ccw, "Play from the start", dropUnlessResumed { play(true) }, Modifier.keepsFocus(focus, "restart"),
+                R.drawable.ic_rotate_ccw, tr("Play from the start"), dropUnlessResumed { play(true) }, Modifier.keepsFocus(focus, "restart"),
             )
         }
         val watched = if (card.played) colors.success else colors.text
         RoundButton(
-            R.drawable.ic_check, if (card.played) "Mark as unwatched" else "Mark as watched", { model.setWatched(!card.played) },
+            R.drawable.ic_check, if (card.played) tr("Mark as unwatched") else tr("Mark as watched"), { model.setWatched(!card.played) },
             Modifier.keepsFocus(focus, "watched"), watched,
         )
         val loved = if (card.favorite) Color(0xFFF43F5E) else colors.text
         RoundButton(
             if (card.favorite) R.drawable.ic_heart_filled else R.drawable.ic_heart,
-            if (card.favorite) "Remove from favorites" else "Add to favorites", { model.setFavorite(!card.favorite) },
+            if (card.favorite) tr("Remove from favorites") else tr("Add to favorites"), { model.setFavorite(!card.favorite) },
             Modifier.keepsFocus(focus, "favorite"), loved,
         )
         card.server?.let { Label(it, Modifier.padding(start = 6.dp), fonts.small, colors.textMuted) }
@@ -204,29 +210,45 @@ private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modif
     card.progress?.let {
         Column(Modifier.widthIn(max = 320.dp), Arrangement.spacedBy(6.dp)) {
             ProgressBar(it)
-            card.minutesLeft?.let { left -> Label("${duration(left)} left", style = fonts.small, color = colors.textMuted) }
+            card.minutesLeft?.let { left -> Label(trf("{} left", duration(left)), style = fonts.small, color = colors.textMuted) }
         }
     }
     page.facts.tagline?.let { Label(it, style = fonts.label, color = colors.textSecondary, lines = 2) }
-    if (page.facts.overview.isNotEmpty()) {
-        var all by remember { mutableStateOf(false) }
-        val lines = if (all) Int.MAX_VALUE else 4
-        Label(
-            page.facts.overview,
-            Modifier.keepsFocus(focus, "overview").pressable(CardShape, { all = !all }, grow = 1f).padding(vertical = 4.dp),
-            color = colors.textSecondary, lines = lines,
-        )
-    }
+    if (page.facts.overview.isNotEmpty()) LongText(page.facts.overview, 4, Modifier.keepsFocus(focus, "overview"))
     if (page.facts.genres.isNotEmpty()) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             page.facts.genres.forEach { Label(it, style = fonts.small, color = colors.textMuted) }
+        }
+    }
+    Column {
+        Credits(tr("Directed by"), "director", page.directors, focus)
+        Credits(tr("Written by"), "writer", page.writers, focus)
+        Credits(tr("Cinematography"), "cinematographer", page.cinematographers, focus)
+    }
+}
+
+/** Who did one part of the work. Each name opens that person's page. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Credits(work: String, id: String, people: List<Person>, focus: FocusKeeper) {
+    if (people.isEmpty()) return
+    val navigator = LocalNavigator.current
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(2.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+        Label(work, Modifier.padding(end = 6.dp), fonts.small, colors.textMuted)
+        people.take(MOST_CREDITED).forEachIndexed { i, person ->
+            Label(
+                person.key.name,
+                Modifier.keepsFocus(focus, "$id/$i").pressable(CardShape, dropUnlessResumed { navigator.open(person) })
+                    .padding(horizontal = 6.dp, vertical = 8.dp),
+                fonts.small,
+            )
         }
     }
 }
 
 @Composable
 private fun Versions(model: DetailsModel, page: Details, focus: FocusKeeper) = Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-    Label("Versions", Modifier.padding(horizontal = sizes.sideMargin), fonts.section)
+    Label(tr("Versions"), Modifier.padding(horizontal = sizes.sideMargin), fonts.section)
     LazyRow(contentPadding = PaddingValues(horizontal = sizes.buttonMargin), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
         itemsIndexed(page.versions) { i, version ->
             val name = listOfNotNull(version.server, version.detail.ifEmpty { version.name }).joinToString(" • ")
@@ -250,7 +272,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.seasons(model: Detail
     item("strip") {
         if (sizes.isTv) {
             val cards = remember(page.episodes) { page.episodes.map { it.card.copy(title = it.name(), subtitle = it.minutes?.let(::duration).orEmpty()) } }
-            CardStrip("Episodes", "episodes", cards, focus, wide = true)
+            CardStrip(tr("Episodes"), "episodes", cards, focus, wide = true)
         }
     }
     items(page.episodes, { it.card.id }) { episode ->
@@ -283,13 +305,14 @@ private fun EpisodeLine(episode: Episode, navigator: Navigator) = Row(
 }
 
 @Composable
-private fun People(people: List<Person>, focus: FocusKeeper) = Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-    Label("Cast and crew", Modifier.padding(horizontal = sizes.sideMargin), fonts.section)
+private fun Cast(people: List<Person>, focus: FocusKeeper) = Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    val navigator = LocalNavigator.current
+    Label(tr("Cast"), Modifier.padding(horizontal = sizes.sideMargin), fonts.section)
     LazyRow(contentPadding = PaddingValues(horizontal = sizes.sideMargin), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        itemsIndexed(people) { i, person ->
+        itemsIndexed(people.take(MOST_CAST)) { i, person ->
             Column(
-                // Nothing to open, but a remote can only scroll to what takes the focus.
-                Modifier.width(84.dp).then(if (sizes.isTv) Modifier.keepsFocus(focus, "person/$i").pressable(CardShape, {}) else Modifier),
+                Modifier.keepsFocus(focus, "person/$i").pressable(CardShape, dropUnlessResumed { navigator.open(person) }).width(84.dp)
+                    .padding(vertical = 4.dp),
                 Arrangement.spacedBy(4.dp),
                 Alignment.CenterHorizontally,
             ) {
@@ -297,7 +320,7 @@ private fun People(people: List<Person>, focus: FocusKeeper) = Column(verticalAr
                     Picture(person.image, 72.dp, Modifier.fillMaxSize())
                     if (person.image == null) Glyph(R.drawable.ic_user, colors.textFaint, 26.dp)
                 }
-                Label(person.name, style = fonts.small, align = TextAlign.Center)
+                Label(person.key.name, style = fonts.small, align = TextAlign.Center)
                 person.role?.let { Label(it, style = fonts.small, color = colors.textMuted, align = TextAlign.Center) }
             }
         }

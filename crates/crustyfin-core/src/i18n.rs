@@ -1,6 +1,6 @@
 //! The interface's language. Text is written in English in the code, wrapped in [`tr`] or
 //! [`trf`], and looked up here when another language is chosen; text with no translation shows
-//! in English. Server data (titles, synopses, names) is never translated.
+//! in English. The Android app has the same two functions in Kotlin and gets [`strings`]. Server data (titles, synopses, names) is never translated.
 
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -77,6 +77,15 @@ fn translate(lang: Language, en: &'static str) -> &'static str {
     }
 }
 
+/// Every text and what it is in the interface language, for an interface that looks them up
+/// itself. Empty for English.
+pub fn strings() -> &'static [(&'static str, &'static str)] {
+    match language() {
+        Language::English => &[],
+        Language::French => fr::STRINGS,
+    }
+}
+
 /// `en` in the interface language.
 pub fn tr(en: &'static str) -> &'static str {
     translate(language(), en)
@@ -137,17 +146,23 @@ mod tests {
         }
     }
 
-    /// Every literal passed to `tr` or `trf` in the desktop app's source or here has a French
-    /// translation.
+    /// Every literal passed to `tr` or `trf` here, in the desktop app or in the Android app has a
+    /// French translation.
     #[test]
     fn every_wrapped_text_has_a_french_translation() {
         let mut missing = Vec::new();
         let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
-        collect_rs(&core.join("src"), &mut files);
-        let shared = files.len();
-        collect_rs(&core.join("../../src"), &mut files);
-        assert!(shared > 0 && files.len() > shared, "both sources are read");
+        for source in [
+            "src",
+            "../../src",
+            "../crustyfin-ffi/src",
+            "../../android/app/src/main/kotlin",
+        ] {
+            let before = files.len();
+            collect_sources(&core.join(source), &mut files);
+            assert!(files.len() > before, "no source in {source}");
+        }
         for file in files {
             // This module talks about `tr(` itself.
             if file.ends_with("i18n.rs") || file.parent().is_some_and(|p| p.ends_with("i18n")) {
@@ -163,12 +178,12 @@ mod tests {
         assert!(missing.is_empty(), "no French for:\n{}", missing.join("\n"));
     }
 
-    fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    fn collect_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();
             if path.is_dir() {
-                collect_rs(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
+                collect_sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs" || e == "kt") {
                 out.push(path);
             }
         }

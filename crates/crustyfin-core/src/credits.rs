@@ -6,7 +6,8 @@
 //! the TMDb importer files a "Casting Director" or a "Screenplay" credit under Director in some
 //! libraries. So the role decides first and the type second.
 
-use crate::models::CastMember;
+use crate::i18n::{tr, trf};
+use crate::models::{CastMember, MediaItem};
 
 /// The credits of one title, each list in the order the server gave, one entry per person.
 #[derive(Debug, Clone, Default)]
@@ -114,9 +115,90 @@ pub fn credits(people: &[CastMember]) -> Credits {
     out
 }
 
+fn month(m: usize) -> Option<&'static str> {
+    Some(match m {
+        1 => tr("January"),
+        2 => tr("February"),
+        3 => tr("March"),
+        4 => tr("April"),
+        5 => tr("May"),
+        6 => tr("June"),
+        7 => tr("July"),
+        8 => tr("August"),
+        9 => tr("September"),
+        10 => tr("October"),
+        11 => tr("November"),
+        12 => tr("December"),
+        _ => return None,
+    })
+}
+
+/// "12 March 1970" from a Jellyfin date ("1970-03-12T00:00:00.0000000Z"); `None` when the date
+/// isn't one.
+fn long_date(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    let (y, rest) = s.split_once('-')?;
+    let (m, rest) = rest.split_once('-')?;
+    let d = rest.get(..2)?;
+    let (y, m, d): (i32, usize, u32) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
+    // Jellyfin writes 0001-01-01 for "unknown".
+    if y <= 1 || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(format!("{d} {} {y}", month(m)?))
+}
+
+/// When and where a person was born, as far as the server knows.
+pub fn born_line(person: &MediaItem) -> Option<String> {
+    let born = long_date(person.premiere_date.as_deref());
+    let place = person
+        .production_locations
+        .as_ref()
+        .and_then(|l| l.first())
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty());
+    match (born, place) {
+        (Some(d), Some(p)) => Some(trf("Born {} in {}", &[&d, &p])),
+        (Some(d), None) => Some(trf("Born {}", &[&d])),
+        (None, Some(p)) => Some(trf("Born in {}", &[&p])),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn birth_dates_read_as_words_and_unknown_ones_are_left_out() {
+        assert_eq!(
+            long_date(Some("1970-03-12T00:00:00.0000000Z")).as_deref(),
+            Some("12 March 1970")
+        );
+        assert_eq!(long_date(Some("1985-11-05")).as_deref(), Some("5 November 1985"));
+        assert_eq!(long_date(Some("1985-13-05")), None);
+        assert_eq!(long_date(Some("0001-01-01T00:00:00.0000000Z")), None);
+        assert_eq!(long_date(Some("soon")), None);
+        assert_eq!(long_date(None), None);
+    }
+
+    #[test]
+    fn a_birth_line_says_what_is_known() {
+        let person = |date: Option<&str>, places: &[&str]| {
+            let raw = serde_json::json!({ "Id": "p", "Name": "Ana", "Type": "Person" });
+            let mut p = crate::normalizer::normalize_jellyfin_item(&raw, "");
+            p.premiere_date = date.map(Into::into);
+            p.production_locations = Some(places.iter().map(|p| p.to_string()).collect());
+            born_line(&p)
+        };
+        let day = Some("1970-03-12T00:00:00.0000000Z");
+        assert_eq!(person(day, &["Lyon"]).as_deref(), Some("Born 12 March 1970 in Lyon"));
+        assert_eq!(person(day, &[" "]).as_deref(), Some("Born 12 March 1970"));
+        assert_eq!(person(None, &["Lyon"]).as_deref(), Some("Born in Lyon"));
+        assert_eq!(person(None, &[]), None);
+        crate::i18n::set_test_language(crate::i18n::Language::French);
+        assert_eq!(person(day, &["Lyon"]).as_deref(), Some("Né(e) le 12 mars 1970 à Lyon"));
+    }
 
     fn p(id: &str, name: &str, ty: Option<&str>, role: Option<&str>) -> CastMember {
         CastMember {

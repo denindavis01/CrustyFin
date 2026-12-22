@@ -95,6 +95,8 @@ import io.github.denindavis01.crustyfin.BuildConfig
 import io.github.denindavis01.crustyfin.R
 import io.github.denindavis01.crustyfin.core.PlayCue
 import io.github.denindavis01.crustyfin.core.SeekPicture
+import io.github.denindavis01.crustyfin.tr
+import io.github.denindavis01.crustyfin.trf
 import io.github.denindavis01.crustyfin.ui.CardShape
 import io.github.denindavis01.crustyfin.ui.Glyph
 import io.github.denindavis01.crustyfin.ui.Label
@@ -212,11 +214,11 @@ fun PlayerScreen(model: PlayerModel, core: AppCore) {
         }
         if (problem != null) {
             Column(Modifier.fillMaxSize().background(Color.Black)) {
-                Notice(model.playing?.title ?: "This didn't play", problem.text) {
+                Notice(model.playing?.title ?: tr("This didn't play"), problem.text) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         val first = Modifier.focusRequester(at(Place.PROBLEM))
-                        problem.again?.let { PillButton("Try again", it, first, R.drawable.ic_refresh_cw, filled = true) }
-                        PillButton("Back", model::close, if (problem.again == null) first else Modifier)
+                        problem.again?.let { PillButton(tr("Try again"), it, first, R.drawable.ic_refresh_cw, filled = true) }
+                        PillButton(tr("Back"), model::close, if (problem.again == null) first else Modifier)
                     }
                 }
             }
@@ -230,9 +232,9 @@ fun PlayerScreen(model: PlayerModel, core: AppCore) {
                 if (!isTv && !model.waiting) {
                     Row(Modifier.align(Alignment.Center), Arrangement.spacedBy(36.dp), Alignment.CenterVertically) {
                         val dark = Modifier.background(Color(0x80000000), CircleShape)
-                        RoundButton(R.drawable.ic_rewind_10, "Back 10 seconds", { touched++; model.aimBy(-STEP) }, dark)
+                        RoundButton(R.drawable.ic_rewind_10, tr("Back 10 seconds"), { touched++; model.aimBy(-STEP) }, dark)
                         PauseButton(model, dark.focusRequester(at(Place.CONTROLS)))
-                        RoundButton(R.drawable.ic_forward_10, "Forward 10 seconds", { touched++; model.aimBy(STEP) }, dark)
+                        RoundButton(R.drawable.ic_forward_10, tr("Forward 10 seconds"), { touched++; model.aimBy(STEP) }, dark)
                     }
                 }
             }
@@ -249,8 +251,8 @@ fun PlayerScreen(model: PlayerModel, core: AppCore) {
                     if (isTv && controls) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             PauseButton(model, Modifier.focusRequester(at(Place.CONTROLS)))
-                            model.next?.let { RoundButton(R.drawable.ic_skip_forward, "Next episode", model::playNext) }
-                            RoundButton(R.drawable.ic_subtitles, "Sound and subtitles", { panel = true })
+                            model.next?.let { RoundButton(R.drawable.ic_skip_forward, tr("Next episode"), model::playNext) }
+                            RoundButton(R.drawable.ic_subtitles, tr("Sound and subtitles"), { panel = true })
                         }
                     }
                 }
@@ -304,7 +306,7 @@ private class Keys {
 /** One button for both, so it keeps the focus. */
 @Composable
 private fun PauseButton(model: PlayerModel, modifier: Modifier) {
-    val (icon, name) = if (model.paused) R.drawable.ic_play_filled to "Play" else R.drawable.ic_pause to "Pause"
+    val (icon, name) = if (model.paused) R.drawable.ic_play_filled to tr("Play") else R.drawable.ic_pause to tr("Pause")
     RoundButton(icon, name, model::togglePause, modifier)
 }
 
@@ -317,14 +319,14 @@ private fun BoxScope.TopLine(model: PlayerModel, onPanel: () -> Unit) {
         Arrangement.spacedBy(12.dp),
         Alignment.CenterVertically,
     ) {
-        if (!sizes.isTv) RoundButton(R.drawable.ic_arrow_left, "Back", model::close)
+        if (!sizes.isTv) RoundButton(R.drawable.ic_arrow_left, tr("Back"), model::close)
         Column(Modifier.weight(1f)) {
             Label(playing.title, style = if (sizes.isTv) fonts.title else fonts.section)
             if (playing.subtitle.isNotEmpty()) Label(playing.subtitle, color = colors.textSecondary)
         }
         if (!sizes.isTv) {
-            model.next?.let { RoundButton(R.drawable.ic_skip_forward, "Next episode", model::playNext) }
-            RoundButton(R.drawable.ic_subtitles, "Sound and subtitles", onPanel)
+            model.next?.let { RoundButton(R.drawable.ic_skip_forward, tr("Next episode"), model::playNext) }
+            RoundButton(R.drawable.ic_subtitles, tr("Sound and subtitles"), onPanel)
         }
     }
 }
@@ -359,8 +361,8 @@ private fun SeekBar(model: PlayerModel) {
                     .height(if (isTv) 28.dp else 40.dp)
                     .onSizeChanged { width = it.width }
                     .semantics {
-                        contentDescription = "Position"
-                        stateDescription = "${clock(at)} of ${clock(duration)}"
+                        contentDescription = tr("Position")
+                        stateDescription = trf("{} of {}", clock(at), clock(duration))
                         progressBarRangeInfo = ProgressBarRangeInfo(part, 0f..1f)
                         setProgress {
                             model.aimAt((it * duration).toLong())
@@ -437,18 +439,19 @@ private fun SeekPreview(picture: SeekPicture, modifier: Modifier) {
 private fun Offer(model: PlayerModel, cue: PlayCue, modifier: Modifier) = when (cue) {
     is PlayCue.Skip -> PillButton(cue.label, { model.goTo(cue.toSecs) }, modifier, R.drawable.ic_skip_forward, filled = true)
     is PlayCue.Skipped -> Box(Modifier.background(OnVideo, CircleShape)) {
-        PillButton("${cue.label} • Watch it", { model.goTo(cue.backToSecs) }, modifier, R.drawable.ic_rotate_ccw)
+        PillButton("${cue.label} • ${tr("Watch it")}", { model.goTo(cue.backToSecs) }, modifier, R.drawable.ic_rotate_ccw)
     }
     is PlayCue.UpNext -> Column(
         Modifier.widthIn(max = 380.dp).background(OnVideo, CardShape).border(1.dp, colors.border, CardShape).padding(16.dp),
         Arrangement.spacedBy(4.dp),
     ) {
-        val starts = cue.startsIn?.let { " in ${ceil(it).toInt()} s" }.orEmpty()
-        Label("Next episode$starts", style = fonts.small, color = colors.textSecondary)
+        Label(
+            cue.startsIn?.let { trf("Next episode in {} s", ceil(it).toInt()) } ?: tr("Next episode"),
+            style = fonts.small, color = colors.textSecondary)
         model.next?.let { Label(it.title, style = fonts.section) }
         Row(Modifier.offset(x = (-3).dp).padding(top = 6.dp), Arrangement.spacedBy(4.dp)) {
-            PillButton("Play now", model::playNext, modifier, R.drawable.ic_play_filled, filled = true)
-            PillButton("Not now", model::stay)
+            PillButton(tr("Play now"), model::playNext, modifier, R.drawable.ic_play_filled, filled = true)
+            PillButton(tr("Not now"), model::stay)
         }
     }
 }
@@ -475,14 +478,14 @@ private fun TrackPanel(model: PlayerModel, open: Boolean, first: Modifier, onClo
             .focusGroup(),
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = if (sizes.isTv) 28.dp else 10.dp),
     ) {
-        if (playing.audio.isNotEmpty()) heading("Sound")
+        if (playing.audio.isNotEmpty()) heading(tr("Sound"))
         items(playing.audio, { "sound/${it.index}" }) {
             val chosen = it.index == stream.audio
             Line(it.name, chosen, if (chosen) first else Modifier) { pick(it.index, stream.subtitle, stream.drawn) }
         }
-        heading("Subtitles")
+        heading(tr("Subtitles"))
         item("off") {
-            Line("Off", stream.subtitle == null, if (stream.audio == null) first else Modifier) { pick(stream.audio, null) }
+            Line(tr("Off"), stream.subtitle == null, if (stream.audio == null) first else Modifier) { pick(stream.audio, null) }
         }
         items(playing.subtitles, { "subtitle/${it.index}" }) {
             Line(it.name, it.index == stream.subtitle) { pick(stream.audio, it.index) }

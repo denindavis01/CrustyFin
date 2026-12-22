@@ -840,11 +840,17 @@ Phases 0–4 were built on 0.9.6. Desktop 0.9.7 was released from a separate bra
 - **The store follows both Unified Library choices**, but the Android app has no switch for them yet, so both stay off there.
 - **The desktop app looks and works as in 0.9.7.** Home, details, a person, search, library tabs, settings, profiles and the player were compared with the released 0.9.7, in English and French, with one server and with two: the same to the pixel, except for the spotlight (its order is random) and the moment a playing video was captured.
 
-**In desktop 0.9.7 and not on Android yet:**
-- French
-- "Directed by" and the other credit lines, a cast row without the crew, and pages for people
-- the switches for combining libraries and for best quality only
-- Home card size
-- hiding Next Up on the Shows tab, if Android gets that row
+**In desktop 0.9.7 and not on Android:**
+- hiding Next Up on the Shows tab, since Android doesn't have that row
+- info on hover, which needs a pointer
 
-Info on hover needs a pointer, so it stays on the desktop.
+Everything else in 0.9.7 came to Android on 2026-12-22, see §24.
+
+## 24. The 0.9.7 features on Android
+
+- **French.** Both apps use one table, `crates/crustyfin-core/src/i18n/fr.rs`, keyed by the English text. Kotlin has the same two calls as Rust, `tr("…")` and `trf("… {} …", …)`, and gets the table from `CrustyCore.language`. The core's test for missing translations reads the Kotlin sources too, so a new text without French fails `cargo test`. The app follows the device's language until another one is chosen in Settings.
+- **Credits and people.** The details page names directors, writers and cinematographers, and the cast row no longer has the crew in it. Each name opens a page with the picture, birth, biography and the titles on every signed-in server. The core keeps the last four pages, so going back is instant.
+- **Settings.** "Combine libraries of a kind", "Best quality only", "Language" and "Card size" (50 to 130 %, for Home's rows).
+- **Moved to the core** for both apps: the birth line (`credits::born_line`) and messages of the core in the app's language. On the desktop this also puts the skip button and "Intro skipped" in French, which 0.9.7 left in English.
+- **"Add a profile"** starts from the servers that are known already. It asked for an address before, also for a second person on the same server.
+- **Test data.** `make_media.py` gives two sandbox films a cast and crew. `sandbox.py setup` counts the episodes itself; it still expected two after Phase 3 added a second season.

@@ -8,6 +8,7 @@ use reqwest::Url;
 
 use super::{Epoch, Events, Health, LibraryStore, Member, State, StoreEvent};
 use crate::federation::OriginTag;
+use crate::i18n::trf;
 use crate::jellyfin::{JellyfinService, is_unauthorized, user_facing_error};
 use crate::library::{
     CatalogLists, HomeLists, MemberErrorSink, MemberSnapshot, MemberTarget, MemberUnavailable,
@@ -219,7 +220,7 @@ impl LibraryStore {
         m.last_error = Some(reason);
         if news {
             let name = m.tag.server_name.clone();
-            events.push(StoreEvent::error(format!("{name} is unavailable")));
+            events.push(StoreEvent::error(trf("{} is unavailable", &[&name])));
             self.addresses_changed(st);
         }
         events.push(StoreEvent::MemberStatus);
@@ -244,8 +245,9 @@ impl LibraryStore {
         } else {
             st.forget_server(id);
             self.addresses_changed(st);
-            events.push(StoreEvent::error(format!(
-                "{name} requires sign-in. Open Profiles to reconnect."
+            events.push(StoreEvent::error(trf(
+                "{} requires sign-in. Open Profiles to reconnect.",
+                &[&name],
             )));
             self.rebuild(st, events);
         }
@@ -374,6 +376,7 @@ impl LibraryStore {
         st.lib = Default::default();
         st.tabs.clear();
         st.pages.clear();
+        st.people.clear();
         st.removal = None;
         st.confirming.clear();
         st.revision += 1;

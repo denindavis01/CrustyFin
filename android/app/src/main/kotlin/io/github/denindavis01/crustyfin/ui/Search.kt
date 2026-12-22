@@ -35,6 +35,8 @@ import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.R
 import io.github.denindavis01.crustyfin.core.CoreEvent
 import io.github.denindavis01.crustyfin.core.SearchResults
+import io.github.denindavis01.crustyfin.tr
+import io.github.denindavis01.crustyfin.trf
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -73,16 +75,16 @@ fun SearchScreen(model: SearchModel) {
     val first = remember { FocusRequester() }
     Column(Modifier.fillMaxSize().statusBarsPadding().padding(top = sizes.topMargin)) {
         Field(
-            "Search movies and shows", model.query, { model.query = it },
+            tr("Search movies and shows"), model.query, { model.query = it },
             Modifier.padding(horizontal = sizes.sideMargin).fillMaxWidth().keepsFocus(focus, "field", first = true),
             icon = R.drawable.ic_search, action = ImeAction.Search,
         ) { keyboard?.hide() }
         when {
             results == null -> {}
-            results.cards.isEmpty() && results.loading -> Notice("Still loading", "Your libraries are still loading. Results show up as they arrive.")
-            results.cards.isEmpty() -> Notice("Nothing found", "No title or genre contains “${model.query.trim()}”.")
+            results.cards.isEmpty() && results.loading -> Notice(tr("Still loading"), tr("Your libraries are still loading. Results show up as they arrive."))
+            results.cards.isEmpty() -> Notice(tr("Nothing found"), trf("No title or genre contains “{}”.", model.query.trim()))
             else -> {
-                val note = if (results.loading) "Still loading, so more may turn up" else null
+                val note = if (results.loading) tr("Still loading, so more may turn up") else null
                 note?.let { Label(it, Modifier.padding(horizontal = sizes.sideMargin, vertical = 8.dp), fonts.small, colors.textMuted) }
                 focus.StaysIn(remember(results) { results.cards.map { it.id } })
                 LazyVerticalGrid(

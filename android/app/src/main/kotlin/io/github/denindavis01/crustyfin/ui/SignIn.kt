@@ -48,6 +48,8 @@ import io.github.denindavis01.crustyfin.core.Profile
 import io.github.denindavis01.crustyfin.core.PublicUser
 import io.github.denindavis01.crustyfin.core.Server
 import io.github.denindavis01.crustyfin.forPeople
+import io.github.denindavis01.crustyfin.tr
+import io.github.denindavis01.crustyfin.trf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -170,7 +172,7 @@ fun SignInScreen(
         val start = when {
             expired != null -> SignInStep.User(expired.serverId)
             serverId != null -> SignInStep.User(serverId)
-            accounts.servers.isEmpty() || onDone != null -> SignInStep.Address
+            accounts.servers.isEmpty() || link -> SignInStep.Address
             else -> SignInStep.Start
         }
         SignInModel(core, start, link)
@@ -186,7 +188,7 @@ fun SignInScreen(
             Arrangement.spacedBy(12.dp),
         ) {
             when (val step = model.step) {
-                SignInStep.Start -> Start(model, accounts)
+                SignInStep.Start -> Start(model, accounts, adding = onDone != null)
                 SignInStep.Address -> Address(model, accounts)
                 is SignInStep.User -> User(model, accounts.servers.find { it.id == step.serverId }, step.serverId, expired, link)
                 is SignInStep.Code -> Code(step.code) { model.back() }
@@ -202,24 +204,25 @@ fun SignInScreen(
 }
 
 @Composable
-private fun Start(model: SignInModel, accounts: Accounts) {
+private fun Start(model: SignInModel, accounts: Accounts, adding: Boolean) {
     val focus = rememberFocusKeeper(accounts)
-    Label("Welcome back", style = fonts.title)
-    val ready = accounts.profiles.filter { it.signedIn }
+    Label(if (adding) tr("Add a profile") else tr("Welcome back"), style = fonts.title)
+    // Settings already lists the profiles to switch to.
+    val ready = if (adding) emptyList() else accounts.profiles.filter { it.signedIn }
     if (ready.isNotEmpty()) {
-        Label("Continue as", color = colors.textSecondary)
+        Label(tr("Continue as"), color = colors.textSecondary)
         ready.forEachIndexed { i, profile ->
             val server = accounts.servers.find { it.id == profile.serverId }?.label.orEmpty()
             Line(profile.name, server, Modifier.keepsFocus(focus, "profile/$i", i == 0), R.drawable.ic_user) { model.switchTo(profile) }
         }
     }
-    Label("Sign in to", Modifier.padding(top = 6.dp), color = colors.textSecondary)
+    Label(tr("Sign in to"), Modifier.padding(top = 6.dp), color = colors.textSecondary)
     accounts.servers.forEachIndexed { i, server ->
         Line(server.label, server.address, Modifier.keepsFocus(focus, "server/$i", ready.isEmpty() && i == 0), R.drawable.ic_server) {
             model.go(SignInStep.User(server.id))
         }
     }
-    Line("Another server", "Type its address", Modifier.keepsFocus(focus, "add"), R.drawable.ic_plus) { model.go(SignInStep.Address) }
+    Line(tr("Another server"), tr("Type its address"), Modifier.keepsFocus(focus, "add"), R.drawable.ic_plus) { model.go(SignInStep.Address) }
 }
 
 @Composable
@@ -229,24 +232,24 @@ private fun ColumnScope.Address(model: SignInModel, accounts: Accounts) {
     var more by rememberSaveable { mutableStateOf(false) }
     val focus = rememberFocusKeeper(Unit)
     val connect = { if (address.isNotBlank() && !model.busy) model.connect(address, other) }
-    Label(if (accounts.servers.isEmpty()) "Welcome to CrustyFin" else "Add a server", style = fonts.title)
-    Label("Enter your Jellyfin server's address, like 192.168.1.10:8096 or jellyfin.example.com.", color = colors.textSecondary, lines = 3)
+    Label(if (accounts.servers.isEmpty()) tr("Welcome to CrustyFin") else tr("Add a server"), style = fonts.title)
+    Label(tr("Enter your Jellyfin server's address, like 192.168.1.10:8096 or jellyfin.example.com."), color = colors.textSecondary, lines = 3)
     Field(
-        "Server address", address, { address = it }, Modifier.fillMaxWidth().keepsFocus(focus, "address", first = true),
+        tr("Server address"), address, { address = it }, Modifier.fillMaxWidth().keepsFocus(focus, "address", first = true),
         type = KeyboardType.Uri, action = if (more) ImeAction.Next else ImeAction.Go, onDone = if (more) null else connect,
     )
     if (more) {
-        Label("CrustyFin uses whichever of the two answers.", style = fonts.small, color = colors.textMuted, lines = 2)
+        Label(tr("CrustyFin uses whichever of the two answers."), style = fonts.small, color = colors.textMuted, lines = 2)
         Field(
-            "Second address, for home or away", other, { other = it }, Modifier.fillMaxWidth().keepsFocus(focus, "other"),
+            tr("Second address, for home or away"), other, { other = it }, Modifier.fillMaxWidth().keepsFocus(focus, "other"),
             type = KeyboardType.Uri, action = ImeAction.Go, onDone = connect,
         )
     }
     val main = remember { FocusRequester() }
     Row(Modifier.offset(x = (-3).dp).downTo(main), Arrangement.spacedBy(5.dp), Alignment.CenterVertically) {
-        PillButton("Connect", connect, Modifier.focusRequester(main), filled = true, enabled = address.isNotBlank() && !model.busy)
+        PillButton(tr("Connect"), connect, Modifier.focusRequester(main), filled = true, enabled = address.isNotBlank() && !model.busy)
         if (!more) {
-            PillButton("Add a second address", {
+            PillButton(tr("Add a second address"), {
                 more = true
                 focus.moveTo("other")
             })
@@ -261,11 +264,11 @@ private fun User(model: SignInModel, server: Server?, serverId: String, expired:
     var password by remember { mutableStateOf("") }
     val focus = rememberFocusKeeper(Unit)
     val signIn = { if (name.isNotBlank() && !model.busy) model.signIn(serverId, name, password) }
-    Label(if (expired != null) "Sign in again" else server?.label ?: "Sign in", style = fonts.title)
+    Label(if (expired != null) tr("Sign in again") else server?.label ?: tr("Sign in"), style = fonts.title)
     Label(
         when {
-            expired != null -> "${server?.label ?: "The server"} no longer accepts the saved sign-in."
-            link -> "The profile you sign in with adds its libraries to yours."
+            expired != null -> trf("{} no longer accepts the saved sign-in.", server?.label ?: tr("The server"))
+            link -> tr("The profile you sign in with adds its libraries to yours.")
             else -> server?.address.orEmpty()
         },
         color = colors.textSecondary, lines = 3,
@@ -283,19 +286,19 @@ private fun User(model: SignInModel, server: Server?, serverId: String, expired:
             }
         }
     }
-    Field("Username", name, { name = it }, Modifier.fillMaxWidth())
+    Field(tr("Username"), name, { name = it }, Modifier.fillMaxWidth())
     Field(
-        "Password", password, { password = it }, Modifier.fillMaxWidth(),
+        tr("Password"), password, { password = it }, Modifier.fillMaxWidth(),
         type = KeyboardType.Password, action = ImeAction.Go, onDone = signIn,
     )
     val main = remember { FocusRequester() }
     Row(Modifier.offset(x = (-3).dp).downTo(main), Arrangement.spacedBy(5.dp), Alignment.CenterVertically) {
-        PillButton("Sign in", signIn, Modifier.focusRequester(main), filled = true, enabled = name.isNotBlank() && !model.busy)
+        PillButton(tr("Sign in"), signIn, Modifier.focusRequester(main), filled = true, enabled = name.isNotBlank() && !model.busy)
         // Typing a password with a remote is slow, so a TV starts here.
         PillButton("Quick Connect", { model.quickConnect(serverId) }, Modifier.keepsFocus(focus, "quick", first = true), enabled = !model.busy)
         if (model.busy) Working()
     }
-    if (expired != null) PillButton("Use another profile", { model.go(SignInStep.Start) }, Modifier.offset(x = (-3).dp))
+    if (expired != null) PillButton(tr("Use another profile"), { model.go(SignInStep.Start) }, Modifier.offset(x = (-3).dp))
 }
 
 @Composable
@@ -303,14 +306,14 @@ private fun Code(code: String, onCancel: () -> Unit) {
     val focus = rememberFocusKeeper(Unit)
     Label("Quick Connect", style = fonts.title)
     Label(
-        "On a device where you're signed in to Jellyfin, open your profile, choose Quick Connect and enter this code.",
+        tr("On a device where you're signed in to Jellyfin, open your profile, choose Quick Connect and enter this code."),
         color = colors.textSecondary, lines = 4,
     )
     Label(code.chunked(3).joinToString(" "), Modifier.padding(vertical = 8.dp), fonts.display.copy(fontSize = 52.sp, letterSpacing = 4.sp))
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        PillButton("Cancel", onCancel, Modifier.keepsFocus(focus, "cancel", first = true))
+        PillButton(tr("Cancel"), onCancel, Modifier.keepsFocus(focus, "cancel", first = true))
         Working()
-        Label("Waiting for approval", style = fonts.small, color = colors.textMuted)
+        Label(tr("Waiting for approval"), style = fonts.small, color = colors.textMuted)
     }
 }
 

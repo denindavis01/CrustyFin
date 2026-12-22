@@ -56,6 +56,11 @@ fn movie(id: &str, name: &str, tmdb: &str) -> Value {
     })
 }
 
+/// A film both servers have, which only a person's page lists.
+fn short(key: &str) -> Value {
+    movie(&format!("{key}-short"), "The Short", "77")
+}
+
 fn episode(key: &str, season: i32, number: i32) -> Value {
     let id = format!("{key}-s{season}e{number}");
     let mut episode = movie(&id, &format!("Episode {number}"), "");
@@ -246,6 +251,17 @@ impl Fake {
                         { "Id": format!("{key}-show"), "Name": "The Show", "Type": "Series", "ProviderIds": { "Tvdb": "9" } },
                     ], "TotalRecordCount": 1 })
                     }
+                    // The short is in no library that is loaded with the others.
+                    "/Items"
+                        if query.contains(&format!("PersonIds={key}-ana"))
+                            || query.contains("Person=Ana") =>
+                    {
+                        json!({ "Items": [self.movies[0], short(key)] })
+                    }
+                    _ if path == format!("/Items/{key}-ana") => json!({
+                        "Id": format!("{key}-ana"), "Name": "Ana", "Type": "Person", "Overview": "An actor.",
+                    }),
+                    _ if path == format!("/Items/{key}-short") => short(key),
                     _ => match path.strip_prefix("/Items/") {
                         Some(id) => match self.movies.iter().find(|m| m["Id"] == id) {
                             Some(film) => film.clone(),
@@ -771,4 +787,74 @@ async fn headers_go_only_to_the_server_they_are_for() {
         refused.to_string().contains("upper and lower case"),
         "{refused}"
     );
+}
+
+#[tokio::test]
+async fn a_persons_page_lists_titles_that_can_be_opened_and_marked() {
+    let (a, b) = (Fake::start("a", "", 0).await, Fake::start("b", "", 0).await);
+    let (store, _events, [first, second]) = unified(&a, &b).await;
+    let ana = PersonRef {
+        server_id: first.clone(),
+        person_id: "a-ana".into(),
+        name: "Ana".into(),
+    };
+    assert!(store.known_person(&ana).is_none());
+    let page = store.person(&ana).await.unwrap();
+    assert_eq!(page.about.unwrap().overview, "An actor.");
+    let short = page.titles.iter().find(|m| m.title == "The Short").unwrap();
+    assert_eq!((page.titles.len(), short.server_count()), (2, 2));
+
+    // Only this page knows the short is on both servers.
+    let opened = copy_on(short, &first);
+    assert!(store.known_details(&opened).unwrap().more_copies);
+    let details = store.details(&opened, None, true).await.unwrap();
+    assert_eq!(details.item.media_sources.as_ref().unwrap().len(), 2);
+    store.set_watched(&copy_on(short, &second), true).await;
+    assert_eq!((a.saw("PlayedItems"), b.saw("PlayedItems")), (1, 1));
+    let known = store.known_person(&ana).unwrap();
+    let played = |m: &MediaItem| m.is_played == Some(true);
+    assert_eq!(known.titles.iter().filter(|m| played(m)).count(), 1);
+
+    // Another profile's page isn't shown.
+    store.switch_profile(&second, "u-b").unwrap();
+    assert!(store.known_person(&ana).is_none());
+}
+
+#[tokio::test]
+async fn combining_choices_are_kept_and_count_only_together() {
+    let (a, b) = (Fake::start("a", "", 0).await, Fake::start("b", "", 0).await);
+    let (store, mut events, _) = unified(&a, &b).await;
+    let generation = store.generation();
+    store.set_combining(true, false).unwrap();
+    assert_ne!(
+        store.generation(),
+        generation,
+        "the library is loaded again"
+    );
+    until_store(&store, &mut events, loaded).await;
+    let links = store.unified_library();
+    assert!(links.combine_libraries_by_type && !links.best_copy_only);
+    assert_eq!(store.views().len(), 1);
+
+    store.set_unified_library(false).unwrap();
+    let generation = store.generation();
+    store.set_combining(false, false).unwrap();
+    assert_eq!(store.generation(), generation, "nothing to load again");
+    assert!(!store.unified_library().combine_libraries_by_type);
+}
+
+#[tokio::test]
+async fn a_choice_for_home_is_kept_and_home_is_drawn_again() {
+    let a = Fake::start("a", "", 0).await;
+    let (store, mut events) = new_store();
+    assert!(store.set_home_prefs(&store.home_prefs()).is_err());
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    while events.try_recv().is_ok() {}
+    let mut prefs = store.home_prefs();
+    prefs.home_card_size_pct = 70;
+    store.set_home_prefs(&prefs).unwrap();
+    assert_eq!(store.home_prefs().home_card_size_pct, 70);
+    let event = events.try_recv().unwrap();
+    assert!(matches!(event, StoreEvent::LibraryUpdated { .. }));
 }

@@ -5,6 +5,7 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+use crate::i18n::{tr, trf};
 use crate::metadata::{
     EditableItemMetadata, RemoteMetadataSearchQuery, RemoteMetadataSearchResult,
     parse_remote_search_results, rank_and_filter_remote_search_results, remote_search_target,
@@ -277,18 +278,18 @@ pub fn is_unauthorized(err: &anyhow::Error) -> bool {
 fn describe_net_error(err: &anyhow::Error) -> String {
     if let Some(re) = err.chain().find_map(|e| e.downcast_ref::<reqwest::Error>()) {
         if re.is_timeout() {
-            return "timed out".into();
+            return tr("timed out").into();
         }
         if re.is_connect() {
-            return "couldn't connect".into();
+            return tr("couldn't connect").into();
         }
         if let Some(status) = re.status() {
             return format!("HTTP {}", status.as_u16());
         }
         if re.is_decode() {
-            return "unexpected response".into();
+            return tr("unexpected response").into();
         }
-        return "network error".into();
+        return tr("network error").into();
     }
     let msg = err.to_string();
     if msg.chars().count() > 80 {
@@ -309,8 +310,8 @@ pub fn user_facing_error(err: &anyhow::Error) -> String {
         .is_some();
     let top = err.to_string();
     let msg = match net {
-        Some(re) if top_is_net && re.is_decode() => "The server sent an unexpected response".to_string(),
-        Some(_) if top_is_net => format!("Can't reach the server ({})", describe_net_error(err)),
+        Some(re) if top_is_net && re.is_decode() => tr("The server sent an unexpected response").to_string(),
+        Some(_) if top_is_net => trf("Can't reach the server ({})", &[&describe_net_error(err)]),
         Some(_) if !top.contains("unexpected response") => format!("{} ({})", top, describe_net_error(err)),
         _ => top,
     };
@@ -440,7 +441,7 @@ impl JellyfinService {
         if !resp.status().is_success() {
             return Err(status_error(
                 resp.status(),
-                format!("Server returned HTTP {}", resp.status()),
+                trf("Server returned HTTP {}", &[&resp.status()]),
             ));
         }
         let res: PublicServerInfo = resp.json().await?;
@@ -489,11 +490,11 @@ impl JellyfinService {
             }
         }
         if mismatch {
-            anyhow::bail!(
+            anyhow::bail!(tr(
                 "Jellyfin server identity changed. Check its addresses and sign in again."
-            );
+            ));
         }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No server address configured")))
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!(tr("No server address configured"))))
     }
 
     /// Ping Jellyfin public info to verify server is reachable
@@ -594,7 +595,7 @@ impl JellyfinService {
         if !resp.status().is_success() {
             return Err(status_error(
                 resp.status(),
-                format!("Server returned HTTP {}", resp.status()),
+                trf("Server returned HTTP {}", &[&resp.status()]),
             ));
         }
         let raw: Vec<RawJellyfinPublicUser> = resp.json().await?;
@@ -635,12 +636,12 @@ impl JellyfinService {
             .await?;
 
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            anyhow::bail!("Invalid username or password.");
+            anyhow::bail!(tr("Invalid username or password."));
         } else if !resp.status().is_success() {
             let status = resp.status();
             return Err(status_error(
                 status,
-                format!("Jellyfin sign-in failed (HTTP {})", status),
+                trf("Jellyfin sign-in failed (HTTP {})", &[&status]),
             ));
         }
 
@@ -674,7 +675,7 @@ impl JellyfinService {
             resp.status(),
             reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
         ) {
-            anyhow::bail!("Quick Connect is turned off on this server.");
+            anyhow::bail!(tr("Quick Connect is turned off on this server."));
         }
         Self::send_json(resp, "Start Quick Connect").await
     }
@@ -695,13 +696,13 @@ impl JellyfinService {
             .await
             .map_err(reqwest::Error::without_url)?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            anyhow::bail!("The Quick Connect code expired. Start again for a new one.");
+            anyhow::bail!(tr("The Quick Connect code expired. Start again for a new one."));
         }
         // Never include the polling URL, a response body, or the secret in diagnostics.
         if !resp.status().is_success() {
             return Err(status_error(
                 resp.status(),
-                format!("Quick Connect failed (HTTP {})", resp.status()),
+                trf("Quick Connect failed (HTTP {})", &[&resp.status()]),
             ));
         }
         Ok(resp.json().await.map_err(reqwest::Error::without_url)?)
@@ -725,12 +726,12 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            anyhow::bail!("Quick Connect wasn't approved. Start again for a new code.");
+            anyhow::bail!(tr("Quick Connect wasn't approved. Start again for a new code."));
         }
         if !resp.status().is_success() {
             return Err(status_error(
                 resp.status(),
-                format!("Quick Connect sign-in failed (HTTP {})", resp.status()),
+                trf("Quick Connect sign-in failed (HTTP {})", &[&resp.status()]),
             ));
         }
         Ok(resp.json().await?)

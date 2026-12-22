@@ -44,10 +44,13 @@ import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.Choice
 import io.github.denindavis01.crustyfin.core.ColorScheme
 import io.github.denindavis01.crustyfin.core.HomeSectionChoice
+import io.github.denindavis01.crustyfin.core.HomeSettings
 import io.github.denindavis01.crustyfin.core.PlaybackSettings
 import io.github.denindavis01.crustyfin.core.Profile
 import io.github.denindavis01.crustyfin.core.Server
 import io.github.denindavis01.crustyfin.core.ServerHealth
+import io.github.denindavis01.crustyfin.tr
+import io.github.denindavis01.crustyfin.trf
 
 @Composable
 fun SettingsScreen(app: AppModel, accounts: Accounts) {
@@ -58,14 +61,24 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
     var server by remember { mutableStateOf<Server?>(null) }
     var editing by remember { mutableStateOf<Server?>(null) }
     var linking by remember { mutableStateOf<Server?>(null) }
-    var sections by remember { mutableStateOf(emptyList<HomeSectionChoice>()) }
-    LaunchedEffect(Unit) { core.events.attempt { sections = core.ask { homeSections() } } }
+    val language by app.language.collectAsStateWithLifecycle()
+    var home by remember { mutableStateOf<HomeSettings?>(null) }
     var playback by remember { mutableStateOf<PlaybackSettings?>(null) }
-    LaunchedEffect(Unit) { core.events.attempt { playback = core.ask { playbackSettings() } } }
+    // Their names are in the app's language too.
+    LaunchedEffect(language) {
+        core.events.attempt {
+            home = core.ask { homeSettings() }
+            playback = core.ask { playbackSettings() }
+        }
+    }
     var choosing by remember { mutableStateOf<Setting?>(null) }
-    fun save(next: List<HomeSectionChoice>) {
-        sections = next
-        core.act { setHomeSections(next) }
+    fun save(next: HomeSettings) {
+        home = next
+        core.act { setHomeSettings(next) }
+    }
+    /** One of the settings with a few options, by the [id] that keeps the focus. */
+    fun LazyListScope.setting(id: String, name: String, choice: Choice, choose: (UInt) -> Unit) = item(id) {
+        Line(name, choice.name(), Modifier.keepsFocus(focus, id)) { choosing = Setting(name, choice, choose) }
     }
 
     Box(Modifier.fillMaxSize(), Alignment.TopCenter) {
@@ -73,22 +86,22 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
             Modifier.widthIn(max = 680.dp).fillMaxSize(),
             contentPadding = PaddingValues(horizontal = if (sizes.isTv) 24.dp else 8.dp, vertical = sizes.topMargin),
         ) {
-            item { Label("Settings", Modifier.statusBarsPadding().padding(horizontal = 14.dp), fonts.title) }
+            item { Label(tr("Settings"), Modifier.statusBarsPadding().padding(horizontal = 14.dp), fonts.title) }
 
-            heading("Profiles")
+            heading(tr("Profiles"))
             items(accounts.profiles, { "profile/${it.serverId}/${it.userId}" }) {
                 val here = it.serverId == accounts.active?.serverId && it.userId == accounts.active?.userId
                 val on = accounts.servers.find { s -> s.id == it.serverId }?.label.orEmpty()
                 val detail = when {
-                    here -> "$on • Signed in"
+                    here -> "$on • ${tr("Signed in")}"
                     it.signedIn -> on
-                    else -> "$on • Needs its password"
+                    else -> "$on • ${tr("Needs its password")}"
                 }
                 Line(it.name, detail, Modifier.keepsFocus(focus, "profile/${it.serverId}/${it.userId}", here), R.drawable.ic_user) { profile = it }
             }
-            item { Line("Add a profile", "Switch between people or servers", Modifier.keepsFocus(focus, "add"), R.drawable.ic_plus) { navigator.signIn() } }
+            item { Line(tr("Add a profile"), tr("Switch between people or servers"), Modifier.keepsFocus(focus, "add"), R.drawable.ic_plus) { navigator.signIn() } }
 
-            heading("Servers")
+            heading(tr("Servers"))
             items(accounts.servers, { "server/${it.id}" }) {
                 Line(
                     it.label, it.address, Modifier.keepsFocus(focus, "server/${it.id}"), R.drawable.ic_server,
@@ -96,23 +109,31 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
                 ) { server = it }
             }
             item {
-                Line("Add a server", "Shows its libraries together with yours", Modifier.keepsFocus(focus, "add-server"), R.drawable.ic_plus) {
+                Line(tr("Add a server"), tr("Shows its libraries together with yours"), Modifier.keepsFocus(focus, "add-server"), R.drawable.ic_plus) {
                     navigator.signIn(link = true)
                 }
             }
 
             if (accounts.servers.size > 1) {
-                heading("Unified Library")
-                toggle("Show all servers together", "One library with every server's titles", accounts.unified, focus, "unified") {
+                heading(tr("Unified Library"))
+                toggle(tr("Show all servers together"), tr("One library with every server's titles"), accounts.unified, focus, "unified") {
                     core.act { setUnifiedLibrary(it) }
                 }
                 if (accounts.unified) {
-                    toggle("Copy watched marks", "A title counts as watched on every server that has it", accounts.syncWatched, focus, "sync-watched") {
+                    toggle(tr("Copy watched marks"), tr("A title counts as watched on every server that has it"), accounts.syncWatched, focus, "sync-watched") {
                         core.act { setSync(it, accounts.syncFavorites) }
                     }
-                    toggle("Copy favorites", "Favorites are the same on every server", accounts.syncFavorites, focus, "sync-favorites") {
+                    toggle(tr("Copy favorites"), tr("Favorites are the same on every server"), accounts.syncFavorites, focus, "sync-favorites") {
                         core.act { setSync(accounts.syncWatched, it) }
                     }
+                    toggle(
+                        tr("Combine libraries of a kind"), tr("One Movies and one Shows library, whatever their names"),
+                        accounts.combineByKind, focus, "same-kind",
+                    ) { core.act { setCombining(it, accounts.bestCopyOnly) } }
+                    toggle(
+                        tr("Best quality only"), tr("Only the sharpest copy is offered, then the highest bitrate"),
+                        accounts.bestCopyOnly, focus, "best-only",
+                    ) { core.act { setCombining(accounts.combineByKind, it) } }
                 }
             }
 
@@ -121,29 +142,42 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
                     playback = next
                     core.act { setPlaybackSettings(next) }
                 }
-                fun setting(name: String, choice: Choice, change: PlaybackSettings.(Choice) -> PlaybackSettings) = item(name) {
-                    Line(name, choice.name(), Modifier.keepsFocus(focus, name)) {
-                        choosing = Setting(name, choice) { save(now.change(choice.copy(chosen = it))) }
-                    }
-                }
-                heading("Playback")
-                setting("Sound language", now.audioLanguage) { copy(audioLanguage = it) }
-                setting("Subtitles", now.subtitleMode) { copy(subtitleMode = it) }
-                setting("Subtitle language", now.subtitleLanguage) { copy(subtitleLanguage = it) }
-                toggle("Skip intros", "Without asking, where the server knows them", now.skipIntros, focus, "skip-intros") {
+                fun playback(id: String, name: String, choice: Choice, change: PlaybackSettings.(Choice) -> PlaybackSettings) =
+                    setting(id, name, choice) { save(now.change(choice.copy(chosen = it))) }
+                heading(tr("Playback"))
+                playback("audio-language", tr("Sound language"), now.audioLanguage) { copy(audioLanguage = it) }
+                playback("subtitles", tr("Subtitles"), now.subtitleMode) { copy(subtitleMode = it) }
+                playback("subtitle-language", tr("Subtitle language"), now.subtitleLanguage) { copy(subtitleLanguage = it) }
+                toggle(tr("Skip intros"), tr("Without asking, where the server knows them"), now.skipIntros, focus, "skip-intros") {
                     save(now.copy(skipIntros = it))
                 }
-                toggle("Play the next episode", "By itself when one ends", now.playNext, focus, "play-next") { save(now.copy(playNext = it)) }
-                heading("How subtitles look")
-                setting("Size", now.subtitleSize) { copy(subtitleSize = it) }
-                setting("Behind the text", now.subtitleBackground) { copy(subtitleBackground = it) }
-                setting("Color", now.subtitleColor) { copy(subtitleColor = it) }
+                toggle(tr("Play the next episode"), tr("By itself when one ends"), now.playNext, focus, "play-next") { save(now.copy(playNext = it)) }
+                heading(tr("How subtitles look"))
+                playback("subtitle-size", tr("Size"), now.subtitleSize) { copy(subtitleSize = it) }
+                playback("subtitle-background", tr("Behind the text"), now.subtitleBackground) { copy(subtitleBackground = it) }
+                playback("subtitle-color", tr("Color"), now.subtitleColor) { copy(subtitleColor = it) }
             }
 
-            heading("Appearance")
+            heading(tr("Appearance"))
             item { Appearance(app) }
+            language?.let { now ->
+                val codes = listOf(null) + now.choices.map { it.code }
+                val names = listOf(tr("Same as this device")) + now.choices.map { it.name }
+                setting("language", tr("Language"), Choice(names, codes.indexOf(now.chosen).coerceAtLeast(0).toUInt())) {
+                    app.setLanguage(codes[it.toInt()])
+                }
+            }
 
-            heading("Home")
+            heading(tr("Home"))
+            home?.let { now ->
+                val percent = now.cardPercent.toInt()
+                val percents = (CardSizes + percent).distinct().sorted()
+                setting("card-size", tr("Card size"), Choice(percents.map { "$it%" }, percents.indexOf(percent).toUInt())) {
+                    save(now.copy(cardPercent = percents[it.toInt()].toUInt()))
+                }
+            }
+            val sections = home?.sections.orEmpty()
+            fun save(next: List<HomeSectionChoice>) = home?.let { save(it.copy(sections = next)) }
             items(sections, { "section/${it.section}" }) { choice ->
                 val at = sections.indexOf(choice)
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -153,15 +187,15 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
                         }
                     }
                     if (at > 0) {
-                        RoundButton(R.drawable.ic_chevron_up, "Move ${choice.title} up", {
+                        RoundButton(R.drawable.ic_chevron_up, trf("Move {} up", choice.title), {
                             save(sections.toMutableList().apply { add(at - 1, removeAt(at)) })
                         })
                     }
                 }
             }
 
-            heading("About")
-            item { Line("CrustyFin ${BuildConfig.VERSION_NAME}", "A Jellyfin client", Modifier.keepsFocus(focus, "about"), R.drawable.ic_info) {} }
+            heading(tr("About"))
+            item { Line("CrustyFin ${BuildConfig.VERSION_NAME}", tr("A Jellyfin client"), Modifier.keepsFocus(focus, "about"), R.drawable.ic_info) {} }
         }
         StatusBarShade()
     }
@@ -184,6 +218,9 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
     editing?.let { EditServer(core, it) { editing = null } }
     linking?.let { LinkMenu(core, it, accounts, navigator) { linking = null } }
 }
+
+/** How big Home's cards can be, in percent. */
+private val CardSizes = 50..130 step 10
 
 /** One of the settings with a few options. */
 private class Setting(val name: String, val choice: Choice, val choose: (UInt) -> Unit)
@@ -216,10 +253,10 @@ private fun ToggleLine(title: String, detail: String, on: Boolean, modifier: Mod
 @Composable
 private fun HealthDot(health: ServerHealth) = Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
     val (name, color) = when (health) {
-        ServerHealth.ONLINE -> "Online" to colors.success
-        ServerHealth.CONNECTING -> "Connecting" to colors.textMuted
-        ServerHealth.OFFLINE -> "Offline" to colors.error
-        ServerHealth.NEEDS_SIGN_IN -> "Sign in again" to colors.error
+        ServerHealth.ONLINE -> tr("Online") to colors.success
+        ServerHealth.CONNECTING -> tr("Connecting") to colors.textMuted
+        ServerHealth.OFFLINE -> tr("Offline") to colors.error
+        ServerHealth.NEEDS_SIGN_IN -> tr("Sign in again") to colors.error
     }
     Box(Modifier.size(7.dp).background(color, CircleShape))
     Label(name, style = fonts.small, color = colors.textSecondary)
@@ -232,9 +269,9 @@ private fun Appearance(app: AppModel) {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             ColorScheme.entries.forEach {
                 val name = when (it) {
-                    ColorScheme.SYSTEM -> "System"
-                    ColorScheme.LIGHT -> "Light"
-                    ColorScheme.DARK -> "Dark"
+                    ColorScheme.SYSTEM -> tr("System")
+                    ColorScheme.LIGHT -> tr("Light")
+                    ColorScheme.DARK -> tr("Dark")
                 }
                 Chip(name, theme.scheme == it, { app.setTheme(it, theme.id) })
             }
@@ -269,16 +306,16 @@ private fun ProfileMenu(core: AppCore, profile: Profile, accounts: Accounts, nav
     val here = profile.serverId == accounts.active?.serverId && profile.userId == accounts.active?.userId
     MenuDialog(profile.name, onClose) { first ->
         if (here) {
-            MenuLine("Sign out", first, R.drawable.ic_log_out) {
+            MenuLine(tr("Sign out"), first, R.drawable.ic_log_out) {
                 onClose()
                 core.act { signOut() }
             }
         } else {
-            MenuLine(if (profile.signedIn) "Switch to this profile" else "Sign in", first, R.drawable.ic_user) {
+            MenuLine(if (profile.signedIn) tr("Switch to this profile") else tr("Sign in"), first, R.drawable.ic_user) {
                 onClose()
                 if (profile.signedIn) core.act { switchProfile(profile.serverId, profile.userId) } else navigator.signIn(profile.serverId)
             }
-            MenuLine("Forget this profile", icon = R.drawable.ic_trash2) {
+            MenuLine(tr("Forget this profile"), icon = R.drawable.ic_trash2) {
                 onClose()
                 core.act { forgetProfile(profile.serverId, profile.userId) }
             }
@@ -291,19 +328,19 @@ private fun ServerMenu(
     core: AppCore, server: Server, accounts: Accounts,
     onClose: () -> Unit, onEdit: () -> Unit, onLink: () -> Unit,
 ) = MenuDialog(server.label, onClose) { first ->
-    MenuLine("Change its addresses or name", first, R.drawable.ic_settings) {
+    MenuLine(tr("Change its addresses or name"), first, R.drawable.ic_settings) {
         onClose()
         onEdit()
     }
     if (accounts.unified && !server.isPrimary) {
         val linked = accounts.profiles.find { it.serverId == server.id && it.userId == server.linkedUser }
-        MenuLine(if (linked == null) "Add to the Unified Library" else "In the Unified Library as ${linked.name}", icon = R.drawable.ic_layers) {
+        MenuLine(if (linked == null) tr("Add to the Unified Library") else trf("In the Unified Library as {}", linked.name), icon = R.drawable.ic_layers) {
             onClose()
             onLink()
         }
     }
     if (!server.isPrimary) {
-        MenuLine("Remove this server", icon = R.drawable.ic_trash2) {
+        MenuLine(tr("Remove this server"), icon = R.drawable.ic_trash2) {
             onClose()
             core.act { removeServer(server.id) }
         }
@@ -313,20 +350,20 @@ private fun ServerMenu(
 /** Which profile adds a server's libraries. */
 @Composable
 private fun LinkMenu(core: AppCore, server: Server, accounts: Accounts, navigator: Navigator, onClose: () -> Unit) =
-    MenuDialog("${server.label} in the Unified Library", onClose) { first ->
+    MenuDialog(trf("{} in the Unified Library", server.label), onClose) { first ->
         val profiles = accounts.profiles.filter { it.serverId == server.id && it.signedIn }
         profiles.forEachIndexed { i, it ->
-            MenuLine("As ${it.name}", if (i == 0) first else Modifier, if (it.userId == server.linkedUser) R.drawable.ic_check else R.drawable.ic_user) {
+            MenuLine(trf("As {}", it.name), if (i == 0) first else Modifier, if (it.userId == server.linkedUser) R.drawable.ic_check else R.drawable.ic_user) {
                 onClose()
                 core.act { linkProfile(server.id, it.userId) }
             }
         }
-        MenuLine("Sign in with another profile", if (profiles.isEmpty()) first else Modifier, R.drawable.ic_plus) {
+        MenuLine(tr("Sign in with another profile"), if (profiles.isEmpty()) first else Modifier, R.drawable.ic_plus) {
             onClose()
             navigator.signIn(server.id, link = true)
         }
         if (server.linkedUser != null) {
-            MenuLine("Leave it out", icon = R.drawable.ic_x) {
+            MenuLine(tr("Leave it out"), icon = R.drawable.ic_x) {
                 onClose()
                 core.act { linkProfile(server.id, null) }
             }
@@ -338,15 +375,15 @@ private fun EditServer(core: AppCore, server: Server, onClose: () -> Unit) {
     var name by remember { mutableStateOf(server.name) }
     var address by remember { mutableStateOf(server.address) }
     var other by remember { mutableStateOf(server.otherAddress.orEmpty()) }
-    MenuDialog("Change ${server.label}", onClose) { first ->
+    MenuDialog(trf("Change {}", server.label), onClose) { first ->
         Column(Modifier.padding(horizontal = 12.dp), Arrangement.spacedBy(10.dp)) {
-            Field("Name", name, { name = it }, first.fillMaxWidth())
-            Field("Address", address, { address = it }, Modifier.fillMaxWidth())
-            Field("Second address, for home or away", other, { other = it }, Modifier.fillMaxWidth())
+            Field(tr("Name"), name, { name = it }, first.fillMaxWidth())
+            Field(tr("Address"), address, { address = it }, Modifier.fillMaxWidth())
+            Field(tr("Second address, for home or away"), other, { other = it }, Modifier.fillMaxWidth())
             val main = remember { FocusRequester() }
             Row(Modifier.fillMaxWidth().height(60.dp).downTo(main), Arrangement.End, Alignment.CenterVertically) {
-                PillButton("Cancel", onClose)
-                PillButton("Save", {
+                PillButton(tr("Cancel"), onClose)
+                PillButton(tr("Save"), {
                     onClose()
                     core.act {
                         editServer(server.id, address.trim(), other.trim(), name.trim())

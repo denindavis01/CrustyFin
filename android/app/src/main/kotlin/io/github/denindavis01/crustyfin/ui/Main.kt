@@ -64,6 +64,8 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import io.github.denindavis01.crustyfin.AppCore
+import io.github.denindavis01.crustyfin.core.Person
+import io.github.denindavis01.crustyfin.core.PersonKey
 import io.github.denindavis01.crustyfin.R
 import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.Card
@@ -74,6 +76,7 @@ import io.github.denindavis01.crustyfin.core.ItemKind
 import io.github.denindavis01.crustyfin.core.LibraryKind
 import io.github.denindavis01.crustyfin.core.ServerHealth
 import io.github.denindavis01.crustyfin.player.PlayOrder
+import io.github.denindavis01.crustyfin.tr
 import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 
@@ -102,6 +105,11 @@ import kotlinx.serialization.Serializable
     val key get() = ItemKey(serverId, userId, itemId, seriesId, seasonId)
 }
 
+/** A [PersonKey], with their picture from the title they were credited on. */
+@Serializable data class PersonRoute(val serverId: String, val personId: String, val name: String, val image: String? = null) {
+    val key get() = PersonKey(serverId, personId, name)
+}
+
 /** What a card's menu is about. */
 private class MenuFor(val card: Card, val section: HomeSection?)
 
@@ -112,6 +120,7 @@ class Navigator(private val nav: NavHostController, private val onPlay: (PlayOrd
 
     fun open(key: ItemKey) = nav.navigate(DetailsRoute(key))
     fun open(card: Card) = open(card.key)
+    fun open(person: Person) = person.key.run { nav.navigate(PersonRoute(serverId, personId, name, person.image)) }
     fun play(order: PlayOrder) = onPlay(order)
     fun openMenu(card: Card, section: HomeSection? = null) {
         menu = MenuFor(card, section)
@@ -151,7 +160,7 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
     val libraries by app.libraries.collectAsStateWithLifecycle()
     val entry by nav.currentBackStackEntryAsState()
     val here = entry?.destination
-    val isTop = here != null && !here.hasRoute<DetailsRoute>() && !here.hasRoute<SignInRoute>()
+    val isTop = here != null && listOf(DetailsRoute::class, PersonRoute::class, SignInRoute::class).none { here.hasRoute(it) }
     val libraryHere = entry?.takeIf { here?.hasRoute<LibraryRoute>() == true }?.toRoute<LibraryRoute>()
 
     fun isHere(route: Any) = when (route) {
@@ -175,6 +184,10 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
                 val key = at.toRoute<DetailsRoute>().key
                 DetailsScreen(viewModel { DetailsModel(core, key, at.savedStateHandle) })
             }
+            composable<PersonRoute> { at ->
+                val route = at.toRoute<PersonRoute>()
+                PersonScreen(viewModel { PersonModel(core, route.key, route.image) })
+            }
             composable<SignInRoute> { at ->
                 val route = at.toRoute<SignInRoute>()
                 SignInScreen(core, accounts, serverId = route.serverId, link = route.link, onDone = navigator::back)
@@ -189,10 +202,10 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
             Row(Modifier.fillMaxSize()) {
                 if (isTop) {
                     val places = buildList {
-                        add(Destination(R.drawable.ic_search, "Search", SearchRoute))
-                        add(Destination(R.drawable.ic_home, "Home", HomeRoute))
+                        add(Destination(R.drawable.ic_search, tr("Search"), SearchRoute))
+                        add(Destination(R.drawable.ic_home, tr("Home"), HomeRoute))
                         libraries.forEach { add(Destination(it.kind.icon(), it.name, LibraryRoute(it.id))) }
-                        add(Destination(R.drawable.ic_settings, "Settings", SettingsRoute))
+                        add(Destination(R.drawable.ic_settings, tr("Settings"), SettingsRoute))
                     }
                     Rail(rail, places, ::isHere, navigator::top)
                 }
@@ -204,10 +217,10 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
             Column(Modifier.fillMaxSize()) {
                 screens(Modifier.weight(1f).fillMaxWidth())
                 val places = listOf(
-                    Destination(R.drawable.ic_home, "Home", HomeRoute),
-                    Destination(R.drawable.ic_film, "Library", LibraryRoute()),
-                    Destination(R.drawable.ic_search, "Search", SearchRoute),
-                    Destination(R.drawable.ic_settings, "Settings", SettingsRoute),
+                    Destination(R.drawable.ic_home, tr("Home"), HomeRoute),
+                    Destination(R.drawable.ic_film, tr("Library"), LibraryRoute()),
+                    Destination(R.drawable.ic_search, tr("Search"), SearchRoute),
+                    Destination(R.drawable.ic_settings, tr("Settings"), SettingsRoute),
                 )
                 BottomBar(places, ::isHere, navigator::top)
             }
@@ -299,21 +312,21 @@ private fun CardMenu(core: AppCore, card: Card, section: HomeSection?, navigator
     val key = card.key
     val actions = buildList {
         add(Action(R.drawable.ic_play_filled, card.playName()) { navigator.play(PlayOrder(key)) })
-        add(Action(R.drawable.ic_info, "Details") { navigator.open(key) })
+        add(Action(R.drawable.ic_info, tr("Details")) { navigator.open(key) })
         val show = key.seriesId
         if (card.kind == ItemKind.EPISODE && show != null) {
-            add(Action(R.drawable.ic_tv, "Go to the show") { navigator.open(key.copy(itemId = show, seriesId = null, seasonId = null)) })
+            add(Action(R.drawable.ic_tv, tr("Go to the show")) { navigator.open(key.copy(itemId = show, seriesId = null, seasonId = null)) })
         }
-        add(Action(R.drawable.ic_check, if (card.played) "Mark as unwatched" else "Mark as watched") {
+        add(Action(R.drawable.ic_check, if (card.played) tr("Mark as unwatched") else tr("Mark as watched")) {
             core.act { setWatched(key, !card.played) }
         })
         val heart = if (card.favorite) R.drawable.ic_heart_filled else R.drawable.ic_heart
-        add(Action(heart, if (card.favorite) "Remove from favorites" else "Add to favorites") {
+        add(Action(heart, if (card.favorite) tr("Remove from favorites") else tr("Add to favorites")) {
             core.act { setFavorite(key, !card.favorite) }
         })
         if (section == HomeSection.CONTINUE_WATCHING || section == HomeSection.NEXT_UP) {
-            val row = if (section == HomeSection.NEXT_UP) "Next Up" else "Continue Watching"
-            add(Action(R.drawable.ic_x, "Remove from $row") { core.act { removeFromRow(key, section) } })
+            val name = if (section == HomeSection.NEXT_UP) tr("Remove from Next Up") else tr("Remove from Continue Watching")
+            add(Action(R.drawable.ic_x, name) { core.act { removeFromRow(key, section) } })
         }
     }
     MenuDialog(card.title, onClose) { first ->
@@ -326,7 +339,7 @@ private fun CardMenu(core: AppCore, card: Card, section: HomeSection?, navigator
     }
 }
 
-fun Card.playName() = if (progress == null) "Play" else "Resume"
+fun Card.playName() = if (progress == null) tr("Play") else tr("Resume")
 
 /** A short list to choose from. The part given `first` starts with the focus. */
 @Composable
@@ -422,7 +435,7 @@ fun BoxScope.Messages(core: AppCore) {
             if (id == null) {
                 Spacer(Modifier.width(8.dp))
             } else {
-                PillButton("Undo", {
+                PillButton(tr("Undo"), {
                     hide()
                     core.act { undo(id) }
                 }, Modifier.focusRequester(undo).onFocusChanged { undoFocused = it.isFocused }.onArrows { hide() })

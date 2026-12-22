@@ -7,6 +7,7 @@ import io.github.denindavis01.crustyfin.core.Card
 import io.github.denindavis01.crustyfin.core.NoHandle
 import io.github.denindavis01.crustyfin.core.NowPlaying
 import io.github.denindavis01.crustyfin.core.PlayChange
+import io.github.denindavis01.crustyfin.core.PlayCue
 import io.github.denindavis01.crustyfin.core.PlayMoment
 import io.github.denindavis01.crustyfin.core.PlayStream
 import io.github.denindavis01.crustyfin.core.PlayTrack
@@ -81,6 +82,7 @@ open class FakePlayback(val name: String = "a", private val start: Double = 0.0)
 
     override fun stay() {
         told += "stay"
+        if (now.cue is PlayCue.UpNext) now = PlayMoment(null, null, false)
         goesOn = false
     }
 

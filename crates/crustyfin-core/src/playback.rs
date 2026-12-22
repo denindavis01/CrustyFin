@@ -6,6 +6,7 @@ use reqwest::Url;
 use serde_json::{Value, json};
 
 use crate::host_policy::is_under;
+use crate::i18n::{tr, trf};
 use crate::normalizer::{build_stream_url_with_options, normalize_server_url, strip_url_api_key};
 use crate::reporter::PlayMethod;
 
@@ -197,12 +198,18 @@ pub fn choose_stream(
 ) -> anyhow::Result<VideoStream> {
     match answer["ErrorCode"].as_str().unwrap_or("") {
         "" => {}
-        "NotAllowed" => bail!("Your account isn't allowed to play this"),
-        "RateLimitExceeded" => bail!("The server's limit of streams for your account is reached"),
-        "NoCompatibleStream" => {
-            bail!("This device can't play this file, and the server can't convert it")
+        "NotAllowed" => bail!(tr("Your account isn't allowed to play this")),
+        "RateLimitExceeded" => {
+            bail!(tr(
+                "The server's limit of streams for your account is reached"
+            ))
         }
-        code => bail!("The server can't play this ({code})"),
+        "NoCompatibleStream" => {
+            bail!(tr(
+                "This device can't play this file, and the server can't convert it"
+            ))
+        }
+        code => bail!(trf("The server can't play this ({})", &[&code])),
     }
     let sources = answer["MediaSources"]
         .as_array()
@@ -211,15 +218,15 @@ pub fn choose_stream(
         .iter()
         .find(|s| s["Id"] == request.media_source_id.as_str())
         .or(sources.first())
-        .context("The server has no file for this title")?;
+        .context(tr("The server has no file for this title"))?;
     let (url, method) = if source["SupportsDirectPlay"] == true && !request.convert {
         let id = source["Id"].as_str().unwrap_or(&request.media_source_id);
         let url = build_stream_url_with_options(server_url, item_id, Some(id), false);
         (url, PlayMethod::DirectPlay)
     } else {
-        let raw = source["TranscodingUrl"].as_str().context(
+        let raw = source["TranscodingUrl"].as_str().context(tr(
             "This device can't play this file, and the server didn't offer to convert it",
-        )?;
+        ))?;
         (resolve_server_url(server_url, raw)?, PlayMethod::Transcode)
     };
     let mut subtitles = Vec::new();
@@ -282,13 +289,14 @@ pub fn resolve_server_url(server_url: &str, raw: &str) -> anyhow::Result<String>
     let path = raw.split(['?', '#']).next().unwrap_or("");
     ensure!(
         path.starts_with('/') && !path.starts_with("//") && !path.contains('\\'),
-        "The server sent an address that isn't its own"
+        tr("The server sent an address that isn't its own")
     );
     let base = normalize_server_url(server_url);
-    let url = Url::parse(&format!("{base}{raw}")).context("The server sent a broken address")?;
+    let url =
+        Url::parse(&format!("{base}{raw}")).context(tr("The server sent a broken address"))?;
     ensure!(
         is_under(&Url::parse(&base)?, &url),
-        "The server sent an address that isn't its own"
+        tr("The server sent an address that isn't its own")
     );
     Ok(strip_url_api_key(url.as_str()))
 }

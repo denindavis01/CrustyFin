@@ -8,6 +8,7 @@ use anyhow::{Context as _, bail};
 
 use super::{Events, ItemRef, LibraryStore, State, StoreEvent};
 use crate::federation;
+use crate::i18n::{tr, trf};
 use crate::library::{
     HomeRow, PoolView, PositionWrite, TICKS_PER_SECOND, UserChange, restore, row_title,
     send_positions, show_title, shows_of, take_where,
@@ -95,16 +96,16 @@ impl LibraryStore {
                 ))
             })
             .flatten()
-            .context("This title isn't on Continue Watching any more")?;
+            .context(tr("This title isn't on Continue Watching any more"))?;
         let sink = self.sink(generation);
         let results = send_positions(self.0.jf.clone(), writes, Some(&sink)).await;
         self.update_for(generation, |st, events| {
             let failed = failure(st, &results);
             if let Some((place, err)) = &failed {
                 // A copy that kept its resume point keeps the title on the row.
-                events.push(StoreEvent::error(format!(
-                    "Couldn't remove {} from Continue Watching{place}: {err}",
-                    removal.title
+                events.push(StoreEvent::error(trf(
+                    "Couldn't remove {} from Continue Watching{}: {}",
+                    &[&removal.title, place, err],
                 )));
                 st.put_back(removal.row, removal.taken);
                 st.rows_changed(events);
@@ -126,14 +127,14 @@ impl LibraryStore {
         self.update_for(generation, |st, events| {
             let named = st
                 .find(item)
-                .context("This show isn't on Next Up any more")?;
+                .context(tr("This show isn't on Next Up any more"))?;
             let shows = shows_of(named);
             let card = st
                 .lib
                 .next_up
                 .iter()
                 .find(|card| shows_of(card).iter().any(|s| shows.contains(s)))
-                .context("This show isn't on Next Up any more")?
+                .context(tr("This show isn't on Next Up any more"))?
                 .clone();
             let entries: Vec<HiddenNextUp> = federation::item_origins(&card)
                 .into_iter()
@@ -150,7 +151,7 @@ impl LibraryStore {
                 })
                 .collect();
             if entries.is_empty() {
-                bail!("This show can't be taken off Next Up");
+                bail!(tr("This show can't be taken off Next Up"));
             }
             for entry in &entries {
                 if !st.hidden.contains(entry) {
@@ -209,8 +210,9 @@ impl LibraryStore {
                 }
             }
             if let Some((place, err)) = failure(st, &results) {
-                events.push(StoreEvent::error(format!(
-                    "Couldn't put {title} back on Continue Watching{place}: {err}"
+                events.push(StoreEvent::error(trf(
+                    "Couldn't put {} back on Continue Watching{}: {}",
+                    &[&title, &place, &err],
                 )));
             }
         });
@@ -232,7 +234,7 @@ fn failure(st: &State, results: &Outcomes) -> Option<(String, String)> {
     let place = st
         .member(&write.server_id)
         .filter(|_| st.members.len() > 1)
-        .map(|m| format!(" on {}", m.tag.server_name))
+        .map(|m| trf(" on {}", &[&m.tag.server_name]))
         .unwrap_or_default();
     Some((place, err))
 }
@@ -265,7 +267,7 @@ impl State {
 
     fn offer_undo(&mut self, removal: RowRemoval, events: &mut Events) {
         events.push(StoreEvent::Toast {
-            message: format!("Removed {} from {}", removal.title, removal.row.name()),
+            message: trf("Removed {} from {}", &[&removal.title, &removal.row.name()]),
             is_error: false,
             undo: Some(removal.id),
         });

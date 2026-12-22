@@ -7,6 +7,7 @@ use anyhow::{Context as _, ensure};
 use super::{Epoch, ItemRef, LibraryStore, State};
 use crate::cues::{Cues, Moment};
 use crate::federation;
+use crate::i18n::tr;
 use crate::library::{TrackOverrides, UserChange, playback_selection, send_changes};
 use crate::models::{
     FederatedItemRef, JellyfinSession, MediaItem, MediaSourceItem, SourceKey, TrickplayInfo,
@@ -79,11 +80,13 @@ impl LibraryStore {
     pub async fn play(&self, request: &PlayRequest, caps: DeviceCaps) -> anyhow::Result<Playback> {
         ensure!(
             request.generation == self.generation(),
-            "Another profile was signed in meanwhile"
+            super::another_profile()
         );
         let (card, usual) = {
             let st = self.lock();
-            let card = st.find(&request.item).context("Open this title again")?;
+            let card = st
+                .find(&request.item)
+                .context(tr("Open this title again"))?;
             let card = st.full_card(card);
             (card.clone(), st.first_source(card, &request.item))
         };
@@ -121,7 +124,7 @@ impl LibraryStore {
                     .flatten()
                     .find(|s| s.matches(&key))
             })
-            .context("There is no file to play")?
+            .context(tr("There is no file to play"))?
             .clone();
         let prefs = self.media_prefs();
         let choice = playback_selection(
@@ -207,10 +210,7 @@ impl LibraryStore {
             .playback_info(url, item_id, &body, token)
             .await
             .inspect_err(|err| self.sink(generation).report(server_id, err))?;
-        ensure!(
-            generation == self.generation(),
-            "Another profile was signed in meanwhile"
-        );
+        ensure!(generation == self.generation(), super::another_profile());
         choose_stream(url, item_id, request, &answer)
     }
 
@@ -524,7 +524,7 @@ impl Playback {
 
     /// Get the next episode ready, in the version being watched when it has that too.
     pub async fn play_next(&self) -> anyhow::Result<Playback> {
-        let next = self.next().context("There is no next episode")?;
+        let next = self.next().context(tr("There is no next episode"))?;
         let same = matching_source(
             &self.source,
             next.media_sources.as_deref().unwrap_or_default(),

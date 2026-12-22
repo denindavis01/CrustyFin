@@ -38,6 +38,7 @@ import io.github.denindavis01.crustyfin.core.MediaLibrary
 import io.github.denindavis01.crustyfin.core.LibraryQuery
 import io.github.denindavis01.crustyfin.core.SortBy
 import io.github.denindavis01.crustyfin.core.WatchFilter
+import io.github.denindavis01.crustyfin.tr
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -128,12 +129,12 @@ class LibraryModel(private val core: AppCore, libraryId: String?) : ViewModel() 
 
 val SortBy.label
     get() = when (this) {
-        SortBy.TITLE -> "Title (A–Z)"
-        SortBy.TITLE_DESCENDING -> "Title (Z–A)"
-        SortBy.SCORE -> "Highest rated"
-        SortBy.NEWEST -> "Newest"
-        SortBy.OLDEST -> "Oldest"
-        SortBy.LONGEST -> "Longest"
+        SortBy.TITLE -> tr("Title (A–Z)")
+        SortBy.TITLE_DESCENDING -> tr("Title (Z–A)")
+        SortBy.SCORE -> tr("Highest rated")
+        SortBy.NEWEST -> tr("Newest")
+        SortBy.OLDEST -> tr("Oldest")
+        SortBy.LONGEST -> tr("Longest")
     }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -185,8 +186,8 @@ fun LibraryScreen(model: LibraryModel, libraries: List<MediaLibrary>) {
     when {
         listing == null || (listing.total == 0 && listing.loading) -> Loading()
         listing.total == 0 -> Notice(
-            if (query.filter == WatchFilter.FAVORITES) "No favorites here" else "Nothing to show",
-            "No title in this library matches.",
+            if (query.filter == WatchFilter.FAVORITES) tr("No favorites here") else tr("Nothing to show"),
+            tr("No title in this library matches."),
             Modifier.padding(top = 120.dp),
         )
     }
@@ -200,7 +201,7 @@ private fun LibraryHeader(model: LibraryModel, libraries: List<MediaLibrary>) {
     Column(Modifier.statusBarsPadding().padding(top = sizes.topMargin), Arrangement.spacedBy(10.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Bottom) {
             Label(listing?.name ?: libraries.find { it.id == query.libraryId }?.name.orEmpty(), style = fonts.title)
-            listing?.let { Label(if (it.total == 1) "1 title" else "${it.total} titles", Modifier.padding(bottom = 3.dp), fonts.small, colors.textMuted) }
+            listing?.let { Label(titleCount(it.total), Modifier.padding(bottom = 3.dp), fonts.small, colors.textMuted) }
         }
         // A TV lists the libraries in its side menu.
         if (!sizes.isTv && libraries.size > 1) {
@@ -214,9 +215,9 @@ private fun LibraryHeader(model: LibraryModel, libraries: List<MediaLibrary>) {
             item { Chip(query.sort.label, false, { sorting = true }, icon = R.drawable.ic_arrow_up_down) }
             items(WatchFilter.entries) {
                 val name = when (it) {
-                    WatchFilter.ALL -> "All"
-                    WatchFilter.UNWATCHED -> "Unwatched"
-                    WatchFilter.FAVORITES -> "Favorites"
+                    WatchFilter.ALL -> tr("All")
+                    WatchFilter.UNWATCHED -> tr("Unwatched")
+                    WatchFilter.FAVORITES -> tr("Favorites")
                 }
                 Chip(name, query.filter == it, { model.change(query.copy(filter = it)) })
             }
@@ -224,13 +225,13 @@ private fun LibraryHeader(model: LibraryModel, libraries: List<MediaLibrary>) {
         val genres = listing?.genres.orEmpty()
         if (genres.isNotEmpty()) {
             ChipRow {
-                item { Chip("All genres", query.genre == null, { model.change(query.copy(genre = null)) }) }
+                item { Chip(tr("All genres"), query.genre == null, { model.change(query.copy(genre = null)) }) }
                 items(genres) { Chip(it, query.genre == it, { model.change(query.copy(genre = it)) }) }
             }
         }
     }
     if (sorting) {
-        MenuDialog("Sort by", { sorting = false }) { first ->
+        MenuDialog(tr("Sort by"), { sorting = false }) { first ->
             SortBy.entries.forEach {
                 MenuLine(it.label, if (it == query.sort) first else Modifier, if (it == query.sort) R.drawable.ic_check else null) {
                     sorting = false

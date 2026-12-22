@@ -9,6 +9,7 @@ use anyhow::{Context as _, bail, ensure};
 
 use super::{Health, LibraryStore, State, StoreEvent};
 use crate::cache::server_endpoint_id;
+use crate::i18n::{tr, trf};
 use crate::jellyfin::{JellyfinAuthResponse, QuickConnectState};
 use crate::library::{linked_profile, server_display_label};
 use crate::models::{
@@ -137,10 +138,9 @@ impl LibraryStore {
             Some(server) => cache.update_server_by_id(&server.id, &candidate, &found.info.id),
             None => cache.upsert_server_endpoints(&candidate, Some(&found.info.id), false),
         }
-        .context(
-            "Could not save this server. Check for duplicate addresses or a different server \
-             identity.",
-        )?;
+        .context(tr(
+            "Could not save this server. Check its identity and addresses.",
+        ))?;
         let loads = self.update(|st, events| {
             let signed_in_here = existing.is_some_and(|s| st.is_signed_in_to(&s));
             if signed_in_here && let Some(session) = &mut st.active {
@@ -176,8 +176,10 @@ impl LibraryStore {
                     ensure!(
                         !server_urls_equal(&known, address)
                             || path(&known).ok() == path(address).ok(),
-                        "This address differs from {}'s only in upper and lower case",
-                        server.name
+                        trf(
+                            "This address differs from {}'s only in upper and lower case",
+                            &[&server.name],
+                        )
                     );
                 }
             }
@@ -191,7 +193,7 @@ impl LibraryStore {
         self.0
             .cache
             .remove_server(&server.id)
-            .context("Could not remove this server")?;
+            .context(tr("Could not remove this server"))?;
         let loads = self.update(|st, events| {
             if st.is_signed_in_to(&server) {
                 self.forget_active(st, events);
@@ -270,7 +272,9 @@ impl LibraryStore {
             }
             tokio::time::sleep(QUICK_CONNECT_POLL).await;
         }
-        bail!("The Quick Connect code expired. Start again for a new one.")
+        bail!(tr(
+            "The Quick Connect code expired. Start again for a new one."
+        ))
     }
 
     async fn signed_in(
@@ -295,10 +299,7 @@ impl LibraryStore {
             local_url,
             remote_url,
         };
-        ensure!(
-            self.generation() == generation,
-            "Another profile was signed in meanwhile"
-        );
+        ensure!(self.generation() == generation, super::another_profile());
         let store = self.clone();
         let server = server.clone();
         tokio::task::spawn_blocking(move || {
@@ -325,7 +326,7 @@ impl LibraryStore {
             name: session
                 .server_name
                 .clone()
-                .unwrap_or_else(|| "Jellyfin Server".to_owned()),
+                .unwrap_or_else(|| tr("Jellyfin Server").to_owned()),
             url: session.server_url.clone(),
             local_url: session.local_url.clone(),
             remote_url: session.remote_url.clone(),
@@ -337,7 +338,9 @@ impl LibraryStore {
         };
         let saved = cache
             .upsert_server_endpoints(&server, session.server_id.as_deref(), true)
-            .context("Could not verify the saved server. Check its addresses.")?;
+            .context(tr(
+                "Could not verify the saved server. Check its addresses.",
+            ))?;
         session.server_name = Some(saved.name);
         session.local_url = saved.local_url;
         session.remote_url = saved.remote_url;
@@ -351,7 +354,7 @@ impl LibraryStore {
                 session.server_id.as_deref(),
                 session.primary_image_tag.as_deref(),
             )
-            .context("Could not save the signed-in profile")?;
+            .context(tr("Could not save the signed-in profile"))?;
         self.update(|st, _| self.read_accounts(st));
         Ok(session)
     }
@@ -362,7 +365,7 @@ impl LibraryStore {
         self.0
             .cache
             .set_active_session(Some(&session))
-            .context("Could not save the signed-in profile")?;
+            .context(tr("Could not save the signed-in profile"))?;
         let loads = self.update(|st, events| {
             self.clear_content(st, events);
             st.active = Some(session);
@@ -379,7 +382,7 @@ impl LibraryStore {
     pub fn switch_profile(&self, server_id: &str, user_id: &str) -> anyhow::Result<()> {
         let server = self.server(server_id)?;
         let mut session = linked_profile(&self.profiles(), &server, user_id)
-            .context("Sign in to this profile again")?
+            .context(tr("Sign in to this profile again"))?
             .clone();
         (session.local_url, session.remote_url) = server.normalized_endpoints();
         self.activate(session)
@@ -392,11 +395,11 @@ impl LibraryStore {
         let profile = profiles
             .iter()
             .find(|p| p.user_id == user_id && server.matches_url(&p.server_url))
-            .context("This profile isn't saved any more")?;
+            .context(tr("This profile isn't saved any more"))?;
         self.0
             .cache
             .delete_profile(Some(&profile.server_url), user_id)
-            .context("Could not remove this profile")?;
+            .context(tr("Could not remove this profile"))?;
         let loads = self.update(|st, events| self.accounts_changed(st, false, events));
         self.run_loads(loads);
         Ok(())
@@ -424,7 +427,7 @@ impl LibraryStore {
             .cache
             .delete_profile(Some(&session.server_url), &session.user_id);
         self.update(|st, events| self.forget_active(st, events));
-        deleted.context("Could not remove the saved sign-in from this device")
+        deleted.context(tr("Could not remove the saved sign-in from this device"))
     }
 
     pub fn set_unified_library(&self, enabled: bool) -> anyhow::Result<()> {
@@ -441,12 +444,12 @@ impl LibraryStore {
         self.change_links(in_use, |links, st| {
             ensure!(
                 !st.is_signed_in_to(&server),
-                "The signed-in server always takes part"
+                tr("The signed-in server always takes part")
             );
             links.members.retain(|m| m.server_id != server.id);
             if let Some(user_id) = user_id {
                 linked_profile(&st.profiles, &server, user_id)
-                    .context("Sign in to this profile again")?;
+                    .context(tr("Sign in to this profile again"))?;
                 links.members.push(FederationMember {
                     server_id: server.id.clone(),
                     server_url: normalize_server_url(&server.url),
@@ -466,13 +469,29 @@ impl LibraryStore {
         })
     }
 
+    /// How the Unified Library puts titles together: all libraries of a kind in one tab, and only
+    /// the best copy of each title.
+    pub fn set_combining(&self, by_kind: bool, best_only: bool) -> anyhow::Result<()> {
+        let in_use = self.unified_library().enabled;
+        self.change_links(in_use, |links, _| {
+            links.combine_libraries_by_type = by_kind;
+            links.best_copy_only = best_only;
+            Ok(())
+        })
+    }
+
     fn change_links(
         &self,
         reload: bool,
         change: impl FnOnce(&mut FederationSettings, &State) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let loads = self.update(|st, events| {
-            let user = st.active.as_ref().context("Sign in first")?.user_id.clone();
+            let user = st
+                .active
+                .as_ref()
+                .context(super::sign_in_first())?
+                .user_id
+                .clone();
             let mut links = st.links.clone();
             change(&mut links, st)?;
             if links == st.links {
@@ -481,7 +500,7 @@ impl LibraryStore {
             self.0
                 .cache
                 .set_federation_settings(&st.primary_id, &user, &links)
-                .context("Could not save Unified Library settings")?;
+                .context(tr("Could not save Unified Library settings"))?;
             st.links = links;
             st.apply_copy_choice();
             anyhow::Ok(if reload {
@@ -515,9 +534,9 @@ impl LibraryStore {
 
     fn forget_active(&self, st: &mut State, events: &mut Vec<StoreEvent>) {
         if self.0.cache.set_active_session(None).is_err() {
-            events.push(StoreEvent::error(
+            events.push(StoreEvent::error(tr(
                 "Could not remove the saved sign-in from this device",
-            ));
+            )));
         }
         st.active = None;
         st.expired = false;
@@ -532,7 +551,7 @@ impl LibraryStore {
             .iter()
             .find(|s| s.id == server_id)
             .cloned()
-            .context("This server isn't saved any more")
+            .context(tr("This server isn't saved any more"))
     }
 
     /// The address where `server` answers as itself, and its identity. A password is only sent
@@ -543,7 +562,7 @@ impl LibraryStore {
             .0
             .cache
             .jellyfin_id(server)
-            .context("Could not read the saved server identity")?;
+            .context(tr("Could not read the saved server identity"))?;
         let found = self
             .0
             .jf

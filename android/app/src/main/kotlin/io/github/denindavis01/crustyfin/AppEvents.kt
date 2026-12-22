@@ -4,6 +4,7 @@ import android.util.Log
 import io.github.denindavis01.crustyfin.core.CoreEvent
 import io.github.denindavis01.crustyfin.core.CoreEvents
 import io.github.denindavis01.crustyfin.core.CoreException
+import io.github.denindavis01.crustyfin.tr
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
@@ -57,4 +58,4 @@ class AppEvents : CoreEvents {
 }
 
 /** The core writes its errors for people; anything else is a fault in the app. */
-fun Throwable.forPeople(): String = (this as? CoreException.Failed)?.detail ?: "Something went wrong"
+fun Throwable.forPeople(): String = (this as? CoreException.Failed)?.detail ?: tr("Something went wrong")

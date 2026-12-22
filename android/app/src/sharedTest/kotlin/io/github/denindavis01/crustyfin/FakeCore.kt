@@ -3,6 +3,7 @@ package io.github.denindavis01.crustyfin
 import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.Card
 import io.github.denindavis01.crustyfin.core.CardRow
+import io.github.denindavis01.crustyfin.core.Choice
 import io.github.denindavis01.crustyfin.core.CoreEvent
 import io.github.denindavis01.crustyfin.core.CoreException
 import io.github.denindavis01.crustyfin.core.CrustyCoreInterface
@@ -12,13 +13,20 @@ import io.github.denindavis01.crustyfin.core.ErrorKind
 import io.github.denindavis01.crustyfin.core.Facts
 import io.github.denindavis01.crustyfin.core.Home
 import io.github.denindavis01.crustyfin.core.HomeSection
+import io.github.denindavis01.crustyfin.core.HomeSettings
 import io.github.denindavis01.crustyfin.core.ItemKey
 import io.github.denindavis01.crustyfin.core.ItemKind
+import io.github.denindavis01.crustyfin.core.Language
+import io.github.denindavis01.crustyfin.core.LanguageChoice
 import io.github.denindavis01.crustyfin.core.LibraryKind
 import io.github.denindavis01.crustyfin.core.LibraryPart
 import io.github.denindavis01.crustyfin.core.LibraryQuery
 import io.github.denindavis01.crustyfin.core.MediaLibrary
+import io.github.denindavis01.crustyfin.core.Person
+import io.github.denindavis01.crustyfin.core.PersonKey
+import io.github.denindavis01.crustyfin.core.PersonPage
 import io.github.denindavis01.crustyfin.core.Playback
+import io.github.denindavis01.crustyfin.core.PlaybackSettings
 import io.github.denindavis01.crustyfin.core.Profile
 import io.github.denindavis01.crustyfin.core.SearchResults
 import io.github.denindavis01.crustyfin.core.Server
@@ -44,8 +52,14 @@ fun card(id: String, progress: Float? = null) = Card(
 
 val NoFacts = Facts("", null, null, null, null, null, null, emptyList(), null, null)
 
+val Someone = Person(PersonKey("server", "someone", "Ana Someone"), "Lead", null)
+val Director = Person(PersonKey("server", "director", "Dee Director"), null, null)
+
 fun details(id: String, season: String? = null, more: Boolean = false) =
-    Details(card(id), NoFacts, null, null, emptyList(), emptyList(), null, emptyList(), season, emptyList(), more, 7uL)
+    Details(
+        card(id), NoFacts, null, null, directors = listOf(Director), writers = emptyList(), cinematographers = emptyList(), cast = listOf(Someone),
+        versions = emptyList(), version = null, seasons = emptyList(), season = season, episodes = emptyList(), moreCopies = more, generation = 7uL,
+    )
 
 /** A core with one server, one library of movies and a few of them half watched. */
 open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : CrustyCoreInterface by Nothing {
@@ -65,7 +79,7 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
     override suspend fun accounts() = Accounts(
         profile, false,
         listOf(Server("server", "Server", "Server", "http://10.0.2.2:1", null, true, null, ServerHealth.ONLINE)),
-        listOf(profile), false, false, false,
+        listOf(profile), unified = false, syncWatched = false, syncFavorites = false, combineByKind = false, bestCopyOnly = false,
     )
 
     override suspend fun libraries() = listOf(MediaLibrary("movies", "Movies", LibraryKind.MOVIES))
@@ -76,7 +90,7 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
             CardRow(HomeSection.CONTINUE_WATCHING, "Continue Watching", watching.toList()),
             CardRow(HomeSection.RECENT_MOVIES, "Recently Added Movies", movies.take(20)),
         ).filter { it.cards.isNotEmpty() },
-        false,
+        cardScale = 1f, loading = false,
     )
 
     override suspend fun library(query: LibraryQuery, offset: UInt, limit: UInt): LibraryPart? {
@@ -92,6 +106,29 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
     override suspend fun knownDetails(item: ItemKey): Details? = details(item.itemId)
 
     override suspend fun details(item: ItemKey, season: String?, merged: Boolean) = details(item.itemId, season)
+
+    override suspend fun person(person: PersonKey) = PersonPage("Born 12 March 1970", "", movies.take(8))
+
+    override suspend fun knownPerson(person: PersonKey): PersonPage? = person(person)
+
+    var languageChosen: String? = null
+
+    /** French has one text here. */
+    override suspend fun language(device: String): Language {
+        val texts = if ((languageChosen ?: device) == "fr") mapOf("Home" to "Accueil") else emptyMap()
+        return Language(languageChosen, listOf(LanguageChoice("en", "English"), LanguageChoice("fr", "Français")), texts)
+    }
+
+    override suspend fun setLanguage(code: String?) {
+        languageChosen = code
+    }
+
+    override suspend fun homeSettings() = HomeSettings(emptyList(), 100u)
+
+    override suspend fun playbackSettings(): PlaybackSettings {
+        val one = Choice(listOf("One", "Two"), 0u)
+        return PlaybackSettings(one, one, one, skipIntros = false, playNext = true, one, one, one)
+    }
 
     var playback = FakePlayback()
 

@@ -15,6 +15,7 @@ import io.github.denindavis01.crustyfin.core.CoreConfig
 import io.github.denindavis01.crustyfin.core.CrustyCore
 import io.github.denindavis01.crustyfin.core.CrustyCoreInterface
 import io.github.denindavis01.crustyfin.player.PlayOrder
+import java.util.Locale
 import java.util.UUID
 import kotlin.random.Random
 import kotlin.random.nextULong
@@ -96,6 +97,7 @@ private fun Context.coreConfig() = CoreConfig(
     dataDir = noBackupFilesDir.resolve("core").path,
     appVersion = BuildConfig.VERSION_NAME,
     deviceName = deviceName(),
+    language = Locale.getDefault().language,
     installSeed = UUID.randomUUID().toString(),
     launchSeed = Random.nextULong(),
     allowedHosts = BuildConfig.TEST_SERVERS.takeIf { it.isNotEmpty() }?.split(","),

@@ -7,6 +7,7 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isFocused
@@ -82,11 +83,17 @@ class PlayerTest {
         rule.waitForIdle()
     }
 
-    private fun focusIsOn(name: String) = rule.waitUntil("the focus is on $name", 5_000) {
-        rule.onAllNodes(isFocused() and (hasContentDescription(name) or hasText(name))).fetchSemanticsNodes().isNotEmpty()
+    private fun focusIsOn(name: String) = try {
+        rule.waitUntil(5_000) {
+            rule.onAllNodes(isFocused() and (hasContentDescription(name) or hasText(name))).fetchSemanticsNodes().isNotEmpty()
+        }
+    } catch (e: Throwable) {
+        fun named(which: SemanticsMatcher) = rule.onAllNodes(which).fetchSemanticsNodes().map { it.config.toString() }
+        throw AssertionError("The focus should be on $name, but is on ${named(isFocused())}. It is there: ${named(hasText(name))}", e)
     }
 
-    private fun gone(name: String) = rule.waitUntil("$name is gone", 5_000) {
+    // An emulator can take longer than the test's own clock says.
+    private fun gone(name: String) = rule.waitUntil("$name is gone", 15_000) {
         rule.onAllNodes(hasContentDescription(name) or hasText(name)).fetchSemanticsNodes().isEmpty()
     }
 
@@ -190,7 +197,6 @@ class PlayerTest {
         press(Key.DirectionRight)
         focusIsOn("Not now")
         assertEquals(emptyList<String>(), engine.told)
-        playback.now = PlayMoment(null, null, false)
         press(Key.DirectionCenter)
         gone("Not now")
         assertEquals("stay", playback.told.last())

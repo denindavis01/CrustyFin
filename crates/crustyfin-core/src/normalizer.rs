@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::models::{
     CastMember, LiveStreamInfo, LiveTvChannel, LiveTvProgram, MediaItem, MediaSourceItem,
     MediaStreamTrack, SeasonItem,
@@ -28,29 +29,29 @@ pub fn normalize_server_url(raw: &str) -> String {
 pub fn validate_and_normalize_server_url(raw: &str) -> Result<String, String> {
     let normalized = normalize_server_url(raw);
     if normalized.is_empty() {
-        return Err("Server URL cannot be empty".to_string());
+        return Err(tr("Server URL cannot be empty").to_string());
     }
     if normalized.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("Server URL must not contain whitespace or control characters".to_string());
+        return Err(tr("Server URL must not contain whitespace or control characters").to_string());
     }
-    let parsed = url::Url::parse(&normalized).map_err(|e| format!("Invalid server URL: {}", e))?;
+    let parsed = url::Url::parse(&normalized).map_err(|e| trf("Invalid server URL: {}", &[&e]))?;
     match parsed.scheme() {
         "http" | "https" => {}
         other => {
-            return Err(format!(
+            return Err(trf(
                 "Unsupported URL scheme '{}'; use http:// or https://",
-                other
+                &[&other],
             ));
         }
     }
     let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
-        return Err("Server URL must include a hostname or IP address".to_string());
+        return Err(tr("Server URL must include a hostname or IP address").to_string());
     };
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Server URL must not include embedded credentials".to_string());
+        return Err(tr("Server URL must not include embedded credentials").to_string());
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err("Server URL must not contain query parameters or fragments".to_string());
+        return Err(tr("Server URL must not contain query parameters or fragments").to_string());
     }
     let path = parsed.path().trim_end_matches('/');
     let mut out = format!("{}://{}", parsed.scheme(), host);
@@ -83,7 +84,7 @@ pub fn validate_dual_endpoints(
         std::mem::swap(&mut first, &mut second);
     }
     if first.is_empty() {
-        return Err("Enter the server's address".to_string());
+        return Err(tr("Enter the server's address").to_string());
     }
     if !second.is_empty() && !is_probable_local_url(&first) && is_probable_local_url(&second) {
         std::mem::swap(&mut first, &mut second);

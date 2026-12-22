@@ -158,7 +158,7 @@ def setup_one(key):
                       library_options(MEDIA / folder, kinds), token), f"add {name}")
     must(call("POST", base + "/Library/Refresh", token=token), "scan")
 
-    want = {"Movie": sum(1 for _ in (MEDIA / "movies").iterdir()), "Episode": 2}
+    want = {"Movie": sum(1 for _ in (MEDIA / "movies").iterdir()), "Episode": sum(1 for _ in (MEDIA / "shows").rglob("*.mkv"))}
     deadline = time.time() + 120
     trickplay_runs = 0
     while True:

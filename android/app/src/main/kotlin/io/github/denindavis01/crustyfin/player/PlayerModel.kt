@@ -19,6 +19,7 @@ import io.github.denindavis01.crustyfin.core.PlaybackInterface
 import io.github.denindavis01.crustyfin.core.SeekPicture
 import io.github.denindavis01.crustyfin.core.VersionKey
 import io.github.denindavis01.crustyfin.forPeople
+import io.github.denindavis01.crustyfin.tr
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -224,7 +225,7 @@ class PlayerModel(
             away -> broken = true
             trouble == Trouble.CONNECTION -> offerRetry()
             trouble == Trouble.SUBTITLES -> scope.launch {
-                core.events.say("The subtitles didn't load", isError = true)
+                core.events.say(tr("The subtitles didn't load"), isError = true)
                 pick(stream?.audio, null, drawn = false).join()
                 if (stream?.subtitle == null) engine.retry() else offerRetry()
             }
@@ -234,7 +235,7 @@ class PlayerModel(
                     val at = engine.position
                     trying({
                         val other = core.ask { playback.convert(at.secs()) }
-                        if (other == null) fail("This device can't play this video") else open(other, at)
+                        if (other == null) fail(tr("This device can't play this video")) else open(other, at)
                     }, ::fail)
                 }
             }
@@ -242,7 +243,7 @@ class PlayerModel(
     }
 
     private fun offerRetry() {
-        problem = Problem("The server stopped sending the video") {
+        problem = Problem(tr("The server stopped sending the video")) {
             problem = null
             waiting = true
             engine.retry()

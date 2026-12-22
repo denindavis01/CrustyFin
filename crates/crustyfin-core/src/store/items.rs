@@ -5,6 +5,7 @@ use anyhow::{Context as _, ensure};
 
 use super::{Events, Health, ItemRef, LibraryStore, PlaybackCopy, State, StoreEvent};
 use crate::federation;
+use crate::i18n::{tr, trf};
 use crate::library::{
     UserChange, ViewCategory, classify_library, combine, search_items, send_changes,
 };
@@ -62,7 +63,9 @@ impl LibraryStore {
     pub async fn load_tab(&self, view_id: &str) -> anyhow::Result<()> {
         let (view, epoch) = {
             let st = self.lock();
-            let view = st.view(view_id).context("This library isn't available")?;
+            let view = st
+                .view(view_id)
+                .context(tr("This library isn't available"))?;
             if !st.needs_own_request(view) || st.tabs.contains_key(view_id) {
                 return Ok(());
             }
@@ -188,7 +191,7 @@ impl LibraryStore {
                 .into_iter()
                 .chain(&copies)
                 .find(|o| pool.get(Some(&o.server_id)).is_some())
-                .context("The servers this title is on aren't connected")?;
+                .context(tr("The servers this title is on aren't connected"))?;
             asked.id = copy.item_id.clone();
             asked.origin_server_id = Some(copy.server_id.clone());
             asked.origin_server_name = Some(copy.server_name.clone());
@@ -210,7 +213,7 @@ impl LibraryStore {
             st.remember_page(page.clone());
             page
         })
-        .context("Another profile was signed in meanwhile")
+        .context(super::another_profile())
     }
 
     /// Switch a show's page to another season.
@@ -220,12 +223,12 @@ impl LibraryStore {
             .lock()
             .page(item)
             .cloned()
-            .context("Open the show again")?;
+            .context(tr("Open the show again"))?;
         let chosen = page
             .seasons
             .iter()
             .find(|s| s.key() == season)
-            .context("This season isn't listed any more")?;
+            .context(tr("This season isn't listed any more"))?;
         let (pool, _) = self.pool();
         page.episodes = pool
             .fetch_merged_episodes(
@@ -236,7 +239,7 @@ impl LibraryStore {
             .await?;
         page.season = Some(season.to_owned());
         self.update_for(generation, |st, _| st.remember_page(page.clone()))
-            .context("Another profile was signed in meanwhile")?;
+            .context(super::another_profile())?;
         Ok(page)
     }
 
@@ -288,7 +291,7 @@ impl LibraryStore {
         });
         if pool.get(Some(&item.server_id)).is_none() {
             self.update(|_, events| {
-                events.push(StoreEvent::error("This version's server is offline"));
+                events.push(StoreEvent::error(tr("This version's server is offline")));
             });
             return;
         }
@@ -304,15 +307,16 @@ impl LibraryStore {
                 }
             }
             events.push(if saved < total {
-                StoreEvent::error(format!(
-                    "Updated {saved} of {total} copies. Check server connections and sign-ins."
+                StoreEvent::error(trf(
+                    "Updated {} of {} copies. Check server connections and sign-ins.",
+                    &[&saved, &total],
                 ))
             } else {
                 StoreEvent::info(match change {
-                    UserChange::Watched(true) => "Marked as watched",
-                    UserChange::Watched(false) => "Marked as unwatched",
-                    UserChange::Favorite(true) => "Added to favorites",
-                    UserChange::Favorite(false) => "Removed from favorites",
+                    UserChange::Watched(true) => tr("Marked as watched"),
+                    UserChange::Watched(false) => tr("Marked as unwatched"),
+                    UserChange::Favorite(true) => tr("Added to favorites"),
+                    UserChange::Favorite(false) => tr("Removed from favorites"),
                     UserChange::Progress(_) => return,
                 })
             });
@@ -329,13 +333,10 @@ impl LibraryStore {
         generation: u64,
     ) -> anyhow::Result<PlaybackCopy> {
         let (pool, current) = self.pool();
-        ensure!(
-            generation == current,
-            "Another profile was signed in meanwhile"
-        );
+        ensure!(generation == current, super::another_profile());
         let (item, session) = pool
             .playback_target(card, source)
-            .context("The server this version is on isn't connected")?;
+            .context(tr("The server this version is on isn't connected"))?;
         let source = item
             .media_sources
             .iter()
@@ -458,6 +459,7 @@ impl State {
         ]
         .into_iter()
         .chain(self.tabs.values_mut())
+        .chain(self.people.iter_mut().map(|(_, page)| &mut page.titles))
         {
             for item in list {
                 change.apply_to(item, server, id);

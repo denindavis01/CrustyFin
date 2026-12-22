@@ -1,6 +1,8 @@
 //! What the screens are given, made from the core's own types. Cards carry only what a card shows:
 //! a library can have thousands.
 
+use crustyfin_core::credits::{born_line, credits};
+use crustyfin_core::i18n::{tr, trf};
 use crustyfin_core::library::{
     CatalogFilterMode, CatalogSortBy, HomeRow, ViewCategory, classify_library,
     landscape_thumbnail_urls,
@@ -10,7 +12,7 @@ use crustyfin_core::models::{
     SeasonItem, SourceKey,
 };
 use crustyfin_core::normalizer::{build_user_avatar_url, normalize_server_url};
-use crustyfin_core::store::{DetailsPage, Health, ItemRef, ServerRow, StoreEvent};
+use crustyfin_core::store::{self, DetailsPage, Health, ItemRef, PersonRef, ServerRow, StoreEvent};
 
 /// Which title, on which server. It survives the app being closed, so screens keep it.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -141,7 +143,7 @@ pub(crate) fn episode_number(item: &MediaItem) -> Option<String> {
 
 fn server_badge(item: &MediaItem) -> Option<String> {
     match item.server_count() {
-        n if n > 1 => Some(format!("{n} servers")),
+        n if n > 1 => Some(trf("{} servers", &[&n])),
         _ => item.origin_server_name.clone().filter(|s| !s.is_empty()),
     }
 }
@@ -241,12 +243,12 @@ impl HomeSection {
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Self::Spotlight => "Spotlight",
-            Self::ContinueWatching => "Continue Watching",
-            Self::RecentMovies => "Recently Added Movies",
-            Self::RecentShows => "Recently Added Shows",
-            Self::Recent => "Recently Added",
-            Self::NextUp => "Next Up",
+            Self::Spotlight => tr("Spotlight"),
+            Self::ContinueWatching => tr("Continue Watching"),
+            Self::RecentMovies => tr("Recently Added Movies"),
+            Self::RecentShows => tr("Recently Added Shows"),
+            Self::Recent => tr("Recently Added"),
+            Self::NextUp => tr("Next Up"),
         }
     }
 }
@@ -263,6 +265,8 @@ pub struct Home {
     pub spotlight: Vec<Spotlight>,
     /// The rows this profile wants, in its order, without the empty ones.
     pub rows: Vec<CardRow>,
+    /// How big the rows' cards are; 1 is the usual size.
+    pub card_scale: f32,
     /// A server may still add to it.
     pub loading: bool,
 }
@@ -273,6 +277,13 @@ pub struct HomeSectionChoice {
     pub section: HomeSection,
     pub title: String,
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct HomeSettings {
+    pub sections: Vec<HomeSectionChoice>,
+    /// The size of the cards in Home's rows, from 50 to 130.
+    pub card_percent: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -376,11 +387,49 @@ pub struct SearchResults {
     pub loading: bool,
 }
 
+/// Someone credited on a title. Like [`ItemKey`], screens keep it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PersonKey {
+    /// The server of the title they were credited on.
+    pub server_id: String,
+    pub person_id: String,
+    pub name: String,
+}
+
+impl From<PersonKey> for PersonRef {
+    fn from(k: PersonKey) -> Self {
+        Self {
+            server_id: k.server_id,
+            person_id: k.person_id,
+            name: k.name,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct Person {
-    pub name: String,
+    pub key: PersonKey,
+    /// Whom they play.
     pub role: Option<String>,
     pub image: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PersonPage {
+    /// When and where they were born, as a line of text.
+    pub born: Option<String>,
+    pub about: String,
+    /// The movies and shows they worked on, newest first.
+    pub titles: Vec<Card>,
+}
+
+pub(crate) fn person_page(page: &store::PersonPage, shows_servers: bool) -> PersonPage {
+    let about = page.about.as_ref();
+    PersonPage {
+        born: about.and_then(born_line),
+        about: about.map_or(String::new(), |p| p.overview.trim().to_owned()),
+        titles: cards(&page.titles, shows_servers),
+    }
 }
 
 /// One file of a title, on one server.
@@ -468,9 +517,10 @@ fn picture_size(width: i32, height: i32) -> &'static str {
 fn file_size(bytes: i64) -> String {
     let gb = bytes as f64 / 1e9;
     if gb >= 1.0 {
-        format!("{gb:.1} GB")
+        trf("{} GB", &[&format!("{gb:.1}")])
     } else {
-        format!("{:.0} MB", (bytes as f64 / 1e6).max(1.0))
+        let mb = (bytes as f64 / 1e6).max(1.0);
+        trf("{} MB", &[&format!("{mb:.0}")])
     }
 }
 
@@ -496,7 +546,10 @@ pub struct Details {
     /// For an episode: its show and number.
     pub show: Option<String>,
     pub number: Option<String>,
-    pub people: Vec<Person>,
+    pub directors: Vec<Person>,
+    pub writers: Vec<Person>,
+    pub cinematographers: Vec<Person>,
+    pub cast: Vec<Person>,
     pub versions: Vec<Version>,
     /// The version to start with.
     pub version: Option<VersionKey>,
@@ -512,12 +565,18 @@ pub struct Details {
 pub(crate) fn details(page: &DetailsPage, generation: u64, shows_servers: bool) -> Details {
     let item = &page.item;
     let is_episode = kind_of(item) == ItemKind::Episode;
+    let credits = credits(item.people.as_deref().unwrap_or_default());
+    let people =
+        |list: &[CastMember]| -> Vec<Person> { list.iter().map(|p| person(p, item)).collect() };
     Details {
         card: card(item, shows_servers),
         facts: facts(item),
         show: item.series_title.clone().filter(|_| is_episode),
         number: episode_number(item).filter(|_| is_episode),
-        people: item.people.iter().flatten().map(person).collect(),
+        directors: people(&credits.directors),
+        writers: people(&credits.writers),
+        cinematographers: people(&credits.cinematographers),
+        cast: people(&credits.cast),
         versions: item
             .media_sources
             .iter()
@@ -542,14 +601,20 @@ pub(crate) fn details(page: &DetailsPage, generation: u64, shows_servers: bool) 
     }
 }
 
-fn person(p: &CastMember) -> Person {
+/// Someone credited on `title`.
+fn person(p: &CastMember, title: &MediaItem) -> Person {
+    let is_guest = p.member_type.as_deref() == Some("GuestStar");
     Person {
-        name: p.name.clone(),
+        key: PersonKey {
+            server_id: title.origin_server_id.clone().unwrap_or_default(),
+            person_id: p.id.trim().to_owned(),
+            name: p.name.trim().to_owned(),
+        },
         role: p
             .role
             .as_deref()
             .and_then(text)
-            .or_else(|| p.member_type.as_deref().and_then(text)),
+            .or_else(|| is_guest.then(|| tr("Guest star").to_owned())),
         image: p.image_url.as_deref().and_then(url),
     }
 }
@@ -653,6 +718,10 @@ pub struct Accounts {
     pub unified: bool,
     pub sync_watched: bool,
     pub sync_favorites: bool,
+    /// All libraries of a kind are one, whatever their names.
+    pub combine_by_kind: bool,
+    /// Only the best copy of a title is offered.
+    pub best_copy_only: bool,
 }
 
 /// Someone a server lists on its own sign-in page.

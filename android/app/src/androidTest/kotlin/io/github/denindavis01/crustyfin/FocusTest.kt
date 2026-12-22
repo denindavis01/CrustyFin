@@ -45,9 +45,10 @@ class FocusTest {
     @get:Rule val rule = createAndroidComposeRule<ComponentActivity>()
     private val lasting = MainScope()
     private val core = FakeCore()
+    private lateinit var app: AppModel
 
     @Before fun start() {
-        val app = AppModel(AppCore(core, core.events, lasting))
+        app = AppModel(AppCore(core, core.events, lasting))
         rule.setContent {
             // With touch, nothing has the focus.
             val input = LocalInputModeManager.current
@@ -63,7 +64,10 @@ class FocusTest {
         focusIsOn("Details")
     }
 
-    @After fun end() = lasting.cancel()
+    @After fun end() {
+        lasting.cancel()
+        Texts.inUse = emptyMap()
+    }
 
     private fun press(key: Key, times: Int = 1) = repeat(times) {
         // A dialog has a root of its own, and is the last one.
@@ -107,6 +111,59 @@ class FocusTest {
         focusIsOn("Play")
         back()
         focusIsOn("Title m12,")
+    }
+
+    @Test fun someoneInTheCreditsOpensAndBackReturnsToTheirName() {
+        press(Key.DirectionDown, 2)
+        press(Key.DirectionCenter)
+        focusIsOn("Play")
+        press(Key.DirectionDown)
+        focusIsOn("Dee Director")
+        press(Key.DirectionCenter)
+        focusIsOn("Title m1,")
+        press(Key.DirectionRight)
+        press(Key.DirectionCenter)
+        focusIsOn("Play")
+        back()
+        focusIsOn("Title m2,")
+        back()
+        focusIsOn("Dee Director")
+        press(Key.DirectionDown)
+        focusIsOn("Ana Someone")
+        press(Key.DirectionCenter)
+        focusIsOn("Title m1,")
+        back()
+        focusIsOn("Ana Someone")
+    }
+
+    @Test fun anotherProfileStartsFromTheServersThatAreKnown() {
+        goTo("Settings", 2)
+        focusIsOn("tester")
+        press(Key.DirectionDown)
+        press(Key.DirectionCenter)
+        focusIsOn("Server")
+        press(Key.DirectionDown)
+        focusIsOn("Another server")
+        back()
+        focusIsOn("Add a profile")
+    }
+
+    @Test fun anotherLanguageKeepsTheFocus() {
+        rule.runOnIdle { app.loadLanguage() }
+        goTo("Settings", 2)
+        focusIsOn("tester")
+        for (step in 1..30) if ("Language" !in focused().first().split(", ")) press(Key.DirectionDown)
+        focusIsOn("Language")
+        press(Key.DirectionCenter)
+        focusIsOn("Same as this device")
+        press(Key.DirectionDown, 2)
+        focusIsOn("Français")
+        press(Key.DirectionCenter)
+        focusIsOn("Language")
+        back()
+        focusIsOn("Settings")
+        press(Key.DirectionUp, 2)
+        focusIsOn("Accueil")
     }
 
     @Test fun backGoesToTheStartOfTheRowAndThenTheMenu() {

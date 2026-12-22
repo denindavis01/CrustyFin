@@ -22,6 +22,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.denindavis01.crustyfin.AppCore
+import io.github.denindavis01.crustyfin.core.Language
 import io.github.denindavis01.crustyfin.Graph
 import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.ColorScheme
@@ -31,6 +32,9 @@ import io.github.denindavis01.crustyfin.core.Theme
 import io.github.denindavis01.crustyfin.core.ThemeColors
 import io.github.denindavis01.crustyfin.forPeople
 import io.github.denindavis01.crustyfin.player.PlayerActivity
+import io.github.denindavis01.crustyfin.Texts
+import io.github.denindavis01.crustyfin.tr
+import java.util.Locale
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -52,6 +56,8 @@ class AppModel(val core: AppCore) : ViewModel() {
     private val themeNow = MutableStateFlow<Theme?>(null)
     val theme = themeNow.asStateFlow()
     private var systemIsLight = false
+    private val languageNow = MutableStateFlow<Language?>(null)
+    val language = languageNow.asStateFlow()
 
     init {
         val events = core.events
@@ -70,6 +76,26 @@ class AppModel(val core: AppCore) : ViewModel() {
     fun loadTheme(systemIsLight: Boolean) {
         this.systemIsLight = systemIsLight
         viewModelScope.launch { core.events.attempt { themeNow.value = core.ask { theme(systemIsLight) } } }
+    }
+
+    /** Takes the language chosen here, or the device's. */
+    fun loadLanguage() {
+        viewModelScope.launch { core.events.attempt { showLanguage() } }
+    }
+
+    private suspend fun showLanguage() {
+        val language = core.ask { language(Locale.getDefault().language) }
+        Texts.inUse = language.texts
+        languageNow.value = language
+    }
+
+    fun setLanguage(code: String?) {
+        viewModelScope.launch {
+            core.events.attempt {
+                core.ask { setLanguage(code) }
+                showLanguage()
+            }
+        }
     }
 
     fun setTheme(scheme: ColorScheme, id: String) {
@@ -93,7 +119,7 @@ fun AppRoot(graph: Graph) {
     if (core == null) {
         Look(remember { Palette(StartColors) }, graph.isTv) {
             Box(Modifier.fillMaxSize().background(colors.canvas)) {
-                opened?.exceptionOrNull()?.let { Notice("CrustyFin couldn't start", it.forPeople()) }
+                opened?.exceptionOrNull()?.let { Notice(tr("CrustyFin couldn't start"), it.forPeople()) }
             }
         }
         return
@@ -101,6 +127,9 @@ fun AppRoot(graph: Graph) {
     val app = viewModel { AppModel(core) }
     val systemIsLight = !isSystemInDarkTheme()
     LaunchedEffect(systemIsLight) { app.loadTheme(systemIsLight) }
+    // The device's language can only change with a new activity.
+    LaunchedEffect(Unit) { app.loadLanguage() }
+    val language by app.language.collectAsStateWithLifecycle()
     val theme by app.theme.collectAsStateWithLifecycle()
     val palette = remember(theme) { Palette(theme?.colors ?: StartColors) }
     val activity = LocalActivity.current as? ComponentActivity
@@ -115,7 +144,7 @@ fun AppRoot(graph: Graph) {
             val now = accounts
             val active = now?.active
             when {
-                now == null -> {}
+                now == null || language == null -> {}
                 active == null || now.expired -> SignInScreen(core, now, expired = active.takeIf { now.expired })
                 // Another profile starts over at its own Home.
                 else -> key(active.serverId, active.userId) { Main(app, now) { PlayerActivity.start(context, it) } }

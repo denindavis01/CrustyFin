@@ -60,6 +60,8 @@ import io.github.denindavis01.crustyfin.core.Home
 import io.github.denindavis01.crustyfin.core.HomeSection
 import io.github.denindavis01.crustyfin.core.ServerHealth
 import io.github.denindavis01.crustyfin.core.Spotlight
+import io.github.denindavis01.crustyfin.tr
+import io.github.denindavis01.crustyfin.trf
 import kotlin.math.absoluteValue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -90,11 +92,11 @@ fun HomeScreen(model: HomeModel, accounts: Accounts) {
         when {
             home.loading -> Loading()
             accounts.servers.any { it.isPrimary && it.health == ServerHealth.OFFLINE } -> Notice(
-                "Can't reach ${accounts.servers.first { it.isPrimary }.label}",
-                "CrustyFin keeps trying. Check that the server is on and that this device is on the right network.",
-            ) { PillButton("Try again", { model.refresh() }, icon = R.drawable.ic_refresh_cw) }
-            else -> Notice("Nothing here yet", "Titles show up here once your libraries have some.") {
-                PillButton("Look again", { model.refresh() }, icon = R.drawable.ic_refresh_cw)
+                trf("Can't reach {}", accounts.servers.first { it.isPrimary }.label),
+                tr("CrustyFin keeps trying. Check that the server is on and that this device is on the right network."),
+            ) { PillButton(tr("Try again"), { model.refresh() }, icon = R.drawable.ic_refresh_cw) }
+            else -> Notice(tr("Nothing here yet"), tr("Titles show up here once your libraries have some.")) {
+                PillButton(tr("Look again"), { model.refresh() }, icon = R.drawable.ic_refresh_cw)
             }
         }
         return
@@ -126,6 +128,7 @@ fun HomeScreen(model: HomeModel, accounts: Accounts) {
                     row.title, row.section.name, row.cards, focus, top,
                     wide = row.section == HomeSection.CONTINUE_WATCHING || row.section == HomeSection.NEXT_UP,
                     first = i == 0 && spotlight.isEmpty(),
+                    scale = home.cardScale,
                     onHold = { navigator.openMenu(it, row.section) },
                 )
             }
@@ -153,6 +156,7 @@ fun CardStrip(
     modifier: Modifier = Modifier,
     wide: Boolean = false,
     first: Boolean = false,
+    scale: Float = 1f,
     onHold: (Card) -> Unit = LocalNavigator.current::openMenu,
     onOpen: (Card) -> Unit = LocalNavigator.current::open,
 ) {
@@ -171,9 +175,9 @@ fun CardStrip(
                 val at = Modifier.keepsFocus(focus, "$id/${card.id}", first && i == 0)
                     .onFocusChanged { if (it.isFocused) focused = i }
                 if (wide) {
-                    WideCard(card, sizes.wide, at, onOpen, onHold)
+                    WideCard(card, sizes.wide * scale, at, onOpen, onHold)
                 } else {
-                    PosterCard(card, sizes.poster, at, onOpen, onHold)
+                    PosterCard(card, sizes.poster * scale, at, onOpen, onHold)
                 }
             }
         }
@@ -246,11 +250,11 @@ private fun SpotlightBanner(titles: List<Spotlight>, focus: FocusKeeper, modifie
             Alignment.CenterVertically,
         ) {
             PillButton(
-                "Details", dropUnlessResumed { navigator.open(card) }, Modifier.keepsFocus(focus, "spotlight", first = true),
+                tr("Details"), dropUnlessResumed { navigator.open(card) }, Modifier.keepsFocus(focus, "spotlight", first = true),
                 R.drawable.ic_info, filled = true,
             )
             if (sizes.isTv && titles.size > 1) {
-                RoundButton(R.drawable.ic_chevron_right, "Next title", { index = at + 1 }, Modifier.keepsFocus(focus, "spotlight-next"))
+                RoundButton(R.drawable.ic_chevron_right, tr("Next title"), { index = at + 1 }, Modifier.keepsFocus(focus, "spotlight-next"))
             }
         }
         Dots(titles.size, at, Modifier.align(Alignment.BottomEnd).padding(horizontal = sizes.sideMargin, vertical = 28.dp))
@@ -320,5 +324,6 @@ fun FactsLine(facts: Facts, modifier: Modifier = Modifier, extra: String? = null
     Label(words.joinToString("  •  "), style = fonts.small, color = colors.textSecondary)
 }
 
-fun duration(minutes: Long): String = if (minutes < 60) "${minutes}m" else "${minutes / 60}h ${minutes % 60}m"
+fun duration(minutes: Long): String = 
+    if (minutes < 60) trf("{}m", minutes) else trf("{}h {}m", minutes / 60, minutes % 60)
 

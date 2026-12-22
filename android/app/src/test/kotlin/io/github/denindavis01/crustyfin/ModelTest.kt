@@ -11,16 +11,20 @@ import io.github.denindavis01.crustyfin.core.ItemKey
 import io.github.denindavis01.crustyfin.core.LibraryPart
 import io.github.denindavis01.crustyfin.core.LibraryQuery
 import io.github.denindavis01.crustyfin.core.NoHandle
+import io.github.denindavis01.crustyfin.core.PersonKey
 import io.github.denindavis01.crustyfin.core.PublicUser
 import io.github.denindavis01.crustyfin.core.QuickConnect
 import io.github.denindavis01.crustyfin.core.SearchResults
 import io.github.denindavis01.crustyfin.core.SortBy
 import io.github.denindavis01.crustyfin.core.WatchFilter
+import io.github.denindavis01.crustyfin.ui.AppModel
 import io.github.denindavis01.crustyfin.ui.DetailsModel
 import io.github.denindavis01.crustyfin.ui.LibraryModel
+import io.github.denindavis01.crustyfin.ui.PersonModel
 import io.github.denindavis01.crustyfin.ui.SearchModel
 import io.github.denindavis01.crustyfin.ui.SignInModel
 import io.github.denindavis01.crustyfin.ui.SignInStep
+import java.util.Locale
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -242,6 +246,60 @@ class ModelTest {
         DetailsModel(app(core), key("m1"), saved).used()
         runCurrent()
         assertEquals(listOf(null, "s3"), asked)
+    }
+
+    // People
+
+    @Test fun `a person that failed to load can be tried again and shows new marks`() = check {
+        var fails = true
+        val core = object : FakeCore() {
+            override suspend fun person(person: PersonKey) = if (fails) throw failure("Offline") else super.person(person)
+            override suspend fun knownPerson(person: PersonKey) =
+                super.knownPerson(person)?.let { page -> page.copy(titles = page.titles.map { it.copy(played = it.id in watched) }) }
+        }
+        val model = PersonModel(app(core), Someone.key, null).used()
+        runCurrent()
+        assertNull(model.page)
+        assertEquals("Offline", model.problem)
+        fails = false
+        model.load()
+        runCurrent()
+        assertNull(model.problem)
+        assertEquals(8, model.page?.titles?.size)
+        core.watched += "m2"
+        core.change(CoreEvent.ItemChanged("server", "m2"))
+        runCurrent()
+        assertEquals(listOf("m2"), model.page?.titles?.filter { it.played }?.map { it.id })
+    }
+
+    // Language
+
+    @Test fun `texts follow the chosen language or else the device's`() = check {
+        val before = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.CANADA_FRENCH)
+            val model = AppModel(app(FakeCore())).used()
+            model.loadLanguage()
+            runCurrent()
+            assertEquals("Accueil", tr("Home"))
+            assertEquals("a text without French", tr("a text without French"))
+            model.setLanguage("en")
+            runCurrent()
+            assertEquals("Home", tr("Home"))
+            assertEquals("en", model.language.value?.chosen)
+            model.setLanguage(null)
+            runCurrent()
+            assertEquals("Accueil", tr("Home"))
+        } finally {
+            Locale.setDefault(before)
+            Texts.inUse = emptyMap()
+        }
+    }
+
+    @Test fun `values go into a text in order`() {
+        assertEquals("3 of 10", trf("{} of {}", 3, 10))
+        assertEquals("Move {} up", trf("Move {} up", "{}"))
+        assertEquals("a and ", trf("{} and {}", "a"))
     }
 
     // Search
