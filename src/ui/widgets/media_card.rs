@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::i18n::trf;
 use gpui::{
     CursorStyle, Entity, IntoElement, MouseButton, SharedString, div, linear_color_stop,
     linear_gradient, prelude::*, px,
@@ -12,6 +13,7 @@ use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{colors, hover_glow, hover_pill_layer, lerp_f32, lerp_hsla, radii};
 use crate::ui::transitions;
 use crate::ui::widgets::cover_image::cover_img;
+use crate::ui::widgets::hover_info::{self, HoverInfo};
 
 thread_local! {
     static SERVER_BADGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -30,7 +32,7 @@ pub fn server_badge(item: &MediaItem) -> Option<String> {
         return None;
     }
     match item.server_count() {
-        n if n > 1 => Some(format!("{n} servers")),
+        n if n > 1 => Some(trf("{} servers", &[&n])),
         _ => item.origin_server_name.clone().filter(|s| !s.is_empty()),
     }
 }
@@ -63,6 +65,33 @@ pub fn render_poster_card_scaled(
     sub_px: f32,
     ui_scale: f32,
     entity: Entity<CrustyFinState>,
+) -> impl IntoElement {
+    render_poster_card_with_info(
+        item,
+        id_prefix,
+        fixed_width,
+        card_height,
+        title_px,
+        sub_px,
+        ui_scale,
+        entity,
+        None,
+    )
+}
+
+/// A poster card that, with `info`, opens the synopsis and languages beside it when the pointer
+/// rests on it (Home's rows).
+#[allow(clippy::too_many_arguments)]
+pub fn render_poster_card_with_info(
+    item: &MediaItem,
+    id_prefix: &str,
+    fixed_width: Option<f32>,
+    card_height: f32,
+    title_px: f32,
+    sub_px: f32,
+    ui_scale: f32,
+    entity: Entity<CrustyFinState>,
+    info: Option<&HoverInfo>,
 ) -> impl IntoElement {
     let item_id = item.ui_key();
     let title = item.title.clone();
@@ -113,11 +142,14 @@ pub fn render_poster_card_scaled(
         .gap(px((10.0 * ui_scale).round()))
         .child({
             let card_hover_key = card_id_str.clone();
+            let info_on = info.is_some();
+            let info_children = hover_info::attach(&card_id_str, item, info);
             let card_id = SharedString::from(card_id_str);
             div()
                 .relative()
                 .w_full()
                 .h(px(card_height.round()))
+                .children(info_children)
                 .child(
                     div()
                         .id(card_id)
@@ -132,6 +164,9 @@ pub fn render_poster_card_scaled(
                         .shadow(hover_glow(colors::hover_glow(), card_hover_t, 1.0))
                         .on_hover(move |hovered, window, cx| {
                             crate::ui::artwork::card_hover(&hover_state, &hover_item, *hovered, cx);
+                            if info_on {
+                                hover_info::card_hovered(&card_hover_key, *hovered, window, cx);
+                            }
                             transitions::set_target(
                                 &card_hover_key,
                                 if *hovered { 1.0 } else { 0.0 },

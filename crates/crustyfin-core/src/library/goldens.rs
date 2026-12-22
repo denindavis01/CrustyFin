@@ -238,13 +238,16 @@ fn hidden() -> Vec<HiddenNextUp> {
     }]
 }
 
-const MERGE_CASES: [(&str, &[&str], &[&str]); 3] = [
+pub(super) const MERGE_CASES: [(&str, &[&str], &[&str]); 3] = [
     ("merge_one_server", &["a"], &["a"]),
     ("merge_two_servers", &["a", "b"], &["a", "b"]),
     ("merge_two_servers_one_loaded", &["a", "b"], &["b"]),
 ];
 
-fn merge_case(order: &[&str], loaded: &[&str]) -> (Vec<String>, HashMap<String, MemberSnapshot>) {
+pub(super) fn merge_case(
+    order: &[&str],
+    loaded: &[&str],
+) -> (Vec<String>, HashMap<String, MemberSnapshot>) {
     (
         order.iter().map(|s| format!("srv-{s}")).collect(),
         loaded
@@ -278,6 +281,7 @@ fn merged_library_is_unchanged() {
             order: &order,
             snapshots: &snapshots,
             hidden_next_up: &hidden(),
+            combine_by_kind: false,
             launch_seed: 0x1234_5678_9ABC_DEF1,
         });
         check(name, &merged_json(&merged));
@@ -493,6 +497,7 @@ fn the_copy_to_play_is_unchanged() {
         order: &order,
         snapshots: &snapshots,
         hidden_next_up: &[],
+        combine_by_kind: false,
         launch_seed: 1,
     });
     let shared = merged

@@ -3,11 +3,14 @@
 
 pub mod audio_ranker;
 pub mod cache;
+pub mod credits;
 pub mod cues;
 pub mod federation;
 pub mod host_policy;
 pub mod http;
+pub mod i18n;
 pub mod jellyfin;
+pub mod languages;
 pub mod library;
 pub mod metadata;
 pub mod models;

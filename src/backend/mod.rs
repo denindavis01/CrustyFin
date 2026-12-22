@@ -3,4 +3,6 @@ pub mod inbuilt_player;
 pub mod mpv_runner;
 pub mod wake_lock;
 
-pub use crustyfin_core::{audio_ranker, cache, federation, jellyfin, metadata, models, normalizer};
+pub use crustyfin_core::{
+    audio_ranker, cache, credits, federation, jellyfin, languages, metadata, models, normalizer,
+};

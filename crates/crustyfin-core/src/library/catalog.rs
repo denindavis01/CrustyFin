@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::i18n::tr;
 use crate::models::{LibraryView, MediaItem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,12 +25,12 @@ pub enum CatalogSortBy {
 impl CatalogSortBy {
     pub fn label(self) -> &'static str {
         match self {
-            Self::TitleAsc => "Title (A–Z)",
-            Self::TitleDesc => "Title (Z–A)",
-            Self::RatingDesc => "Highest Rated",
-            Self::YearDesc => "Release Year (New)",
-            Self::YearAsc => "Release Year (Old)",
-            Self::DurationDesc => "Longest Duration",
+            Self::TitleAsc => tr("Title (A–Z)"),
+            Self::TitleDesc => tr("Title (Z–A)"),
+            Self::RatingDesc => tr("Highest Rated"),
+            Self::YearDesc => tr("Release Year (New)"),
+            Self::YearAsc => tr("Release Year (Old)"),
+            Self::DurationDesc => tr("Longest Duration"),
         }
     }
 

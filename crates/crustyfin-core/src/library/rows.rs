@@ -1,6 +1,6 @@
 //! Which card a Home row shows for a title, and taking cards off a row and putting them back.
 
-use crate::{federation, models::MediaItem};
+use crate::{federation, i18n::tr, models::MediaItem};
 
 /// A Home row a title can be taken off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,8 +12,8 @@ pub enum HomeRow {
 impl HomeRow {
     pub fn name(self) -> &'static str {
         match self {
-            Self::ContinueWatching => "Continue Watching",
-            Self::NextUp => "Next Up",
+            Self::ContinueWatching => tr("Continue Watching"),
+            Self::NextUp => tr("Next Up"),
         }
     }
 }

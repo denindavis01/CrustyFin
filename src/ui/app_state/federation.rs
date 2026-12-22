@@ -7,6 +7,7 @@
 //! token and health. Requests always go straight to the server that owns the item, so a token
 //! never leaves its own server.
 
+use crate::i18n::{tr, trf};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -393,7 +394,7 @@ impl CrustyFinState {
             self.federation_snapshots.remove(&id);
             if !was_signed_out {
                 self.show_toast(
-                    format!("{name} requires sign-in. Open Profiles to reconnect."),
+                    trf("{} requires sign-in. Open Profiles to reconnect.", &[&name]),
                     true,
                     cx,
                 );
@@ -409,7 +410,7 @@ impl CrustyFinState {
             }
             self.federation_snapshots.insert(id, snap);
         } else if was_online || self.is_loading_content || was_initializing {
-            self.show_toast(format!("{name} is unavailable"), true, cx);
+            self.show_toast(trf("{} is unavailable", &[&name]), true, cx);
         }
         if !online && !was_online && !auth_changed {
             cx.notify();
@@ -441,6 +442,8 @@ impl CrustyFinState {
             order: &order,
             snapshots: &self.federation_snapshots,
             hidden_next_up: &self.next_up_hidden,
+            combine_by_kind: self.federation_settings.enabled
+                && self.federation_settings.combine_libraries_by_type,
             launch_seed: self.launch_seed,
         });
         self.library_views = merged.views;
@@ -551,6 +554,14 @@ impl CrustyFinState {
             .primary_key()
             .map(|(s, u)| self.cache.get_federation_settings(&s, &u))
             .unwrap_or_default();
+        self.apply_copy_choice();
+    }
+
+    /// "Best quality only" counts while the Unified Library is on.
+    pub(crate) fn apply_copy_choice(&self) {
+        federation::set_best_copy_only(
+            self.federation_settings.enabled && self.federation_settings.best_copy_only,
+        );
     }
 
     pub fn linked_user(&self, server: &JellyfinServer) -> Option<&str> {
@@ -575,10 +586,11 @@ impl CrustyFinState {
             .set_federation_settings(&s, &u, &settings)
             .is_err()
         {
-            self.show_toast("Could not save Unified Library settings", true, cx);
+            self.show_toast(tr("Could not save Unified Library settings"), true, cx);
             return false;
         }
         self.federation_settings = settings;
+        self.apply_copy_choice();
         if reload {
             self.reload_for_federation_change(cx);
         }
@@ -616,7 +628,7 @@ impl CrustyFinState {
         settings.members.retain(|m| m.server_id != server.id);
         if let Some(uid) = user {
             if linked_profile(&self.saved_profiles, server, uid).is_none() {
-                self.show_toast("Sign in to this profile again", true, cx);
+                self.show_toast(tr("Sign in to this profile again"), true, cx);
                 return false;
             }
             settings.members.push(FederationMember {
@@ -668,7 +680,7 @@ impl CrustyFinState {
                 .upsert_server_endpoints(&candidate, sess.server_id.as_deref(), true)
         else {
             self.show_toast(
-                "Could not save this server. Check its identity and addresses.",
+                tr("Could not save this server. Check its identity and addresses."),
                 true,
                 cx,
             );
@@ -688,13 +700,13 @@ impl CrustyFinState {
             )
             .is_err()
         {
-            self.show_toast("Could not save this profile", true, cx);
+            self.show_toast(tr("Could not save this profile"), true, cx);
             return;
         }
         self.persist_from_cache();
         if self.set_member_profile(&saved, Some(&sess.user_id), cx) {
             self.show_toast(
-                format!("Linked {} on {}", sess.username, saved.name),
+                trf("Linked {} on {}", &[&sess.username, &saved.name]),
                 false,
                 cx,
             );
@@ -718,6 +730,26 @@ impl CrustyFinState {
         )
     }
 
+    /// How the Unified Library combines: library tabs by kind or by name, and a title's copies
+    /// as every version or the best only. The library reloads to show it.
+    pub fn set_federation_combining(
+        &mut self,
+        by_type: bool,
+        best_only: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let settings = FederationSettings {
+            combine_libraries_by_type: by_type,
+            best_copy_only: best_only,
+            ..self.federation_settings.clone()
+        };
+        if settings == self.federation_settings {
+            return true;
+        }
+        let reload = self.federation_settings.enabled;
+        self.commit_links(settings, reload, cx)
+    }
+
     fn reload_for_federation_change(&mut self, cx: &mut Context<Self>) {
         self.content_generation = self.content_generation.wrapping_add(1);
         self.clear_server_session_content(cx);
@@ -739,9 +771,9 @@ impl CrustyFinState {
             .filter(|m| self.member_health(m).0)
             .count();
         Some(if online == total {
-            format!("Unified · {total} servers")
+            trf("Unified · {} servers", &[&total])
         } else {
-            format!("Unified · {online} of {total} online")
+            trf("Unified · {} of {} online", &[&online, &total])
         })
     }
 }

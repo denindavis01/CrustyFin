@@ -22,7 +22,7 @@ use anyhow::Context as _;
 use reqwest::Url;
 
 use crate::cache::CacheManager;
-use crate::federation::OriginTag;
+use crate::federation::{self, OriginTag};
 use crate::host_policy::is_under;
 use crate::jellyfin::JellyfinService;
 use crate::library::{MemberSnapshot, MergedLibrary, PoolView, origin_tag_for_session};
@@ -343,6 +343,7 @@ impl LibraryStore {
             }
             None => Default::default(),
         };
+        st.apply_copy_choice();
     }
 }
 
@@ -352,6 +353,11 @@ impl State {
             generation: self.generation,
             load: self.load_epoch,
         }
+    }
+
+    /// "Best quality only" counts while the Unified Library is on.
+    fn apply_copy_choice(&self) {
+        federation::set_best_copy_only(self.links.enabled && self.links.best_copy_only);
     }
 
     fn member(&self, server_id: &str) -> Option<&Member> {

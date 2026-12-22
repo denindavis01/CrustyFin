@@ -7,7 +7,8 @@ use futures::future::join_all;
 
 use super::catalog::{ViewCategory, classify_library};
 use crate::federation::{self, MergeBase, OriginTag};
-use crate::jellyfin::{JellyfinService, PublicServerInfo, user_facing_error};
+use crate::i18n::tr;
+use crate::jellyfin::{JellyfinService, PersonFilter, PublicServerInfo, user_facing_error};
 use crate::models::{
     FederatedItemRef, JellyfinServer, JellyfinSession, LibraryView, MediaItem, SeasonItem,
     SourceKey,
@@ -130,7 +131,7 @@ impl PoolView {
         let targets = self.copies(show);
         anyhow::ensure!(
             !targets.is_empty(),
-            "The server this show is on isn't connected"
+            tr("The server this show is on isn't connected")
         );
         let copies = join_all(
             targets
@@ -163,7 +164,7 @@ impl PoolView {
         )
         .await;
         federation::choose_series_episode(copies)
-            .ok_or_else(|| anyhow::anyhow!("No playable episodes found for series"))
+            .ok_or_else(|| anyhow::anyhow!(tr("No playable episodes found for series")))
     }
 
     /// An item's details from every server holding it, merged, plus for a show its seasons and
@@ -177,7 +178,7 @@ impl PoolView {
     ) -> anyhow::Result<(MediaItem, Vec<SeasonItem>, Option<String>, Vec<MediaItem>)> {
         let targets = self.copies(item);
         if targets.is_empty() {
-            anyhow::bail!("The server this title is on isn't connected");
+            anyhow::bail!(tr("The server this title is on isn't connected"));
         }
         // A series card already identifies the show. Load its seasons while
         // Jellyfin returns the details and episode preview for that same copy.
@@ -221,7 +222,7 @@ impl PoolView {
             }
         }
         if copies.is_empty() {
-            return Err(first_err.unwrap_or_else(|| anyhow::anyhow!("No server answered")));
+            return Err(first_err.unwrap_or_else(|| anyhow::anyhow!(tr("No server answered"))));
         }
         let details = federation::merge_group(copies, MergeBase::First);
 
@@ -312,6 +313,72 @@ impl PoolView {
             })
             .collect();
         federation::merge_seasons(join_all(futs).await)
+    }
+
+    /// A person's page: their photo and bio from the server they were credited on, and the movies
+    /// and shows they worked on across every server, one card per title, newest first.
+    ///
+    /// Only that server knows the person's id; the others, or every server when it is offline or
+    /// gave no id, are asked by name. A server that fails is left out; it only errors when none
+    /// answers.
+    pub async fn fetch_person_page(
+        &self,
+        jf: &JellyfinService,
+        person: &MediaItem,
+    ) -> anyhow::Result<(Option<MediaItem>, Vec<MediaItem>)> {
+        let name = person.title.trim();
+        if self.members.is_empty() {
+            anyhow::bail!(tr("No server is connected"));
+        }
+        // An empty PersonIds filter matches every title, so a person without an id goes by name.
+        let id = person.id.trim();
+        let home = self
+            .get(person.origin_server_id.as_deref())
+            .filter(|_| !id.is_empty());
+        let home_id = home.map(|(t, _)| t.server_id.clone());
+        let bio = async {
+            let (tag, s) = home?;
+            let mut p = jf
+                .fetch_typed_item_details(&s.server_url, &s.user_id, id, &s.token)
+                .await
+                .inspect_err(|err| self.report(&tag.server_id, err))
+                .ok()?;
+            federation::tag_item(&mut p, tag);
+            Some(p)
+        };
+        let lists = join_all(self.members.iter().map(|(t, s)| {
+            let filter = if home_id.as_deref() == Some(t.server_id.as_str()) {
+                PersonFilter::Id(id)
+            } else {
+                PersonFilter::Name(name)
+            };
+            async move {
+                let mut items = jf
+                    .fetch_person_filmography(&s.server_url, &s.user_id, &s.token, filter, 400)
+                    .await
+                    .inspect_err(|err| self.report(&t.server_id, err))?;
+                federation::tag_items(&mut items, t);
+                anyhow::Ok(items)
+            }
+        }));
+        let (bio, results) = tokio::join!(bio, lists);
+        let mut first_err = None;
+        let mut per_server = Vec::new();
+        for r in results {
+            match r {
+                Ok(l) => per_server.push(l),
+                Err(e) if first_err.is_none() => first_err = Some(e),
+                Err(_) => {}
+            }
+        }
+        if per_server.is_empty()
+            && let Some(e) = first_err
+        {
+            return Err(e);
+        }
+        let mut titles = federation::merge_catalog(per_server);
+        federation::sort_newest_first(&mut titles);
+        Ok((bio, titles))
     }
 
     /// One season's episodes from every server holding it, matched by episode number.
@@ -636,7 +703,7 @@ pub async fn load_member_snapshot(
         youtube: vec![],
     };
     let Some(expected) = session.server_id.as_deref().filter(|s| !s.is_empty()) else {
-        return fail("Sign in again to verify this server".into(), true);
+        return fail(tr("Sign in again to verify this server").into(), true);
     };
     let ep = match jf
         .resolve_verified_endpoint(local_url.as_deref(), remote_url.as_deref(), Some(expected))
@@ -650,7 +717,7 @@ pub async fn load_member_snapshot(
     let uid = session.user_id;
     let is_admin = match jf.validate_session(&url, &tok).await {
         Ok(Some(user)) if !uid.is_empty() && user.id == uid => user.is_administrator(),
-        Ok(_) => return fail("Sign in again from Profiles".into(), true),
+        Ok(_) => return fail(tr("Sign in again from Profiles").into(), true),
         Err(e) => return fail(user_facing_error(&e), false),
     };
     let (views_r, cw_r, next_r, rec_r, rec_m_r, rec_s_r, mov_r, shw_r) = tokio::join!(
@@ -776,7 +843,7 @@ pub async fn send_positions(
                         }
                         user_facing_error(&e)
                     }),
-                None => Err("the server isn't connected".to_string()),
+                None => Err(tr("the server isn't connected").to_string()),
             };
             (w, outcome)
         }
@@ -957,6 +1024,75 @@ pub(super) mod tests {
         assert!(linked_profile(&accounts, &server, "second").is_none());
         accounts.pop();
         assert!(linked_profile(&accounts, &server, "second").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_person_page_asks_their_own_server_by_id_and_the_others_by_name() {
+        use serde_json::{Value, json};
+        let film = |id: &str, title: &str, year: i32, tmdb: &str| {
+            json!({ "Id": id, "Name": title, "Type": "Movie", "ProductionYear": year,
+                "ProviderIds": { "Tmdb": tmdb } })
+        };
+        let home = {
+            let films = json!([film("a-heat", "Heat", 1995, "949")]);
+            serve(move |path| {
+                if path.starts_with("/Users/u-a/Items/ana?") {
+                    let bio = json!({ "Id": "ana", "Name": "Ana Actor", "Type": "Person", "Overview": "Born." });
+                    return ("200 OK", bio);
+                }
+                assert!(path.contains("PersonIds=ana"), "{path}");
+                ("200 OK", json!({ "Items": films }))
+            })
+            .await
+        };
+        let away = {
+            let films = json!([
+                film("b-heat", "Heat", 1995, "949"),
+                film("b-dune", "Dune", 2021, "438631")
+            ]);
+            serve(move |path| {
+                assert!(
+                    path.contains("Person=Ana+Actor") && !path.contains("PersonIds"),
+                    "{path}"
+                );
+                ("200 OK", json!({ "Items": films }))
+            })
+            .await
+        };
+        let broken = serve(|_| ("401 Unauthorized", Value::Null)).await;
+
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let sink = {
+            let told = told.clone();
+            MemberErrorSink::new(move |server, _| told.lock().unwrap().push(server.to_string()))
+        };
+        let members = vec![member("a", &home), member("b", &away), member("c", &broken)];
+        let pool = PoolView::new(members.clone(), false).with_error_sink(sink.clone());
+        let mut person = normalize_jellyfin_item(
+            &json!({ "Id": "ana", "Name": "Ana Actor", "Type": "Person" }),
+            &home,
+        );
+        federation::tag_item(&mut person, &pool.members()[0].0);
+        let jf = JellyfinService::new();
+        let (bio, titles) = pool.fetch_person_page(&jf, &person).await.unwrap();
+        assert_eq!(bio.unwrap().overview, "Born.");
+        let titles: Vec<_> = titles
+            .iter()
+            .map(|m| (m.title.as_str(), m.server_count()))
+            .collect();
+        assert_eq!(titles, [("Dune", 1), ("Heat", 2)]);
+        // The server that turned the sign-in down is left out, and the app hears about it.
+        assert_eq!(*told.lock().unwrap(), ["srv-c"]);
+
+        // With only failing servers there is no page to show.
+        let pool = PoolView::new(members[2..].to_vec(), true).with_error_sink(sink);
+        assert!(pool.fetch_person_page(&jf, &person).await.is_err());
+        assert!(
+            PoolView::default()
+                .fetch_person_page(&jf, &person)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

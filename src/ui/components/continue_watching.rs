@@ -2,6 +2,7 @@ use gpui::{
     CursorStyle, Entity, IntoElement, MouseButton, ScrollHandle, SharedString, div,
     linear_color_stop, linear_gradient, prelude::*, px,
 };
+use crate::i18n::trf;
 use crate::ui::widgets::ellipsis_text::ellipsis;
 
 use crate::backend::models::MediaItem;
@@ -10,6 +11,7 @@ use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{DisplayMetrics, colors, hover_glow, hover_pill_layer, lerp_f32, lerp_hsla, radii};
 use crate::ui::transitions;
 use crate::ui::widgets::cover_image::cover_img;
+use crate::ui::widgets::hover_info::{self, HoverInfo};
 use crate::ui::widgets::scroll_controls::horizontal_scroll_arrows;
 use crustyfin_core::library::landscape_thumbnail_urls;
 
@@ -26,6 +28,7 @@ pub fn render_continue_watching(
         entity,
         scroll_handle,
         metrics,
+        HoverInfo::for_home(state, metrics).as_ref(),
     )
 }
 
@@ -42,6 +45,7 @@ pub fn render_next_up(
         entity,
         scroll_handle,
         metrics,
+        HoverInfo::for_home(state, metrics).as_ref(),
     )
 }
 
@@ -107,6 +111,7 @@ pub fn render_thumbnail_feed(
     entity: Entity<CrustyFinState>,
     scroll_handle: &ScrollHandle,
     metrics: &DisplayMetrics,
+    info: Option<&HoverInfo>,
 ) -> gpui::AnyElement {
     if items.is_empty() {
         return div().into_any_element();
@@ -262,11 +267,14 @@ pub fn render_thumbnail_feed(
                         .gap(px(metrics.s(10.)))
                         .child({
                             let c_key_hover = card_key.clone();
+                            let info_on = info.is_some();
+                            let info_children = hover_info::attach(&card_key, item, info);
                             let c_id = SharedString::from(card_key);
                             div()
                                 .relative()
                                 .w_full()
                                 .h(px(card_h))
+                                .children(info_children)
                                 .child(
                                     div()
                                         .id(c_id)
@@ -281,6 +289,9 @@ pub fn render_thumbnail_feed(
                                         .shadow(hover_glow(colors::hover_glow(), card_t, 1.0))
                                         .on_hover(move |hovered, window, cx| {
                                             crate::ui::artwork::card_hover(&hover_state, &hover_item, *hovered, cx);
+                                            if info_on {
+                                                hover_info::card_hovered(&c_key_hover, *hovered, window, cx);
+                                            }
                                             transitions::set_target(
                                                 &c_key_hover,
                                                 if *hovered { 1.0 } else { 0.0 },
@@ -542,7 +553,7 @@ pub fn render_thumbnail_feed(
                                                                     .text_size(px(metrics.t(11.)))
                                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                                     .text_color(gpui::rgba(0xFFFFFFD6))
-                                                                    .child(format!("{}m left", rem_mins))
+                                                                    .child(trf("{}m left", &[&rem_mins]))
                                                                     .child(format!("{:.0}%", pct)),
                                                             )
                                                             .child(

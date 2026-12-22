@@ -14,6 +14,8 @@ pub struct MergeInputs<'a> {
     /// Each server's latest load. A server without one yet is left out.
     pub snapshots: &'a HashMap<String, MemberSnapshot>,
     pub hidden_next_up: &'a [HiddenNextUp],
+    /// Every movie library in one tab and every show library in another, whatever their names.
+    pub combine_by_kind: bool,
     /// Orders the spotlight, so each launch looks fresh without changing while the app is open.
     pub launch_seed: u64,
 }
@@ -40,6 +42,7 @@ pub fn merge_library(inputs: MergeInputs) -> MergedLibrary {
         order,
         snapshots,
         hidden_next_up,
+        combine_by_kind,
         launch_seed,
     } = inputs;
     let snaps: Vec<&MemberSnapshot> = order.iter().filter_map(|id| snapshots.get(id)).collect();
@@ -47,7 +50,11 @@ pub fn merge_library(inputs: MergeInputs) -> MergedLibrary {
     let mut out = MergedLibrary::default();
     if order.len() == 1 && snaps.len() == 1 {
         let s = snaps[0].clone();
-        out.views = s.views;
+        out.views = if combine_by_kind {
+            federation::merge_views(vec![(s.tag, s.views)], &primary_id, true)
+        } else {
+            s.views
+        };
         out.continue_watching = federation::merge_resume(vec![s.continue_watching]);
         out.next_up = federation::merge_next_up(vec![visible_next_up(&s.next_up, hidden_next_up)]);
         out.recent = federation::merge_recent(vec![s.recent], RECENT_LIMIT);
@@ -66,6 +73,7 @@ pub fn merge_library(inputs: MergeInputs) -> MergedLibrary {
                 .map(|s| (s.tag.clone(), s.views.clone()))
                 .collect(),
             &primary_id,
+            combine_by_kind,
         );
         out.continue_watching = federation::merge_resume(lists(|s| &s.continue_watching));
         out.next_up = federation::merge_next_up(
@@ -89,4 +97,63 @@ pub fn merge_library(inputs: MergeInputs) -> MergedLibrary {
     out.next_up.truncate(RESUME_LIMIT);
     out.hero = build_hero_spotlight(&out.recent, &out.movies, &out.shows, launch_seed);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::goldens::{MERGE_CASES, merge_case};
+    use super::*;
+
+    /// The tabs, as `name: libraries in it`.
+    fn tabs(order: &[&str], loaded: &[&str], combine_by_kind: bool) -> Vec<String> {
+        let (order, snapshots) = merge_case(order, loaded);
+        let merged = merge_library(MergeInputs {
+            order: &order,
+            snapshots: &snapshots,
+            hidden_next_up: &[],
+            combine_by_kind,
+            launch_seed: 1,
+        });
+        let sources = |v: &LibraryView| {
+            let ids: Vec<_> = v.federated_sources.iter().map(|s| &*s.view_id).collect();
+            ids.join(" ")
+        };
+        let views = merged.views.iter();
+        views
+            .map(|v| format!("{}: {}", v.name, sources(v)))
+            .collect()
+    }
+
+    #[test]
+    fn libraries_combine_by_kind_with_one_server_or_several() {
+        let mut one = merge_case(&["a"], &["a"]);
+        let snap = one.1.get_mut("srv-a").unwrap();
+        let mut kids = snap.views[0].clone();
+        (kids.id, kids.name) = ("a-kids".into(), "Kids".into());
+        snap.views.push(kids);
+        let names = |combine_by_kind| -> Vec<String> {
+            merge_library(MergeInputs {
+                order: &one.0,
+                snapshots: &one.1,
+                hidden_next_up: &[],
+                combine_by_kind,
+                launch_seed: 1,
+            })
+            .views
+            .into_iter()
+            .map(|v| v.name)
+            .collect()
+        };
+        assert_eq!(names(false), ["Movies", "Shows", "YouTube", "Kids"]);
+        assert_eq!(names(true), ["Movies", "Shows", "YouTube"]);
+
+        for (_, order, loaded) in MERGE_CASES {
+            let combined = tabs(order, loaded, true);
+            assert!(combined.len() >= 3, "{combined:?}");
+            if loaded.len() == 2 {
+                assert_eq!(combined[0], "Movies: a-v1 b-v1");
+                assert_eq!(combined[1], "Shows: a-v2 b-v2");
+            }
+        }
+    }
 }

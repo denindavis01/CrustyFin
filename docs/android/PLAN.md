@@ -1,6 +1,6 @@
 # CrustyFin for Android: plan
 
-Status: revision 6, **approved by the council** on 2026-12-22 (Claude Fable 9.3, GPT Astra 9.2, Gemini Helium 9.0 on revision 5). Phases 0, 1 and 2 passed the same day, and Phase 3 passed on emulators, with the check on the user's phone still open (`gates/`). Phase 4 is prepared and waits for the signing key and GitHub. §18–22 list what each phase changed. §17 lists the changes since round 5; §13–16 cover earlier rounds.
+Status: revision 6, **approved by the council** on 2026-12-22 (Claude Fable 9.3, GPT Astra 9.2, Gemini Helium 9.0 on revision 5). Phases 0, 1 and 2 passed the same day, and Phase 3 passed on emulators, with the check on the user's phone still open (`gates/`). Phase 4 is prepared and waits for the signing key and GitHub. §18–22 list what each phase changed, and §23 the merge with desktop 0.9.7. §17 lists the changes since round 5; §13–16 cover earlier rounds.
 
 ## 1. Goal and scope
 
@@ -830,3 +830,21 @@ None blocking.
 - **One Gradle build for each APK**, with `-Pabis`, instead of ABI splits. The version code's last digit follows from the same setting.
 - **`android_release.py`** builds and checks the APKs, on GitHub and on any computer. It refuses a build that only reaches the test servers.
 - **Themed launcher icon** added.
+
+## 23. Merge with desktop 0.9.7
+
+Phases 0–4 were built on 0.9.6. Desktop 0.9.7 was released from a separate branch meanwhile, and both were merged on 2026-12-22 (branch `android/port`).
+
+- **New in the shared core**, moved from the desktop app: `i18n` (French), `credits`, `languages`, `PoolView::fetch_person_page`, and the Unified Library choices "by kind" and "best quality only". A server that turns the sign-in down while a person's page loads is reported like any other.
+- **The French check** reads the desktop's source and the core's, so a new text in either needs a translation.
+- **The store follows both Unified Library choices**, but the Android app has no switch for them yet, so both stay off there.
+- **The desktop app looks and works as in 0.9.7.** Home, details, a person, search, library tabs, settings, profiles and the player were compared with the released 0.9.7, in English and French, with one server and with two: the same to the pixel, except for the spotlight (its order is random) and the moment a playing video was captured.
+
+**In desktop 0.9.7 and not on Android yet:**
+- French
+- "Directed by" and the other credit lines, a cast row without the crew, and pages for people
+- the switches for combining libraries and for best quality only
+- Home card size
+- hiding Next Up on the Shows tab, if Android gets that row
+
+Info on hover needs a pointer, so it stays on the desktop.

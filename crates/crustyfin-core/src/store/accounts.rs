@@ -483,6 +483,7 @@ impl LibraryStore {
                 .set_federation_settings(&st.primary_id, &user, &links)
                 .context("Could not save Unified Library settings")?;
             st.links = links;
+            st.apply_copy_choice();
             anyhow::Ok(if reload {
                 self.clear_content(st, events);
                 self.begin_load(st, events)

@@ -260,6 +260,7 @@ impl LibraryStore {
             order: &order,
             snapshots: &st.snapshots,
             hidden_next_up: &st.hidden,
+            combine_by_kind: st.links.enabled && st.links.combine_libraries_by_type,
             launch_seed: self.0.launch_seed,
         });
         // The spotlight doesn't reshuffle while someone is looking at it.

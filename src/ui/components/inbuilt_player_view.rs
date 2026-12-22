@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::i18n::{tr, trf};
 use std::cell::Cell;
 use crate::ui::widgets::ellipsis_text::ellipsis;
 use std::collections::{HashMap, HashSet};
@@ -604,7 +605,7 @@ impl InbuiltPlayerView {
         let Some((req, source_id, is_local, method_label, played)) = req_opt else {
             self.app_state.update(cx, |s, cx| {
                 s.show_toast(
-                    "Cannot build playback request for selected episode",
+                    tr("Cannot build playback request for selected episode"),
                     true,
                     cx,
                 );
@@ -657,9 +658,9 @@ impl InbuiltPlayerView {
             Err(e) => {
                 self.app_state.update(cx, |s, cx| {
                     s.show_toast(
-                        format!(
+                        trf(
                             "Failed switching episode: {}",
-                            crate::backend::jellyfin::user_facing_error(&e)
+                            &[&crate::backend::jellyfin::user_facing_error(&e)],
                         ),
                         true,
                         cx,
@@ -1030,7 +1031,7 @@ impl InbuiltPlayerView {
             .series_title
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "this show".to_string());
+            .unwrap_or_else(|| tr("this show").to_string());
         self.show_skip_question_asked = true;
         self.skip_confirm = None;
         self.show_skip_question = Some(ShowSkipQuestion {
@@ -1167,20 +1168,17 @@ impl InbuiltPlayerView {
     }
 
     /// The video playing here, for the system's media controls.
-    #[cfg(target_os = "windows")]
     pub fn media_session(&self) -> Option<&InbuiltPlaybackSession> {
         self.session.as_ref()
     }
 
     /// Whether there is an episode to go on to, for the media controls' Next button.
-    #[cfg(target_os = "windows")]
     pub fn has_next_episode(&self) -> bool {
         self.next_episode().is_some()
     }
 
     /// Carries out a button from the system's media controls: a keyboard's media keys, the
-    /// Windows media panel, or a phone remote.
-    #[cfg(target_os = "windows")]
+    /// system's media panel, headphones, or a phone remote.
     pub fn media_command(
         &mut self,
         command: crate::ui::media_controls::MediaCommand,
@@ -1194,11 +1192,17 @@ impl InbuiltPlayerView {
         match command {
             MediaCommand::Play => sess.player.set_paused(false),
             MediaCommand::Pause => sess.player.set_paused(true),
+            MediaCommand::PlayPause => crate::ui::media_controls::toggle_pause(&sess.player),
             MediaCommand::Previous => sess.player.seek_absolute(0.0),
             MediaCommand::SeekTo(secs) => sess.player.seek_absolute(secs),
+            MediaCommand::SetVolume(percent) => {
+                crate::ui::media_controls::set_video_volume(&sess.player, percent)
+            }
             MediaCommand::Next => self.play_next_episode(None, cx),
             // As the back button does: report the stop and go back to the library.
             MediaCommand::Stop => self.close_player(None, cx),
+            // The media controls bring the window up themselves.
+            MediaCommand::Raise => {}
         }
         cx.notify();
     }
@@ -1209,7 +1213,7 @@ impl InbuiltPlayerView {
         };
         if always {
             self.skip_confirm = Some((
-                format!("{} intros will skip automatically", q.series_name),
+                trf("{} intros will skip automatically", &[&q.series_name]),
                 Instant::now(),
             ));
         }
@@ -1310,7 +1314,7 @@ impl InbuiltPlayerView {
                 app,
             ) {
                 state_entity.update(app, |s, cx| {
-                    s.show_toast(format!("Failed opening PiP: {}", crate::backend::jellyfin::user_facing_error(&err)), true, cx);
+                    s.show_toast(trf("Failed opening PiP: {}", &[&crate::backend::jellyfin::user_facing_error(&err)]), true, cx);
                     s.activate_inbuilt_session(sess, cx);
                 });
             }
@@ -1900,9 +1904,9 @@ impl Render for InbuiltPlayerView {
                                 .text_color(colors::white())
                                 .child(spinner("pip-stream-spinner", 14., colors::white()))
                                 .child(if snap.file_loaded {
-                                    "Buffering..."
+                                    tr("Buffering...")
                                 } else {
-                                    "Opening..."
+                                    tr("Opening...")
                                 }),
                         ),
                 )
@@ -1932,9 +1936,9 @@ impl Render for InbuiltPlayerView {
                                 .text_color(colors::white())
                                 .child(spinner("ip-stream-spinner", metrics.s(18.), colors::white()))
                                 .child(if snap.file_loaded {
-                                    "Buffering..."
+                                    tr("Buffering...")
                                 } else {
-                                    "Opening stream in MPV..."
+                                    tr("Opening stream in MPV...")
                                 }),
                         ),
                 )
@@ -1968,7 +1972,7 @@ impl Render for InbuiltPlayerView {
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(colors::red_light())
                                         .child(icon(IconName::AlertCircle, 18., colors::red_light()))
-                                        .child("Inbuilt Playback Error"),
+                                        .child(tr("Inbuilt Playback Error")),
                                 )
                                 .child(
                                     div()
@@ -1994,7 +1998,7 @@ impl Render for InbuiltPlayerView {
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.close_player(Some(window), cx);
                                                 }))
-                                                .child("Back"),
+                                                .child(tr("Back")),
                                         ),
                                 ),
                         ),
@@ -2737,8 +2741,8 @@ impl InbuiltPlayerView {
             .or_else(|| Some(next.poster_url.clone()).filter(|u| !u.is_empty()));
         let episode_label = match (next.season_number, next.episode_number) {
             (Some(s), Some(e)) => format!("S{} E{}", s, e),
-            (None, Some(e)) => format!("Episode {}", e),
-            _ => "Next episode".to_string(),
+            (None, Some(e)) => trf("Episode {}", &[&e]),
+            _ => tr("Next episode").to_string(),
         };
         let thumb_w = metrics.s(128.);
         let thumb_h = metrics.s(72.);
@@ -2794,9 +2798,9 @@ impl InbuiltPlayerView {
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(gpui::rgba(0xFFFFFF99))
                                             .child(match secs_left {
-                                                Some(s) if s > 0 => format!("UP NEXT IN {}s", s),
-                                                Some(_) => "STARTING…".to_string(),
-                                                None => "UP NEXT".to_string(),
+                                                Some(s) if s > 0 => trf("UP NEXT IN {}s", &[&s]),
+                                                Some(_) => tr("STARTING…").to_string(),
+                                                None => tr("UP NEXT").to_string(),
                                             }),
                                     )
                                     .child(
@@ -2821,7 +2825,7 @@ impl InbuiltPlayerView {
                             .gap(px(metrics.s(8.)))
                             .child(question_button(
                                 "ip-up-next-play",
-                                "Play now",
+                                tr("Play now"),
                                 true,
                                 metrics,
                                 cx.listener(|this, _, window, cx| {
@@ -2832,7 +2836,7 @@ impl InbuiltPlayerView {
                             ))
                             .child(question_button(
                                 "ip-up-next-cancel",
-                                if secs_left.is_some() { "Cancel" } else { "Hide" },
+                                if secs_left.is_some() { tr("Cancel") } else { tr("Hide") },
                                 false,
                                 metrics,
                                 cx.listener(|this, _, window, cx| {
@@ -2886,14 +2890,14 @@ impl InbuiltPlayerView {
                                     .text_size(px(metrics.t(15.5)))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(colors::white())
-                                    .child("Skip intros automatically?"),
+                                    .child(tr("Skip intros automatically?")),
                             )
                             .child(
                                 div()
                                     .truncate()
                                     .text_size(px(metrics.t(13.)))
                                     .text_color(gpui::rgba(0xFFFFFFB3))
-                                    .child(ellipsis(format!("For every episode of {}", series_name))),
+                                    .child(ellipsis(trf("For every episode of {}", &[&series_name]))),
                             ),
                     )
                     .child(
@@ -2902,7 +2906,7 @@ impl InbuiltPlayerView {
                             .gap(px(metrics.s(8.)))
                             .child(question_button(
                                 "ip-show-skip-yes",
-                                "Always skip",
+                                tr("Always skip"),
                                 true,
                                 metrics,
                                 cx.listener(|this, _, window, cx| {
@@ -2913,7 +2917,7 @@ impl InbuiltPlayerView {
                             ))
                             .child(question_button(
                                 "ip-show-skip-no",
-                                "No thanks",
+                                tr("No thanks"),
                                 false,
                                 metrics,
                                 cx.listener(|this, _, window, cx| {
@@ -2998,7 +3002,7 @@ impl InbuiltPlayerView {
                                 0.18,
                             ))
                             .child(icon(IconName::RotateCcw, metrics.s(14.), fg))
-                            .child("Undo"),
+                            .child(tr("Undo")),
                     ),
             )
             .with_animation(
@@ -3075,7 +3079,7 @@ impl InbuiltPlayerView {
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(colors::white())
                             .child(icon(IconName::Subtitles, 15., colors::white()))
-                            .child("Subtitles & Style"),
+                            .child(tr("Subtitles & Style")),
                     )
                     .child(
                         div()
@@ -3100,7 +3104,7 @@ impl InbuiltPlayerView {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(section_label("SUBTITLE TRACK"))
+                    .child(section_label(tr("SUBTITLE TRACK")))
                     .child(
                         div()
                             .id("ip-sid-no")
@@ -3140,7 +3144,7 @@ impl InbuiltPlayerView {
                                 }
                                 cx.notify();
                             }))
-                            .child("Off (Disabled)")
+                            .child(tr("Off (Disabled)"))
                             .when(sub_off, |d| {
                                 d.child(icon(IconName::Check, 13., colors::white()))
                             }),
@@ -3149,7 +3153,7 @@ impl InbuiltPlayerView {
                         let active = t.selected && sub_visible;
                         let already_selected = t.selected;
                         let tid = t.id.to_string();
-                        let label = format_track_label("Subtitle", &t);
+                        let label = format_track_label(tr("Subtitle"), &t);
                         div()
                             .id(SharedString::from(format!("ip-sid-{}", t.id)))
                             .cursor(CursorStyle::PointingHand)
@@ -3207,7 +3211,7 @@ impl InbuiltPlayerView {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(section_label("TEXT SIZE"))
+                    .child(section_label(tr("TEXT SIZE")))
                     .child(
                         div()
                             .grid()
@@ -3253,7 +3257,7 @@ impl InbuiltPlayerView {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(section_label("BACKGROUND"))
+                    .child(section_label(tr("BACKGROUND")))
                     .child(
                         div()
                             .grid()
@@ -3300,7 +3304,7 @@ impl InbuiltPlayerView {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(section_label("TEXT COLOR"))
+                    .child(section_label(tr("TEXT COLOR")))
                     .child(
                         div()
                             .flex()
@@ -3375,7 +3379,7 @@ impl InbuiltPlayerView {
                             .text_size(px(preview_sz))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(preview_text_col)
-                            .child("Sample subtitle preview"),
+                            .child(tr("Sample subtitle preview")),
                     ),
             )
     }
@@ -3426,7 +3430,7 @@ impl InbuiltPlayerView {
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(colors::white())
                             .child(icon(IconName::Settings, 15., colors::white()))
-                            .child("Audio & Playback"),
+                            .child(tr("Audio & Playback")),
                     )
                     .child(
                         div()
@@ -3451,7 +3455,7 @@ impl InbuiltPlayerView {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(section_label("PLAYBACK SPEED"))
+                    .child(section_label(tr("PLAYBACK SPEED")))
                     .child(
                         div()
                             .grid()
@@ -3506,19 +3510,19 @@ impl InbuiltPlayerView {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(section_label("AUDIO TRACK"))
+                    .child(section_label(tr("AUDIO TRACK")))
                     .when(audio_tracks.is_empty(), |col| {
                         col.child(
                             div()
                                 .text_size(px(crate::ui::theme::ft(12.)))
                                 .text_color(colors::text_muted())
-                                .child("Default audio track"),
+                                .child(tr("Default audio track")),
                         )
                     })
                     .children(audio_tracks.into_iter().map(|t| {
                         let active = t.selected;
                         let tid = t.id.to_string();
-                        let label = format_track_label("Audio", &t);
+                        let label = format_track_label(tr("Audio"), &t);
                         div()
                             .id(SharedString::from(format!("ip-aid-{}", t.id)))
                             .cursor(CursorStyle::PointingHand)
@@ -3594,7 +3598,7 @@ impl InbuiltPlayerView {
                             .items_center()
                             .gap(px(8.))
                             .child(icon(IconName::Info, 14., colors::text_secondary()))
-                            .child("Stream & File Info (I)"),
+                            .child(tr("Stream & File Info (I)")),
                     )
                     .child(icon(IconName::ChevronRight, 13., colors::text_muted())),
             )
@@ -3622,7 +3626,7 @@ impl InbuiltPlayerView {
             .unwrap_or_default();
         let season_label = active_season
             .map(|s| s.name.clone())
-            .unwrap_or_else(|| "Season 1".to_string());
+            .unwrap_or_else(|| tr("Season 1").to_string());
 
         let episodes = self
             .episodes_by_season
@@ -3705,9 +3709,9 @@ impl InbuiltPlayerView {
                                     .text_size(px(crate::ui::theme::ft(11.5)))
                                     .text_color(colors::text_muted())
                                     .child(if self.episodes_loading {
-                                        "Loading episodes...".to_string()
+                                        tr("Loading episodes...").to_string()
                                     } else {
-                                        format!("{} episodes", episodes.len())
+                                        trf("{} episodes", &[&episodes.len()])
                                     }),
                             ),
                     )
@@ -3848,7 +3852,7 @@ impl InbuiltPlayerView {
                                         .px(px(16.))
                                         .text_size(px(crate::ui::theme::ft(12.5)))
                                         .text_color(colors::text_muted())
-                                        .child("No episodes found for this season."),
+                                        .child(tr("No episodes found for this season.")),
                                 )
                             })
                             .children(episodes.into_iter().map(|ep| {
@@ -3856,7 +3860,7 @@ impl InbuiltPlayerView {
                                 let sn = ep.season_number.unwrap_or(1);
                                 let en = ep.episode_number.unwrap_or(1);
                                 let badge_txt = if is_now {
-                                    format!("S{}E{} • Now Playing", sn, en)
+                                    trf("S{}E{} • Now Playing", &[&sn, &en])
                                 } else {
                                     format!("S{}E{}", sn, en)
                                 };
@@ -3872,7 +3876,7 @@ impl InbuiltPlayerView {
                                         }
                                     });
                                 let snippet = if ep.overview.trim().is_empty() {
-                                    "Click to watch episode".to_string()
+                                    tr("Click to watch episode").to_string()
                                 } else {
                                     truncate_text_at_word(&ep.overview, 82)
                                 };
@@ -4308,7 +4312,7 @@ fn render_stream_info_popover(
     let hwdec = st
         .hwdec_current
         .as_deref()
-        .map(|h| if h == "no" { "Software CPU".to_string() } else { h.to_uppercase() })
+        .map(|h| if h == "no" { tr("Software CPU").to_string() } else { h.to_uppercase() })
         .unwrap_or_else(|| "Auto".into());
     let audio_codec = st
         .audio_codec
@@ -4327,12 +4331,12 @@ fn render_stream_info_popover(
             .or_else(|| src.and_then(|s| s.bitrate))
             .or_else(|| vid_track.and_then(|v| v.bit_rate)),
     );
-    let cache_ahead = format!("{:.1}s buffered", snap.cache_duration_secs);
+    let cache_ahead = trf("{}s buffered", &[&format!("{:.1}", snap.cache_duration_secs)]);
     let cache_mem = st
         .cache_fw_bytes
         .filter(|&b| b > 0)
-        .map(|b| format!("{} / {} MB max", format_bytes(Some(b)), cache_mb))
-        .unwrap_or_else(|| format!("{} MB max", cache_mb));
+        .map(|b| trf("{} / {} MB max", &[&format_bytes(Some(b)), &cache_mb]))
+        .unwrap_or_else(|| trf("{} MB max", &[&cache_mb]));
     let premiere = item
         .premiere_date
         .as_deref()
@@ -4353,13 +4357,13 @@ fn render_stream_info_popover(
         .unwrap_or_else(|| "—".into());
     let drops = match (st.dropped_frames, st.decoder_dropped_frames) {
         (Some(vo), Some(dec)) => format!("{} vo / {} dec", vo, dec),
-        (Some(vo), None) => format!("{} frames", vo),
-        _ => "0 frames".into(),
+        (Some(vo), None) => trf("{} frames", &[&vo]),
+        _ => tr("0 frames").into(),
     };
     let network_tag = if s_info.server_is_local {
-        "Local LAN"
+        tr("Local LAN")
     } else {
-        "Remote HTTPS"
+        tr("Remote HTTPS")
     };
     let file_path = src
         .and_then(|s| s.path.clone())
@@ -4406,7 +4410,7 @@ fn render_stream_info_popover(
                                 .text_size(px(crate::ui::theme::ft(13.5)))
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(colors::white())
-                                .child("Playback & File Info"),
+                                .child(tr("Playback & File Info")),
                         ),
                 )
                 .child(
@@ -4457,22 +4461,22 @@ fn render_stream_info_popover(
                 .grid()
                 .grid_cols(2)
                 .gap(px(10.))
-                .child(info_cell("PLAYBACK METHOD", s_info.stream_method_label.clone()))
-                .child(info_cell("ENDPOINT", network_tag.to_string()))
-                .child(info_cell("CONTAINER", container))
-                .child(info_cell("RESOLUTION", resolution))
-                .child(info_cell("VIDEO CODEC", video_codec))
-                .child(info_cell("FRAME RATE", fps_str))
-                .child(info_cell("COLOR & RANGE", hdr_str))
-                .child(info_cell("HW DECODER", hwdec))
-                .child(info_cell("AUDIO STREAM", audio_detail))
-                .child(info_cell("VIDEO BITRATE", bitrate_str))
-                .child(info_cell("CACHE AHEAD", cache_ahead))
-                .child(info_cell("BUFFER MEMORY", cache_mem))
-                .child(info_cell("FILE SIZE", file_size_str))
-                .child(info_cell("DROPPED FRAMES", drops))
-                .child(info_cell("RELEASE / AIRED", premiere))
-                .child(info_cell("ADDED TO SERVER", date_added)),
+                .child(info_cell(tr("PLAYBACK METHOD"), s_info.stream_method_label.clone()))
+                .child(info_cell(tr("ENDPOINT"), network_tag.to_string()))
+                .child(info_cell(tr("CONTAINER"), container))
+                .child(info_cell(tr("RESOLUTION"), resolution))
+                .child(info_cell(tr("VIDEO CODEC"), video_codec))
+                .child(info_cell(tr("FRAME RATE"), fps_str))
+                .child(info_cell(tr("COLOR & RANGE"), hdr_str))
+                .child(info_cell(tr("HW DECODER"), hwdec))
+                .child(info_cell(tr("AUDIO STREAM"), audio_detail))
+                .child(info_cell(tr("VIDEO BITRATE"), bitrate_str))
+                .child(info_cell(tr("CACHE AHEAD"), cache_ahead))
+                .child(info_cell(tr("BUFFER MEMORY"), cache_mem))
+                .child(info_cell(tr("FILE SIZE"), file_size_str))
+                .child(info_cell(tr("DROPPED FRAMES"), drops))
+                .child(info_cell(tr("RELEASE / AIRED"), premiere))
+                .child(info_cell(tr("ADDED TO SERVER"), date_added)),
         )
         // Media File Path + Copy button
         .child(
@@ -4512,7 +4516,7 @@ fn render_stream_info_popover(
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
                             this.app_state.update(cx, |s, cx| {
-                                s.show_toast("Copied stream file path", false, cx);
+                                s.show_toast(tr("Copied stream file path"), false, cx);
                             });
                         }))
                         .child(icon(IconName::Copy, 12., colors::text_secondary())),
@@ -4710,9 +4714,8 @@ impl InbuiltPipView {
         }
     }
 
-    /// A media key (Windows' media controls) worked the player: like a key, it doesn't bring up
-    /// the controls.
-    #[cfg(windows)]
+    /// A media key (the system's media controls) worked the player: like a key, it doesn't bring
+    /// up the controls.
     pub fn note_media_key(&mut self) {
         self.quiet_pause = true;
     }
@@ -5161,9 +5164,9 @@ impl Render for InbuiltPipView {
                                 .text_color(colors::white())
                                 .child(spinner("pip-stream-spinner", 14., colors::white()))
                                 .child(if snap.file_loaded {
-                                    "Buffering..."
+                                    tr("Buffering...")
                                 } else {
-                                    "Opening..."
+                                    tr("Opening...")
                                 }),
                         ),
                 )
@@ -5581,7 +5584,7 @@ fn open_pip_window(
         }
     };
 
-    let pip_title = format!("{} — Picture-in-Picture", session.title);
+    let pip_title = trf("{} — Picture-in-Picture", &[&session.title]);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id: display.as_ref().map(|d| d.id()),
@@ -5951,7 +5954,7 @@ fn playback_key(
             Some(if snap.muted {
                 volume_message(snap.volume, false)
             } else {
-                "Muted".to_string()
+                tr("Muted").to_string()
             })
         }
         PlaybackKey::Subtitles => Some(toggle_subtitles(player, &snap, last_sub, sub_lang)),
@@ -5973,7 +5976,7 @@ fn playback_key(
         PlaybackKey::Speed(faster) => {
             let next = next_speed(snap.speed, faster);
             player.set_speed(next);
-            Some(format!("Speed {next}×"))
+            Some(trf("Speed {}×", &[&next]))
         }
     };
     Some(said)
@@ -6064,9 +6067,9 @@ fn change_volume(player: &InbuiltMpvPlayer, step: f64) -> String {
 fn volume_message(volume: f64, muted: bool) -> String {
     let percent = volume.round() as i64;
     if muted {
-        format!("Volume {percent}% (muted)")
+        trf("Volume {}% (muted)", &[&percent])
     } else {
-        format!("Volume {percent}%")
+        trf("Volume {}%", &[&percent])
     }
 }
 
@@ -6084,10 +6087,10 @@ fn toggle_subtitles(
         *last_sub = Some(on.id.to_string());
         if snap.sub_visible {
             player.set_subtitles_visible(false);
-            return "Subtitles off".to_string();
+            return tr("Subtitles off").to_string();
         }
         player.set_subtitles_visible(true);
-        return format!("Subtitles: {}", format_track_label("Subtitle", on));
+        return trf("Subtitles: {}", &[&format_track_label(tr("Subtitle"), on)]);
     }
     let remembered = last_sub
         .as_deref()
@@ -6106,9 +6109,9 @@ fn toggle_subtitles(
         Some(track) => {
             player.set_subtitle_track(&track.id.to_string());
             player.set_subtitles_visible(true);
-            format!("Subtitles: {}", format_track_label("Subtitle", track))
+            trf("Subtitles: {}", &[&format_track_label(tr("Subtitle"), track)])
         }
-        None => "No subtitles".to_string(),
+        None => tr("No subtitles").to_string(),
     }
 }
 
@@ -6366,7 +6369,7 @@ fn format_track_label(kind: &str, t: &PlayerTrack) -> String {
         (Some(title), Some(lang)) => format!("{} ({})", title, lang.to_uppercase()),
         (Some(title), None) => title.clone(),
         (None, Some(lang)) => format!("{} #{} ({})", kind, t.id, lang.to_uppercase()),
-        (None, None) => format!("{} Track #{}", kind, t.id),
+        (None, None) => trf("{} Track #{}", &[&kind, &t.id]),
     }
 }
 
