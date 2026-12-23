@@ -2,7 +2,7 @@
 
 Run on 2026-12-22 on Windows 11. The home server was not contacted.
 
-**Result: passed on Windows. macOS and Linux have not been run** (gap 1).
+**Result: passed on Windows, and on macOS and Linux on 2026-12-23** ([run](https://github.com/denindavis01/CrustyFin/actions/runs/51316328642), on commit `bcce4f9`).
 
 ## Tests
 
@@ -47,5 +47,5 @@ The build from before Phase 1 and the final new one each ran the same clicks on 
 
 ## Not run
 
-1. **macOS and Linux.** `ci.yml` runs the tests there, but it needs a push, which needs the user's approval. Only the dependency lists were compared for those systems.
-2. **The workflows themselves.** `release.yml` and `ci.yml` changed and have not run on GitHub.
+1. ~~**macOS and Linux.**~~ Run on 2026-12-23: desktop 125 passed, 2 ignored on macOS and 127 passed, 1 ignored on Linux; core 184 and FFI 4 on both.
+2. **`release.yml`** changed and has not run on GitHub: it runs on `main` and version tags only. `ci.yml` passed on 2026-12-23.

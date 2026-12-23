@@ -2,7 +2,7 @@
 
 Run on 2026-12-22 on Windows 11, against sandbox A, sandbox B (`/jf`) and the fake servers. The home server was not contacted.
 
-**Result: passed on emulators.** Nothing has run on a real phone or TV, or on GitHub (see "Not run").
+**Result: passed on emulators.** GitHub and a real phone followed on 2026-12-23. Nothing has run on a real TV (see "Not run").
 
 ## Tests
 
@@ -58,6 +58,6 @@ The lazy fallback isn't needed.
 
 ## Not run
 
-1. **GitHub.** `ci.yml`, `android.yml` and `release.yml` pass `actionlint` and their steps pass here, but they have never run on GitHub. That needs a push, which needs the user's approval. The gate's "CI is green" item is therefore open.
-2. **Real devices.** The user's phone comes in at the Phase 3 gate. There is no TV to test on.
-3. **macOS and Linux**, as in Phase 1.
+1. **GitHub.** `ci.yml` and the build in `android.yml` passed on 2026-12-23 ([run](https://github.com/denindavis01/CrustyFin/actions/runs/51316328642)), so the gate's "CI is green" item is closed. `release.yml` and the signed build have not run there.
+2. **A real TV.** There is none to test on. The user's phone was checked at the Phase 3 gate.
+3. ~~**macOS and Linux.**~~ Passed on 2026-12-23, see Phase 1.

@@ -2,7 +2,7 @@
 
 Run on 2026-12-22 on Windows 11, against sandbox A and sandbox B (`/jf`), each behind a proxy that logs requests. The home server was not contacted.
 
-**Result: passed on emulators. The check on the user's phone is open**, so the phase isn't closed (see "Not run").
+**Result: passed on emulators, and on the user's phone on 2026-12-23** (see "On the phone").
 
 ## Tests
 
@@ -63,9 +63,24 @@ TV with Android 16, unless noted.
 - Copies on different servers keep their own progress.
 - Up Next isn't offered on videos shorter than two minutes, as on the desktop.
 
+## On the phone
+
+Run on 2026-12-23 with the minified `sandbox` build (arm64, 0.9.7, commit `bcce4f9`) on a Snapdragon 8 Gen 3 phone with Android 17, which is newer than any emulator used here. It reached sandbox A through `adb reverse` and the logging proxy (18096).
+
+| Item | Result |
+|---|---|
+| HEVC Main10, 1080p | DirectPlay, decoded by `c2.qti.hevc.decoder` (hardware), nothing converted |
+| H.264 with DTS 5.1, 9 minutes | Transcode: only the sound is converted, the video is passed through to `c2.qti.avc.decoder` |
+| HEVC with DTS 5.1 | the same, with the HEVC video passed through |
+| ASS subtitles, chosen in the track panel | shown, still DirectPlay |
+| Seek bar in the converted video | a tap at 60 % goes to 358 s and plays on |
+| Double tap right and left | 10 s ahead and back |
+| Home button and return | pauses, then plays on |
+| Leaving the player | the server shows nothing playing |
+| Sign-in with a password, Home, Library, details | work |
+| Crashes and playback errors in the log | none |
+
 ## Not run
 
-1. **The user's phone:** HEVC DirectPlay in hardware, and one transcode, over `adb reverse tcp:8097 tcp:8097`. Needs the user. No emulator can show hardware HEVC, HDR or real sound output.
+1. **Sound and HDR on the phone.** The phone was silent during the check, and there is no HDR test clip.
 2. **A real TV.** There is none to test on.
-3. **GitHub**, as in Phase 2.
-4. **macOS and Linux**, as in Phase 1.

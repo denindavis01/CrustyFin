@@ -1,6 +1,6 @@
 # CrustyFin for Android: plan
 
-Status: revision 6, **approved by the council** on 2026-12-22 (Claude Fable 9.3, GPT Astra 9.2, Gemini Helium 9.0 on revision 5). Phases 0, 1 and 2 passed the same day, and Phase 3 passed on emulators, with the check on the user's phone still open (`gates/`). Phase 4 is prepared and waits for the signing key and GitHub. §18–22 list what each phase changed, and §23 the merge with desktop 0.9.7. §17 lists the changes since round 5; §13–16 cover earlier rounds.
+Status: revision 6, **approved by the council** on 2026-12-22 (Claude Fable 9.3, GPT Astra 9.2, Gemini Helium 9.0 on revision 5). Phases 0, 1 and 2 passed the same day. Phase 3 passed on emulators then, and on the user's phone on 2026-12-23, when the tests also passed on GitHub on all three systems (`gates/`). Phase 4 is prepared and waits for the signing key and the user's go-ahead. §18–22 list what each phase changed, and §23 the merge with desktop 0.9.7. §17 lists the changes since round 5; §13–16 cover earlier rounds.
 
 ## 1. Goal and scope
 
