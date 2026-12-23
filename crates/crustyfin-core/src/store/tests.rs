@@ -36,6 +36,8 @@ struct Fake {
     bodies: Mutex<Vec<(String, Value)>>,
     /// Files are never played as they are.
     convert: AtomicBool,
+    /// It would have to draw every subtitle, and never does.
+    no_drawing: AtomicBool,
     /// The first rule whose text a request's "METHOD path" contains applies.
     rules: Mutex<Vec<(String, Rule)>>,
     movies: Vec<Value>,
@@ -102,6 +104,7 @@ impl Fake {
             seen: Mutex::default(),
             bodies: Mutex::default(),
             convert: AtomicBool::new(false),
+            no_drawing: AtomicBool::new(false),
             rules: Mutex::default(),
             movies,
         });
@@ -292,6 +295,9 @@ impl Fake {
             }
         };
         let nth = self.saw("/PlaybackInfo");
+        if self.no_drawing.load(Ordering::Relaxed) && asked["SubtitleStreamIndex"] != -1 {
+            return json!({ "PlaySessionId": format!("session-{nth}"), "MediaSources": [{ "Id": asked["MediaSourceId"] }] });
+        }
         json!({ "PlaySessionId": format!("session-{nth}"), "MediaSources": [{
             "Id": asked["MediaSourceId"], "SupportsDirectPlay": direct,
             "TranscodingUrl": (!direct).then(|| format!("/videos/{id}/master.m3u8?PlaySessionId=session-{nth}&ApiKey=secret")),

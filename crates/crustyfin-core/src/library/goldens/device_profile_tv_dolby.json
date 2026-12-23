@@ -79,7 +79,7 @@
           "Condition": "EqualsAny",
           "IsRequired": false,
           "Property": "VideoRangeType",
-          "Value": "SDR|HDR10|HDR10Plus|HLG|DOVIWithHDR10|DOVIWithHDR10Plus|DOVIWithHLG|DOVIWithSDR|DOVI|DOVIWithEL|DOVIWithELHDR10Plus"
+          "Value": "SDR|HDR10|HDR10Plus|HLG|DOVIWithHDR10|DOVIWithHDR10Plus|DOVIWithHLG|DOVIWithSDR|DOVIWithEL|DOVIWithELHDR10Plus|DOVIInvalid|DOVI"
         }
       ],
       "Type": "Video"
@@ -109,7 +109,7 @@
           "Condition": "EqualsAny",
           "IsRequired": false,
           "Property": "VideoRangeType",
-          "Value": "SDR|HDR10|HDR10Plus|HLG|DOVIWithHDR10|DOVIWithHDR10Plus|DOVIWithHLG|DOVIWithSDR|DOVI|DOVIWithEL|DOVIWithELHDR10Plus"
+          "Value": "SDR|HDR10|HDR10Plus|HLG|DOVIWithHDR10|DOVIWithHDR10Plus|DOVIWithHLG|DOVIWithSDR|DOVIWithEL|DOVIWithELHDR10Plus|DOVIInvalid|DOVI"
         }
       ],
       "Type": "Video"
@@ -119,13 +119,13 @@
   "DirectPlayProfiles": [
     {
       "AudioCodec": "aac,mp3,opus,flac,ac3,eac3,pcm_s16le,pcm_s24le",
-      "Container": "mp4,m4v,mov,mkv,webm,ts,mpegts",
+      "Container": "mp4,m4v,mov,mkv,webm,ts,mpegts,avi",
       "Type": "Video",
       "VideoCodec": "h264,hevc,vp9"
     }
   ],
-  "MaxStaticBitrate": 120000000,
-  "MaxStreamingBitrate": 120000000,
+  "MaxStaticBitrate": 1000000000,
+  "MaxStreamingBitrate": 1000000000,
   "Name": "CrustyFin Android",
   "SubtitleProfiles": [
     {
@@ -182,6 +182,10 @@
     },
     {
       "Format": "pgssub",
+      "Method": "Embed"
+    },
+    {
+      "Format": "dvdsub",
       "Method": "Embed"
     }
   ],

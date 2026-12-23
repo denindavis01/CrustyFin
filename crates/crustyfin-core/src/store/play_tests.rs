@@ -268,6 +268,40 @@ async fn tracks_change_in_the_player_when_it_can_and_on_the_server_otherwise() {
 }
 
 #[tokio::test]
+async fn a_film_plays_without_subtitles_that_nobody_can_draw() {
+    let a = Fake::start("a", "", 1).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let mut prefs = store.media_prefs();
+    prefs.default_subtitle_mode = "always".into();
+    prefs.preferred_subtitle_language = "eng".into();
+    store.set_media_prefs(&prefs).unwrap();
+    let film = ItemRef::of(&shared(&store));
+
+    let playing = play(&store, film.clone()).await;
+    assert_eq!(playing.stream().subtitle, Some(0));
+    assert!(!playing.without_subtitle());
+
+    a.no_drawing.store(true, Ordering::Relaxed);
+    let playing = play(&store, film.clone()).await;
+    assert_eq!(playing.stream().method, PlayMethod::DirectPlay);
+    assert_eq!(playing.stream().subtitle, None);
+    assert!(playing.without_subtitle());
+
+    // Other trouble isn't the subtitles' fault.
+    a.set(&[("/PlaybackInfo", Rule::Status("500 Internal Server Error"))]);
+    let asked = a.saw("/PlaybackInfo");
+    assert!(
+        store
+            .play(&request(&store, film, None), caps())
+            .await
+            .is_err()
+    );
+    assert_eq!(a.saw("/PlaybackInfo"), asked + 1);
+}
+
+#[tokio::test]
 async fn an_episode_leads_to_the_next_one_across_seasons() {
     let a = Fake::start("a", "", 0).await;
     let (store, mut events) = new_store();

@@ -14,7 +14,8 @@ use crate::models::{
     matching_source, next_episode_after,
 };
 use crate::playback::{
-    DeviceCaps, StreamRequest, SubtitleDelivery, VideoStream, choose_stream, playback_info_body,
+    DeviceCaps, NotConverted, StreamRequest, SubtitleDelivery, VideoStream, choose_stream,
+    playback_info_body,
 };
 use crate::reporter::{
     PlayMethod, PlaybackReportMeta, PlaybackSessionReporter, Rebind, ReporterPolicy,
@@ -62,6 +63,7 @@ pub struct Playback {
     now: Mutex<Now>,
     cues: Mutex<Cues>,
     next: Mutex<Option<MediaItem>>,
+    without_subtitle: bool,
 }
 
 struct Now {
@@ -141,7 +143,7 @@ impl LibraryStore {
             Some(id) => id.clone(),
             None => self.lock().primary_id.clone(),
         };
-        let request = StreamRequest {
+        let mut request = StreamRequest {
             media_source_id: source.id.clone(),
             audio: choice.audio,
             subtitle: choice.subtitle,
@@ -149,9 +151,19 @@ impl LibraryStore {
             burn_in: false,
             convert: false,
         };
-        let stream = self
+        let mut stream = self
             .negotiate(generation, &server_id, &session, &item.id, &request, &caps)
-            .await?;
+            .await;
+        // Some subtitles only the server can draw. Without them the film may still play.
+        let without_subtitle =
+            request.subtitle.is_some() && matches!(&stream, Err(err) if err.is::<NotConverted>());
+        if without_subtitle {
+            request.subtitle = None;
+            stream = self
+                .negotiate(generation, &server_id, &session, &item.id, &request, &caps)
+                .await;
+        }
+        let stream = stream?;
         let meta = PlaybackReportMeta {
             play_session_id: stream.play_session_id.clone(),
             play_method: stream.method,
@@ -189,6 +201,7 @@ impl LibraryStore {
             }),
             cues: Mutex::new(cues),
             next: Mutex::default(),
+            without_subtitle,
             item,
         })
     }
@@ -282,6 +295,12 @@ impl Playback {
     /// The file being played, with its tracks.
     pub fn source(&self) -> &MediaSourceItem {
         &self.source
+    }
+
+    /// The subtitles the settings ask for were left out, because the server would have to draw
+    /// them and doesn't.
+    pub fn without_subtitle(&self) -> bool {
+        self.without_subtitle
     }
 
     /// Where to begin.

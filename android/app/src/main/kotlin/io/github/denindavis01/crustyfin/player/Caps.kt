@@ -7,6 +7,9 @@ import android.media.MediaCodecInfo.CodecProfileLevel
 import android.media.MediaCodecList
 import android.os.Build
 import android.view.Display
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.decoder.ffmpeg.FfmpegLibrary
 import io.github.denindavis01.crustyfin.core.DeviceCaps
 import io.github.denindavis01.crustyfin.core.VideoDecoder
 
@@ -30,6 +33,8 @@ private val AudioNames = mapOf(
     "audio/vnd.dts" to "dts", "audio/true-hd" to "truehd", "audio/flac" to "flac", "audio/opus" to "opus",
     "audio/vorbis" to "vorbis", "audio/alac" to "alac",
 )
+/** What android/ffmpeg decodes, as many phones have no decoder for it. */
+private val OwnSounds = listOf("audio/ac3", "audio/eac3", "audio/vnd.dts", "audio/true-hd", "audio/alac")
 private const val DOLBY_VISION = "video/dolby-vision"
 private const val SOFTWARE_MAX_SIDE = 1920
 
@@ -60,8 +65,8 @@ private val TenBit = mapOf(
     ),
 )
 
-/** What the server is told this device can play. */
-fun deviceCaps(decoders: List<Decoder>, showsDolbyVision: Boolean): DeviceCaps {
+/** What the server is told this device can play. The app itself decodes the sounds in [own]. */
+fun deviceCaps(decoders: List<Decoder>, showsDolbyVision: Boolean, own: Set<String> = emptySet()): DeviceCaps {
     val video = VideoNames.mapNotNull { (mime, name) ->
         val able = decoders.filter { it.mime == mime }
         // The player takes the chip when there is one.
@@ -75,10 +80,11 @@ fun deviceCaps(decoders: List<Decoder>, showsDolbyVision: Boolean): DeviceCaps {
             maxSide = (if (used.all { it.software }) minOf(side ?: SOFTWARE_MAX_SIDE, SOFTWARE_MAX_SIDE) else side)?.toUInt(),
         )
     }
-    val sounds = AudioNames.filterKeys { mime -> decoders.any { it.mime.equals(mime, ignoreCase = true) } }.values.toList()
+    val sounds = AudioNames.filterKeys { mime -> mime in own || decoders.any { it.mime.equals(mime, ignoreCase = true) } }.values.toList()
     return DeviceCaps(video, sounds, showsDolbyVision && decoders.any { it.mime == DOLBY_VISION })
 }
 
+@OptIn(UnstableApi::class)
 fun Context.deviceCaps(): DeviceCaps {
     val decoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filterNot { it.isEncoder }.flatMap { codec ->
         codec.supportedTypes.mapNotNull { type ->
@@ -91,7 +97,8 @@ fun Context.deviceCaps(): DeviceCaps {
     val display = getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
     @Suppress("DEPRECATION") // Its replacement is only for Android 14 and later.
     val hdr = display?.hdrCapabilities?.supportedHdrTypes ?: intArrayOf()
-    return deviceCaps(decoders, Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION in hdr)
+    val own = OwnSounds.filterTo(mutableSetOf(), FfmpegLibrary::supportsFormat)
+    return deviceCaps(decoders, Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION in hdr, own)
 }
 
 private fun MediaCodecInfo.isSoftware() =

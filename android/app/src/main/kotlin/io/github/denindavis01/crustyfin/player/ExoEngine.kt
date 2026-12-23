@@ -36,6 +36,8 @@ import androidx.media3.common.util.Util
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -78,12 +80,18 @@ internal fun Cue.above(limit: Float): Cue {
     return if (line + below <= limit) this else buildUpon().setLine(limit - below, Cue.LINE_TYPE_FRACTION).build()
 }
 
+/** Styled subtitles have a size of their own. The chosen one makes it larger or smaller, as on the desktop. */
+@OptIn(UnstableApi::class)
+internal fun Cue.scaled(by: Float): Cue =
+    if (by == 1f || textSizeType == Cue.TYPE_UNSET) this else buildUpon().setTextSize(textSize * by, textSizeType).build()
+
 /** Media3's player, with the system's media controls. */
 @OptIn(UnstableApi::class)
 class ExoEngine(private val context: Context, http: OkHttpClient) : VideoEngine, Player.Listener {
     override var listener: VideoEngine.Listener? = null
-    private val player = ExoPlayer.Builder(context)
-        .setMediaSourceFactory(DefaultMediaSourceFactory(OkHttpDataSource.Factory(http)))
+    // What the device can't decode itself, android/ffmpeg does.
+    private val player = ExoPlayer.Builder(context, DefaultRenderersFactory(context).setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON))
+        .setMediaSourceFactory(DefaultMediaSourceFactory(OkHttpDataSource.Factory(http), FirstLayers()))
         .setLoadControl(DefaultLoadControl.Builder().setTargetBufferBytes(context.bufferBytes()).build())
         .setAudioAttributes(
             AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
@@ -257,7 +265,8 @@ class ExoEngine(private val context: Context, http: OkHttpClient) : VideoEngine,
                 Modifier.matchParentSize(),
                 onRelease = player::clearVideoSurfaceView,
             )
-            val shown = if (raised) cues.map { it.above(1 - CONTROLS_HEIGHT) } else cues
+            val sized = cues.map { it.scaled(playing?.look?.scale ?: 1f) }
+            val shown = if (raised) sized.map { it.above(1 - CONTROLS_HEIGHT) } else sized
             AndroidView(::SubtitleView, Modifier.matchParentSize()) { view ->
                 playing?.look?.let { view.dress(it) }
                 view.setBottomPaddingFraction(if (raised) CONTROLS_HEIGHT else SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION)

@@ -86,6 +86,8 @@ pub struct NowPlaying {
     pub audio: Vec<PlayTrack>,
     pub subtitles: Vec<PlayTrack>,
     pub look: SubtitleLook,
+    /// The subtitles the settings ask for can't be shown, so it plays without them.
+    pub without_subtitle: bool,
 }
 
 /// How the player gets a subtitle track.
@@ -249,6 +251,7 @@ impl Playback {
             audio: tracks("Audio"),
             subtitles: tracks("Subtitle"),
             look: look(self.store.cache().get_subtitle_settings()),
+            without_subtitle: self.playing.without_subtitle(),
         }
     }
 

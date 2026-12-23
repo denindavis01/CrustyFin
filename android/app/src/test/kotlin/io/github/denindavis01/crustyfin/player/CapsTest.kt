@@ -60,6 +60,8 @@ class CapsTest {
     @Test fun `sound and Dolby Vision`() {
         val decoders = listOf(Decoder("audio/mp4a-latm"), Decoder("audio/mpeg-l2"), Decoder("audio/unknown"), Decoder("video/dolby-vision"))
         assertEquals(setOf("aac", "mp2"), deviceCaps(decoders, true).audio.toSet())
+        // The app's own decoders count as well, but only for what Jellyfin has a name for.
+        assertEquals(setOf("aac", "mp2", "eac3"), deviceCaps(decoders, true, setOf("audio/eac3", "audio/mpeg-L2", "audio/x")).audio.toSet())
         assertTrue(deviceCaps(decoders, true).dolbyVision)
         // The TV can't show it, or nothing decodes it.
         assertFalse(deviceCaps(decoders, false).dolbyVision)

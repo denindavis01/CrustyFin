@@ -1028,6 +1028,7 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("Next episode in {} s", "Épisode suivant dans {} s"),
     ("Not now", "Pas maintenant"),
     ("Sound", "Son"),
+    ("This device can't show these subtitles, and the server can't draw them", "Cet appareil ne peut pas afficher ces sous-titres, et le serveur ne peut pas les incruster"),
     ("The subtitles didn't load", "Les sous-titres n'ont pas pu être chargés"),
     ("This device can't play this video", "Cet appareil ne peut pas lire cette vidéo"),
     ("The server stopped sending the video", "Le serveur a cessé d'envoyer la vidéo"),

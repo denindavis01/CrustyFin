@@ -391,8 +391,8 @@ fun BoxScope.Messages(core: AppCore) {
     }
     val owner = LocalLifecycleOwner.current
     LaunchedEffect(Unit) {
-        // While the player is in front, it shows them.
-        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+        // While the player is in front, it shows them. The screen under it is still "started" while it opens.
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             visible = false
             for (message in core.events.messages) {
                 shown = message

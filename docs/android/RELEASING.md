@@ -41,4 +41,4 @@ Someone who has the arm64 APK can't install the universal APK of the same versio
 
 ## On your own computer
 
-`python .github/scripts/android_release.py` builds the same three APKs into `dist/android` and checks them. Its header lists what it needs.
+`python .github/scripts/android_release.py` builds the same three APKs into `dist/android` and checks them. Run `bash android/ffmpeg/build.sh` once before it. Its header lists what it needs.

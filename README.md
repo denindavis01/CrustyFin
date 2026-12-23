@@ -238,6 +238,7 @@ One app for phones and TVs, for Android 7.1 and later. There is no download yet.
 It needs JDK 21, the Android SDK (platform 37.2, build-tools 36.0.0, NDK 28.2.13676358), `cargo install cargo-ndk --version 4.1.2`, and `rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`.
 
 ```bash
+bash android/ffmpeg/build.sh     # once: the decoders for Dolby and DTS sound
 cd android
 ./gradlew :app:assembleDebug     # -Pabis=x86_64 is enough for an emulator
 ```
@@ -270,4 +271,4 @@ Contributions, bug reports, UX feedback, and feature ideas are welcome:
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). The Android app also contains [FFmpeg](https://ffmpeg.org) (LGPL 2.1 or later) for Dolby and DTS sound, see [`android/ffmpeg`](android/ffmpeg/README.md).

@@ -40,7 +40,7 @@ Ship CrustyFin on Android phones, tablets and Android TV (Google TV, and Android
 4. In-app updater. v1 relies on GitHub assets and Obtainium.
 5. External players.
 6. Frame-rate matching and passthrough.
-7. An LGPL FFmpeg audio decoder.
+7. ~~An LGPL FFmpeg audio decoder.~~ Built after all, see §25.
 8. libass.
 
 **Out of scope:** a GPUI port, admin and editing features, downloads, casting, the custom theme editor, and libmpv on Android.
@@ -854,3 +854,16 @@ Everything else in 0.9.7 came to Android on 2026-12-22, see §24.
 - **Moved to the core** for both apps: the birth line (`credits::born_line`) and messages of the core in the app's language. On the desktop this also puts the skip button and "Intro skipped" in French, which 0.9.7 left in English.
 - **"Add a profile"** starts from the servers that are known already. It asked for an address before, also for a second person on the same server.
 - **Test data.** `make_media.py` gives two sandbox films a cast and crew. `sandbox.py setup` counts the episodes itself; it still expected two after Phase 3 added a second season.
+
+## 25. Playing without a server that converts
+
+A real phone and a real library showed that §6 leaned too much on the server. The phone had no decoder for AC3, E-AC3, DTS or TrueHD. The server's account may not convert, or the server can't. Then most films didn't play: 335 of 445 were refused, for their sound alone.
+
+- **The app decodes these sounds itself**, with FFmpeg's decoders (LGPL, sound only) behind Media3's own extension. It prefers the device's decoder where there is one. See `android/ffmpeg/README.md`. GPL builds, such as the ready-made ones, don't fit the app's licence.
+- **Two-layer Dolby Vision (profile 7, from discs)** plays as the HDR10 in its first layer. Media3 gives up on it, so `FirstLayers.kt` renames the track.
+- **No bitrate limit.** It was 120 Mbit/s, and 4K discs go to 150.
+- **DVD subtitles** are read from the file. When the subtitles that the settings ask for can only be drawn by the server, and it doesn't, the film plays without them and a message says so.
+- **The size setting** also counts for styled (ASS) subtitles, as on the desktop.
+- **Messages** are shown by the screen in front. The page under the player could take them while the player opened.
+
+With that, the phone can play 423 of the 445 films. **Not playable without a server that converts:** VC-1, 10-bit H.264, HEVC 4:2:2 and 4:4:4, Dolby Vision profile 5 on a screen without it, Xvid with B-frames (Android's decoder stops), and `.m2ts` files, whose packets Media3 doesn't know.

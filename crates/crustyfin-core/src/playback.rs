@@ -10,8 +10,8 @@ use crate::i18n::{tr, trf};
 use crate::normalizer::{build_stream_url_with_options, normalize_server_url, strip_url_api_key};
 use crate::reporter::PlayMethod;
 
-/// Enough for any file worth playing. It only keeps the server from converting big ones.
-const MAX_BITRATE: u32 = 120_000_000;
+/// More than any file has: 4K discs come to 150 million. Without it the server assumes 8 million.
+const MAX_BITRATE: u32 = 1_000_000_000;
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
 
 /// A kind of video this device can decode.
@@ -104,9 +104,14 @@ impl VideoDecoder {
                 "DOVIWithHDR10Plus",
                 "DOVIWithHLG",
                 "DOVIWithSDR",
+                // The app leaves out the second layer.
+                "DOVIWithEL",
+                "DOVIWithELHDR10Plus",
+                // Not as Dolby specifies it, but what is under it is one of the above.
+                "DOVIInvalid",
             ]);
             if dolby_vision {
-                ranges.extend(["DOVI", "DOVIWithEL", "DOVIWithELHDR10Plus"]);
+                ranges.push("DOVI");
             }
         }
         out.push(one_of("VideoRangeType", &ranges.join("|")));
@@ -142,7 +147,7 @@ pub fn device_profile(caps: &DeviceCaps, burn_in: bool) -> Value {
                 subtitles.push(json!({ "Format": format, "Method": method }));
             }
         }
-        for format in ["mov_text", "pgssub"] {
+        for format in ["mov_text", "pgssub", "dvdsub"] {
             subtitles.push(json!({ "Format": format, "Method": "Embed" }));
         }
     }
@@ -152,7 +157,7 @@ pub fn device_profile(caps: &DeviceCaps, burn_in: bool) -> Value {
         "MaxStaticBitrate": MAX_BITRATE,
         "DirectPlayProfiles": [{
             "Type": "Video",
-            "Container": "mp4,m4v,mov,mkv,webm,ts,mpegts",
+            "Container": "mp4,m4v,mov,mkv,webm,ts,mpegts,avi",
             "VideoCodec": video.join(","),
             "AudioCodec": audio.join(","),
         }],
@@ -189,6 +194,18 @@ pub fn playback_info_body(user_id: &str, request: &StreamRequest, caps: &DeviceC
     })
 }
 
+/// The file would have to be converted, and the server doesn't. Holds what to tell the viewer.
+#[derive(Debug)]
+pub struct NotConverted(&'static str);
+
+impl std::fmt::Display for NotConverted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for NotConverted {}
+
 /// What to play, from the server's answer to `request`. An error says what to tell the viewer.
 pub fn choose_stream(
     server_url: &str,
@@ -205,9 +222,9 @@ pub fn choose_stream(
             ))
         }
         "NoCompatibleStream" => {
-            bail!(tr(
+            bail!(NotConverted(tr(
                 "This device can't play this file, and the server can't convert it"
-            ))
+            )))
         }
         code => bail!(trf("The server can't play this ({})", &[&code])),
     }
@@ -224,9 +241,9 @@ pub fn choose_stream(
         let url = build_stream_url_with_options(server_url, item_id, Some(id), false);
         (url, PlayMethod::DirectPlay)
     } else {
-        let raw = source["TranscodingUrl"].as_str().context(tr(
+        let raw = source["TranscodingUrl"].as_str().ok_or(NotConverted(tr(
             "This device can't play this file, and the server didn't offer to convert it",
-        ))?;
+        )))?;
         (resolve_server_url(server_url, raw)?, PlayMethod::Transcode)
     };
     let mut subtitles = Vec::new();

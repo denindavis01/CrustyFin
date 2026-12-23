@@ -88,6 +88,10 @@ def jobs():
         *video("1280x720", SECONDS), *tone(500, SECONDS), *H264, "-c:a", "ac3", *SURROUND, "-b:a", "448k"]
     yield movie("DTS Audio (2020)", "mkv"), [
         *video("1280x720", SECONDS), *tone(560, SECONDS), *H264, "-c:a", "dca", "-strict", "-2", *SURROUND]
+    yield movie("EAC3 Audio (2020)", "mkv"), [
+        *video("1280x720", SECONDS), *tone(520, SECONDS), *H264, "-c:a", "eac3", *SURROUND, "-b:a", "640k"]
+    yield movie("TrueHD Audio (2020)", "mkv"), [
+        *video("1280x720", SECONDS), *tone(540, SECONDS), *H264, "-c:a", "truehd", "-strict", "-2", *SURROUND]
     yield movie("HEVC Main10 (2020)", "mkv"), [
         *video("1920x1080", SECONDS), *tone(620, SECONDS), *HEVC10, "-c:a", "aac", "-ac", "2"]
     yield movie("Multi Audio (2020)", "mkv"), [
@@ -102,6 +106,18 @@ def jobs():
     yield movie("PGS Subtitles (2020)", "mkv"), [
         *video("1280x720", SECONDS), *tone(740, SECONDS), "-i", str(MEDIA / "src" / "blocks.sup"), "-map", "0:v",
         "-map", "1:a", "-map", "2:s", *H264, "-c:a", "aac", "-ac", "2", "-c:s", "copy", "-metadata:s:s:0", "language=eng"]
+    # As on many discs: the player can only take these from the file.
+    yield movie("DVD Subtitles (2020)", "mkv"), [
+        *video("720x480", SECONDS), *tone(760, SECONDS), "-i", str(MEDIA / "src" / "blocks.sup"), "-map", "0:v",
+        "-map", "1:a", "-map", "2:s", *H264, "-c:a", "ac3", *SURROUND, "-c:s", "dvdsub", "-metadata:s:s:0", "language=eng"]
+    # Several tracks of one language, as streaming services have them.
+    tracks = [("eng", "forced", "Signs"), ("eng", "0", "Full"), ("eng", "hearing_impaired", "SDH"), ("fre", "0", "Canadian"),
+              ("ger", "0", "German")]
+    yield movie("Many Subtitles (2020)", "mkv"), [
+        *video("1280x720", SECONDS), *tone(780, SECONDS), *(a for _, _, name in tracks for a in ("-i", str(MEDIA / "src" / f"{name}.srt"))),
+        "-map", "0:v", "-map", "1:a", *(a for n in range(len(tracks)) for a in ("-map", f"{n + 2}:s")), *H264, "-c:a", "eac3", *SURROUND,
+        "-c:s", "srt", *(a for n, (code, flag, name) in enumerate(tracks) for a in (
+            f"-metadata:s:s:{n}", f"language={code}", f"-metadata:s:s:{n}", f"title={name}", f"-disposition:s:{n}", flag))]
     yield movie("HEVC DTS (2020)", "mkv"), [
         *video("1920x1080", SECONDS), *tone(600, SECONDS), *HEVC10, "-c:a", "dca", "-strict", "-2", *SURROUND]
     yield movie("Long Resume (2020)", "mkv"), [
@@ -138,6 +154,8 @@ def main():
     (MEDIA / "src").mkdir(parents=True, exist_ok=True)
     (MEDIA / "src" / "styled.ass").write_text(ass(SECONDS), "utf-8")
     (MEDIA / "src" / "long.ass").write_text(ass(LONG), "utf-8")
+    for name in ("Signs", "Full", "SDH", "Canadian", "German"):
+        (MEDIA / "src" / f"{name}.srt").write_text(srt(SECONDS, name), "utf-8")
     (MEDIA / "src" / "blocks.sup").write_bytes(pgs(SECONDS))
     failed = 0
     with ThreadPoolExecutor(4) as pool:

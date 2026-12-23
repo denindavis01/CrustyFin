@@ -153,6 +153,9 @@ class PlayerModel(
         cue = null
         aim = null
         duration = ready.playing.durationSecs.millis()
+        if (ready.playing.withoutSubtitle) {
+            core.events.say(tr("This device can't show these subtitles, and the server can't draw them"), isError = true)
+        }
         open(ready.stream, ready.playing.startSecs.millis())
     }
 

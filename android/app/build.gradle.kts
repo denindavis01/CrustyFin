@@ -79,6 +79,12 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     testOptions { unitTests.isReturnDefaultValues = true }
+    // Sound decoders that many phones lack.
+    sourceSets.getByName("main") {
+        java.directories += "../ffmpeg/java"
+        assets.directories += "../ffmpeg/assets"
+        jniLibs.directories += "../ffmpeg/libs"
+    }
     // The fake core.
     listOf("test", "androidTest").forEach { sourceSets.getByName(it).kotlin.directories += "src/sharedTest/kotlin" }
     // Above all for calls that the oldest Android doesn't have, also in what UniFFI generates.
@@ -134,6 +140,16 @@ abstract class CargoBuild @Inject constructor(private val exec: ExecOperations) 
     }
 }
 
+// Not in the repository, like every other built library.
+val soundDecoders = rustAbis.map { rootDir.resolve("ffmpeg/libs/$it/libffmpegJNI.so") }
+tasks.named("preBuild") {
+    val needed = soundDecoders
+    doFirst {
+        val missing = needed.filterNot(File::exists).map { it.parentFile.name }
+        check(missing.isEmpty()) { "No sound decoders for ${missing.joinToString()}. Run once: bash android/ffmpeg/build.sh ${missing.joinToString(" ")}" }
+    }
+}
+
 androidComponents {
     onVariants { variant ->
         val task = tasks.register<CargoBuild>("cargoBuild${variant.name.replaceFirstChar(Char::uppercase)}") {
@@ -164,6 +180,8 @@ dependencies {
     listOf("exoplayer", "exoplayer-hls", "datasource-okhttp", "session", "ui").forEach {
         implementation("androidx.media3:media3-$it:1.11.2")
     }
+    // Only for the notes in android/ffmpeg/java.
+    compileOnly("org.checkerframework:checker-qual:4.5.0")
     implementation("net.java.dev.jna:jna:5.19.1@aar")
     implementation("org.rustls:rustls-platform-verifier:$verifierVersion")
 
