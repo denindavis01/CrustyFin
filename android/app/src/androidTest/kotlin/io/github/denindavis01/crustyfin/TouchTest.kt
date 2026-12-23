@@ -1,0 +1,139 @@
+package io.github.denindavis01.crustyfin
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.view.KeyEvent
+import androidx.activity.ComponentActivity
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
+import androidx.test.platform.app.InstrumentationRegistry
+import io.github.denindavis01.crustyfin.core.DeviceCaps
+import io.github.denindavis01.crustyfin.player.PlayOrder
+import io.github.denindavis01.crustyfin.player.PlayerModel
+import io.github.denindavis01.crustyfin.player.PlayerScreen
+import io.github.denindavis01.crustyfin.ui.Look
+import io.github.denindavis01.crustyfin.ui.Palette
+import io.github.denindavis01.crustyfin.ui.StartColors
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeFalse
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+
+/** The player under a finger. */
+class TouchTest {
+    @get:Rule val rule = createAndroidComposeRule<ComponentActivity>()
+    private val lasting = MainScope()
+    private val fake = FakeCore()
+    private val engine = FakeEngine()
+    private lateinit var model: PlayerModel
+
+    private val brightness get() = rule.activity.window.attributes.screenBrightness
+
+    @Before fun start() {
+        fake.playback = FakePlayback()
+        val core = AppCore(fake, fake.events, lasting)
+        rule.runOnUiThread {
+            model = PlayerModel(core, engine, PlayOrder(key("a")), { DeviceCaps(emptyList(), emptyList(), false) })
+        }
+        rule.setContent { Look(Palette(StartColors), isTv = false) { PlayerScreen(model, core) } }
+        rule.waitUntil(5_000) { engine.stream != null }
+        rule.runOnUiThread {
+            engine.position = 1_000_000
+            engine.loaded()
+            engine.duration = 6_000_000
+        }
+        rule.waitUntil(5_000) { model.duration == 6_000_000L && model.position == 1_000_000L }
+        engine.told.clear()
+    }
+
+    @After fun end() {
+        rule.runOnUiThread { model.close() }
+        lasting.cancel()
+    }
+
+    /** From and to are parts of the screen's width and height. */
+    private fun swipe(from: Offset, to: Offset, millis: Long) {
+        rule.onAllNodes(isRoot()).onFirst().performTouchInput {
+            swipe(Offset(width * from.x, height * from.y), Offset(width * to.x, height * to.y), millis)
+        }
+        rule.waitForIdle()
+    }
+
+    /** Where a swipe over half of the screen leads. */
+    private fun sought(from: Float, to: Float, millis: Long): Long {
+        engine.told.clear()
+        rule.runOnUiThread { engine.position = 1_000_000 }
+        rule.waitUntil(5_000) { model.position == 1_000_000L }
+        swipe(Offset(from, 0.5f), Offset(to, 0.5f), millis)
+        assertEquals("one seek, when the finger is gone: ${engine.told}", 1, engine.told.size)
+        return engine.told.single().removePrefix("seek ").toLong() - 1_000_000
+    }
+
+    private fun tap(name: String) = rule.onAllNodes(hasContentDescription(name) or hasText(name)).onFirst().performClick()
+    private fun there(name: String) = rule.onAllNodes(hasContentDescription(name) or hasText(name)).fetchSemanticsNodes().isNotEmpty()
+
+    @Test fun aFasterSwipeSeeksFurther() {
+        val slow = sought(0.25f, 0.75f, 3_000)
+        val fast = sought(0.25f, 0.75f, 150)
+        assertTrue("slow: $slow", slow in 10_000L..120_000L)
+        assertTrue("fast: $fast, slow: $slow", fast > 4 * slow)
+        assertTrue(sought(0.75f, 0.25f, 3_000) in -120_000L..-10_000L)
+    }
+
+    @Test fun theLeftSideIsForBrightness() {
+        swipe(Offset(0.25f, 0.8f), Offset(0.25f, 0.2f), 400)
+        val bright = brightness
+        swipe(Offset(0.25f, 0.2f), Offset(0.25f, 0.6f), 400)
+        assertTrue("$bright, then $brightness", brightness in 0f..<bright)
+        assertTrue(engine.told.isEmpty())
+    }
+
+    @Test fun theRightSideIsForVolume() {
+        val sound = rule.activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        // On older TVs silence is "Do not disturb", which an app can't turn on. Only phones have the swipes.
+        assumeFalse(sound.isVolumeFixed || rule.activity.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK))
+        val before = sound.getStreamVolume(AudioManager.STREAM_MUSIC)
+        try {
+            swipe(Offset(0.75f, 0.1f), Offset(0.75f, 0.95f), 400)
+            assertEquals(0, sound.getStreamVolume(AudioManager.STREAM_MUSIC))
+            swipe(Offset(0.75f, 0.7f), Offset(0.75f, 0.3f), 400)
+            assertTrue(sound.getStreamVolume(AudioManager.STREAM_MUSIC) in 1..<sound.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+            assertEquals("the brightness is as it was", -1f, brightness, 0f)
+            assertTrue(engine.told.isEmpty())
+        } finally {
+            sound.setStreamVolume(AudioManager.STREAM_MUSIC, before, 0)
+        }
+    }
+
+    @Test fun nothingWorksWhileItIsLockedButUnlocking() {
+        swipe(Offset(0.5f, 0.3f), Offset(0.5f, 0.3f), 20)
+        rule.waitUntil(5_000) { there("Lock the screen") }
+        tap("Lock the screen")
+        rule.waitUntil(5_000) { there("Unlock") && !there("Lock the screen") }
+        swipe(Offset(0.25f, 0.5f), Offset(0.75f, 0.5f), 300)
+        swipe(Offset(0.25f, 0.8f), Offset(0.25f, 0.2f), 300)
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        rule.waitForIdle()
+        assertTrue(engine.told.isEmpty())
+        assertEquals(-1f, brightness, 0f)
+        assertFalse(model.closed)
+        // The first tap may only show the button.
+        tap("Unlock")
+        if (!there("Lock the screen")) tap("Unlock")
+        rule.waitUntil(5_000) { there("Lock the screen") && !there("Unlock") }
+    }
+}

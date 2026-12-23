@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
@@ -50,9 +51,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
@@ -78,6 +81,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -115,9 +119,15 @@ import kotlinx.coroutines.delay
 
 private const val STEP = 10_000L
 private const val CONTROLS_STAY = 4_000L
+private const val LOCK_STAYS = 3_000L
+
+/** Keys that the locked screen keeps to itself. Those for playing, as on a headset, still work. */
+private val Steering = setOf(
+    Key.Spacebar, Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight,
+)
 
 /** What has the focus when a remote is used. */
-private enum class Place { ROOT, CONTROLS, CUE, PANEL, PROBLEM }
+private enum class Place { ROOT, CONTROLS, CUE, PANEL, PROBLEM, LOCK }
 
 @Composable
 fun PlayerScreen(model: PlayerModel, core: AppCore) {
@@ -127,10 +137,15 @@ fun PlayerScreen(model: PlayerModel, core: AppCore) {
     // Each key or tap keeps the controls a little longer.
     var touched by remember { mutableIntStateOf(0) }
     val problem = model.problem
-    val offered = model.cue?.takeIf { it !is PlayCue.Skip || it.fresh || controls }
+    var locked by rememberSaveable { mutableStateOf(false) }
+    // Each try to use the locked screen shows how to unlock it.
+    var tries by remember { mutableIntStateOf(0) }
+    val shut = locked && problem == null
+    val offered = model.cue?.takeIf { !shut && (it !is PlayCue.Skip || it.fresh || controls) }
 
     val place = when {
         problem != null -> Place.PROBLEM
+        shut -> Place.LOCK
         panel -> Place.PANEL
         controls -> Place.CONTROLS
         offered != null -> Place.CUE
@@ -148,8 +163,9 @@ fun PlayerScreen(model: PlayerModel, core: AppCore) {
             controls = false
         }
     }
-    val back = {
+    val back: () -> Unit = {
         when {
+            shut -> tries++
             panel -> panel = false
             controls && isTv && problem == null -> controls = false
             else -> model.close()
@@ -165,6 +181,7 @@ fun PlayerScreen(model: PlayerModel, core: AppCore) {
             .onPreviewKeyEvent { event ->
                 touched++
                 keys.handle(event) { key, held ->
+                    if (shut && key in Steering) return@handle once(held) { tries++ }
                     // While the controls are hidden the arrows seek, except between two buttons.
                     val seeks = place == Place.ROOT || place == Place.CUE && offered !is PlayCue.UpNext
                     when (key) {
@@ -192,7 +209,8 @@ fun PlayerScreen(model: PlayerModel, core: AppCore) {
             .focusable(),
     ) {
         model.Picture(Modifier.fillMaxSize(), raised = controls || model.aim != null)
-        if (!isTv) {
+        val swipes = if (isTv) null else rememberSwipes(model)
+        if (swipes != null && problem == null) {
             val shown by rememberUpdatedState(controls)
             Box(
                 Modifier.fillMaxSize().pointerInput(Unit) {
@@ -209,7 +227,7 @@ fun PlayerScreen(model: PlayerModel, core: AppCore) {
                             controls = !shown
                         },
                     )
-                },
+                }.swipes(swipes),
             )
         }
         if (problem != null) {
@@ -228,7 +246,7 @@ fun PlayerScreen(model: PlayerModel, core: AppCore) {
 
         AnimatedVisibility(controls, Modifier.fillMaxSize(), fadeIn(), fadeOut()) {
             Box(Modifier.fillMaxSize().background(Scrim)) {
-                TopLine(model, onPanel = { panel = true })
+                TopLine(model, onPanel = { panel = true }, onLock = { locked = true; controls = false })
                 if (!isTv && !model.waiting) {
                     Row(Modifier.align(Alignment.Center), Arrangement.spacedBy(36.dp), Alignment.CenterVertically) {
                         val dark = Modifier.background(Color(0x80000000), CircleShape)
@@ -265,6 +283,8 @@ fun PlayerScreen(model: PlayerModel, core: AppCore) {
             // A tap beside the panel closes it.
             Box(Modifier.fillMaxHeight().fillMaxWidth(0.5f).pointerInput(Unit) { detectTapGestures { panel = false } })
         }
+        swipes?.let { SwipeSays(it, Modifier.padding(top = if (controls) 84.dp else 28.dp)) }
+        if (shut) Locked(tries, Modifier.focusRequester(at(Place.LOCK)), onTry = { tries++ }, onUnlock = { locked = false; controls = true })
         Messages(core)
     }
 }
@@ -311,7 +331,7 @@ private fun PauseButton(model: PlayerModel, modifier: Modifier) {
 }
 
 @Composable
-private fun BoxScope.TopLine(model: PlayerModel, onPanel: () -> Unit) {
+private fun BoxScope.TopLine(model: PlayerModel, onPanel: () -> Unit, onLock: () -> Unit) {
     val playing = model.playing ?: return
     Row(
         Modifier.align(Alignment.TopStart).fillMaxWidth().windowInsetsPadding(WindowInsets.displayCutout)
@@ -326,9 +346,41 @@ private fun BoxScope.TopLine(model: PlayerModel, onPanel: () -> Unit) {
         }
         if (!sizes.isTv) {
             model.next?.let { RoundButton(R.drawable.ic_skip_forward, tr("Next episode"), model::playNext) }
+            RoundButton(R.drawable.ic_lock, tr("Lock the screen"), onLock)
             RoundButton(R.drawable.ic_subtitles, tr("Sound and subtitles"), onPanel)
         }
     }
+}
+
+/** Takes every touch, so none does anything by accident. A tap shows the way out for a moment. */
+@Composable
+private fun BoxScope.Locked(tries: Int, button: Modifier, onTry: () -> Unit, onUnlock: () -> Unit) {
+    var shown by remember { mutableStateOf(true) }
+    LaunchedEffect(tries) {
+        shown = true
+        delay(LOCK_STAYS)
+        shown = false
+    }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .semantics {
+                contentDescription = tr("The screen is locked")
+                onClick { onTry(); true }
+            }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown()
+                    onTry()
+                }
+            },
+    )
+    // It stays there unseen, to keep the focus. Then a press only shows it.
+    val alpha by animateFloatAsState(if (shown) 1f else 0f, label = "unlock")
+    PillButton(
+        tr("Unlock"), { if (shown) onUnlock() else onTry() },
+        button.align(Alignment.BottomCenter).padding(bottom = 40.dp).alpha(alpha).background(OnVideo, CircleShape), R.drawable.ic_lock_open,
+    )
 }
 
 /** Where the video is, and where a seek will go, with a picture of it. */

@@ -283,12 +283,19 @@ class PlayerModel(
 
     fun aimAt(target: Long) {
         landing?.cancel()
-        if (seen) aim = target.coerceIn(0, maxOf(duration - END_MARGIN, minOf(engine.position, duration), 0))
+        // Without a length every target would be the start.
+        if (seen && duration > 0) aim = target.coerceIn(0, maxOf(duration - END_MARGIN, minOf(engine.position, duration), 0))
     }
 
     fun land() {
         landing?.cancel()
         aim?.let(engine::seekTo)
+        aim = null
+    }
+
+    /** Doesn't seek after all. */
+    fun forgetAim() {
+        landing?.cancel()
         aim = null
     }
 

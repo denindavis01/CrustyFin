@@ -286,6 +286,20 @@ class PlayerModelTest {
         assertEquals(98_000L, model.aim)
     }
 
+    @Test fun `it doesn't seek in a video of unknown length`() {
+        core.playback = object : FakePlayback() {
+            override fun now() = super.now().copy(durationSecs = 0.0)
+        }
+        check {
+            engine.listener?.onPicture()
+            engine.position = 40_000
+            model.aimBy(10_000)
+            assertNull(model.aim)
+            advanceTimeBy(5_000)
+            assertEquals(emptyList<String>(), engine.told.filter { it.startsWith("seek") })
+        }
+    }
+
     // Skipping and the next episode
 
     @Test fun `it skips by itself when told to`() = check {

@@ -867,3 +867,16 @@ A real phone and a real library showed that §6 leaned too much on the server. T
 - **Messages** are shown by the screen in front. The page under the player could take them while the player opened.
 
 With that, the phone can play 423 of the 445 films. **Not playable without a server that converts:** VC-1, 10-bit H.264, HEVC 4:2:2 and 4:4:4, Dolby Vision profile 5 on a screen without it, Xvid with B-frames (Android's decoder stops), and `.m2ts` files, whose packets Media3 doesn't know.
+
+## 26. Swipes and a lock on the phone
+
+On a touch screen the player also takes swipes over the video (`player/Swipes.kt`):
+
+- **Sideways seeks.** Slowly it is precise, about a minute and a half over the whole screen. The faster the finger, the further each bit of the way goes. The video jumps when the finger lets go.
+- **Up and down on the left** changes the brightness, only in the player. The phone's own brightness comes back when it closes.
+- **Up and down on the right** changes the phone's media volume.
+- **The outer 32 dp** belong to the system: its bars, and going back.
+
+**The lock button** at the top right shuts everything off, the back button too. A tap then only shows "Unlock" for three seconds. When the video fails, the lock opens by itself, so the message can be answered.
+
+A video whose length isn't known can't be sought in any more. It went back to its start, with every way to seek.
