@@ -466,11 +466,14 @@ impl CrustyFinState {
         });
         let client_dev_id = cache.get_or_create_device_id();
         set_client_device_id(&client_dev_id);
+        // Until one is chosen in Settings, the interface follows the system. Tests compare English
+        // text, whatever machine they run on.
         if let Some(lang) = cache
             .get_setting(UI_LANGUAGE_KEY)
             .ok()
             .flatten()
             .and_then(|code| crate::i18n::Language::from_code(&code))
+            .or_else(|| if cfg!(test) { None } else { crate::i18n::Language::from_system() })
         {
             crate::i18n::set_language(lang);
         }

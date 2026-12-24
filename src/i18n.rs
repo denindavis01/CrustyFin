@@ -32,6 +32,25 @@ impl Language {
         Self::ALL.into_iter().find(|l| l.code() == code.trim())
     }
 
+    /// The language the system is set to, on platforms that say so in the environment, when the
+    /// interface has it.
+    pub fn from_system() -> Option<Self> {
+        let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))?;
+        Self::from_locale(&locale)
+    }
+
+    /// The interface language for a locale name such as "pt_BR.UTF-8".
+    fn from_locale(locale: &str) -> Option<Self> {
+        match locale.split(['_', '-', '.', '@']).next()? {
+            "en" => Some(Self::English),
+            "fr" => Some(Self::French),
+            "pt" => Some(Self::BrazilianPortuguese),
+            _ => None,
+        }
+    }
+
     /// The language's name in that language, as a language menu shows it.
     pub fn native_name(self) -> &'static str {
         match self {
@@ -133,6 +152,9 @@ mod tests {
             assert_eq!(Language::from_code(lang.code()), Some(lang));
         }
         assert_eq!(Language::from_code("xx"), None);
+        assert_eq!(Language::from_locale("pt_BR.UTF-8"), Some(Language::BrazilianPortuguese));
+        assert_eq!(Language::from_locale("fr"), Some(Language::French));
+        assert_eq!(Language::from_locale("C.UTF-8"), None);
     }
 
     #[test]
