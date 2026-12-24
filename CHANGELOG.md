@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Show password**: an eye button in the password box shows what you are typing, when signing in to a profile and during first-time setup. Click it again to hide the password. It is hidden again once you sign in or leave the page.
+
 ## [0.9.7] - 2026-12-22
 
 ### Added

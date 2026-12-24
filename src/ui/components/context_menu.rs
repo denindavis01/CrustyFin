@@ -527,7 +527,7 @@ pub fn render_text_input_context_menu(
     let input_read = req.entity.read(cx_app);
     let has_sel = input_read.has_selection();
     let is_empty = input_read.is_empty();
-    let is_pw = input_read.is_password_field();
+    let is_masked = input_read.is_masked();
     let has_clip = cx_app
         .read_from_clipboard()
         .and_then(|c| c.text())
@@ -594,7 +594,7 @@ pub fn render_text_input_context_menu(
                     "txt-ctx-cut",
                     IconName::Trash2,
                     tr("Cut"),
-                    !has_sel || is_pw,
+                    !has_sel || is_masked,
                     move |_, window, cx| {
                         inp_cut.update(cx, |i, cx| {
                             i.focus(window);
@@ -610,7 +610,7 @@ pub fn render_text_input_context_menu(
                     "txt-ctx-copy",
                     IconName::Copy,
                     tr("Copy"),
-                    !has_sel || is_pw,
+                    !has_sel || is_masked,
                     move |_, _, cx| {
                         inp_copy.update(cx, |i, cx| {
                             i.perform_copy(cx);
