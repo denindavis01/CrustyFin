@@ -5,7 +5,7 @@ use std::cell::Cell;
 use crate::ui::widgets::ellipsis_text::ellipsis;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -109,6 +109,88 @@ pub struct InbuiltPlaybackSession {
     pub server_is_local: bool,
     pub title: String,
     pub reporter: crate::backend::jellyfin::PlaybackSessionReporter,
+    /// A report a remote waits for.
+    pub awaited: AwaitedReport,
+}
+
+/// What reports say about the sound and the tracks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Heard {
+    volume: i64,
+    muted: bool,
+    audio: Option<i32>,
+    subtitle: Option<i32>,
+}
+
+impl Heard {
+    fn from(player: &InbuiltMpvPlayer, snap: &PlayerSnapshot) -> Self {
+        let (audio, subtitle) = player.track_map().playing(snap);
+        Self {
+            volume: snap.volume.round() as i64,
+            muted: snap.muted,
+            audio,
+            subtitle,
+        }
+    }
+}
+
+/// How the player shows that it did what a remote asked.
+pub enum Sign {
+    /// It is paused, sounds or shows subtitles differently from before.
+    NoLonger(bool, Heard),
+    /// It plays from about here.
+    At(f64),
+    /// There is nothing to wait for.
+    None,
+}
+
+impl Sign {
+    /// That something changes from how it is now.
+    pub fn change(player: &InbuiltMpvPlayer) -> Self {
+        let snap = player.snapshot();
+        Self::NoLonger(snap.paused, Heard::from(player, &snap))
+    }
+
+    fn shows(&self, player: &InbuiltMpvPlayer, snap: &PlayerSnapshot) -> bool {
+        match self {
+            Self::NoLonger(paused, heard) => {
+                *paused != snap.paused || *heard != Heard::from(player, snap)
+            }
+            Self::At(secs) => (snap.position_secs - secs).abs() < 2.0,
+            Self::None => true,
+        }
+    }
+}
+
+/// How long a report waits for its sign. A command may have changed nothing.
+const SIGN_PATIENCE: Duration = Duration::from_millis(300);
+/// Changes in sound and tracks are reported at most this often.
+const HEARD_EVERY: Duration = Duration::from_millis(250);
+
+/// A remote knows from the next report that its command arrived. mpv takes a moment to do what
+/// it is told, so the report waits for the player to show it.
+#[derive(Clone, Default)]
+pub struct AwaitedReport(Arc<Mutex<Option<(Instant, Sign)>>>);
+
+impl AwaitedReport {
+    pub fn ask(&self, sign: Sign) {
+        let mut awaited = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let by = Instant::now() + SIGN_PATIENCE;
+        // One command after the other can't put it off for good.
+        let by = awaited.as_ref().map_or(by, |(earlier, _)| by.min(*earlier));
+        *awaited = Some((by, sign));
+    }
+
+    fn take_due(&self, player: &InbuiltMpvPlayer, snap: &PlayerSnapshot) -> bool {
+        let mut awaited = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let due = awaited
+            .as_ref()
+            .is_some_and(|(by, sign)| Instant::now() >= *by || sign.shows(player, snap));
+        if due {
+            *awaited = None;
+        }
+        due
+    }
 }
 
 struct LiveReportThrottle {
@@ -116,6 +198,9 @@ struct LiveReportThrottle {
     last_sent_at: Instant,
     last_paused: Option<bool>,
     last_pos_secs: f64,
+    /// What the reporter was last told, and whether a report has said so yet.
+    heard: Option<Heard>,
+    heard_sent: bool,
 }
 
 impl LiveReportThrottle {
@@ -125,6 +210,19 @@ impl LiveReportThrottle {
             last_sent_at: Instant::now(),
             last_paused: None,
             last_pos_secs: initial_pos,
+            heard: None,
+            heard_sent: true,
+        }
+    }
+
+    /// Have the next report name the sound and tracks as they are now.
+    fn note_heard(&mut self, sess: &InbuiltPlaybackSession, snap: &PlayerSnapshot) {
+        let heard = Heard::from(&sess.player, snap);
+        if self.heard.as_ref() != Some(&heard) {
+            sess.reporter.sound_changed(Some(snap.volume), heard.muted);
+            sess.reporter.tracks_changed(heard.audio, heard.subtitle);
+            self.heard = Some(heard);
+            self.heard_sent = false;
         }
     }
 
@@ -135,11 +233,17 @@ impl LiveReportThrottle {
         app_state: &Entity<CrustyFinState>,
         cx: &mut App,
     ) {
+        if snap.error.is_some() {
+            // The message stays on screen, but nobody watches the channel any more.
+            sess.reporter.channel().close_soon();
+        }
         if !snap.file_loaded {
             return;
         }
+        self.note_heard(sess, snap);
         if !self.started_sent {
             self.started_sent = true;
+            self.heard_sent = true;
             let start_pos = if snap.position_secs > 0.1 {
                 snap.position_secs
             } else {
@@ -158,8 +262,15 @@ impl LiveReportThrottle {
         let pause_changed = self.last_paused.map(|p| p != snap.paused).unwrap_or(false);
         let seek_jumped = (snap.position_secs - self.last_pos_secs).abs() >= 8.0
             && elapsed >= Duration::from_secs(1);
+        let heard_changed = !self.heard_sent && elapsed >= HEARD_EVERY;
+        let awaited = sess.awaited.take_due(&sess.player, snap);
 
-        if pause_changed || seek_jumped || elapsed >= Duration::from_secs(5) {
+        if pause_changed
+            || seek_jumped
+            || heard_changed
+            || awaited
+            || elapsed >= Duration::from_secs(5)
+        {
             let event_name = if pause_changed {
                 if snap.paused { "pause" } else { "unpause" }
             } else {
@@ -168,6 +279,7 @@ impl LiveReportThrottle {
             self.last_sent_at = Instant::now();
             self.last_paused = Some(snap.paused);
             self.last_pos_secs = snap.position_secs;
+            self.heard_sent = true;
             let item_id = sess.item.id.clone();
             let server = sess.item.origin_server_id.as_deref().unwrap_or_default();
             let pos_round = snap.position_secs.round() as i64;
@@ -644,6 +756,7 @@ impl InbuiltPlayerView {
                     server_is_local: is_local,
                     title,
                     reporter,
+                    awaited: AwaitedReport::default(),
                 };
                 self.snapshot = next_sess.player.snapshot();
                 self.session = Some(next_sess);
@@ -1232,19 +1345,17 @@ impl InbuiltPlayerView {
         };
         self.quiet_pause = true;
         match command {
-            MediaCommand::Play => sess.player.set_paused(false),
-            MediaCommand::Pause => sess.player.set_paused(true),
-            MediaCommand::PlayPause => crate::ui::media_controls::toggle_pause(&sess.player),
-            MediaCommand::Previous => sess.player.seek_absolute(0.0),
-            MediaCommand::SeekTo(secs) => sess.player.seek_absolute(secs),
-            MediaCommand::SetVolume(percent) => {
-                crate::ui::media_controls::set_video_volume(&sess.player, percent)
-            }
             MediaCommand::Next => self.play_next_episode(None, cx),
             // As the back button does: report the stop and go back to the library.
             MediaCommand::Stop => self.close_player(None, cx),
-            // The media controls bring the window up themselves.
-            MediaCommand::Raise => {}
+            MediaCommand::ToggleFullscreen => {
+                if let Some(window) = self.app_state.read(cx).main_window_handle {
+                    cx.defer(move |app| {
+                        let _ = window.update(app, |_, window, _| window.toggle_fullscreen());
+                    });
+                }
+            }
+            command => crate::ui::media_controls::command_player(&sess.player, command),
         }
         cx.notify();
     }
@@ -3943,6 +4054,7 @@ impl InbuiltPlayerView {
                                     .flex_col()
                                     .gap(px(metrics.s(7.)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.app_state.update(cx, |state, _| state.remote.call_off());
                                         this.switch_to_episode(ep_switch.clone(), Some(window), cx);
                                     }))
                                     .child(
@@ -4937,7 +5049,7 @@ impl InbuiltPipView {
         }
     }
 
-    fn expand_to_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn expand_to_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.transferred_back || self.is_closed {
             return;
         }

@@ -8,7 +8,8 @@
 //!
 //! The main window registers once. A loop on the UI thread then shows what is playing (a video in
 //! the player or the picture-in-picture window, else the music player) and carries out the
-//! buttons pressed. The system hears only of what changed.
+//! buttons pressed. The system hears only of what changed. What a phone asks for through the
+//! server (`app_state::remote`) is carried out here too.
 
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use gpui::{AnyWindowHandle, App, AsyncApp, Entity, WeakEntity, Window};
 
 use crate::backend::inbuilt_player::{InbuiltMpvPlayer, PlayerSnapshot};
 use crate::backend::models::MediaItem;
-use crate::ui::components::inbuilt_player_view::InbuiltPipView;
+use crate::ui::components::inbuilt_player_view::{InbuiltPipView, InbuiltPlaybackSession};
 use crate::ui::app_state::{CrustyFinState, compute_next_music_index};
 
 #[cfg(target_os = "macos")]
@@ -77,6 +78,17 @@ pub enum MediaCommand {
     SetVolume(f64),
     /// Brings CrustyFin's window to the front, from Linux's media controls.
     Raise,
+    // The rest comes only from a phone, for a video.
+    /// So many seconds ahead, or back.
+    Skip(f64),
+    /// Louder by so many percent, or quieter.
+    VolumeBy(f64),
+    /// `None`: the other way round.
+    Mute(Option<bool>),
+    /// Tracks by the server's numbers. `None` turns subtitles off.
+    Audio(i32),
+    Subtitle(Option<i32>),
+    ToggleFullscreen,
 }
 
 /// The title, artwork and buttons to show; changing any of them redraws the panel.
@@ -230,6 +242,17 @@ fn raise(state: &Entity<CrustyFinState>, main_window: AnyWindowHandle, cx: &mut 
     let _ = target.update(cx, |_, window, _| window.activate_window());
 }
 
+/// The video playing, in the player or in picture-in-picture.
+pub(crate) fn video_session<'a>(
+    state: &'a CrustyFinState,
+    cx: &'a App,
+) -> Option<&'a InbuiltPlaybackSession> {
+    let player = state.active_inbuilt_player.as_ref();
+    player
+        .and_then(|view| view.read(cx).media_session())
+        .or(state.active_pip_session.as_ref())
+}
+
 /// What is playing: a video before music, since starting one stops the other.
 fn now_playing(state: &CrustyFinState, cx: &App) -> Option<NowPlaying> {
     if let Some(view) = state.active_inbuilt_player.as_ref() {
@@ -354,7 +377,7 @@ fn duration_secs(snap: &PlayerSnapshot, item: &MediaItem) -> f64 {
 }
 
 /// Carries out a button press on whatever `now_playing` would show.
-fn run_command(state: &Entity<CrustyFinState>, command: MediaCommand, cx: &mut App) {
+pub(crate) fn run_command(state: &Entity<CrustyFinState>, command: MediaCommand, cx: &mut App) {
     if let Some(view) = state.read(cx).active_inbuilt_player.clone()
         && view.read(cx).media_session().is_some()
     {
@@ -370,17 +393,17 @@ fn run_command(state: &Entity<CrustyFinState>, command: MediaCommand, cx: &mut A
             let _ = pip.update(cx, |view, _, _| view.note_media_key());
         }
         match command {
-            MediaCommand::Play => session.player.set_paused(false),
-            MediaCommand::Pause => session.player.set_paused(true),
-            MediaCommand::PlayPause => toggle_pause(&session.player),
-            MediaCommand::Previous => session.player.seek_absolute(0.0),
-            MediaCommand::SeekTo(secs) => session.player.seek_absolute(secs),
-            MediaCommand::SetVolume(percent) => set_video_volume(&session.player, percent),
-            // The picture-in-picture window has no next episode to go to.
-            MediaCommand::Next | MediaCommand::Raise => {}
             MediaCommand::Stop => {
                 state.update(cx, |state, cx| state.close_active_pip_window(true, cx));
             }
+            // There is no fullscreen picture-in-picture: back to the full player, as with F.
+            MediaCommand::ToggleFullscreen => {
+                let pip = state.read(cx).active_pip_window;
+                if let Some(pip) = pip.and_then(|window| window.downcast::<InbuiltPipView>()) {
+                    let _ = pip.update(cx, |view, window, cx| view.expand_to_full(window, cx));
+                }
+            }
+            command => command_player(&session.player, command),
         }
         cx.refresh_windows();
         return;
@@ -399,10 +422,57 @@ fn run_command(state: &Entity<CrustyFinState>, command: MediaCommand, cx: &mut A
             // Through the music player's own setting, so its slider follows.
             MediaCommand::SetVolume(percent) => state.music_set_volume(percent, cx),
             MediaCommand::Stop => state.stop_music_player(cx),
-            MediaCommand::Raise => {}
+            _ => {}
         }
         cx.notify();
     });
+}
+
+/// The commands that work on any video alike. The others do nothing here: picture-in-picture, for
+/// one, has no next episode to go to.
+pub(crate) fn command_player(player: &InbuiltMpvPlayer, command: MediaCommand) {
+    match command {
+        MediaCommand::Play => player.set_paused(false),
+        MediaCommand::Pause => player.set_paused(true),
+        MediaCommand::PlayPause => toggle_pause(player),
+        MediaCommand::Previous => player.seek_absolute(0.0),
+        MediaCommand::SeekTo(secs) => player.seek_absolute(secs),
+        MediaCommand::Skip(by) => {
+            // From the player's own position, so skips that come close together add up.
+            player.seek_absolute(player.snapshot().position_secs + by);
+        }
+        MediaCommand::SetVolume(percent) => set_video_volume(player, percent),
+        MediaCommand::VolumeBy(by) => {
+            let snap = player.snapshot();
+            let percent = (snap.volume + by).clamp(0.0, 100.0);
+            if by > 0.0 {
+                set_video_volume(player, percent);
+            } else {
+                player.set_volume(percent);
+            }
+        }
+        MediaCommand::Mute(Some(muted)) => player.set_muted(muted),
+        MediaCommand::Mute(None) => player.toggle_mute(),
+        MediaCommand::Audio(index) => {
+            let tracks = player.snapshot().tracks;
+            if let Some(id) = player.track_map().mpv_id("audio", index, &tracks) {
+                player.set_audio_track(&id);
+            }
+        }
+        // Hidden rather than off, as in the subtitle menu: turning them on again is instant.
+        MediaCommand::Subtitle(None) => player.set_subtitles_visible(false),
+        MediaCommand::Subtitle(Some(index)) => {
+            let tracks = player.snapshot().tracks;
+            if let Some(id) = player.track_map().mpv_id("sub", index, &tracks) {
+                player.set_subtitle_track(&id);
+                player.set_subtitles_visible(true);
+            }
+        }
+        MediaCommand::Next
+        | MediaCommand::Stop
+        | MediaCommand::Raise
+        | MediaCommand::ToggleFullscreen => {}
+    }
 }
 
 pub(crate) fn toggle_pause(player: &InbuiltMpvPlayer) {

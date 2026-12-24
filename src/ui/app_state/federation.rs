@@ -541,6 +541,27 @@ impl CrustyFinState {
         }
     }
 
+    /// The server said it no longer accepts `token`: load its part of the library again, which
+    /// asks for a new sign-in if that is so. A sign-in that was replaced meanwhile isn't checked.
+    pub(super) fn recheck_member(&mut self, server_id: &str, token: &str, cx: &mut Context<Self>) {
+        let mut targets = self.member_targets().into_iter();
+        let Some(target) = targets.find(|t| t.tag.server_id == server_id && t.session.token == token)
+        else {
+            return;
+        };
+        let (epoch, generation) = (self.load_epoch, self.content_generation);
+        let jf = self.jellyfin.clone();
+        cx.spawn(async move |this: gpui::WeakEntity<Self>, cx| {
+            let snapshot = crate::tokio_rt::run_tokio(load_member_snapshot(jf, target)).await;
+            let _ = this.update(cx, |state, cx| {
+                if state.content_generation == generation && state.load_epoch == epoch {
+                    state.apply_member_snapshot(snapshot, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn primary_key(&self) -> Option<(String, String)> {
         let primary = self.active_session.as_ref()?;
         Some((

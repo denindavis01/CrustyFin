@@ -2817,6 +2817,8 @@ impl Render for SettingsModal {
         let fed_sync_favorites = st.federation_settings.sync_favorites;
         let fed_by_type = st.federation_settings.combine_libraries_by_type;
         let fed_best_only = st.federation_settings.best_copy_only;
+        let remote_on = st.remote.is_on();
+        let remote_blocked = st.remote_blocked();
         let vp = window.viewport_size();
         let metrics = DisplayMetrics::compute_for(vp.width.into(), vp.height.into(), &home_prefs);
         let ui_scale = metrics.scale;
@@ -3252,6 +3254,33 @@ impl Render for SettingsModal {
                                                 ),
                                         )
                                     })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(crate::ui::theme::ft(12.)))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(colors::text_muted())
+                                                    .child(tr("REMOTE CONTROL")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .grid()
+                                                    .grid_cols(2)
+                                                    .gap(px(10.))
+                                                    .child(remote_control_card(true, tr("On"), tr("Your phone can play and control videos here"), remote_on, cx))
+                                                    .child(remote_control_card(false, tr("Off"), tr("Nothing can control this computer"), remote_on, cx)),
+                                            )
+                                            .children(remote_blocked.iter().map(|server| {
+                                                div()
+                                                    .text_size(px(crate::ui::theme::ft(11.)))
+                                                    .text_color(colors::text_muted())
+                                                    .child(trf("Remote control doesn't get through to {}. Its proxy may not allow WebSockets.", &[server]))
+                                            })),
+                                    )
                                     .child(
                                         div()
                                             .flex()
@@ -5592,6 +5621,25 @@ fn pip_on_top_card(
                 s.save_media_prefs();
                 cx.notify();
             });
+            this.flash_saved(cx);
+        }),
+    )
+}
+
+fn remote_control_card(
+    on: bool,
+    title: &'static str,
+    desc: &'static str,
+    cur_on: bool,
+    cx: &mut Context<SettingsModal>,
+) -> impl IntoElement {
+    choice_card(
+        format!("st-remote-{}", if on { "on" } else { "off" }),
+        title,
+        desc,
+        cur_on == on,
+        cx.listener(move |this, _, _, cx| {
+            this.app_state.update(cx, |s, cx| s.set_remote_control(on, cx));
             this.flash_saved(cx);
         }),
     )

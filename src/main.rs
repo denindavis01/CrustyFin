@@ -136,6 +136,9 @@ fn main() {
                 let state = app.read(cx).state_entity().downgrade();
                 configure_native_window_chrome(window, !ui::theme::is_light_mode());
                 ui::media_controls::attach(window, state.clone(), cx);
+                if let Some(state) = state.upgrade() {
+                    ui::app_state::remote::attach(&state, cx);
+                }
                 let finish_playback = move |cx: &mut App| {
                     if let Some(state) = state.upgrade() {
                         ui::app_view::finish_playback_before_close(&state, cx);

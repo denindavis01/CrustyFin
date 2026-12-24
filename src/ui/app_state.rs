@@ -13,17 +13,19 @@ use crate::backend::{
     cache::{CacheManager, default_cache_dir},
     inbuilt_player::{ExternalSubtitle, InbuiltMpvPlayer, InbuiltPlaybackRequest, PlayerSnapshot},
     jellyfin::{
-        JellyfinService, PlaybackReportMeta, PlaybackSessionReporter, effective_playback_stop_secs,
+        JellyfinService, PlaybackReportMeta, PlaybackSessionReporter, ReporterPolicy,
+        effective_playback_stop_secs,
     },
     models::{
         CastMember, ColorSchemeMode, CustomThemeSpec, FederationSettings, FontScaleMode, HERO_HEIGHT_PCT_MAX,
         HERO_HEIGHT_PCT_MIN, HiddenNextUp,
-        HomeSectionKind, InterfaceFontMode, JellyfinPublicUser, JellyfinServer, JellyfinSession, LibraryView, LiveStreamInfo,
+        HomeSectionKind, InterfaceFontMode, JellyfinPublicUser, JellyfinServer, JellyfinSession, LibraryView,
         LiveTvChannel, MediaItem, MpvEngineSettings, MusicArtist, MusicGenreItem,
         PipPlacement, PlaybackEngineMode, SeasonItem, SubtitleStyleSettings, ThemePreferences, UiScaleMode,
         UserHomePreferences, UserMediaPreferences,
     },
     mpv_runner,
+    track_map::TrackMap,
     normalizer::{
         is_probable_local_url, normalize_jellyfin_item, normalize_server_url,
         server_host_label, server_urls_equal, set_client_device_id,
@@ -38,13 +40,26 @@ pub use crate::library::{
     CatalogFilterMode, CatalogSortBy, PoolView, ViewCategory, classify_library,
     reorder_home_sections,
 };
-use crate::ui::components::inbuilt_player_view::{InbuiltPlaybackSession, InbuiltPlayerView};
+use crate::ui::components::inbuilt_player_view::{
+    AwaitedReport, InbuiltPlaybackSession, InbuiltPlayerView,
+};
+use crustyfin_core::live_channel::TunedChannel;
 use crate::ui::widgets::text_input::TextInputMenuRequest;
 
 mod federation;
 pub use federation::FederatedEndpointState;
 mod home_rows;
 pub use home_rows::HomeRow;
+pub mod remote;
+
+/// What asked for a title, where that changes how it plays.
+enum PlayedAs {
+    Chosen,
+    /// A Live TV channel the server has tuned.
+    Channel(TunedChannel),
+    /// A phone sent it, with the place to begin.
+    Remote { start_secs: f64 },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MusicRepeatMode {
@@ -346,6 +361,7 @@ pub struct CrustyFinState {
     /// Counts changes to `pip_placement`, so only the last of a burst (a drag) is saved.
     pip_placement_gen: u64,
     pub main_window_handle: Option<gpui::AnyWindowHandle>,
+    pub remote: remote::RemoteControl,
     pub season_scroll_epoch: u64,
     pub toast: Option<ToastMessage>,
     pub next_toast_id: u64,
@@ -391,6 +407,9 @@ impl CrustyFinState {
             crate::i18n::set_language(lang);
         }
         let jellyfin = Arc::new(JellyfinService::new());
+        // Before the first request, so that a server doesn't see one name and then the other.
+        let remote = remote::RemoteControl::new(&cache);
+        crustyfin_core::use_computer_name(remote.is_on());
 
         let saved_servers = cache.get_saved_servers().unwrap_or_default();
         let saved_profiles = cache.get_saved_profiles().unwrap_or_default();
@@ -544,6 +563,7 @@ impl CrustyFinState {
             pip_placement,
             pip_placement_gen: 0,
             main_window_handle: None,
+            remote,
             season_scroll_epoch: 0,
             toast: None,
             next_toast_id: 1,
@@ -646,6 +666,7 @@ impl CrustyFinState {
     ) {
         self.next_toast_id += 1;
         let toast_id = self.next_toast_id;
+        let message_len = message.chars().count();
         self.toast = Some(ToastMessage {
             id: toast_id,
             message,
@@ -654,7 +675,8 @@ impl CrustyFinState {
         });
         cx.notify();
 
-        let shown_ms = if action.is_some() { 7000 } else { 3500 };
+        // Longer when there is something to press, or two sentences to read.
+        let shown_ms = if action.is_some() || message_len > 70 { 7000 } else { 3500 };
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(shown_ms))
@@ -670,6 +692,7 @@ impl CrustyFinState {
     }
 
     fn tick_connectivity_monitor(&mut self, cx: &mut Context<Self>) {
+        self.sync_remote();
         if !self.is_loading_content && !self.is_initializing && self.active_session.is_some() {
             self.tick_federation_members(crate::http::take_network_trouble(), cx);
         }
@@ -759,6 +782,8 @@ impl CrustyFinState {
     pub fn clear_server_session_content(&mut self, cx: &mut Context<Self>) {
         // Closing players report to the original server without starting new writes.
         self.federated_sessions.clear();
+        self.remote.call_off();
+        self.sync_remote();
         self.pip_release_sub = None;
         if let Some(prev_player) = self.active_inbuilt_player.take()
             && let Some((prev_sess, live_snap)) =
@@ -964,13 +989,19 @@ impl CrustyFinState {
 
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.content_generation = self.content_generation.wrapping_add(1);
-        if let Some(sess) = self.session_for_origin(None) {
+        let leaving = self.session_for_origin(None);
+        // What plays ends first: its last report, and giving back a channel, need the sign-in.
+        self.clear_server_session_content(cx);
+        if let Some(sess) = leaving {
             let jf = self.jellyfin.clone();
             let u = sess.server_url.clone();
             let t = sess.token.clone();
             cx.spawn(async move |_: WeakEntity<Self>, _cx| {
-                let _ = crate::tokio_rt::run_tokio(async move { jf.logout_session(&u, &t).await })
-                    .await;
+                let _ = crate::tokio_rt::run_tokio(async move {
+                    crustyfin_core::reporter::wait_for_stops(&t).await;
+                    jf.logout_session(&u, &t).await
+                })
+                .await;
             })
             .detach();
         }
@@ -993,7 +1024,6 @@ impl CrustyFinState {
         self.server_ping_ms = None;
         self.server_version = None;
         self.is_loading_content = false;
-        self.clear_server_session_content(cx);
         self.home_prefs = crate::backend::models::UserHomePreferences::default();
         self.persist_from_cache();
         if self.saved_servers.is_empty() {
@@ -1302,6 +1332,7 @@ impl CrustyFinState {
             return;
         }
         self.live_tv_tuning = Some(channel.ui_key());
+        self.remote.call_off();
         self.show_toast(trf("Tuning {}…", &[&channel.name]), false, cx);
         let jf = self.jellyfin.clone();
         let channel_id = channel.id.clone();
@@ -1317,7 +1348,7 @@ impl CrustyFinState {
                 if state.content_generation != generation { return; }
                 state.live_tv_tuning = None;
                 match res {
-                    Ok(live) => {
+                    Ok(tuned) => {
                         let mut item = normalize_jellyfin_item(
                             &serde_json::json!({
                                 "Id": channel.id,
@@ -1331,7 +1362,8 @@ impl CrustyFinState {
                         let prefs = state.media_prefs.clone();
                         let mpv_cfg = state.mpv_settings.clone();
                         state.spawn_mpv_for_item(
-                            item, None, None, None, false, prefs, mpv_cfg, Some(live), cx,
+                            item, None, None, None, false, prefs, mpv_cfg,
+                            PlayedAs::Channel(tuned), cx,
                         );
                     }
                     Err(e) => {
@@ -2882,6 +2914,7 @@ impl CrustyFinState {
             self.show_toast(tr("Connect to a server first"), true, cx);
             return;
         }
+        self.remote.call_off();
         let is_series = item
             .media_type
             .as_deref()
@@ -2921,7 +2954,8 @@ impl CrustyFinState {
                     match target_ep {
                         Ok(ep) => {
                             state.spawn_mpv_for_item(
-                                ep, None, None, None, true, prefs, mpv_cfg, None, cx,
+                                ep, None, None, None, true, prefs, mpv_cfg,
+                                PlayedAs::Chosen, cx,
                             );
                         }
                         Err(e) => {
@@ -2955,7 +2989,7 @@ impl CrustyFinState {
             resume,
             prefs,
             mpv_cfg,
-            None,
+            PlayedAs::Chosen,
             cx,
         );
     }
@@ -3029,15 +3063,18 @@ impl CrustyFinState {
             snap.eof_reached,
             sess_info.reporter.initial_position_secs(),
         );
-        self.update_local_playback_position(
-            sess_info
-                .item
-                .origin_server_id
-                .as_deref()
-                .unwrap_or_default(),
-            &sess_info.item.id,
-            pos_secs.round() as i64,
-        );
+        // A title a phone sent that never started keeps its place, here as on the server.
+        if !sess_info.reporter.is_untold() {
+            self.update_local_playback_position(
+                sess_info
+                    .item
+                    .origin_server_id
+                    .as_deref()
+                    .unwrap_or_default(),
+                &sess_info.item.id,
+                pos_secs.round() as i64,
+            );
+        }
         let completed = snap.eof_reached
             || (snap.duration_secs > 60.0 && pos_secs >= snap.duration_secs * 0.90);
         if completed && self.session_for_item(&sess_info.item).is_some() {
@@ -3254,6 +3291,15 @@ impl CrustyFinState {
         let is_sub = |t: &&crate::backend::models::MediaStreamTrack| t.stream_type.eq_ignore_ascii_case("Subtitle");
         let embedded_subs: Vec<_> = tracks.iter().filter(is_sub).filter(|t| !t.is_external).collect();
         let mut external_subtitles: Vec<ExternalSubtitle> = Vec::new();
+        let mut track_map = TrackMap {
+            audio: tracks
+                .iter()
+                .filter(|t| t.stream_type.eq_ignore_ascii_case("Audio") && !t.is_external)
+                .map(|t| t.index)
+                .collect(),
+            subtitles: embedded_subs.iter().map(|t| t.index).collect(),
+            files: Vec::new(),
+        };
         if !is_audio && !audio_only {
             for t in tracks.iter().filter(is_sub).filter(|t| t.is_external) {
                 let Some(url) = crate::backend::normalizer::build_subtitle_stream_url(
@@ -3271,6 +3317,7 @@ impl CrustyFinState {
                     .or_else(|| t.title.clone())
                     .or_else(|| t.language.clone())
                     .unwrap_or_else(|| "External".to_string());
+                track_map.files.push((url.clone(), t.index));
                 external_subtitles.push(ExternalSubtitle {
                     url,
                     title,
@@ -3359,6 +3406,7 @@ impl CrustyFinState {
             subtitle_lang: Some(prefs.preferred_subtitle_language.clone()),
             subtitle_style: self.subtitle_settings,
             external_subtitles,
+            track_map,
             audio_only,
             initial_volume: audio_only.then_some(self.music_volume),
             initial_muted: audio_only && self.music_muted,
@@ -3437,6 +3485,7 @@ impl CrustyFinState {
             self.show_toast(tr("Connect to a server first"), true, cx);
             return;
         }
+        self.remote.call_off();
         if mpv_runner::find_libmpv_library().is_none() {
             self.active_modal = Some(ActiveModal::Settings(SettingsTab::Engine));
             self.show_toast(
@@ -3738,31 +3787,44 @@ impl CrustyFinState {
         resume: bool,
         prefs: UserMediaPreferences,
         mpv_cfg: MpvEngineSettings,
-        live: Option<LiveStreamInfo>,
+        played_as: PlayedAs,
         cx: &mut Context<Self>,
     ) {
+        self.remote.call_off();
         // The copy to play: on the server holding the picked version, with that server's ids.
         let Some((item, sess)) = self.playback_target(&item, source_override.as_ref()) else {
             self.show_toast(tr("The server this title is on isn't connected"), true, cx);
             return;
         };
-        // A Live TV stream plays from where the server opened it, from "now", and its reports
-        // name the stream so the server can close the tuner afterwards.
-        let use_live = |req: &mut InbuiltPlaybackRequest| {
-            if let Some(live) = &live {
-                req.stream_url = live.url.clone();
+        let adapt = |req: &mut InbuiltPlaybackRequest| match &played_as {
+            PlayedAs::Chosen => {}
+            // A Live TV stream plays from where the server opened it, from "now".
+            PlayedAs::Channel(tuned) => {
+                req.stream_url = tuned.stream.url.clone();
                 req.start_seconds = None;
                 req.external_subtitles.clear();
+                req.track_map = TrackMap::default();
+            }
+            PlayedAs::Remote { start_secs } => {
+                req.start_seconds = Some(start_secs.round() as u64).filter(|&secs| secs > 0);
             }
         };
+        // The reporter of a channel gives it back when playback ends. If nothing gets to play,
+        // the last one to let go of it here does.
         let make_reporter =
-            |state: &Self, item: &MediaItem, source: Option<String>, start: f64| match &live {
-                Some(live) => state.reporter_for(
-                    Some(&sess),
-                    PlaybackReportMeta::for_live_stream(&item.id, live),
-                    0.0,
-                ),
-                None => state.create_playback_reporter(item, source, start),
+            |state: &Self, item: &MediaItem, source: Option<String>, start: f64| {
+                let (meta, start) = match &played_as {
+                    PlayedAs::Chosen => (PlaybackReportMeta::new(&item.id, source), start),
+                    PlayedAs::Channel(tuned) => {
+                        (PlaybackReportMeta::for_live_stream(&item.id, tuned), 0.0)
+                    }
+                    PlayedAs::Remote { .. } => {
+                        let policy = ReporterPolicy::FirstFrame;
+                        let meta = PlaybackReportMeta::new(&item.id, source);
+                        (PlaybackReportMeta { policy, ..meta }, start)
+                    }
+                };
+                state.reporter_for(Some(&sess), meta, start)
             };
 
         if mpv_cfg.playback_mode == PlaybackEngineMode::Inbuilt {
@@ -3796,7 +3858,7 @@ impl CrustyFinState {
             else {
                 return;
             };
-            use_live(&mut req);
+            adapt(&mut req);
             let stream_url = req.stream_url.clone();
             let title = req.title.clone();
             let reporter = make_reporter(
@@ -3816,6 +3878,7 @@ impl CrustyFinState {
                         server_is_local: is_local,
                         title,
                         reporter,
+                        awaited: AwaitedReport::default(),
                     };
                     self.activate_inbuilt_session(playback_sess, cx);
                 }
@@ -3844,7 +3907,7 @@ impl CrustyFinState {
         ) else {
             return;
         };
-        use_live(&mut req);
+        adapt(&mut req);
         let stream_url = req.stream_url;
         let title = req.title;
         let start_secs = req.start_seconds;
@@ -3871,7 +3934,10 @@ impl CrustyFinState {
         );
 
         let generation = self.content_generation;
+        let open = self.remote.external_player();
+        self.sync_remote();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let _open = open;
             let spawn_res = cx
                 .background_executor()
                 .spawn({
@@ -3914,6 +3980,8 @@ impl CrustyFinState {
                     }
 
                     let Some(child) = launch.child else {
+                        // It plays on, but there is no telling until when.
+                        reporter.channel().let_go();
                         return;
                     };
 
