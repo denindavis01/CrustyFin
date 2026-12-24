@@ -872,7 +872,7 @@ See §27 and §28 for how much of a real library opens. **Not playable without a
 
 On a touch screen the player also takes swipes over the video (`player/Swipes.kt`):
 
-- **Sideways seeks.** How far depends on the way the finger went, not on its speed: a short way is precise (a tenth of the screen is about 25 seconds in a film), and it speeds up until the whole screen is the whole video. Going back the same way takes it back, and near the start it is called off. The video jumps when the finger lets go.
+- **Sideways seeks.** A slow swipe only counts its way: a short one is precise (a tenth of the screen is about 25 seconds in a film), and it speeds up until the whole screen is the whole video. A fast finger (more than 400 dp per second) goes further on the way out, up to six times as far. Going back takes all of it back, however fast it went, and near the start it is called off. The video jumps when the finger lets go.
 - **Up and down on the left** changes the brightness, only in the player. The phone's own brightness comes back when it closes.
 - **Up and down on the right** changes the phone's media volume.
 - **The outer 32 dp** belong to the system: its bars, and going back.

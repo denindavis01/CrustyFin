@@ -89,13 +89,17 @@ class TouchTest {
     private fun tap(name: String) = rule.onAllNodes(hasContentDescription(name) or hasText(name)).onFirst().performClick()
     private fun there(name: String) = rule.onAllNodes(hasContentDescription(name) or hasText(name)).fetchSemanticsNodes().isNotEmpty()
 
-    @Test fun aLongerSwipeSeeksMuchFurtherHoweverFastItIs() {
-        val short = sought(0.4f, 0.5f, 300)
-        val long = sought(0.25f, 0.75f, 300)
+    @Test fun aLongerSwipeSeeksMuchFurtherAndAFastOneFurtherStill() {
+        val short = sought(0.4f, 0.5f, 500)
+        val long = sought(0.3f, 0.7f, 2_000)
         assertTrue("short: $short", short in 1_000L..30_000L)
         assertTrue("long: $long, short: $short", long > 10 * short)
-        assertEquals(long.toDouble(), sought(0.25f, 0.75f, 2_000).toDouble(), long * 0.1)
-        assertEquals(-long.toDouble(), sought(0.75f, 0.25f, 300).toDouble(), long * 0.1)
+        assertEquals("both are slow", long.toDouble(), sought(0.3f, 0.7f, 3_000).toDouble(), long * 0.1)
+        // Back there is only so much of the video before where it is.
+        val fast = sought(0.4f, 0.6f, 60)
+        val slow = sought(0.4f, 0.6f, 1_000)
+        assertTrue("fast: $fast, slow: $slow", fast > 2 * slow)
+        assertEquals(-fast.toDouble(), sought(0.6f, 0.4f, 60).toDouble(), fast * 0.1)
     }
 
     @Test fun aSwipeThatComesBackChangesNothing() {

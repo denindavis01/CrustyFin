@@ -55,6 +55,7 @@ import io.github.denindavis01.crustyfin.ui.Glyph
 import io.github.denindavis01.crustyfin.ui.Label
 import io.github.denindavis01.crustyfin.ui.fonts
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sign
@@ -73,11 +74,59 @@ private const val DARKEST = 0.004f
 /**
  * How many milliseconds a sideways swipe seeks that went over this [part] of the screen, in a video of [length]. The
  * further it goes, the more each bit of the way counts: first seconds, then minutes, and the whole screen is the whole
- * video. It only depends on where the finger is, so going back to where it began takes everything back.
+ * video. This is a slow swipe. [SeekWay] adds to it for a fast one.
  */
 internal fun swipeSeek(part: Float, length: Long): Float {
     val most = length.toFloat().coerceIn(180_000f, 10_800_000f)
     return part.sign * (30_000f * abs(part) + most * abs(part).pow(2.5f))
+}
+
+/** Up to this many dp per second a swipe is slow. */
+private const val SLOW = 400f
+
+/** From this many dp per second on, faster makes no difference. */
+private const val FAST = 2_000f
+
+/** How many times the way of a slow swipe the fastest one adds to it. */
+private const val FAST_ADDS = 5f
+
+/** For about this many milliseconds a finger's speed counts, as it jumps from one report to the next. */
+private const val SPEED_LASTS = 40f
+
+/**
+ * How far one sideways swipe seeks that began at [from] in a video of [length]. Going away from where it began, a fast
+ * finger adds to the way of a slow one. What it added goes away evenly on the way back. So a slow finger always finds
+ * the same place again, and where it began nothing has changed, however fast it went.
+ */
+internal class SeekWay(private val from: Long, private val length: Long) {
+    private var speed = 0f
+    private var last = 0f
+
+    /** What fast bits of the way added, in milliseconds for the whole width of the screen. */
+    private var added = 0f
+
+    /** The finger is now this [part] of the screen's width from where it began. It [moved] so many dp in so many [millis]. */
+    fun to(part: Float, moved: Float, millis: Long): Float {
+        val time = millis.coerceAtLeast(1).toFloat()
+        speed += (moved / time * 1_000 - speed) * (1 - exp(-time / SPEED_LASTS))
+        // Back at the start, and to the other side of it, it is a new swipe.
+        if (part * last <= 0) {
+            last = 0f
+            added = 0f
+        }
+        val slow = swipeSeek(part, length)
+        val onward = abs(slow) - abs(swipeSeek(last, length))
+        last = part
+        if (part == 0f) return 0f
+        val times = FAST_ADDS * ((speed * part.sign - SLOW) / (FAST - SLOW)).coerceIn(0f, 1f)
+        // Going to and fro doesn't add up to more than one fast swipe.
+        val most = times * abs(slow) / abs(part)
+        if (onward > 0 && added < most) added = (added + times * onward / abs(part)).coerceAtMost(most)
+        // Not past the end of the video, or the way back would begin with nothing happening.
+        val room = (if (part > 0) length - from else from) - abs(slow)
+        added = added.coerceIn(0f, (room / abs(part)).coerceAtLeast(0f))
+        return slow + added * part
+    }
 }
 
 /** What a finger does that swipes over the video: seeks, or changes the brightness or the volume. */
@@ -101,6 +150,7 @@ class Swipes(private val model: PlayerModel, private val context: Context, priva
     var way by mutableLongStateOf(0L)
         private set
     private var from = 0L
+    private var seeking = SeekWay(0, 0)
 
     fun begin(kind: Kind) {
         when (kind) {
@@ -108,6 +158,7 @@ class Swipes(private val model: PlayerModel, private val context: Context, priva
                 from = model.aim ?: model.position
                 // Taps just before count, also when this swipe is called off.
                 model.land()
+                seeking = SeekWay(from, model.duration)
                 way = 0
             }
             Kind.BRIGHTNESS -> level = chosen.value ?: systemBrightness()
@@ -117,9 +168,9 @@ class Swipes(private val model: PlayerModel, private val context: Context, priva
         active = true
     }
 
-    /** The finger is this [part] of the screen's width from where it began. */
-    fun seek(part: Float) {
-        model.aimAt(from + swipeSeek(part, model.duration).toLong())
+    /** The finger is this [part] of the screen's width from where it began. It [moved] so many dp in so many [millis]. */
+    fun seek(part: Float, moved: Float, millis: Long) {
+        model.aimAt(from + seeking.to(part, moved, millis).toLong())
         way = (model.aim ?: from) - from
     }
 
@@ -203,12 +254,13 @@ fun Modifier.swipes(swipes: Swipes) = pointerInput(swipes) {
             },
         )
         var finished = false
-        fun seek(to: Float) = swipes.seek(counted(to - x) / size.width)
+        fun seek(to: Float, moved: Float, millis: Long) = swipes.seek(counted(to - x) / size.width, moved.toDp().value, millis)
         fun change(by: Float) = swipes.change(-by / (size.height * WHOLE_SWIPE))
         try {
-            if (swipes.kind == Swipes.Kind.SEEK) seek(start.position.x) else change(counted(gone.y))
+            if (swipes.kind == Swipes.Kind.SEEK) seek(start.position.x, gone.x, start.uptimeMillis - down.uptimeMillis) else change(counted(gone.y))
             finished = drag(start.id) { now ->
-                if (swipes.kind == Swipes.Kind.SEEK) seek(now.position.x) else change(now.positionChange().y)
+                val moved = now.positionChange()
+                if (swipes.kind == Swipes.Kind.SEEK) seek(now.position.x, moved.x, now.uptimeMillis - now.previousUptimeMillis) else change(moved.y)
                 now.consume()
             }
         } finally {
