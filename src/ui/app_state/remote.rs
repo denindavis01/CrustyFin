@@ -23,7 +23,7 @@ pub struct RemoteControl {
     /// The saved setting.
     on: bool,
     target: Option<RemoteTarget>,
-    /// Counts the titles started or asked for, so that only the last one a remote sent starts.
+    /// Counts the titles started or asked for, so that only the last one starts.
     order: u64,
     /// The server a title that a remote sent is being looked up on.
     looking_up: Option<String>,
@@ -55,10 +55,17 @@ impl RemoteControl {
         self.on
     }
 
-    /// A title a remote sent that is still being looked up doesn't start any more.
-    pub fn call_off(&mut self) {
+    /// A title that is still being looked up doesn't start any more. Returns the number of the
+    /// one that starts instead, for [`Self::is_newest`].
+    pub fn call_off(&mut self) -> u64 {
         self.order += 1;
         self.looking_up = None;
+        self.order
+    }
+
+    /// Whether no other title was started or asked for since [`Self::call_off`] gave `order`.
+    pub fn is_newest(&self, order: u64) -> bool {
+        self.order == order
     }
 
     pub fn external_player(&self) -> ExternalPlayer {
@@ -266,15 +273,14 @@ impl CrustyFinState {
 
     /// Play a title a remote sent, in the built-in player.
     fn play_remote(&mut self, command: RemoteCommand, title: TitleAt, cx: &mut Context<Self>) {
-        self.remote.call_off();
         if self.refuses_remote_title() {
             return;
         }
         let Some((tag, session)) = self.pool_view().get(Some(&title.server_id)).cloned() else {
             return;
         };
+        let order = self.remote.call_off();
         self.remote.looking_up = Some(title.server_id.clone());
-        let order = self.remote.order;
         let jf = self.jellyfin.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let start_secs = title.start_secs;
@@ -283,7 +289,7 @@ impl CrustyFinState {
             })
             .await;
             let _ = this.update(cx, |state, cx| {
-                if state.remote.order != order {
+                if !state.remote.is_newest(order) {
                     return;
                 }
                 state.remote.looking_up = None;

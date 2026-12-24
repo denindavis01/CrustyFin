@@ -1332,7 +1332,7 @@ impl CrustyFinState {
             return;
         }
         self.live_tv_tuning = Some(channel.ui_key());
-        self.remote.call_off();
+        let order = self.remote.call_off();
         self.show_toast(trf("Tuning {}…", &[&channel.name]), false, cx);
         let jf = self.jellyfin.clone();
         let channel_id = channel.id.clone();
@@ -1347,6 +1347,8 @@ impl CrustyFinState {
             let _ = this.update(cx, |state, cx| {
                 if state.content_generation != generation { return; }
                 state.live_tv_tuning = None;
+                cx.notify();
+                if !state.remote.is_newest(order) { return; }
                 match res {
                     Ok(tuned) => {
                         let mut item = normalize_jellyfin_item(
@@ -1370,7 +1372,6 @@ impl CrustyFinState {
                         state.show_toast(crate::backend::jellyfin::user_facing_error(&e), true, cx);
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -2914,7 +2915,7 @@ impl CrustyFinState {
             self.show_toast(tr("Connect to a server first"), true, cx);
             return;
         }
-        self.remote.call_off();
+        let order = self.remote.call_off();
         let is_series = item
             .media_type
             .as_deref()
@@ -2948,7 +2949,7 @@ impl CrustyFinState {
                     .await;
 
                 let _ = this.update(cx, |state, cx| {
-                    if state.content_generation != generation {
+                    if state.content_generation != generation || !state.remote.is_newest(order) {
                         return;
                     }
                     match target_ep {

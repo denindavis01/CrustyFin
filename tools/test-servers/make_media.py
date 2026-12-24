@@ -74,6 +74,10 @@ def tone(freq, seconds):
     return ["-f", "lavfi", "-i", f"sine=frequency={freq}:sample_rate=48000:duration={seconds}"]
 
 
+def silence(seconds):
+    return ["-f", "lavfi", "-t", str(seconds), "-i", "anullsrc=r=48000:cl=stereo"]
+
+
 H264 = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p", "-g", "48", "-threads", "4"]
 HEVC10 = ["-c:v", "libx265", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p10le", "-profile:v", "main10",
           "-x265-params", "log-level=error:pools=4", "-tag:v", "hvc1"]
@@ -133,6 +137,15 @@ def jobs():
     for ep in (1, 2):
         yield SHOWS / "Test Show (2020)" / "Season 02" / f"Test Show S02E{ep:02d}.mkv", [
             *video("1280x720", 150), *tone(350 + ep * 100, 150), *H264, "-c:a", "aac", "-ac", "2"]
+    # Nothing to hear, for playing on a computer someone is using. Two sounds, and subtitles in the
+    # file and next to it.
+    yield movie("Quiet Film (2020)", "mkv"), [
+        *video("640x360", 300), *silence(300), *silence(300), "-i", str(MEDIA / "src" / "Quiet.srt"), "-map", "0:v",
+        "-map", "1:a", "-map", "2:a", "-map", "3:s", *H264, "-c:a", "aac", "-c:s", "srt", "-metadata:s:a:0", "language=eng",
+        "-metadata:s:a:1", "language=jpn", "-metadata:s:s:0", "language=eng", "-disposition:a:0", "default"]
+    for ep in (1, 2, 3):
+        yield SHOWS / "Quiet Show (2020)" / "Season 01" / f"Quiet Show S01E{ep:02d}.mkv", [
+            *video("640x360", 120), *silence(120), *H264, "-c:a", "aac"]
 
 
 def render(job):
@@ -156,6 +169,7 @@ def main():
     (MEDIA / "src" / "long.ass").write_text(ass(LONG), "utf-8")
     for name in ("Signs", "Full", "SDH", "Canadian", "German"):
         (MEDIA / "src" / f"{name}.srt").write_text(srt(SECONDS, name), "utf-8")
+    (MEDIA / "src" / "Quiet.srt").write_text(srt(300, "Quiet"), "utf-8")
     (MEDIA / "src" / "blocks.sup").write_bytes(pgs(SECONDS))
     failed = 0
     with ThreadPoolExecutor(4) as pool:
@@ -167,6 +181,7 @@ def main():
                 print("FAILED ", err, flush=True)
     movie = MOVIES / "Direct Play (2020)"
     (movie / "Direct Play (2020).en.srt").write_text(srt(SECONDS, "SRT"), "utf-8")
+    (MOVIES / "Quiet Film (2020)" / "Quiet Film (2020).fr.srt").write_text(srt(300, "Beside"), "utf-8")
     ana = ("Ana Sample", "The Captain")
     (movie / "Direct Play (2020).nfo").write_text(nfo(
         "A test picture counts to forty.",
