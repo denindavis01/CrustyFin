@@ -76,7 +76,8 @@ impl RemoteCommand {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Not printable: it can hold a token.
+#[derive(Clone)]
 pub enum RemoteEvent {
     Command(RemoteCommand),
     /// Remotes can see this device on that server now. The server forgot what was playing while

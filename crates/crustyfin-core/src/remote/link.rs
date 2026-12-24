@@ -1,10 +1,12 @@
 //! One socket to one server: connect, stay alive, connect again.
 
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use futures::{SinkExt as _, StreamExt as _};
+use futures::future::{Fuse, FusedFuture as _};
+use futures::{FutureExt as _, SinkExt as _, StreamExt as _};
 use reqwest::StatusCode;
 use reqwest::header::{CONNECTION, HeaderMap, HeaderValue, UPGRADE};
 use tokio::sync::watch;
@@ -188,6 +190,8 @@ impl Link {
         let patience = self.shared.patience;
         let mut closing = self.closing.clone();
         let mut capabilities = self.shared.capabilities.clone();
+        // One at a time, so that the server is left with the last.
+        let mut telling = pin!(Fuse::terminated());
         let mut next_sign = Instant::now();
         // When the server must have been heard from.
         let mut deadline: Option<Instant> = None;
@@ -198,15 +202,14 @@ impl Link {
                     let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
                     return End::Closing;
                 }
-                changed = capabilities.changed() => {
+                changed = capabilities.changed(), if telling.is_terminated() => {
                     if changed.is_err() {
                         return End::Closing;
                     }
                     let body = capabilities.borrow_and_update().body(true);
-                    let (shared, address) = (self.shared.clone(), self.address.clone());
-                    // Not here: commands go on arriving meanwhile.
-                    tokio::spawn(async move { post_capabilities(&shared, &address, body).await });
+                    telling.set(post_capabilities(&self.shared, &self.address, body).fuse());
                 }
+                _ = &mut telling, if !telling.is_terminated() => {}
                 _ = tokio::time::sleep_until(due) => {
                     let now = Instant::now();
                     if deadline.is_some_and(|d| d <= now) {

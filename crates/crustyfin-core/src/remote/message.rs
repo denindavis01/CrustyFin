@@ -75,7 +75,11 @@ pub(super) fn read(text: &str, user_id: &str) -> Message {
     if sender.is_none() || sender != guid(user_id) {
         return Message::NotOurs;
     }
-    read(data).map_or(Message::Ignored, Message::Action)
+    let Some(action) = read(data) else {
+        log::debug!("Ignored a {kind} command this app doesn't know");
+        return Message::Ignored;
+    };
+    Message::Action(action)
 }
 
 fn play(data: &Value) -> Option<RemoteAction> {

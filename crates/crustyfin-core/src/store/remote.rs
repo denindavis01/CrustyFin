@@ -27,7 +27,7 @@ pub struct RemoteDevice {
 }
 
 impl RemoteDevice {
-    /// The session in which something plays.
+    /// The session in which something plays; the one heard from last, if that is several.
     pub fn playing(&self) -> Option<&DeviceSession> {
         let playing = self.sessions.iter().filter(|s| s.playing.is_some());
         playing.max_by(|a, b| a.reported.cmp(&b.reported))

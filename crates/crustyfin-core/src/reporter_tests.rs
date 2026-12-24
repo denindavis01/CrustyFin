@@ -1,5 +1,6 @@
 //! What each playback session tells the server, seen from the server's side.
 
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -375,18 +376,19 @@ async fn a_channel_is_closed_once_however_it_ends() {
 
 #[tokio::test]
 async fn closing_a_channel_is_tried_again_when_there_was_no_connection() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .unwrap()
-        .port();
-    let url = format!("http://127.0.0.1:{port}");
+    // It hangs up before there is a secure connection, so no request can have got through.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
     let hold = ChannelHold::new(&JellyfinService::new(), &url, "tok", Some("live"));
-    let closing = tokio::spawn(async move { hold.close().await });
-    // The port is taken again between the two tries, or refused both times: neither may hang.
-    tokio::time::timeout(Duration::from_secs(10), closing)
-        .await
-        .expect("it gives up")
-        .unwrap();
+    let mut tries = 0;
+    let mut closing = pin!(hold.close());
+    loop {
+        tokio::select! {
+            _ = &mut closing => break,
+            _ = listener.accept() => tries += 1,
+        }
+    }
+    assert_eq!(tries, 2);
 }
 
 /// A server that takes its time over stops, for the order things reach it in.

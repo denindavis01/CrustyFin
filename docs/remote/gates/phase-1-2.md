@@ -29,11 +29,17 @@
 | External player: being started, open, and after switching profile | Says it plays nothing and refuses; plays again once that player is closed, in the built-in one, and the saved choice stays |
 | Server killed and started again in the middle of a film (9 s) | Playback goes on; controllable 0.3 s after the server is back, showing the film without a command |
 | Setting off | Gone from the remotes' list within 0.6 s, and back within 0.2 s |
+| Started with the setting off | The servers only see `Windows Desktop`; no capabilities, no socket, no message |
 | A server whose proxy refuses the socket | The line in Settings, in English and French |
 | Another account's command, an administrator's | Ignored |
 | A film sent while the PC tunes a channel | The film plays and the channel is given back once |
 | A channel chosen on the PC while a sent film is looked up | The channel plays |
 | Stop, or a second film, while the first is looked up | The first never starts |
+| Next pressed on the PC while a sent film is looked up | The next episode plays and the film doesn't start |
+| An episode ends, and the next begins by itself, while a sent film is looked up | The film plays |
+| A song ends, and the next begins by itself, while a channel is being tuned | The channel opens |
+| libmpv removed and put back while the server takes 5 s to answer the first change | The server is left with "plays video" |
+| One film on two servers, joined into one library | Marked watched on both. An episode the PC hasn't loaded is marked only on the server it played from, as the plan accepts |
 
 **Live TV**, counting the server's own connections to the channel. Each case ends at 0 with exactly one close:
 
@@ -49,6 +55,14 @@
 ## Found and fixed
 
 - A film sent while the PC was still tuning a channel started, and the channel then opened over it. Now only the title chosen last starts, whether it was sent or chosen on the PC. The same goes for a show whose next episode is being looked up.
+
+From the council's first round (Fable 8.5, Helium 8.5):
+
+- The fix above went too far: a song that ended by itself called off a channel being tuned. Now only what someone chooses does that, and that includes Next, the N key and Up Next's button in the player.
+- Two quick changes of what the PC can play were posted at the same time, so the server could be left with the older one. They go one after the other now.
+- A sent title that can't be looked up is only noted in the log; the PC showed an error about something nobody did there.
+- "Saved" in Settings only shows when the setting was saved.
+- The event that carries a token can't be printed any more.
 
 ## Not checked here
 

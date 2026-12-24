@@ -3427,6 +3427,7 @@ impl CrustyFinState {
             self.show_toast(tr("No playable tracks found"), true, cx);
             return;
         }
+        self.remote.call_off();
         let idx = start_index.min(queue.len() - 1);
         let shuffle_order = if shuffle {
             build_shuffle_order(queue.len(), idx)
@@ -3448,6 +3449,7 @@ impl CrustyFinState {
         if index >= mp.queue.len() {
             return;
         }
+        self.remote.call_off();
         let queue = mp.queue.clone();
         let shuffle = mp.shuffle;
         let shuffle_order = if shuffle {
@@ -3486,7 +3488,6 @@ impl CrustyFinState {
             self.show_toast(tr("Connect to a server first"), true, cx);
             return;
         }
-        self.remote.call_off();
         if mpv_runner::find_libmpv_library().is_none() {
             self.active_modal = Some(ActiveModal::Settings(SettingsTab::Engine));
             self.show_toast(
@@ -3672,6 +3673,9 @@ impl CrustyFinState {
             }
             return;
         };
+        if !auto_advanced {
+            self.remote.call_off();
+        }
         let queue = mp.queue.clone();
         let shuffle = mp.shuffle;
         let shuffle_order = mp.shuffle_order.clone();
@@ -3712,6 +3716,7 @@ impl CrustyFinState {
             cx.notify();
             return;
         };
+        self.remote.call_off();
         let queue = mp.queue.clone();
         let shuffle = mp.shuffle;
         let shuffle_order = mp.shuffle_order.clone();

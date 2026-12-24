@@ -1322,6 +1322,18 @@ impl InbuiltPlayerView {
         }
     }
 
+    /// Someone picked this episode, so a title that is still being looked up doesn't start.
+    fn choose_episode(
+        &mut self,
+        ep: Option<MediaItem>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ep) = ep else { return };
+        self.app_state.update(cx, |state, _| state.remote.call_off());
+        self.switch_to_episode(ep, window, cx);
+    }
+
     /// The video playing here, for the system's media controls.
     pub fn media_session(&self) -> Option<&InbuiltPlaybackSession> {
         self.session.as_ref()
@@ -1345,7 +1357,7 @@ impl InbuiltPlayerView {
         };
         self.quiet_pause = true;
         match command {
-            MediaCommand::Next => self.play_next_episode(None, cx),
+            MediaCommand::Next => self.choose_episode(self.next_episode(), None, cx),
             // As the back button does: report the stop and go back to the library.
             MediaCommand::Stop => self.close_player(None, cx),
             MediaCommand::ToggleFullscreen => {
@@ -1703,8 +1715,8 @@ impl InbuiltPlayerView {
                 }
             }
             "n" => {
-                if self.next_episode().is_some() {
-                    self.play_next_episode(Some(window), cx);
+                if let Some(next) = self.next_episode() {
+                    self.choose_episode(Some(next), Some(window), cx);
                     cx.stop_propagation();
                 }
             }
@@ -2602,7 +2614,7 @@ impl Render for InbuiltPlayerView {
                                                 cx.listener(|this, _, window, cx| {
                                                     this.touch_activity();
                                                     transitions::set_target("ip-next-ep", 0.0, 0, window, cx);
-                                                    this.play_next_episode(Some(window), cx);
+                                                    this.choose_episode(this.next_episode(), Some(window), cx);
                                                 }),
                                             ))
                                         })
@@ -2984,7 +2996,7 @@ impl InbuiltPlayerView {
                                 cx.listener(|this, _, window, cx| {
                                     this.touch_activity();
                                     transitions::set_target("ip-up-next-play", 0.0, 0, window, cx);
-                                    this.play_next_episode(Some(window), cx);
+                                    this.choose_episode(this.next_episode(), Some(window), cx);
                                 }),
                             ))
                             .child(question_button(
@@ -4054,8 +4066,7 @@ impl InbuiltPlayerView {
                                     .flex_col()
                                     .gap(px(metrics.s(7.)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.app_state.update(cx, |state, _| state.remote.call_off());
-                                        this.switch_to_episode(ep_switch.clone(), Some(window), cx);
+                                        this.choose_episode(Some(ep_switch.clone()), Some(window), cx);
                                     }))
                                     .child(
                                         div()

@@ -299,8 +299,9 @@ impl CrustyFinState {
                 let mut found = match found {
                     Ok(found) => found,
                     Err(err) => {
+                        // Whoever sent it is told there that it didn't start.
                         let reason = crate::backend::jellyfin::user_facing_error(&err);
-                        state.show_toast(trf("Playback error: {}", &[&reason]), true, cx);
+                        log::warn!("Couldn't look up what a remote sent: {reason}");
                         return;
                     }
                 };
@@ -354,6 +355,7 @@ impl CrustyFinState {
             &self.continue_watching,
             &self.next_up_shows,
         ];
-        lists.into_iter().flatten().find(here)
+        let tabs = self.library_items.values();
+        lists.into_iter().chain(tabs).flatten().find(here)
     }
 }

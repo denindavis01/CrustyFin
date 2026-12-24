@@ -425,7 +425,7 @@ async fn a_refused_socket_is_only_a_refused_sign_in_when_the_server_says_so() {
             Some(RemoteEvent::SignInRefused { server_id, token }) => {
                 assert_eq!((server_id.as_str(), token.as_str()), ("server", "tok"));
             }
-            other => panic!("{status}: {other:?}"),
+            _ => panic!("{status}: the refused sign-in was not told"),
         }
         target.set_servers(vec![server.address()]);
         tokio::time::sleep(Duration::from_millis(300)).await;

@@ -5639,8 +5639,13 @@ fn remote_control_card(
         desc,
         cur_on == on,
         cx.listener(move |this, _, _, cx| {
-            this.app_state.update(cx, |s, cx| s.set_remote_control(on, cx));
-            this.flash_saved(cx);
+            let saved = this.app_state.update(cx, |s, cx| {
+                s.set_remote_control(on, cx);
+                s.remote.is_on() == on
+            });
+            if saved {
+                this.flash_saved(cx);
+            }
         }),
     )
 }
