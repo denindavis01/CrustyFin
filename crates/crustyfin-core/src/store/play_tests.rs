@@ -6,7 +6,7 @@ use crate::playback::VideoDecoder;
 use crate::reporter::PlayMethod;
 use crate::store::{PlayRequest, Playback, TrackPick};
 
-fn caps() -> DeviceCaps {
+pub(super) fn caps() -> DeviceCaps {
     DeviceCaps {
         video: vec![VideoDecoder {
             codec: "h264".into(),
@@ -37,7 +37,7 @@ async fn play(store: &LibraryStore, item: ItemRef) -> Playback {
 
 impl Fake {
     /// What was sent to paths containing `text`.
-    fn sent(&self, text: &str) -> Vec<Value> {
+    pub(super) fn sent(&self, text: &str) -> Vec<Value> {
         let bodies = self.bodies.lock().unwrap();
         let wanted = bodies.iter().filter(|(line, _)| line.contains(text));
         wanted.map(|(_, body)| body.clone()).collect()

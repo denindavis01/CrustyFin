@@ -17,6 +17,7 @@ log = { workspace = true }
 chrono = { workspace = true }
 urlencoding = { workspace = true }
 url = { workspace = true }
+tokio-tungstenite = { workspace = true }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 reqwest = { workspace = true, features = ["default"] }

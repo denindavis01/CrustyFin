@@ -10,6 +10,7 @@ mod items;
 mod load;
 mod people;
 mod play;
+mod remote;
 mod rows;
 #[cfg(test)]
 mod tests;
@@ -37,6 +38,7 @@ pub use accounts::{QuickConnect, ServerRow};
 pub use items::{DetailsPage, LibraryTab};
 pub use people::{PersonPage, PersonRef};
 pub use play::{PlayRequest, Playback, TrackPick};
+pub use remote::{Refusal, RemoteDevice, RemoteDevices, SentTitle, TitleAt};
 
 /// Names one server's copy of a title. It means the same after the app restarts, so it is what
 /// screens keep to find their way back.
@@ -186,6 +188,8 @@ struct Inner {
     /// wait for the state.
     headers: RwLock<Vec<(Url, String)>>,
     foreground: AtomicBool,
+    /// Lets other devices control this one, on a TV.
+    remote: std::sync::OnceLock<crate::remote::RemoteTarget>,
     launch_seed: u64,
 }
 
@@ -216,6 +220,7 @@ impl LibraryStore {
             changed: tokio::sync::watch::channel(()).0,
             headers: RwLock::default(),
             foreground: AtomicBool::new(true),
+            remote: std::sync::OnceLock::new(),
             launch_seed,
         }));
         store.update(|st, _| {
@@ -231,9 +236,11 @@ impl LibraryStore {
         self.watch_servers();
     }
 
-    /// Whether the app is on screen. Servers aren't checked while it isn't.
+    /// Whether the app is on screen. While it isn't, servers aren't checked, and other devices
+    /// can't control this one.
     pub fn set_foreground(&self, foreground: bool) {
         self.0.foreground.store(foreground, Ordering::Release);
+        self.relink(&self.lock());
     }
 
     pub fn cache(&self) -> &Arc<CacheManager> {
@@ -466,5 +473,12 @@ impl LibraryStore {
         };
         let pool = PoolView::new(members, primary_offline).with_error_sink(self.sink(generation));
         (pool, generation)
+    }
+
+    /// Like [`Self::pool`], unless another profile is signed in by now.
+    fn pool_at(&self, generation: u64) -> anyhow::Result<PoolView> {
+        let (pool, current) = self.pool();
+        anyhow::ensure!(generation == current, another_profile());
+        Ok(pool)
     }
 }

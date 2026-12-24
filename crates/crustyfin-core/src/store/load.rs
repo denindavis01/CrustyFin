@@ -228,7 +228,7 @@ impl LibraryStore {
 
     /// The server no longer accepts this sign-in. Without the signed-in server there is no
     /// library to show; another one just takes its titles with it.
-    fn reject(&self, st: &mut State, id: &str, events: &mut Events) {
+    pub(super) fn reject(&self, st: &mut State, id: &str, events: &mut Events) {
         let Some(m) = st.member_mut(id) else {
             return;
         };
@@ -365,6 +365,7 @@ impl LibraryStore {
             policy.set_bases(headers.iter().map(|(url, _)| url.clone()).collect());
         }
         *self.0.headers.write().unwrap_or_else(|e| e.into_inner()) = headers;
+        self.relink(st);
     }
 
     /// Drop everything shown for the profile, and any work still running for it.
@@ -397,7 +398,9 @@ impl LibraryStore {
                     return;
                 };
                 if inner.foreground.load(Ordering::Acquire) {
-                    LibraryStore(inner).check_servers(crate::http::take_network_trouble());
+                    let store = LibraryStore(inner);
+                    store.check_servers(crate::http::take_network_trouble());
+                    store.relink(&store.lock());
                 }
             }
         });

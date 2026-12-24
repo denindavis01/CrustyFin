@@ -13,18 +13,20 @@ pub mod i18n;
 pub mod jellyfin;
 pub mod languages;
 pub mod library;
+pub mod live_channel;
 pub mod metadata;
 pub mod models;
 pub mod normalizer;
 mod platform;
 pub mod playback;
+pub mod remote;
 pub mod reporter;
 pub mod secrets;
 pub mod store;
 pub mod theme;
 pub mod tokio_rt;
 
-pub use platform::{ClientIdentity, CorePlatform, init, platform};
+pub use platform::{ClientIdentity, CorePlatform, init, platform, use_computer_name};
 
 #[cfg(test)]
 mod reporter_tests;

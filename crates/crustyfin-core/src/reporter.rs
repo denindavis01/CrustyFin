@@ -1,14 +1,15 @@
 //! Telling the server what is being played, so it can show it, resume it and mark it watched.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::jellyfin::JellyfinService;
 use crate::library::MemberErrorSink;
-use crate::models::LiveStreamInfo;
+use crate::live_channel::{ChannelHold, TunedChannel};
 
 /// How the video gets here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -35,8 +36,9 @@ pub enum ReporterPolicy {
     /// The desktop: with its first report, whichever that is.
     #[default]
     DesktopLegacy,
-    /// Android: with the first picture. Until then the server hears nothing, so a video that
-    /// never started neither shows as playing nor loses its resume point.
+    /// Android, and what a remote sent to the desktop: with the first picture. Until then the
+    /// server hears nothing, so a video that never started neither shows as playing nor loses its
+    /// resume point.
     FirstFrame,
 }
 
@@ -47,12 +49,18 @@ pub struct PlaybackReportMeta {
     pub item_id: String,
     pub media_source_id: Option<String>,
     pub play_session_id: String,
-    /// Set for Live TV. Reporting it with the stop lets the server close the tuner stream.
-    pub live_stream_id: Option<String>,
+    /// Live TV, which can't be sought in.
+    pub live: bool,
+    /// Its tuner. No report names it: the server would then close it whenever the remote control
+    /// socket drops.
+    pub channel: ChannelHold,
     pub play_method: PlayMethod,
     /// The tracks by Jellyfin stream index, when known. -1: subtitles are off.
     pub audio_stream_index: Option<i32>,
     pub subtitle_stream_index: Option<i32>,
+    /// 0 to 100, when known.
+    pub volume: Option<i32>,
+    pub muted: bool,
     pub policy: ReporterPolicy,
 }
 
@@ -68,21 +76,26 @@ impl PlaybackReportMeta {
             item_id: item_id.into(),
             media_source_id: media_source_id.filter(|s| !s.trim().is_empty()),
             play_session_id: format!("cf-{:x}-{:x}", ts, seq),
-            live_stream_id: None,
+            live: false,
+            channel: ChannelHold::default(),
             play_method: PlayMethod::default(),
             audio_stream_index: None,
             subtitle_stream_index: None,
+            volume: None,
+            muted: false,
             policy: ReporterPolicy::default(),
         }
     }
 
     /// Reports for a live stream the server opened, under the play session it opened it in.
-    pub fn for_live_stream(item_id: impl Into<String>, live: &LiveStreamInfo) -> Self {
+    pub fn for_live_stream(item_id: impl Into<String>, tuned: &TunedChannel) -> Self {
+        let live = &tuned.stream;
         let mut meta = Self::new(item_id, Some(live.media_source_id.clone()));
         if let Some(ps) = live.play_session_id.clone().filter(|s| !s.is_empty()) {
             meta.play_session_id = ps;
         }
-        meta.live_stream_id = live.live_stream_id.clone();
+        meta.live = true;
+        meta.channel = tuned.hold.clone();
         meta
     }
 }
@@ -117,6 +130,43 @@ pub struct Rebind {
     pub subtitle_stream_index: Option<i32>,
 }
 
+/// How long a new playback lets an earlier one's stop go first.
+const STOP_FIRST: Duration = Duration::from_secs(3);
+
+/// Stops that were asked for and haven't been answered, by the sign-in they are sent with. The
+/// server keeps one playback for each, so a stop that comes after the next title's start would
+/// clear that title.
+static STOPPING: LazyLock<Mutex<HashMap<String, Vec<watch::Receiver<()>>>>> =
+    LazyLock::new(Mutex::default);
+
+/// Note a stop. It is over when the returned sender is dropped.
+fn stop_asked(token: &str) -> watch::Sender<()> {
+    let (over, on_over) = watch::channel(());
+    let mut stopping = STOPPING.lock().unwrap_or_else(|e| e.into_inner());
+    stopping.retain(|_, stops| {
+        stops.retain(|stop| stop.has_changed().is_ok());
+        !stops.is_empty()
+    });
+    stopping.entry(token.to_owned()).or_default().push(on_over);
+    over
+}
+
+/// Before signing out: give the stops asked for with this sign-in time to arrive.
+pub async fn wait_for_stops(token: &str) {
+    let _ = tokio::time::timeout(STOP_FIRST, stops_over(token)).await;
+}
+
+/// Wait for the stops asked for until now.
+async fn stops_over(token: &str) {
+    let stops = {
+        let stopping = STOPPING.lock().unwrap_or_else(|e| e.into_inner());
+        stopping.get(token).cloned().unwrap_or_default()
+    };
+    for mut stop in stops {
+        while stop.changed().await.is_ok() {}
+    }
+}
+
 #[derive(Debug, Default)]
 struct ReporterStatus {
     started: bool,
@@ -138,11 +188,16 @@ enum Command {
         audio: Option<i32>,
         subtitle: Option<i32>,
     },
+    Sound {
+        volume: Option<i32>,
+        muted: bool,
+    },
     Rebind(Rebind),
     Stop {
         ticks: i64,
         failed: bool,
         ack: oneshot::Sender<()>,
+        over: watch::Sender<()>,
     },
 }
 
@@ -154,6 +209,11 @@ pub struct PlaybackSessionReporter {
     item_id: String,
     initial_position_secs: f64,
     status: Arc<Mutex<ReporterStatus>>,
+    token: Arc<str>,
+    channel: ChannelHold,
+    policy: ReporterPolicy,
+    /// Told when the stop is asked for.
+    stop_now: Arc<Notify>,
 }
 
 /// Sends the requests, one after the other.
@@ -164,6 +224,9 @@ struct Worker {
     meta: PlaybackReportMeta,
     /// Told of the errors this server gives, by the id it is saved under.
     errors: Option<(String, MemberErrorSink)>,
+    stop_now: Arc<Notify>,
+    /// Earlier stops had their chance to go first.
+    waited: bool,
     /// Playback was seen to begin.
     observed: bool,
     /// The server knows it began.
@@ -212,6 +275,10 @@ impl Worker {
                     self.meta.audio_stream_index = audio;
                     self.meta.subtitle_stream_index = subtitle;
                 }
+                Command::Sound { volume, muted } => {
+                    self.meta.volume = volume;
+                    self.meta.muted = muted;
+                }
                 Command::Rebind(to) => {
                     if self.meta.play_session_id != to.play_session_id {
                         self.end_encoding().await;
@@ -221,11 +288,18 @@ impl Worker {
                     self.meta.audio_stream_index = to.audio_stream_index;
                     self.meta.subtitle_stream_index = to.subtitle_stream_index;
                 }
-                Command::Stop { ticks, failed, ack } => {
+                Command::Stop {
+                    ticks,
+                    failed,
+                    ack,
+                    over,
+                } => {
                     if !self.stopped {
-                        self.stop(ticks, failed).await;
+                        let channel = self.meta.channel.clone();
+                        tokio::join!(self.stop(ticks, failed), channel.close());
                         self.stopped = true;
                     }
+                    drop(over);
                     let _ = ack.send(());
                 }
             }
@@ -238,6 +312,14 @@ impl Worker {
     }
 
     async fn start(&mut self, ticks: i64, paused: bool) {
+        if !self.waited {
+            self.waited = true;
+            tokio::select! {
+                _ = tokio::time::timeout(STOP_FIRST, stops_over(&self.token)) => {}
+                // Being stopped itself, perhaps because the app quits. Then nothing waits.
+                _ = self.stop_now.notified() => {}
+            }
+        }
         let sent = self
             .jf
             .report_playback_start(&self.server_url, &self.meta, ticks, paused, &self.token)
@@ -340,12 +422,18 @@ impl PlaybackSessionReporter {
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let item_id = meta.item_id.clone();
+        let shared_token = Arc::from(token.as_str());
+        let channel = meta.channel.clone();
+        let policy = meta.policy;
+        let stop_now = Arc::new(Notify::new());
         let worker = Worker {
             jf,
             server_url,
             token,
             meta,
             errors,
+            stop_now: stop_now.clone(),
+            waited: false,
             observed: false,
             started: false,
             stopped: false,
@@ -356,11 +444,20 @@ impl PlaybackSessionReporter {
             item_id,
             initial_position_secs: initial_position_secs.max(0.0),
             status: Arc::default(),
+            token: shared_token,
+            channel,
+            policy,
+            stop_now,
         }
     }
 
     pub fn item_id(&self) -> &str {
         &self.item_id
+    }
+
+    /// The tuner of a Live TV channel; nothing for anything else.
+    pub fn channel(&self) -> &ChannelHold {
+        &self.channel
     }
 
     pub fn initial_position_secs(&self) -> f64 {
@@ -369,6 +466,11 @@ impl PlaybackSessionReporter {
 
     pub fn is_started(&self) -> bool {
         self.status.lock().is_ok_and(|s| s.started)
+    }
+
+    /// The server heard nothing of this playback, because it never got to its first picture.
+    pub fn is_untold(&self) -> bool {
+        self.policy == ReporterPolicy::FirstFrame && !self.is_started()
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -443,6 +545,12 @@ impl PlaybackSessionReporter {
         let _ = self.tx.send(Command::Tracks { audio, subtitle });
     }
 
+    /// How loud it is, 0 to 100, when known. The next report says so.
+    pub fn sound_changed(&self, volume: Option<f64>, muted: bool) {
+        let volume = volume.map(|v| v.round().clamp(0.0, 100.0) as i32);
+        let _ = self.tx.send(Command::Sound { volume, muted });
+    }
+
     /// Playback goes on with another stream of the same file. The one the server was making is
     /// ended first.
     pub fn rebind(&self, to: Rebind) {
@@ -480,7 +588,16 @@ impl PlaybackSessionReporter {
         }
         let (ack, acked) = oneshot::channel();
         let ticks = Self::secs_to_ticks(pos_secs);
-        self.tx.send(Command::Stop { ticks, failed, ack }).ok()?;
+        let over = stop_asked(&self.token);
+        self.tx
+            .send(Command::Stop {
+                ticks,
+                failed,
+                ack,
+                over,
+            })
+            .ok()?;
+        self.stop_now.notify_one();
         Some(async move {
             let _ = tokio::time::timeout(Duration::from_secs(4), acked).await;
         })

@@ -15,6 +15,8 @@ use crate::playback::DeviceCaps;
 
 #[path = "play_tests.rs"]
 mod play;
+#[path = "remote_tests.rs"]
+mod remote;
 
 #[derive(Clone)]
 enum Rule {
@@ -40,6 +42,8 @@ struct Fake {
     no_drawing: AtomicBool,
     /// The first rule whose text a request's "METHOD path" contains applies.
     rules: Mutex<Vec<(String, Rule)>>,
+    /// The devices it lists.
+    sessions: Mutex<Value>,
     movies: Vec<Value>,
 }
 
@@ -106,6 +110,7 @@ impl Fake {
             convert: AtomicBool::new(false),
             no_drawing: AtomicBool::new(false),
             rules: Mutex::default(),
+            sessions: Mutex::new(json!([])),
             movies,
         });
         let (server, base) = (fake.clone(), base.to_owned());
@@ -194,6 +199,7 @@ impl Fake {
                 return ("401 Unauthorized", Value::Null);
             }
             "/Users/Me" => user,
+            "/Sessions" => self.sessions.lock().unwrap().clone(),
             "/Shows/NextUp" if query.contains(&format!("{key}-show")) => {
                 json!({ "Items": [episode(key, 1, 2)] })
             }
@@ -475,6 +481,15 @@ async fn home_shows_before_the_catalog_and_search_says_so() {
     assert_eq!(titles(&store).len(), 1201);
 }
 
+/// The copy that would play for a screen drawn under `generation`.
+fn copy_to_play(
+    store: &LibraryStore,
+    card: &MediaItem,
+    generation: u64,
+) -> anyhow::Result<PlaybackCopy> {
+    items::copy_among(&store.pool_at(generation)?, card, None)
+}
+
 #[tokio::test]
 async fn a_server_that_goes_down_keeps_its_titles_and_comes_back() {
     let (a, b) = (
@@ -486,7 +501,7 @@ async fn a_server_that_goes_down_keeps_its_titles_and_comes_back() {
     let film = shared(&store);
     assert_eq!(film.server_count(), 2);
     let generation = store.generation();
-    let copy = |item: &MediaItem| store.copy_to_play(item, None, generation);
+    let copy = |item: &MediaItem| copy_to_play(&store, item, generation);
     assert_eq!(copy(&film).unwrap().session.token, "tok-a");
 
     a.set(&[("", Rule::Drop)]);
@@ -626,8 +641,8 @@ async fn a_late_refusal_for_the_previous_profile_changes_nothing() {
 
     // A screen drawn for the old profile can't start playback for the new one.
     let film = shared(&store);
-    assert!(store.copy_to_play(&film, None, generation).is_err());
-    assert!(store.copy_to_play(&film, None, store.generation()).is_ok());
+    assert!(copy_to_play(&store, &film, generation).is_err());
+    assert!(copy_to_play(&store, &film, store.generation()).is_ok());
 
     store.sink(store.generation()).report(&second, &refused);
     until(&mut events, |e| {

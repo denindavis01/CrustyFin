@@ -56,7 +56,19 @@ fn build_api_client_with(
     request_timeout: Option<Duration>,
     hosts: Option<Arc<HostPolicy>>,
 ) -> reqwest::Client {
-    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+    build_reqwest_client_with_policy(request_timeout, same_origin_only(hosts))
+}
+
+/// Client for sockets, with the same redirect rules. A socket starts as an HTTP/1.1 request, so
+/// that is all it offers: with HTTP/2 on offer a server would pick that. It has no time limit,
+/// because a socket stays open.
+pub(crate) fn build_link_client() -> reqwest::Client {
+    let policy = same_origin_only(crate::platform().host_policy.clone());
+    build(client_builder(&[HTTP_1]).http1_only(), None, policy)
+}
+
+fn same_origin_only(hosts: Option<Arc<HostPolicy>>) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("too many redirects");
         }
@@ -75,19 +87,23 @@ fn build_api_client_with(
         } else {
             attempt.error("refusing cross-origin redirect for an authenticated request")
         }
-    });
-    build_reqwest_client_with_policy(request_timeout, policy)
+    })
 }
 
+/// The protocols a server may pick from, by their names in TLS.
+const HTTP_1: &[u8] = b"http/1.1";
+const HTTP_2: &[u8] = b"h2";
+
+/// The desktop's TLS works out `protocols` from the client's own settings.
 #[cfg(not(target_os = "android"))]
-fn client_builder() -> reqwest::ClientBuilder {
+fn client_builder(_protocols: &[&[u8]]) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
 }
 
 /// Checks certificates the way Android does, so the ones its owner installed count. The app must
 /// give `rustls-platform-verifier` its Android context before the first connection.
 #[cfg(target_os = "android")]
-fn client_builder() -> reqwest::ClientBuilder {
+fn client_builder(protocols: &[&[u8]]) -> reqwest::ClientBuilder {
     use rustls_platform_verifier::BuilderVerifierExt;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
@@ -95,7 +111,8 @@ fn client_builder() -> reqwest::ClientBuilder {
         .and_then(|builder| builder.with_platform_verifier())
         .expect("ring supports the default TLS versions")
         .with_no_client_auth();
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // reqwest leaves this list as it is, whatever protocols its own settings allow.
+    config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
     reqwest::Client::builder().use_preconfigured_tls(config)
 }
 
@@ -129,7 +146,15 @@ pub fn build_reqwest_client_with_policy(
     request_timeout: Option<Duration>,
     redirect_policy: reqwest::redirect::Policy,
 ) -> reqwest::Client {
-    let mut builder = client_builder()
+    build(client_builder(&[HTTP_2, HTTP_1]), request_timeout, redirect_policy)
+}
+
+fn build(
+    builder: reqwest::ClientBuilder,
+    request_timeout: Option<Duration>,
+    redirect_policy: reqwest::redirect::Policy,
+) -> reqwest::Client {
+    let mut builder = builder
         .user_agent(crate::platform().identity.user_agent())
         .pool_max_idle_per_host(16)
         .connect_timeout(Duration::from_secs(5))

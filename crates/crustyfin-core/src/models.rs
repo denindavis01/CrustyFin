@@ -652,7 +652,7 @@ impl LiveTvProgram {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveStreamInfo {
     pub media_source_id: String,
-    /// The tuner stream to close when playback stops; reporting it with the stop closes it.
+    /// The tuner stream, for [`crate::live_channel::ChannelHold`] to close.
     pub live_stream_id: Option<String>,
     pub play_session_id: Option<String>,
     pub url: String,

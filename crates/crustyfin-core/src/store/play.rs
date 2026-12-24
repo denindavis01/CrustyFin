@@ -9,7 +9,7 @@ use crate::chapters::{self, Chapter};
 use crate::cues::{Cues, Moment};
 use crate::federation;
 use crate::i18n::tr;
-use crate::library::{TrackOverrides, UserChange, playback_selection, send_changes};
+use crate::library::{PoolView, TrackOverrides, UserChange, playback_selection, send_changes};
 use crate::models::{
     FederatedItemRef, JellyfinSession, MediaItem, MediaSourceItem, SourceKey, TrickplayInfo,
     matching_source, next_episode_after,
@@ -48,16 +48,28 @@ pub struct TrackPick {
     pub burn_in: bool,
 }
 
+/// The file a title plays from, and where it begins.
+pub(super) struct Choice {
+    /// The title with all its copies.
+    pub card: MediaItem,
+    /// The copy to play, with its server's ids.
+    pub item: MediaItem,
+    pub server_id: String,
+    pub session: JellyfinSession,
+    pub source: MediaSourceItem,
+    pub start_secs: f64,
+}
+
 /// One title being played. It lives until [`Self::stop`].
 pub struct Playback {
-    store: LibraryStore,
-    generation: u64,
+    pub(super) store: LibraryStore,
+    pub(super) generation: u64,
     /// The copy being played, with its server's ids, and the title with all its copies.
-    item: MediaItem,
-    card: MediaItem,
-    server_id: String,
+    pub(super) item: MediaItem,
+    pub(super) card: MediaItem,
+    pub(super) server_id: String,
     session: JellyfinSession,
-    source: MediaSourceItem,
+    pub(super) source: MediaSourceItem,
     caps: DeviceCaps,
     start_secs: f64,
     reporter: PlaybackSessionReporter,
@@ -82,43 +94,59 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl LibraryStore {
     /// Get a title ready to play. A show plays the episode to go on with.
     pub async fn play(&self, request: &PlayRequest, caps: DeviceCaps) -> anyhow::Result<Playback> {
-        ensure!(
-            request.generation == self.generation(),
-            super::another_profile()
-        );
+        let pool = self.pool_at(request.generation)?;
+        let choice = self.choose(request, &pool).await?;
+        let tracks = TrackOverrides::default();
+        self.open(choice, request.generation, tracks, caps).await
+    }
+
+    /// Which file to play of a title, among the servers in `pool`. A show becomes the episode to
+    /// go on with.
+    pub(super) async fn choose(
+        &self,
+        request: &PlayRequest,
+        pool: &PoolView,
+    ) -> anyhow::Result<Choice> {
         let (card, usual) = {
             let st = self.lock();
             let card = st
                 .find(&request.item)
                 .context(tr("Open this title again"))?;
             let card = st.full_card(card);
-            (card.clone(), st.first_source(card, &request.item))
+            let reachable = |server: Option<&str>| pool.get(server).is_some();
+            let usual = super::items::source_to_offer(card, &request.item, reachable);
+            (card.clone(), usual)
         };
         let is_show = card
             .media_type
             .as_deref()
             .is_some_and(|t| t.eq_ignore_ascii_case("Series"));
         let card = if is_show {
-            let (pool, _) = self.pool();
             pool.next_in_series(&self.0.jf, &card).await?
         } else {
             card
         };
         let source = request.source.as_ref().or(usual.as_ref());
         let source = source.filter(|_| !is_show);
-        self.play_card(card, source, request.generation, request.from_start, caps)
-            .await
+        ensure!(
+            request.generation == self.generation(),
+            super::another_profile()
+        );
+        let mut choice = self.choose_file(card, source, pool)?;
+        if request.from_start {
+            choice.start_secs = 0.0;
+        }
+        Ok(choice)
     }
 
-    async fn play_card(
+    /// The file to play of a film or an episode, from where it was left.
+    pub(super) fn choose_file(
         &self,
         card: MediaItem,
         source: Option<&SourceKey>,
-        generation: u64,
-        from_start: bool,
-        caps: DeviceCaps,
-    ) -> anyhow::Result<Playback> {
-        let copy = self.copy_to_play(&card, source, generation)?;
+        pool: &PoolView,
+    ) -> anyhow::Result<Choice> {
+        let copy = super::items::copy_among(pool, &card, source)?;
         let (item, session) = (copy.item, copy.session);
         let source = copy
             .source
@@ -130,21 +158,41 @@ impl LibraryStore {
             })
             .context(tr("There is no file to play"))?
             .clone();
-        let prefs = self.media_prefs();
-        let choice = playback_selection(
-            &item,
-            &source.media_streams,
-            &prefs,
-            TrackOverrides::default(),
-        );
         let resume = item
             .playback_position_seconds
-            .filter(|&s| s > MIN_RESUME_SECS && !from_start);
-        let start_secs = resume.unwrap_or(0) as f64;
+            .filter(|&s| s > MIN_RESUME_SECS);
         let server_id = match &item.origin_server_id {
             Some(id) => id.clone(),
             None => self.lock().primary_id.clone(),
         };
+        Ok(Choice {
+            card,
+            item,
+            server_id,
+            session,
+            source,
+            start_secs: resume.unwrap_or(0) as f64,
+        })
+    }
+
+    /// Ask the server how the player gets `choice`.
+    pub(super) async fn open(
+        &self,
+        choice: Choice,
+        generation: u64,
+        tracks: TrackOverrides,
+        caps: DeviceCaps,
+    ) -> anyhow::Result<Playback> {
+        let Choice {
+            card,
+            item,
+            server_id,
+            session,
+            source,
+            start_secs,
+        } = choice;
+        let prefs = self.media_prefs();
+        let choice = playback_selection(&item, &source.media_streams, &prefs, tracks);
         let mut request = StreamRequest {
             media_source_id: source.id.clone(),
             audio: choice.audio,
@@ -574,15 +622,10 @@ impl Playback {
             next.media_sources.as_deref().unwrap_or_default(),
         );
         let same = same.map(|s| s.key());
-        self.store
-            .play_card(
-                next,
-                same.as_ref(),
-                self.generation,
-                false,
-                self.caps.clone(),
-            )
-            .await
+        let pool = self.store.pool_at(self.generation)?;
+        let choice = self.store.choose_file(next, same.as_ref(), &pool)?;
+        let (tracks, caps) = (TrackOverrides::default(), self.caps.clone());
+        self.store.open(choice, self.generation, tracks, caps).await
     }
 
     /// What to show and do at `position_secs`. Ask a few times a second.

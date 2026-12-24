@@ -98,6 +98,14 @@ impl PoolView {
         &self.members
     }
 
+    /// Only the servers that `keep` names.
+    pub fn only(mut self, keep: impl Fn(&str) -> bool) -> Self {
+        let primary = self.members.first().map(|(tag, _)| keep(&tag.server_id));
+        self.primary_offline |= primary != Some(true);
+        self.members.retain(|(tag, _)| keep(&tag.server_id));
+        self
+    }
+
     /// Only untagged legacy rows belong to the primary. Never substitute a different account.
     pub fn get(&self, server_id: Option<&str>) -> Option<&(OriginTag, JellyfinSession)> {
         match server_id.filter(|s| !s.is_empty()) {

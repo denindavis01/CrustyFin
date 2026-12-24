@@ -3,11 +3,10 @@
     [
       "POST /Sessions/Playing",
       {
-        "CanSeek": true,
+        "CanSeek": false,
         "IsMuted": false,
         "IsPaused": false,
         "ItemId": "channel",
-        "LiveStreamId": "live",
         "MediaSourceId": "tuner",
         "PlayMethod": "DirectPlay",
         "PlaySessionId": "opened",
@@ -17,12 +16,11 @@
     [
       "POST /Sessions/Playing/Progress",
       {
-        "CanSeek": true,
+        "CanSeek": false,
         "EventName": "timeupdate",
         "IsMuted": false,
         "IsPaused": false,
         "ItemId": "channel",
-        "LiveStreamId": "live",
         "MediaSourceId": "tuner",
         "PlayMethod": "DirectPlay",
         "PlaySessionId": "opened",
@@ -34,11 +32,14 @@
       {
         "Failed": false,
         "ItemId": "channel",
-        "LiveStreamId": "live",
         "MediaSourceId": "tuner",
         "PlaySessionId": "opened",
         "PositionTicks": 60000000
       }
+    ],
+    [
+      "POST /LiveStreams/Close?liveStreamId=live",
+      null
     ]
   ],
   "no media source": [

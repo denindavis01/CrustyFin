@@ -6,12 +6,13 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
 use crate::i18n::{tr, trf};
+use crate::live_channel::{ChannelHold, TunedChannel};
 use crate::metadata::{
     EditableItemMetadata, RemoteMetadataSearchQuery, RemoteMetadataSearchResult,
     parse_remote_search_results, rank_and_filter_remote_search_results, remote_search_target,
 };
 use crate::models::{
-    ActivityLogEntry, JellyfinPublicUser, LiveStreamInfo, LiveTvChannel, LocalImageItem, MediaItem,
+    ActivityLogEntry, JellyfinPublicUser, LiveTvChannel, LocalImageItem, MediaItem,
     MediaSegment, MusicArtist,
     MusicGenreItem, RemoteImageItem, RemoteImagesResponse, ScheduledTaskInfo, SeasonItem, ServerPlayState,
     ServerSessionInfo, ServerSystemInfo, ServerVirtualFolder, TaskExecutionResult,
@@ -23,7 +24,8 @@ use crate::normalizer::{
 };
 
 pub use crate::reporter::{
-    PlayMethod, PlaybackReportMeta, PlaybackSessionReporter, effective_playback_stop_secs,
+    PlayMethod, PlaybackReportMeta, PlaybackSessionReporter, ReporterPolicy,
+    effective_playback_stop_secs,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +246,7 @@ pub enum PersonFilter<'a> {
     Name(&'a str),
 }
 
+#[derive(Clone)]
 pub struct JellyfinService {
     client: reqwest::Client,
 }
@@ -356,10 +359,18 @@ impl JellyfinService {
         }
     }
 
-    fn sanitize_header_val(s: &str) -> String {
-        s.chars()
-            .filter(|&c| !c.is_control() && c != '"' && c != '\r' && c != '\n')
-            .collect()
+    /// Jellyfin decodes these values, and a header can't carry most characters as they are.
+    fn header_val(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars().filter(|c| !c.is_control()) {
+            if c.is_ascii_alphanumeric() || " -._".contains(c) {
+                out.push(c);
+            } else {
+                out.push_str(&urlencoding::encode(c.encode_utf8(&mut [0; 4])));
+            }
+        }
+        // The one character `encode` leaves alone that isn't in the list above.
+        out.replace('~', "%7E")
     }
 
     async fn send_json<T: serde::de::DeserializeOwned>(
@@ -391,29 +402,37 @@ impl JellyfinService {
     /// The `Authorization` value for requests to `server_url`.
     pub fn authorization(server_url: &str, token: Option<&str>) -> String {
         let identity = &crate::platform().identity;
-        let dev_id = Self::sanitize_header_val(&client_device_id(server_url));
-        let dev_name = Self::sanitize_header_val(crate::normalizer::client_device_name());
+        let dev_id = Self::header_val(&client_device_id(server_url));
+        let token = token.map(Self::header_val).filter(|t| !t.is_empty());
+        // Only servers signed in to learn the computer's own name.
+        let own_name = token.as_ref().and_then(|_| crate::platform::own_name());
+        let dev_name = Self::header_val(
+            own_name
+                .as_deref()
+                .unwrap_or(crate::normalizer::client_device_name()),
+        );
         let token_part = token
-            .map(Self::sanitize_header_val)
-            .filter(|t| !t.is_empty())
             .map(|t| format!(", Token=\"{}\"", t))
             .unwrap_or_default();
         format!(
             "MediaBrowser Client=\"{}\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\"{}",
-            Self::sanitize_header_val(&identity.client),
+            Self::header_val(&identity.client),
             dev_name,
             dev_id,
-            Self::sanitize_header_val(&identity.version),
+            Self::header_val(&identity.version),
             token_part
         )
     }
 
-    fn auth_headers(server_url: &str, token: Option<&str>) -> HeaderMap {
+    pub(crate) fn auth_headers(server_url: &str, token: Option<&str>) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        if let Ok(mut val) = HeaderValue::from_str(&Self::authorization(server_url, token)) {
-            val.set_sensitive(token.is_some());
-            headers.insert("Authorization", val.clone());
-            headers.insert("X-Emby-Authorization", val);
+        match HeaderValue::from_str(&Self::authorization(server_url, token)) {
+            Ok(mut val) => {
+                val.set_sensitive(token.is_some());
+                headers.insert("Authorization", val.clone());
+                headers.insert("X-Emby-Authorization", val);
+            }
+            Err(_) => log::error!("The sign-in header can't be written, so it is left out"),
         }
         headers
     }
@@ -1096,15 +1115,15 @@ impl JellyfinService {
             .unwrap_or_default())
     }
 
-    /// Asks the server to tune a Live TV channel and returns where to play it. The server keeps
-    /// the tuner open until a playback stop naming the stream (see `PlaybackReportMeta`).
+    /// Asks the server to tune a Live TV channel and returns where to play it. The tuner is in
+    /// use until the returned hold is closed or dropped.
     pub async fn open_live_stream(
         &self,
         server_url: &str,
         user_id: &str,
         channel_id: &str,
         token: &str,
-    ) -> Result<LiveStreamInfo> {
+    ) -> Result<TunedChannel> {
         let clean = normalize_server_url(server_url);
         let url = format!(
             "{}/Items/{}/PlaybackInfo?userId={}&autoOpenLiveStream=true",
@@ -1158,8 +1177,38 @@ impl JellyfinService {
         if let Some(code) = data["ErrorCode"].as_str().filter(|c| !c.is_empty()) {
             anyhow::bail!("The server couldn't tune this channel ({code})");
         }
-        live_stream_from_playback_info(&clean, channel_id, &data)
-            .context("The server didn't return a stream for this channel")
+        // First, so that a channel with no usable stream is given back too.
+        let opened = data["MediaSources"][0]["LiveStreamId"]
+            .as_str()
+            .filter(|id| !id.is_empty());
+        let hold = ChannelHold::new(self, &clean, token, opened);
+        let stream = live_stream_from_playback_info(&clean, channel_id, &data)
+            .context("The server didn't return a stream for this channel")?;
+        Ok(TunedChannel { stream, hold })
+    }
+
+    /// One viewer of a tuned channel is gone. Never send it twice; see [`ChannelHold`].
+    pub(crate) async fn close_live_stream(
+        &self,
+        server_url: &str,
+        live_stream_id: &str,
+        token: &str,
+    ) -> Result<()> {
+        let clean = normalize_server_url(server_url);
+        let resp = self
+            .client
+            .post(format!("{clean}/LiveStreams/Close"))
+            .query(&[("liveStreamId", live_stream_id)])
+            .headers(Self::auth_headers(&clean, Some(token)))
+            .send_tracked()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(status_error(
+                resp.status(),
+                format!("Closing the channel failed (HTTP {})", resp.status()),
+            ));
+        }
+        Ok(())
     }
 
     /// Ask how to play a title. `body` comes from [`crate::playback::playback_info_body`], and
@@ -1572,9 +1621,6 @@ impl JellyfinService {
                 serde_json::Value::String(src_id.to_string()),
             );
         }
-        if let Some(ls) = meta.live_stream_id.as_deref() {
-            map.insert("LiveStreamId".into(), serde_json::Value::String(ls.to_string()));
-        }
         map.insert(
             "PositionTicks".into(),
             serde_json::Value::Number(serde_json::Number::from(position_ticks.max(0))),
@@ -1589,9 +1635,12 @@ impl JellyfinService {
         is_paused: bool,
     ) -> serde_json::Map<String, serde_json::Value> {
         let mut map = Self::base_playstate_json(meta, position_ticks);
-        map.insert("CanSeek".into(), true.into());
+        map.insert("CanSeek".into(), (!meta.live).into());
         map.insert("IsPaused".into(), is_paused.into());
-        map.insert("IsMuted".into(), false.into());
+        map.insert("IsMuted".into(), meta.muted.into());
+        if let Some(volume) = meta.volume {
+            map.insert("VolumeLevel".into(), volume.into());
+        }
         map.insert("PlayMethod".into(), meta.play_method.name().into());
         if let Some(audio) = meta.audio_stream_index {
             map.insert("AudioStreamIndex".into(), audio.into());
@@ -1718,6 +1767,56 @@ impl JellyfinService {
         }
         let data: Vec<serde_json::Value> = resp.json().await?;
         Ok(data)
+    }
+
+    /// The sessions this account may control, with only `device_id`'s if given.
+    pub(crate) async fn controllable_sessions(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        device_id: Option<&str>,
+        token: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let clean = normalize_server_url(server_url);
+        let resp = self
+            .client
+            .get(format!("{clean}/Sessions"))
+            .timeout(Duration::from_secs(8))
+            .query(&[("controllableByUserId", user_id)])
+            .query(&device_id.map(|id| [("deviceId", id)]))
+            .headers(Self::auth_headers(&clean, Some(token)))
+            .send_tracked()
+            .await?;
+        Self::send_json(resp, "Looking for other devices").await
+    }
+
+    /// Something for another device, which the server passes on. `path` starts at `/Sessions`.
+    pub(crate) async fn post_to_session(
+        &self,
+        server_url: &str,
+        path: &str,
+        query: &[(&'static str, String)],
+        body: Option<&serde_json::Value>,
+        token: &str,
+    ) -> Result<()> {
+        let clean = normalize_server_url(server_url);
+        let mut request = self
+            .client
+            .post(format!("{clean}{path}"))
+            .timeout(Duration::from_secs(8))
+            .query(query)
+            .headers(Self::auth_headers(&clean, Some(token)));
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let resp = request.send_tracked().await?;
+        if !resp.status().is_success() {
+            return Err(status_error(
+                resp.status(),
+                format!("The other device can't be reached (HTTP {})", resp.status()),
+            ));
+        }
+        Ok(())
     }
 
     /// Fetch scheduled tasks

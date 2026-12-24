@@ -1,13 +1,13 @@
 //! What the screens ask about titles: a library tab, a title's page, search, marking a title
 //! watched or favourite, and which copy to play.
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 
 use super::{Events, Health, ItemRef, LibraryStore, PlaybackCopy, State, StoreEvent};
 use crate::federation;
 use crate::i18n::{tr, trf};
 use crate::library::{
-    UserChange, ViewCategory, classify_library, combine, search_items, send_changes,
+    PoolView, UserChange, ViewCategory, classify_library, combine, search_items, send_changes,
 };
 use crate::models::{FederatedItemRef, LibraryView, MediaItem, SeasonItem, SourceKey};
 use crate::normalizer::normalize_jellyfin_item;
@@ -323,32 +323,48 @@ impl LibraryStore {
         });
     }
 
-    /// The copy of a title to play: the version picked, else the first on a server that answers.
-    /// `generation` is the one the screen was drawn under; after switching profiles its choice
-    /// means nothing.
-    pub(super) fn copy_to_play(
-        &self,
-        card: &MediaItem,
-        source: Option<&SourceKey>,
-        generation: u64,
-    ) -> anyhow::Result<PlaybackCopy> {
-        let (pool, current) = self.pool();
-        ensure!(generation == current, super::another_profile());
-        let (item, session) = pool
-            .playback_target(card, source)
-            .context(tr("The server this version is on isn't connected"))?;
-        let source = item
-            .media_sources
-            .iter()
-            .flatten()
-            .find(|s| source.is_none_or(|key| s.matches(key)))
-            .map(|s| s.key());
-        Ok(PlaybackCopy {
-            item,
-            session,
-            source,
+}
+
+/// The copy to play among the servers in `pool`: the version picked, else the first.
+pub(super) fn copy_among(
+    pool: &PoolView,
+    card: &MediaItem,
+    source: Option<&SourceKey>,
+) -> anyhow::Result<PlaybackCopy> {
+    let (item, session) = pool
+        .playback_target(card, source)
+        .context(tr("The server this version is on isn't connected"))?;
+    let source = item
+        .media_sources
+        .iter()
+        .flatten()
+        .find(|s| source.is_none_or(|key| s.matches(key)))
+        .map(|s| s.key());
+    Ok(PlaybackCopy {
+        item,
+        session,
+        source,
+    })
+}
+
+/// The version to choose first: one of the copy that was opened, else the first on a server that
+/// is `reachable`.
+pub(super) fn source_to_offer(
+    item: &MediaItem,
+    opened: &ItemRef,
+    reachable: impl Fn(Option<&str>) -> bool,
+) -> Option<SourceKey> {
+    let usable = || {
+        let all = item.media_sources.iter().flatten();
+        all.filter(|s| reachable(s.origin_server_id.as_deref()))
+    };
+    usable()
+        .find(|s| {
+            s.origin_server_id.as_deref() == Some(opened.server_id.as_str())
+                && s.origin_item_id.as_deref() == Some(opened.item_id.as_str())
         })
-    }
+        .or_else(|| usable().next())
+        .map(|s| s.key())
 }
 
 impl State {
@@ -383,26 +399,12 @@ impl State {
             .unwrap_or(item)
     }
 
-    /// The version to choose first: one of the copy that was opened, else the first whose server
-    /// answers.
-    pub(super) fn first_source(&self, item: &MediaItem, opened: &ItemRef) -> Option<SourceKey> {
-        let online = |server: Option<&str>| {
+    /// The version to choose first, on a server that answers.
+    fn first_source(&self, item: &MediaItem, opened: &ItemRef) -> Option<SourceKey> {
+        source_to_offer(item, opened, |server| {
             let id = server.unwrap_or(&self.primary_id);
             self.member(id).is_some_and(|m| m.health == Health::Online)
-        };
-        let usable = || {
-            item.media_sources
-                .iter()
-                .flatten()
-                .filter(|s| online(s.origin_server_id.as_deref()))
-        };
-        usable()
-            .find(|s| {
-                s.origin_server_id.as_deref() == Some(opened.server_id.as_str())
-                    && s.origin_item_id.as_deref() == Some(opened.item_id.as_str())
-            })
-            .or_else(|| usable().next())
-            .map(|s| s.key())
+        })
     }
 
     fn page(&self, item: &ItemRef) -> Option<&DetailsPage> {

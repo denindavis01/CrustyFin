@@ -1,6 +1,7 @@
 //! What each playback session tells the server, seen from the server's side.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -8,6 +9,7 @@ use tokio::net::TcpListener;
 
 use crate::jellyfin::JellyfinService;
 use crate::library::{MemberErrorSink, goldens};
+use crate::live_channel::{ChannelHold, TunedChannel};
 use crate::models::LiveStreamInfo;
 use crate::reporter::{
     PlayMethod, PlaybackReportMeta, PlaybackSessionReporter, Rebind, ReporterPolicy,
@@ -63,6 +65,36 @@ impl Server {
             0.0,
             tokio::runtime::Handle::current(),
         )
+    }
+
+    /// A channel tuned on this server.
+    fn channel(&self) -> PlaybackReportMeta {
+        let stream = LiveStreamInfo {
+            media_source_id: "tuner".into(),
+            live_stream_id: Some("live".into()),
+            play_session_id: Some("opened".into()),
+            url: String::new(),
+        };
+        let hold = ChannelHold::new(&JellyfinService::new(), &self.url, "tok", Some("live"));
+        PlaybackReportMeta::for_live_stream("channel", &TunedChannel { stream, hold })
+    }
+
+    /// The requests as they came, without what they say.
+    fn lines(&self) -> Vec<String> {
+        let seen = self.seen.lock().unwrap();
+        seen.iter().map(|(line, _)| line.clone()).collect()
+    }
+
+    /// Wait until `n` requests came in, and a moment longer in case there are more.
+    async fn settled(&self, n: usize) -> Vec<String> {
+        for _ in 0..200 {
+            if self.lines().len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        self.lines()
     }
 
     fn log(&self) -> Value {
@@ -139,16 +171,12 @@ async fn the_desktop_reports_as_before() {
     out.insert("start refused twice and stop once".into(), server.log());
 
     let server = Server::start(&[]).await;
-    let live = LiveStreamInfo {
-        media_source_id: "tuner".into(),
-        live_stream_id: Some("live".into()),
-        play_session_id: Some("opened".into()),
-        url: String::new(),
-    };
-    let r = server.reporter(PlaybackReportMeta::for_live_stream("channel", &live));
+    let r = server.reporter(server.channel());
     r.report_start(0.0, false);
     r.report_progress(5.0, false, "timeupdate");
     r.stop_future(6.0).unwrap().await;
+    // The stop and the close are sent together.
+    server.seen.lock().unwrap()[2..].sort_by(|a, b| b.0.cmp(&a.0));
     out.insert("live tv".into(), server.log());
 
     let server = Server::start(&[]).await;
@@ -307,4 +335,172 @@ async fn a_report_that_fails_is_told_with_the_servers_id() {
         told[0].starts_with("server-a: Report playback start failed (HTTP 500"),
         "{told:?}"
     );
+}
+
+const CLOSE: &str = "POST /LiveStreams/Close?liveStreamId=live";
+
+#[tokio::test]
+async fn a_channel_is_closed_once_however_it_ends() {
+    // Nothing was ever played: libmpv is missing, say, or another profile signed in.
+    let server = Server::start(&[]).await;
+    let meta = server.channel();
+    drop(meta.clone());
+    assert!(server.lines().is_empty(), "someone still holds it");
+    drop(meta);
+    assert_eq!(server.settled(1).await, [CLOSE]);
+
+    // The player failed, and its message is closed later.
+    let server = Server::start(&[]).await;
+    let r = server.reporter(server.channel());
+    r.report_start(0.0, false);
+    r.channel().close_soon();
+    server.settled(2).await;
+    r.stop_with(0.0, true).unwrap().await;
+    drop(r);
+    let lines = server.settled(3).await;
+    assert_eq!(lines.iter().filter(|l| *l == CLOSE).count(), 1, "{lines:?}");
+
+    // A server that answers with an error got the request, so it isn't asked again.
+    let server = Server::start(&["/LiveStreams/Close?liveStreamId=live"]).await;
+    drop(server.channel());
+    assert_eq!(server.settled(1).await, [CLOSE]);
+
+    // Playback goes on in a player nobody can follow.
+    let server = Server::start(&[]).await;
+    let meta = server.channel();
+    meta.channel.let_go();
+    drop(meta);
+    assert!(server.settled(0).await.is_empty());
+}
+
+#[tokio::test]
+async fn closing_a_channel_is_tried_again_when_there_was_no_connection() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let hold = ChannelHold::new(&JellyfinService::new(), &url, "tok", Some("live"));
+    let closing = tokio::spawn(async move { hold.close().await });
+    // The port is taken again between the two tries, or refused both times: neither may hang.
+    tokio::time::timeout(Duration::from_secs(10), closing)
+        .await
+        .expect("it gives up")
+        .unwrap();
+}
+
+/// A server that takes its time over stops, for the order things reach it in.
+async fn slow_to_stop(delay: Duration) -> (String, Arc<Mutex<Vec<(String, Instant)>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let (line, body) = loop {
+                    if let Some(request) = whole(&buf) {
+                        break request;
+                    }
+                    if sock.read_buf(&mut buf).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                };
+                if line.ends_with("/Stopped") {
+                    tokio::time::sleep(delay).await;
+                }
+                let what = line.rsplit('/').next().unwrap().to_owned();
+                let item = body["ItemId"].as_str().unwrap_or_default().to_owned();
+                log.lock().unwrap().push((format!("{item} {what}"), Instant::now()));
+                let _ = sock
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    (url, seen)
+}
+
+fn title(url: &str, token: &str, item: &str) -> PlaybackSessionReporter {
+    PlaybackSessionReporter::spawn_with_handle(
+        Arc::new(JellyfinService::new()),
+        url.to_owned(),
+        token.to_owned(),
+        PlaybackReportMeta::new(item, None),
+        0.0,
+        tokio::runtime::Handle::current(),
+    )
+}
+
+fn names(seen: &Mutex<Vec<(String, Instant)>>) -> Vec<String> {
+    let seen = seen.lock().unwrap();
+    seen.iter().map(|(name, _)| name.clone()).collect()
+}
+
+#[tokio::test]
+async fn a_title_starts_after_the_stop_of_the_one_before() {
+    let (url, seen) = slow_to_stop(Duration::from_millis(600)).await;
+    let (first, next) = (title(&url, "order", "one"), title(&url, "order", "two"));
+    first.report_start(0.0, false);
+    first.report_progress(5.0, false, "timeupdate");
+    // Not over yet, and not asked to be: nothing waits for it.
+    let other = title(&url, "another sign-in", "three");
+    drop(first.stop_future(6.0).unwrap());
+    other.report_start(0.0, false);
+    next.report_start(0.0, false);
+    next.report_progress(1.0, false, "timeupdate");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let got = names(&seen);
+    let at = |name: &str| got.iter().position(|n| n == name).unwrap_or_else(|| panic!("{name}: {got:?}"));
+    assert!(at("one Stopped") < at("two Playing"), "{got:?}");
+    assert!(at("three Playing") < at("one Stopped"), "{got:?}");
+}
+
+#[tokio::test]
+async fn a_stop_that_hangs_holds_the_next_title_up_for_three_seconds() {
+    let (url, seen) = slow_to_stop(Duration::from_secs(60)).await;
+    let (first, next) = (title(&url, "hangs", "one"), title(&url, "hangs", "two"));
+    first.report_start(0.0, false);
+    drop(first.stop_future(6.0).unwrap());
+    let since = Instant::now();
+    next.report_start(0.0, false);
+    tokio::time::sleep(Duration::from_millis(3600)).await;
+    let at = seen.lock().unwrap().iter().find(|(n, _)| n == "two Playing").unwrap().1;
+    let waited = at - since;
+    assert!(waited >= Duration::from_millis(2900) && waited < Duration::from_millis(3500), "{waited:?}");
+}
+
+#[tokio::test]
+async fn quitting_waits_for_no_earlier_stop() {
+    let (url, seen) = slow_to_stop(Duration::from_secs(60)).await;
+    let (first, next) = (title(&url, "quits", "one"), title(&url, "quits", "two"));
+    first.report_start(0.0, false);
+    drop(first.stop_future(6.0).unwrap());
+    next.report_start(0.0, false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let since = Instant::now();
+    drop(next.stop_future(1.0).unwrap());
+    while !names(&seen).contains(&"two Playing".to_owned()) {
+        assert!(since.elapsed() < Duration::from_secs(1), "it still waits");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn reports_say_how_loud_it_is_once_known() {
+    let server = Server::start(&[]).await;
+    let r = server.reporter(meta());
+    r.report_start(0.0, false);
+    r.sound_changed(Some(39.6), true);
+    r.report_progress(1.0, false, "timeupdate");
+    r.sound_changed(None, false);
+    r.report_progress(2.0, false, "timeupdate");
+    r.stop_future(3.0).unwrap().await;
+    let seen = server.seen.lock().unwrap();
+    let said = |i: usize| (seen[i].1.get("VolumeLevel").cloned(), seen[i].1["IsMuted"].clone());
+    assert_eq!(said(0), (None, json!(false)));
+    assert_eq!(said(1), (Some(json!(40)), json!(true)));
+    assert_eq!(said(2), (None, json!(false)));
 }
