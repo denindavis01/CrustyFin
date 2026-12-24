@@ -8,20 +8,23 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 mod fr;
+mod pt_br;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     English,
     French,
+    BrazilianPortuguese,
 }
 
 impl Language {
-    pub const ALL: [Language; 2] = [Language::English, Language::French];
+    pub const ALL: [Language; 3] = [Language::English, Language::French, Language::BrazilianPortuguese];
 
     pub fn code(self) -> &'static str {
         match self {
             Self::English => "en",
             Self::French => "fr",
+            Self::BrazilianPortuguese => "pt-BR",
         }
     }
 
@@ -34,6 +37,7 @@ impl Language {
         match self {
             Self::English => "English",
             Self::French => "Français",
+            Self::BrazilianPortuguese => "Português (Brasil)",
         }
     }
 }
@@ -51,6 +55,7 @@ pub fn language() -> Language {
     }
     match CURRENT.load(Ordering::Relaxed) {
         1 => Language::French,
+        2 => Language::BrazilianPortuguese,
         _ => Language::English,
     }
 }
@@ -70,10 +75,14 @@ pub fn set_test_language(lang: Language) {
 static FRENCH: LazyLock<HashMap<&'static str, &'static str>> =
     LazyLock::new(|| fr::STRINGS.iter().copied().collect());
 
+static BRAZILIAN_PORTUGUESE: LazyLock<HashMap<&'static str, &'static str>> =
+    LazyLock::new(|| pt_br::STRINGS.iter().copied().collect());
+
 fn translate(lang: Language, en: &'static str) -> &'static str {
     match lang {
         Language::English => en,
         Language::French => FRENCH.get(en).copied().unwrap_or(en),
+        Language::BrazilianPortuguese => BRAZILIAN_PORTUGUESE.get(en).copied().unwrap_or(en),
     }
 }
 
@@ -119,27 +128,32 @@ mod tests {
         assert_eq!(translate(Language::English, "Home"), "Home");
         assert_eq!(translate(Language::French, "Home"), "Accueil");
         assert_eq!(translate(Language::French, "zz not a ui string"), "zz not a ui string");
-        assert_eq!(Language::from_code("fr"), Some(Language::French));
+        assert_eq!(translate(Language::BrazilianPortuguese, "Home"), "Início");
+        for lang in Language::ALL {
+            assert_eq!(Language::from_code(lang.code()), Some(lang));
+        }
         assert_eq!(Language::from_code("xx"), None);
     }
 
     #[test]
-    fn french_has_one_entry_per_text_with_the_same_slots() {
-        let mut seen = HashSet::new();
-        for (en, fr) in fr::STRINGS {
-            assert!(seen.insert(*en), "twice in fr.rs: {en:?}");
-            assert_eq!(
-                en.matches("{}").count(),
-                fr.matches("{}").count(),
-                "slots differ: {en:?} / {fr:?}"
-            );
-            assert!(!fr.trim().is_empty(), "empty translation for {en:?}");
+    fn languages_have_one_entry_per_text_with_the_same_slots() {
+        for (file, strings) in [("fr.rs", fr::STRINGS), ("pt_br.rs", pt_br::STRINGS)] {
+            let mut seen = HashSet::new();
+            for (en, text) in strings {
+                assert!(seen.insert(*en), "twice in {file}: {en:?}");
+                assert_eq!(
+                    en.matches("{}").count(),
+                    text.matches("{}").count(),
+                    "slots differ in {file}: {en:?} / {text:?}"
+                );
+                assert!(!text.trim().is_empty(), "empty translation in {file} for {en:?}");
+            }
         }
     }
 
-    /// Every literal passed to `tr` or `trf` in the source has a French translation.
+    /// Every literal passed to `tr` or `trf` in the source is translated into every language.
     #[test]
-    fn every_wrapped_text_has_a_french_translation() {
+    fn every_wrapped_text_is_translated() {
         let mut missing = Vec::new();
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
@@ -151,12 +165,14 @@ mod tests {
             }
             let src = std::fs::read_to_string(&file).unwrap();
             for key in wrapped_texts(&src) {
-                if !FRENCH.contains_key(key.as_str()) {
-                    missing.push(format!("{}: {key:?}", file.display()));
+                for (lang, strings) in [("French", &*FRENCH), ("Brazilian Portuguese", &*BRAZILIAN_PORTUGUESE)] {
+                    if !strings.contains_key(key.as_str()) {
+                        missing.push(format!("{lang}: {}: {key:?}", file.display()));
+                    }
                 }
             }
         }
-        assert!(missing.is_empty(), "no French for:\n{}", missing.join("\n"));
+        assert!(missing.is_empty(), "no translation for:\n{}", missing.join("\n"));
     }
 
     fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {

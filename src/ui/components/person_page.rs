@@ -1,7 +1,7 @@
 //! A person's page, opened from a title's credits: their photo, birth date and bio, then every
 //! movie and show they worked on across the connected servers.
 
-use crate::i18n::{tr, trf};
+use crate::i18n::{Language, language, tr, trf};
 use gpui::{AnyElement, Entity, IntoElement, SharedString, div, prelude::*, px};
 
 use crate::backend::models::MediaItem;
@@ -28,7 +28,12 @@ pub fn long_date(raw: Option<&str>) -> Option<String> {
     if y <= 1 || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    Some(format!("{d} {} {y}", tr(MONTHS[m - 1])))
+    let month = tr(MONTHS[m - 1]);
+    Some(if language() == Language::BrazilianPortuguese {
+        format!("{d} de {month} de {y}")
+    } else {
+        format!("{d} {month} {y}")
+    })
 }
 
 fn initials(name: &str) -> String {
@@ -261,5 +266,7 @@ mod tests {
         assert_eq!(long_date(Some("0001-01-01T00:00:00.0000000Z")), None);
         assert_eq!(long_date(Some("soon")), None);
         assert_eq!(long_date(None), None);
+        crate::i18n::set_test_language(crate::i18n::Language::BrazilianPortuguese);
+        assert_eq!(long_date(Some("1970-03-12")).as_deref(), Some("12 de março de 1970"));
     }
 }

@@ -623,8 +623,8 @@ impl LiveTvProgram {
 
     /// "9:00 – 10:30 pm" in local time, when both times are known.
     pub fn time_range_label(&self) -> Option<String> {
-        // French reads times on a 24-hour clock: "21:00 – 22:30".
-        if crate::i18n::language() == crate::i18n::Language::French {
+        // French and Portuguese read times on a 24-hour clock: "21:00 – 22:30".
+        if crate::i18n::language() != crate::i18n::Language::English {
             let hm = |t: chrono::DateTime<chrono::Utc>| {
                 t.with_timezone(&chrono::Local).format("%H:%M").to_string()
             };

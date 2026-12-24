@@ -42,6 +42,16 @@ impl LanguageTag {
                 _ => {}
             }
         }
+        // Brazilian viewers know these as "legendado" and "dublado".
+        if language() == Language::BrazilianPortuguese {
+            match self {
+                Self::Original { subtitles: Some(lang) } if canonical_code(lang) == "por" => {
+                    return "Legendado".to_string();
+                }
+                Self::Dub(lang) if canonical_code(lang) == "por" => return "Dublado".to_string(),
+                _ => {}
+            }
+        }
         match self {
             Self::Multi => tr("Multi-language").to_string(),
             Self::Original { subtitles: None } => tr("Original language").to_string(),
@@ -53,11 +63,12 @@ impl LanguageTag {
     }
 }
 
-/// A language's name inside a phrase: French writes "sous-titres anglais", not "Anglais".
+/// A language's name inside a phrase: French writes "sous-titres anglais", not "Anglais", and
+/// Portuguese does the same.
 fn name_in_sentence(code: &str) -> String {
     let name = language_name(code);
     // A code shown as-is ("XYZ") stays in capitals.
-    if language() == Language::French && name != name.to_uppercase() {
+    if language() != Language::English && name != name.to_uppercase() {
         name.to_lowercase()
     } else {
         name
@@ -318,6 +329,16 @@ mod tests {
         assert_eq!(LanguageTag::Multi.label(), "Multi");
         let codes: Vec<String> = ["fre", "eng"].map(String::from).to_vec();
         assert_eq!(name_list(&codes, 3), "Français, Anglais");
+    }
+
+    #[test]
+    fn portuguese_uses_dublado_and_legendado_and_lower_case_names() {
+        crate::i18n::set_test_language(crate::i18n::Language::BrazilianPortuguese);
+        let original = |subs: Option<&str>| LanguageTag::Original { subtitles: subs.map(String::from) };
+        assert_eq!(original(Some("por")).label(), "Legendado");
+        assert_eq!(LanguageTag::Dub("pt".into()).label(), "Dublado");
+        assert_eq!(original(Some("eng")).label(), "Áudio original, legendas em inglês");
+        assert_eq!(LanguageTag::Dub("ger".into()).label(), "Dublado em alemão");
     }
 
     #[test]
