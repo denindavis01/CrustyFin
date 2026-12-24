@@ -5,8 +5,11 @@ import android.content.ContextWrapper
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -17,6 +20,8 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.TeeAudioProcessor
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.test.platform.app.InstrumentationRegistry
+import io.github.denindavis01.crustyfin.player.FileReaders
+import io.github.denindavis01.crustyfin.player.asInFile
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -50,6 +55,7 @@ class SoundTest {
         var channels = 0
         var encoding = C.ENCODING_INVALID
         var decoder = ""
+        var format: String? = null
         val sound = ByteArrayOutputStream()
 
         override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {
@@ -70,7 +76,7 @@ class SoundTest {
         }
     }
 
-    private fun play(file: String): Heard {
+    private fun play(file: String, track: Int): Heard {
         val heard = Heard()
         val over = CountDownLatch(1)
         var problem: PlaybackException? = null
@@ -83,7 +89,10 @@ class SoundTest {
                     DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(TeeAudioProcessor(heard))).build()
             }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
             player = ExoPlayer.Builder(test.targetContext, renderers)
-                .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(samples()))).build()
+                .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(samples()), FileReaders())).build()
+            // Nothing is on until the right one is known, so no other is heard.
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
             player.addAnalyticsListener(object : AnalyticsListener {
                 override fun onAudioDecoderInitialized(
                     time: AnalyticsListener.EventTime, decoderName: String, initializedTimestampMs: Long, initializationDurationMs: Long,
@@ -92,6 +101,13 @@ class SoundTest {
                 }
             })
             player.addListener(object : Player.Listener {
+                override fun onTracksChanged(tracks: Tracks) {
+                    val wanted = tracks.asInFile(C.TRACK_TYPE_AUDIO).getOrNull(track) ?: return
+                    heard.format = wanted.getTrackFormat(0).sampleMimeType
+                    if (wanted.isSelected) return player.play()
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false).addOverride(TrackSelectionOverride(wanted.mediaTrackGroup, 0)).build()
+                }
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (playbackState == Player.STATE_ENDED) over.countDown()
                 }
@@ -103,7 +119,6 @@ class SoundTest {
             player.volume = 0f
             player.setMediaItem(MediaItem.fromUri("asset:///$file"))
             player.prepare()
-            player.play()
         }
         val ended = over.await(20, TimeUnit.SECONDS)
         test.runOnMainSync { player.release() }
@@ -121,9 +136,10 @@ class SoundTest {
         return before * before + last * last - turn * before * last
     }
 
-    private fun check(name: String) {
-        val heard = play("$name.mka")
-        assertTrue("$name was decoded by ${heard.decoder}", heard.decoder.startsWith("ffmpeg"))
+    private fun check(name: String, file: String = "$name.mka", track: Int = 0, format: String? = null, decoder: String = "ffmpeg") {
+        val heard = play(file, track)
+        if (format != null) assertEquals("track $track", format, heard.format)
+        assertTrue("$name was decoded by ${heard.decoder}", heard.decoder.startsWith(decoder))
         assertEquals(C.ENCODING_PCM_16BIT, heard.encoding)
         assertEquals("$name's speakers", 6, heard.channels)
         val loudest = Tones.indices.map { n -> heard.speaker(n).let { sound -> Tones.maxBy { sound.strength(it) } } }
@@ -137,4 +153,10 @@ class SoundTest {
     @Test fun eac3() = check("eac3")
     @Test fun dts() = check("dts")
     @Test fun trueHd() = check("truehd")
+
+    // The same from a disc, see DiscTest, where the player has the tracks in another order. PCM needs no decoder.
+    @Test fun discPcm() = check("disc PCM", "disc.m2ts", 0, MimeTypes.AUDIO_RAW, decoder = "")
+    @Test fun discTrueHd() = check("disc TrueHD", "disc.m2ts", 1, MimeTypes.AUDIO_TRUEHD)
+    @Test fun discDts() = check("disc DTS", "disc.m2ts", 3, MimeTypes.AUDIO_DTS)
+    @Test fun discDolbyPlus() = check("disc Dolby Digital Plus", "disc.m2ts", 4, MimeTypes.AUDIO_E_AC3)
 }

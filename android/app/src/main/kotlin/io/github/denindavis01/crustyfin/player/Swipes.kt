@@ -72,12 +72,12 @@ private const val DARKEST = 0.004f
 
 /**
  * How many milliseconds a sideways swipe seeks that went over this [part] of the screen, in a video of [length]. The
- * further it goes, the more each bit of the way counts: first seconds, then minutes. It only depends on where the
- * finger is, so going back to where it began takes everything back.
+ * further it goes, the more each bit of the way counts: first seconds, then minutes, and the whole screen is the whole
+ * video. It only depends on where the finger is, so going back to where it began takes everything back.
  */
 internal fun swipeSeek(part: Float, length: Long): Float {
-    val most = (length / 8f).coerceIn(180_000f, 900_000f)
-    return part.sign * (30_000f * abs(part) + most * abs(part).pow(2.4f))
+    val most = length.toFloat().coerceIn(180_000f, 10_800_000f)
+    return part.sign * (30_000f * abs(part) + most * abs(part).pow(2.5f))
 }
 
 /** What a finger does that swipes over the video: seeks, or changes the brightness or the volume. */

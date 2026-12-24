@@ -124,7 +124,7 @@ pub fn device_profile(caps: &DeviceCaps, burn_in: bool) -> Value {
     let video: Vec<_> = caps.video.iter().map(|d| d.codec.as_str()).collect();
     // Uncompressed sound needs no decoder.
     let mut audio: Vec<_> = caps.audio.iter().map(String::as_str).collect();
-    audio.extend(["pcm_s16le", "pcm_s24le"]);
+    audio.extend(["pcm_s16le", "pcm_s24le", "pcm_bluray"]);
     // The first of each is what the server makes; it may copy the others from the file.
     let and_copied = |made: &'static str, copied: &[&'static str], known: &dyn Fn(&str) -> bool| {
         let copied = copied.iter().copied().filter(|c| known(c));
@@ -157,7 +157,7 @@ pub fn device_profile(caps: &DeviceCaps, burn_in: bool) -> Value {
         "MaxStaticBitrate": MAX_BITRATE,
         "DirectPlayProfiles": [{
             "Type": "Video",
-            "Container": "mp4,m4v,mov,mkv,webm,ts,mpegts,avi",
+            "Container": "mp4,m4v,mov,mkv,webm,ts,mpegts,m2ts,avi",
             "VideoCodec": video.join(","),
             "AudioCodec": audio.join(","),
         }],

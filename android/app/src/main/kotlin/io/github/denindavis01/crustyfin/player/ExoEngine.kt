@@ -85,6 +85,11 @@ internal fun Cue.above(limit: Float): Cue {
 internal fun Cue.scaled(by: Float): Cue =
     if (by == 1f || textSizeType == Cue.TYPE_UNSET) this else buildUpon().setTextSize(textSize * by, textSizeType).build()
 
+/** The tracks of one [type] in the order of the file. The player has them by what decodes them, but counts them in that order. */
+@OptIn(UnstableApi::class)
+internal fun Tracks.asInFile(type: Int) =
+    groups.filter { it.type == type }.sortedBy { it.mediaTrackGroup.id.substringAfterLast(':').toIntOrNull() ?: 0 }
+
 /** Media3's player, with the system's media controls. */
 @OptIn(UnstableApi::class)
 class ExoEngine(private val context: Context, http: OkHttpClient) : VideoEngine, Player.Listener {
@@ -175,9 +180,8 @@ class ExoEngine(private val context: Context, http: OkHttpClient) : VideoEngine,
     private fun select(tracks: Tracks) {
         val stream = stream ?: return
         val playing = playing ?: return
-        val groups = tracks.groups.groupBy { it.type }
-        val sounds = groups[C.TRACK_TYPE_AUDIO].orEmpty()
-        val texts = groups[C.TRACK_TYPE_TEXT].orEmpty()
+        val sounds = tracks.asInFile(C.TRACK_TYPE_AUDIO)
+        val texts = tracks.asInFile(C.TRACK_TYPE_TEXT)
         val sound = if (stream.converted) null else sounds.at(playing.audio, stream.audio)
         val text = when (stream.subtitles.find { it.index == stream.subtitle }?.way) {
             is SubtitleWay.Separate -> texts.find { it.id.endsWith(separateId(stream.subtitle!!)) }

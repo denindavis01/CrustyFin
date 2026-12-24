@@ -92,7 +92,7 @@ class TouchTest {
     @Test fun aLongerSwipeSeeksMuchFurtherHoweverFastItIs() {
         val short = sought(0.4f, 0.5f, 300)
         val long = sought(0.25f, 0.75f, 300)
-        assertTrue("short: $short", short in 1_000L..15_000L)
+        assertTrue("short: $short", short in 1_000L..30_000L)
         assertTrue("long: $long, short: $short", long > 10 * short)
         assertEquals(long.toDouble(), sought(0.25f, 0.75f, 2_000).toDouble(), long * 0.1)
         assertEquals(-long.toDouble(), sought(0.75f, 0.25f, 300).toDouble(), long * 0.1)
@@ -131,7 +131,7 @@ class TouchTest {
         }
         rule.waitForIdle()
         assertEquals("${engine.told}", "seek 1010000", engine.told.first())
-        assertTrue("${engine.told}", engine.told.last().removePrefix("seek ").toLong() in 1_011_000L..1_025_000L)
+        assertTrue("${engine.told}", engine.told.last().removePrefix("seek ").toLong() in 1_011_000L..1_040_000L)
     }
 
     @Test fun aChapterIsChosenFromTheList() {

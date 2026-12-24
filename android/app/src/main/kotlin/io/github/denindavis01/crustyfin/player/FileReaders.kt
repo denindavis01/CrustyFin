@@ -17,6 +17,7 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleParser
+import androidx.media3.extractor.ts.TsExtractor
 
 /**
  * Discs have Dolby Vision in two layers (profile 7), which phones and TVs don't decode, and Media3 then gives up.
@@ -27,12 +28,12 @@ internal fun Format.firstLayer(): Format =
     if (sampleMimeType != MimeTypes.VIDEO_DOLBY_VISION || codecs?.startsWith("dvhe.07") != true) this
     else buildUpon().setSampleMimeType(MimeTypes.VIDEO_H265).setCodecs(null).build()
 
-/** Media3's readers of files, with [PackedTracks] for MKV and [firstLayer] for what they find. */
+/** Media3's readers of files, with [PackedTracks] for MKV, [BluRay] for discs, and [firstLayer] for what they find. */
 @OptIn(UnstableApi::class, ExperimentalApi::class)
 class FileReaders : ExtractorsFactory {
     private val all = DefaultExtractorsFactory()
 
-    // What Media3's own reader of MKV files is made with.
+    // What Media3's own readers are made with.
     private var texts: SubtitleParser.Factory = DefaultSubtitleParserFactory()
     private var rawTexts = false
     private var hagc = true
@@ -59,7 +60,13 @@ class FileReaders : ExtractorsFactory {
         hagc = parse
     }
 
-    private fun Array<Extractor>.wrapped() = Array<Extractor>(size) { i -> Reader(this[i].let { if (it is MatroskaExtractor) mkv() else it }) }
+    private fun Array<Extractor>.wrapped() = flatMap {
+        when (it) {
+            is MatroskaExtractor -> listOf(mkv())
+            is TsExtractor -> listOf(BluRay(texts, rawTexts), it)
+            else -> listOf(it)
+        }
+    }.map(::Reader).toTypedArray<Extractor>()
 
     private fun mkv() = PackedTracks(
         texts,

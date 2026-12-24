@@ -160,8 +160,8 @@
   "ContainerProfiles": [],
   "DirectPlayProfiles": [
     {
-      "AudioCodec": "aac,mp3,opus,flac,vorbis,pcm_s16le,pcm_s24le",
-      "Container": "mp4,m4v,mov,mkv,webm,ts,mpegts,avi",
+      "AudioCodec": "aac,mp3,opus,flac,vorbis,pcm_s16le,pcm_s24le,pcm_bluray",
+      "Container": "mp4,m4v,mov,mkv,webm,ts,mpegts,m2ts,avi",
       "Type": "Video",
       "VideoCodec": "h264,hevc,vp9,av1"
     }

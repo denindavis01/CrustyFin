@@ -866,13 +866,13 @@ A real phone and a real library showed that §6 leaned too much on the server. T
 - **The size setting** also counts for styled (ASS) subtitles, as on the desktop.
 - **Messages** are shown by the screen in front. The page under the player could take them while the player opened.
 
-See §27 for how much of a real library opens. **Not playable without a server that converts:** VC-1, 10-bit H.264, HEVC 4:2:2 and 4:4:4, Dolby Vision profile 5 on a screen without it, Xvid with B-frames (Android's decoder stops), and `.m2ts` files, whose packets Media3 doesn't know.
+See §27 and §28 for how much of a real library opens. **Not playable without a server that converts:** VC-1, 10-bit H.264, HEVC 4:2:2 and 4:4:4, Dolby Vision profile 5 on a screen without it, Xvid with B-frames (Android's decoder stops).
 
 ## 26. Swipes and a lock on the phone
 
 On a touch screen the player also takes swipes over the video (`player/Swipes.kt`):
 
-- **Sideways seeks.** How far depends on the way the finger went, not on its speed: a short way is precise, and the whole screen goes 3 to 15 minutes, by the length of the video. Going back the same way takes it back, and near the start it is called off. The video jumps when the finger lets go.
+- **Sideways seeks.** How far depends on the way the finger went, not on its speed: a short way is precise (a tenth of the screen is about 25 seconds in a film), and it speeds up until the whole screen is the whole video. Going back the same way takes it back, and near the start it is called off. The video jumps when the finger lets go.
 - **Up and down on the left** changes the brightness, only in the player. The phone's own brightness comes back when it closes.
 - **Up and down on the right** changes the phone's media volume.
 - **The outer 32 dp** belong to the system: its bars, and going back.
@@ -893,10 +893,24 @@ A video whose length isn't known can't be sought in any more. It went back to it
 
 **Skipping without Intro Skipper.** When the server has no marks for an episode, chapters named like "Intro" or "Credits" stand in for them (`chapters.rs`, on the desktop too). Credits only count when no more of the story follows, since the next episode starts during them. Films are left alone. With neither, the next episode is offered in the last 25 seconds, as before. An intro at 0:00 is skipped too: marks that arrive after the start count as a fresh start, as on the desktop. What the viewer goes to themselves plays: an intro only offers its button then, and a preview after the credits runs to its end before the next episode starts. The app tells the core where they went (`went_to`), since choosing the intro and skipping the recap before it lead to the same place. Nothing moves by itself while the video is paused or someone is seeking.
 
-**MKV files with packed tracks.** MKVToolNix packs picture subtitles with zlib unless told not to, and Media3 refuses the whole file for it. `PackedTracks.kt` unpacks them. A subtitle that can't be unpacked is left out; for picture or sound the player falls back as with any file it can't play. A survey of 947 files opened 837 before and 926 now. Opening isn't playing: the phone still needs a decoder for the picture (§25). Of the other 21, 18 are raw Blu-ray streams (`.ts` and `.m2ts` with 192-byte packets), two are damaged, and one has 183 MB of attachments before the film and starts very late.
+**MKV files with packed tracks.** MKVToolNix packs picture subtitles with zlib unless told not to, and Media3 refuses the whole file for it. `PackedTracks.kt` unpacks them. A subtitle that can't be unpacked is left out; for picture or sound the player falls back as with any file it can't play. A survey of 947 files opened 837 before and 926 now. Opening isn't playing: the phone still needs a decoder for the picture (§25). Of the other 21, 18 are raw Blu-ray streams (see §28), two are damaged, and one has 183 MB of attachments before the film and starts very late.
 
 **Card size** counts everywhere, not only on Home. Phones start at 130 %, TVs and the desktop at 100 %.
 
 **Settings** are in groups. Home's rows are dragged by a handle. With a remote, press the handle, move with up and down, and press again; the row says so meanwhile.
 
 **What is loaded early:** pictures one screen ahead in every list of titles, episodes and people, the next Spotlight picture, the seek pictures for the next half minute, and with the start of a video its marks, its chapters and which episode comes next. That episode's video isn't, and starts after about two seconds. Loading it would open a second play session on the server, often for nothing.
+
+## 28. Raw Blu-ray files
+
+`.m2ts` files, and `.ts` files made from them, are what is on the disc. Media3 reads neither their 192-byte packets nor most of their streams. `BluRay.kt` and `DiscPackets.kt` put that around Media3's own reader; other `.ts` files still go to that reader alone.
+
+- **Packets.** The four bytes in front of each are left out on the way, and places in the file are converted.
+- **Sound.** PCM, Dolby TrueHD with the plain Dolby Digital inside it, DTS and DTS-HD. Dolby Digital Plus for 7.1 comes as two frames, and decoders need both at once.
+- **Subtitles.** Picture subtitles (PGS), joined from their packets.
+- **Video.** H.264, HEVC and MPEG-2. Many discs have hardly any of the pictures that Media3 looks for to start at, so the video's parameters mark them. Dolby Vision's second layer is left out. VC-1 is read, but few devices have a decoder.
+- **Seeking.** There is no list of places, only a clock every tenth of a second, up to 1.3 MB apart in the films below. Media3's search took 5 to 11 requests for each jump and ended up where no picture was yet. The app's own takes 3 to 5, reads less, and ends about a second early, so the picture is there at once.
+
+All 21 such files of a real library open, with every track the server lists. Three of them opened before too, but without their DTS. One is VC-1. Each was played at four or more places with each of its sound tracks, from the network, on emulators. Those can't decode 4K HEVC, so of the two 4K films only the sound and the subtitles were tried. On a disc the picture comes about a second before its sound, so a buffer of 13 MB isn't enough for 4K. The app's smallest is 32 MB.
+
+**Choosing a sound track.** The player lists tracks by what decodes them, and the app took them for the order of the file. A film with tracks for both the device's decoders and the app's own could play another one than chosen. They are in the file's order now.

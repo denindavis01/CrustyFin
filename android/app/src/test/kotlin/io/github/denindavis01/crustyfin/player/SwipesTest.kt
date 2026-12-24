@@ -7,14 +7,14 @@ import org.junit.Test
 class SwipesTest {
     private val film = 2 * 3_600_000L
 
-    @Test fun `a short swipe goes seconds and a long one minutes`() {
+    @Test fun `a short swipe goes seconds and a long one through the whole film`() {
         val short = swipeSeek(0.05f, film)
         val half = swipeSeek(0.5f, film)
         val whole = swipeSeek(1f, film)
-        assertTrue("$short ms", short in 1_000f..4_000f)
-        assertTrue("$half ms", half in 120_000f..240_000f)
-        assertTrue("$whole ms", whole in 600_000f..1_000_000f)
-        assertTrue("a short video has shorter ways", swipeSeek(1f, 24 * 60_000L) < 240_000f)
+        assertTrue("$short ms", short in 1_000f..8_000f)
+        assertTrue("$half ms", half in 15 * 60_000f..25 * 60_000f)
+        assertTrue("$whole ms", whole >= film)
+        assertTrue("a short video has shorter ways", swipeSeek(0.5f, 24 * 60_000L) < 5 * 60_000f)
     }
 
     @Test fun `it goes back like it goes ahead`() {
