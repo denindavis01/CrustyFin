@@ -4,5 +4,5 @@ pub mod mpv_runner;
 pub mod wake_lock;
 
 pub use crustyfin_core::{
-    audio_ranker, cache, credits, federation, jellyfin, languages, metadata, models, normalizer,
+    audio_ranker, cache, chapters, credits, federation, jellyfin, languages, metadata, models, normalizer,
 };

@@ -2772,6 +2772,36 @@ impl JellyfinService {
         Ok(crate::models::parse_media_segments(&data))
     }
 
+    /// The chapters of one version of a title.
+    pub async fn fetch_chapters(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        source_id: &str,
+        token: &str,
+    ) -> Result<(Vec<crate::chapters::Chapter>, Option<f64>)> {
+        let clean = normalize_server_url(server_url);
+        let url = format!(
+            "{}/Items?ids={}&userId={}&Fields=Chapters&enableImages=false&enableUserData=false",
+            clean,
+            urlencoding::encode(source_id),
+            urlencoding::encode(user_id)
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(&clean, Some(token)))
+            .send_tracked()
+            .await?;
+        let data: serde_json::Value = Self::send_json(resp, "Loading the chapters").await?;
+        let item = &data["Items"][0];
+        let ticks = item["RunTimeTicks"].as_f64().filter(|t| *t > 0.0);
+        Ok((
+            crate::chapters::parse_chapters(item),
+            ticks.map(|t| t / 10_000_000.0),
+        ))
+    }
+
     /// The trickplay frames generated for `source_id` (the version being played) of `item_id`,
     /// at the resolution closest to `target_width`. `None` when the server made none for it,
     /// including servers older than Jellyfin 10.9, which ignore the field.

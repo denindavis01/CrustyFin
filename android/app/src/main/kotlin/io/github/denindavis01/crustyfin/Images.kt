@@ -1,10 +1,14 @@
 package io.github.denindavis01.crustyfin
 
+import android.content.Context
 import coil3.ImageLoader
 import coil3.PlatformContext
+import coil3.SingletonImageLoader
 import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.CachePolicy
+import coil3.request.ImageRequest
 import coil3.request.allowRgb565
 import coil3.request.crossfade
 import okhttp3.OkHttpClient
@@ -27,6 +31,14 @@ fun imageLoader(context: PlatformContext, http: OkHttpClient): ImageLoader = Ima
     .allowRgb565(true)
     .crossfade(150)
     .build()
+
+/**
+ * Fetches pictures that will be needed soon. They only wait on the disk, so those on screen keep their place in
+ * memory.
+ */
+fun Context.fetchAhead(vararg urls: String?) = urls.filterNotNull().forEach {
+    SingletonImageLoader.get(this).enqueue(ImageRequest.Builder(this).data(it).size(16).memoryCachePolicy(CachePolicy.DISABLED).build())
+}
 
 /**
  * Asks the server for a picture no wider than it will be shown. A few fixed widths let screens share

@@ -26,10 +26,10 @@ use crate::backend::metadata::{format_date_ymd, truncate_text_at_word};
 use crate::backend::models::{
     JellyfinSession, MediaItem, MediaSegment, MediaSegmentKind, SeasonItem, SubtitleBgStyle,
     SubtitleColorPreset, SubtitleSizePreset, SubtitleStyleSettings, TrickplayCell, TrickplayInfo,
-    UpNextWindow, active_skip_segment, entered_by_playback, matching_source, next_episode_after,
-    up_next_window,
+    CHOSEN_LEAD_SECS, UpNextWindow, active_skip_segment, entered_by_playback, matching_source,
+    next_episode_after, up_next_window,
 };
-use crate::backend::federation;
+use crate::backend::{chapters, federation};
 use crate::backend::models::FederatedItemRef;
 use crate::backend::normalizer::build_image_url;
 use crate::ui::app_state::CrustyFinState;
@@ -239,6 +239,9 @@ pub struct InbuiltPlayerView {
     skip_confirm: Option<(String, Instant)>,
     /// "Up next" was cancelled for this item: no card, and no auto-play when it ends.
     up_next_dismissed: bool,
+    /// The viewer went to the ending themselves, such as to the preview after the credits: they see
+    /// all of it before the next episode starts.
+    chose_ending: bool,
     /// Seasons being fetched in the background so the next episode is known before it's needed.
     prefetching_seasons: HashSet<String>,
     last_activity: Instant,
@@ -309,6 +312,7 @@ impl InbuiltPlayerView {
             show_skip_question_asked: false,
             skip_confirm: None,
             up_next_dismissed: false,
+            chose_ending: false,
             prefetching_seasons: HashSet::new(),
             last_activity: Instant::now(),
             quiet_pause: false,
@@ -684,10 +688,13 @@ impl InbuiltPlayerView {
         self.show_skip_question_asked = false;
         self.skip_confirm = None;
         self.up_next_dismissed = false;
+        self.chose_ending = false;
     }
 
     fn fetch_media_segments(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = self.session.as_ref().map(|s| s.item.clone()) else {
+        let Some((item, source_id)) =
+            self.session.as_ref().map(|s| (s.item.clone(), s.source_id.clone()))
+        else {
             return;
         };
         // Songs and Live TV channels have no intro or credits markers.
@@ -702,14 +709,35 @@ impl InbuiltPlayerView {
             return;
         };
         let jf = self.app_state.read(cx).jellyfin.clone();
+        let is_episode = item.series_id.is_some();
+        let duration = item.total_duration_seconds.unwrap_or(0) as f64;
         let server = item.origin_server_id;
         let item_id = item.id;
 
         cx.spawn(async move |this, cx| {
             let req_id = item_id.clone();
             let res = crate::tokio_rt::run_tokio(async move {
-                jf.fetch_media_segments(&jelly_sess.server_url, &req_id, &jelly_sess.token)
-                    .await
+                let (url, token) = (&jelly_sess.server_url, &jelly_sess.token);
+                let known = jf.fetch_media_segments(url, &req_id, token);
+                if !is_episode {
+                    return known.await;
+                }
+                // An episode's chapters may name what the server doesn't know.
+                let source = source_id.as_deref().unwrap_or(&req_id);
+                let (known, chapters) = tokio::join!(
+                    known,
+                    jf.fetch_chapters(url, &jelly_sess.user_id, source, token)
+                );
+                let (chapters, length) = chapters.unwrap_or_else(|e| {
+                    log::warn!("No chapters for {}: {:#}", req_id, e);
+                    Default::default()
+                });
+                let mut segments = known.unwrap_or_else(|e| {
+                    log::warn!("No media segments for {}: {:#}", req_id, e);
+                    Vec::new()
+                });
+                chapters::add_skips(&mut segments, &chapters, length.unwrap_or(duration));
+                Ok(segments)
             })
             .await;
 
@@ -935,6 +963,13 @@ impl InbuiltPlayerView {
             self.prev_skip_pos = None;
             (None, None)
         };
+        if let Some(prev) = prev_pos
+            && self.skip_suppressed.is_none()
+            && (self.dragging_seek || !(-0.5..3.0).contains(&(pos - prev)))
+        {
+            self.chose_ending = up_next_window(&self.segments, self.snapshot.duration_secs)
+                .is_some_and(|w| pos >= w.show_at_secs - CHOSEN_LEAD_SECS);
+        }
         if let Some((idx, at)) = self.skip_suppressed
             && active != Some(idx)
             && at.elapsed() >= Duration::from_millis(SKIP_SUPPRESS_MS)
@@ -947,6 +982,8 @@ impl InbuiltPlayerView {
         }
         if let Some(idx) = next
             && auto_skip_intros
+            && !self.snapshot.paused
+            && !self.dragging_seek
             && let Some(seg) = self.segments.get(idx).copied()
             && seg.kind == MediaSegmentKind::Intro
             && !self.auto_skipped.contains(&idx)
@@ -1095,7 +1132,10 @@ impl InbuiltPlayerView {
         if self.up_next_dismissed {
             return None;
         }
-        let window = up_next_window(&self.segments, self.snapshot.duration_secs)?;
+        let mut window = up_next_window(&self.segments, self.snapshot.duration_secs)?;
+        if self.chose_ending {
+            window.autoplay_at_secs = self.snapshot.duration_secs;
+        }
         Some((window, self.next_episode()?))
     }
 
@@ -1121,6 +1161,8 @@ impl InbuiltPlayerView {
         // When the countdown ends with the file, the end-of-file handler starts the next one.
         let credits_countdown = window.autoplay_at_secs < duration - 0.5;
         if credits_countdown
+            && !self.snapshot.paused
+            && !self.dragging_seek
             && pos >= window.autoplay_at_secs - 0.25
             && self.auto_play_next_enabled(cx)
         {

@@ -501,6 +501,9 @@ impl LibraryStore {
                 .cache
                 .set_federation_settings(&st.primary_id, &user, &links)
                 .context(tr("Could not save Unified Library settings"))?;
+            if someone_left(&st.links, &links) {
+                events.push(StoreEvent::AccountChanged);
+            }
             st.links = links;
             st.apply_copy_choice();
             anyhow::Ok(if reload {
@@ -523,8 +526,12 @@ impl LibraryStore {
         events: &mut Vec<StoreEvent>,
     ) -> Vec<(crate::library::MemberTarget, super::Epoch)> {
         let unified = st.members.len() > 1;
+        let links = st.links.clone();
         self.read_accounts(st);
         events.push(StoreEvent::MemberStatus);
+        if someone_left(&links, &st.links) {
+            events.push(StoreEvent::AccountChanged);
+        }
         if st.active.is_none() || !(unified || signed_in_server_changed) {
             return Vec::new();
         }
@@ -578,4 +585,12 @@ impl State {
             .as_ref()
             .is_some_and(|a| server.matches_url(&a.server_url))
     }
+}
+
+/// Whether a linked profile doesn't take part any more. What still plays from it would go on with
+/// the sign-in of the one that takes its place.
+fn someone_left(before: &FederationSettings, after: &FederationSettings) -> bool {
+    let who = |m: &FederationMember| (m.server_id.clone(), m.user_id.clone());
+    let now: Vec<_> = after.members.iter().map(who).collect();
+    before.members.iter().any(|m| !now.contains(&who(m)))
 }

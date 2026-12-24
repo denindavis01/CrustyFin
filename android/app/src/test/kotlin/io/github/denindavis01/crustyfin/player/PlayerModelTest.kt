@@ -276,14 +276,23 @@ class PlayerModelTest {
 
     @Test fun `seeking stays inside the video and never goes the other way`() = check {
         shows()
-        model.aimBy(-10_000)
+        assertEquals(0L, model.aimBy(-10_000))
         assertEquals(0L, model.aim)
-        model.aimBy(500_000)
+        assertEquals(95_000L, model.aimBy(500_000))
         assertEquals(95_000L, model.aim)
         model.land()
         engine.position = 98_000
         model.aimBy(10_000)
         assertEquals(98_000L, model.aim)
+    }
+
+    @Test fun `a chosen place wins over a step just before`() = check {
+        shows()
+        engine.position = 20_000
+        model.aimBy(10_000)
+        model.goTo(90.0)
+        advanceTimeBy(1_000)
+        assertEquals(listOf("seek 90000"), engine.told)
     }
 
     @Test fun `it doesn't seek in a video of unknown length`() {
@@ -310,6 +319,33 @@ class PlayerModelTest {
         assertTrue(model.cue is PlayCue.Skipped)
     }
 
+    @Test fun `nothing moves by itself while it is paused or sought`() = check {
+        shows()
+        playback.now = PlayMoment(PlayCue.Skip("Skip intro", 35.0, true), null, false)
+        advanceTimeBy(300)
+        assertTrue(playback.mayMove)
+        model.aimBy(10_000)
+        advanceTimeBy(300)
+        assertFalse(playback.mayMove)
+        engine.pause()
+        model.goTo(50.0)
+        // The button follows all the same.
+        playback.now = PlayMoment(null, null, false)
+        advanceTimeBy(300)
+        assertFalse(playback.mayMove)
+        assertNull(model.cue)
+    }
+
+    @Test fun `skipping a part isn't choosing what follows`() = check {
+        shows()
+        model.pass(35.0)
+        assertEquals(emptyList<Double>(), playback.went)
+        model.goTo(50.0)
+        model.aimBy(10_000)
+        model.land()
+        assertEquals(listOf(50.0, 60.0), playback.went)
+    }
+
     @Test fun `the end goes on to the next episode`() {
         val (first, second) = FakePlayback("a") to FakePlayback("b")
         first.after = second
@@ -327,6 +363,41 @@ class PlayerModelTest {
             engine.loaded()
             assertEquals(listOf("started 0"), second.told)
         }
+    }
+
+    @Test fun `the next episode can be called off until it is there`() {
+        for (callOff in listOf({ model.stay() }, { model.goTo(50.0) })) {
+            val gate = CompletableDeferred<Unit>()
+            val second = FakePlayback("b")
+            core.playback = object : FakePlayback() {
+                override suspend fun playNext(): Playback {
+                    gate.await()
+                    return second
+                }
+            }
+            playback.now = PlayMoment(null, null, true)
+            check {
+                engine.loaded()
+                advanceTimeBy(300)
+                playback.now = PlayMoment(null, null, false)
+                callOff()
+                gate.complete(Unit)
+                runCurrent()
+                assertEquals("Title a", model.playing?.title)
+                assertEquals(listOf("stop 0 of 0"), second.told)
+                assertFalse(model.closed)
+            }
+        }
+    }
+
+    @Test fun `a step back just before the end still counts`() = check {
+        shows()
+        engine.position = 99_000
+        model.aimBy(-10_000)
+        model.onEnded()
+        runCurrent()
+        assertEquals(listOf("seek 89000"), engine.told)
+        assertFalse(model.closed)
     }
 
     @Test fun `the end closes the player when nothing follows`() = check {

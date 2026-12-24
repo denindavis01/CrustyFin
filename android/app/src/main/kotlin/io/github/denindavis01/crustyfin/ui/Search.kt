@@ -1,5 +1,6 @@
 package io.github.denindavis01.crustyfin.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -66,6 +67,7 @@ class SearchModel(private val core: AppCore) : ViewModel() {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SearchScreen(model: SearchModel) {
     val navigator = LocalNavigator.current
@@ -88,11 +90,12 @@ fun SearchScreen(model: SearchModel) {
                 note?.let { Label(it, Modifier.padding(horizontal = sizes.sideMargin, vertical = 8.dp), fonts.small, colors.textMuted) }
                 focus.StaysIn(remember(results) { results.cards.map { it.id } })
                 LazyVerticalGrid(
-                    GridCells.Adaptive(if (sizes.isTv) sizes.poster else 104.dp),
+                    GridCells.Adaptive(sizes.gridPoster),
                     Modifier.fillMaxSize().downTo(first),
                     contentPadding = PaddingValues(horizontal = sizes.sideMargin, vertical = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                     horizontalArrangement = Arrangement.spacedBy(sizes.gap),
+                    cacheWindow = Ahead,
                 ) {
                     itemsIndexed(results.cards, { _, card -> card.id }) { i, card ->
                         val at = if (i == 0) Modifier.focusRequester(first) else Modifier

@@ -4,6 +4,7 @@ import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -53,8 +54,9 @@ class PlayerTest {
         rule.runOnUiThread {
             model = PlayerModel(core, engine, PlayOrder(key("a")), { DeviceCaps(emptyList(), emptyList(), false) })
         }
+        lateinit var input: InputModeManager
         rule.setContent {
-            val input = LocalInputModeManager.current
+            input = LocalInputModeManager.current
             LaunchedEffect(Unit) { input.requestInputMode(InputMode.Keyboard) }
             Look(Palette(StartColors), isTv = true) { PlayerScreen(model, core) }
         }
@@ -65,6 +67,8 @@ class PlayerTest {
         }
         rule.waitUntil(5_000) { model.next != null }
         engine.told.clear()
+        // A key pressed while it changes can get lost.
+        rule.waitUntil(5_000) { input.inputMode == InputMode.Keyboard }
         rule.waitUntil(5_000) { rule.onAllNodes(isFocused()).fetchSemanticsNodes().isNotEmpty() }
     }
 
@@ -193,7 +197,7 @@ class PlayerTest {
 
     @Test fun theNextEpisodeIsOfferedAndRefused() {
         offer(PlayCue.UpNext(9.0))
-        focusIsOn("Play now")
+        focusIsOn("Next episode in 9 s")
         press(Key.DirectionRight)
         focusIsOn("Not now")
         assertEquals(emptyList<String>(), engine.told)
@@ -206,10 +210,10 @@ class PlayerTest {
 
     @Test fun theNextEpisodeStarts() {
         offer(PlayCue.UpNext(null))
-        focusIsOn("Play now")
+        focusIsOn("Next episode")
         press(Key.DirectionCenter)
         rule.waitUntil(5_000) { engine.stream?.url == "b/file" }
-        gone("Play now")
+        gone("Next episode")
         rule.waitUntil(5_000) { playback.told.any { it.startsWith("stop") } }
     }
 

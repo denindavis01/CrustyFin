@@ -26,6 +26,9 @@ interface VideoEngine {
     val duration: Long
     val buffered: Long
 
+    /** The picture's width by its height. A change of it is drawn again. */
+    val shape: Float
+
     /** Loads a video. It plays at once unless it was paused. */
     fun open(playing: NowPlaying, stream: PlayStream, from: Long)
 

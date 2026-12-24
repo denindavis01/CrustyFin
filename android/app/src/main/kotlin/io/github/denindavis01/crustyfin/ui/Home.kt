@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Dp
@@ -53,6 +54,7 @@ import androidx.lifecycle.compose.dropUnlessResumed
 import androidx.lifecycle.viewModelScope
 import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.R
+import io.github.denindavis01.crustyfin.atWidth
 import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.Card
 import io.github.denindavis01.crustyfin.core.Facts
@@ -60,6 +62,7 @@ import io.github.denindavis01.crustyfin.core.Home
 import io.github.denindavis01.crustyfin.core.HomeSection
 import io.github.denindavis01.crustyfin.core.ServerHealth
 import io.github.denindavis01.crustyfin.core.Spotlight
+import io.github.denindavis01.crustyfin.fetchAhead
 import io.github.denindavis01.crustyfin.tr
 import io.github.denindavis01.crustyfin.trf
 import kotlin.math.absoluteValue
@@ -112,6 +115,7 @@ fun HomeScreen(model: HomeModel, accounts: Accounts) {
             Modifier.fillMaxSize(), list,
             contentPadding = PaddingValues(bottom = if (sizes.isTv) 48.dp else 24.dp),
             verticalArrangement = Arrangement.spacedBy(sizes.rowGap),
+            cacheWindow = Ahead,
         ) {
             if (spotlight.isNotEmpty()) {
                 item("spotlight") {
@@ -128,7 +132,6 @@ fun HomeScreen(model: HomeModel, accounts: Accounts) {
                     row.title, row.section.name, row.cards, focus, top,
                     wide = row.section == HomeSection.CONTINUE_WATCHING || row.section == HomeSection.NEXT_UP,
                     first = i == 0 && spotlight.isEmpty(),
-                    scale = home.cardScale,
                     onHold = { navigator.openMenu(it, row.section) },
                 )
             }
@@ -156,7 +159,6 @@ fun CardStrip(
     modifier: Modifier = Modifier,
     wide: Boolean = false,
     first: Boolean = false,
-    scale: Float = 1f,
     onHold: (Card) -> Unit = LocalNavigator.current::openMenu,
     onOpen: (Card) -> Unit = LocalNavigator.current::open,
 ) {
@@ -170,14 +172,15 @@ fun CardStrip(
             Modifier.fillMaxWidth().onFocusChanged { if (!it.hasFocus) focused = -1 }, list,
             contentPadding = PaddingValues(horizontal = margin, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(sizes.gap),
+            cacheWindow = Ahead,
         ) {
             itemsIndexed(cards, { _, card -> card.id }) { i, card ->
                 val at = Modifier.keepsFocus(focus, "$id/${card.id}", first && i == 0)
                     .onFocusChanged { if (it.isFocused) focused = i }
                 if (wide) {
-                    WideCard(card, sizes.wide * scale, at, onOpen, onHold)
+                    WideCard(card, sizes.wide, at, onOpen, onHold)
                 } else {
-                    PosterCard(card, sizes.poster * scale, at, onOpen, onHold)
+                    PosterCard(card, sizes.poster, at, onOpen, onHold)
                 }
             }
         }
@@ -212,7 +215,20 @@ private fun SpotlightBanner(titles: List<Spotlight>, focus: FocusKeeper, modifie
             index = at + 1
         }
     }
-    val window = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
+    val context = LocalContext.current
+    val screen = LocalWindowInfo.current.containerSize
+    val following = titles[(at + 1) % titles.size]
+    val soon = if (titles.size < 2) emptyList() else listOfNotNull(
+        (following.facts.backdrop ?: following.card.wide)?.atWidth(screen.width),
+        // In light mode the title is in letters.
+        following.facts.logo.takeUnless { colors.isLight },
+    )
+    LaunchedEffect(soon) {
+        // By then the one on screen has been loaded.
+        delay(SPOTLIGHT_MILLIS / 4)
+        context.fetchAhead(*soon.toTypedArray())
+    }
+    val window = with(LocalDensity.current) { screen.height.toDp() }
     val portrait = LocalConfiguration.current.let { it.screenHeightDp > it.screenWidthDp }
     val height = if (portrait) window * 0.58f else maxOf(window * 0.72f, 260.dp)
     Box(

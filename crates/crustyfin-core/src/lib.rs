@@ -3,6 +3,7 @@
 
 pub mod audio_ranker;
 pub mod cache;
+pub mod chapters;
 pub mod credits;
 pub mod cues;
 pub mod federation;

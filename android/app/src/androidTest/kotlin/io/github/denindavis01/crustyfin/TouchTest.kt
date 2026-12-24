@@ -6,6 +6,8 @@ import android.media.AudioManager
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isRoot
@@ -16,6 +18,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.denindavis01.crustyfin.core.DeviceCaps
+import io.github.denindavis01.crustyfin.core.PlayChapter
 import io.github.denindavis01.crustyfin.player.PlayOrder
 import io.github.denindavis01.crustyfin.player.PlayerModel
 import io.github.denindavis01.crustyfin.player.PlayerScreen
@@ -44,7 +47,7 @@ class TouchTest {
     private val brightness get() = rule.activity.window.attributes.screenBrightness
 
     @Before fun start() {
-        fake.playback = FakePlayback()
+        fake.playback = FakePlayback().apply { parts = listOf(PlayChapter("One", 0.0), PlayChapter("Two", 900.0), PlayChapter("Three", 2_000.0)) }
         val core = AppCore(fake, fake.events, lasting)
         rule.runOnUiThread {
             model = PlayerModel(core, engine, PlayOrder(key("a")), { DeviceCaps(emptyList(), emptyList(), false) })
@@ -86,12 +89,58 @@ class TouchTest {
     private fun tap(name: String) = rule.onAllNodes(hasContentDescription(name) or hasText(name)).onFirst().performClick()
     private fun there(name: String) = rule.onAllNodes(hasContentDescription(name) or hasText(name)).fetchSemanticsNodes().isNotEmpty()
 
-    @Test fun aFasterSwipeSeeksFurther() {
-        val slow = sought(0.25f, 0.75f, 3_000)
-        val fast = sought(0.25f, 0.75f, 150)
-        assertTrue("slow: $slow", slow in 10_000L..120_000L)
-        assertTrue("fast: $fast, slow: $slow", fast > 4 * slow)
-        assertTrue(sought(0.75f, 0.25f, 3_000) in -120_000L..-10_000L)
+    @Test fun aLongerSwipeSeeksMuchFurtherHoweverFastItIs() {
+        val short = sought(0.4f, 0.5f, 300)
+        val long = sought(0.25f, 0.75f, 300)
+        assertTrue("short: $short", short in 1_000L..15_000L)
+        assertTrue("long: $long, short: $short", long > 10 * short)
+        assertEquals(long.toDouble(), sought(0.25f, 0.75f, 2_000).toDouble(), long * 0.1)
+        assertEquals(-long.toDouble(), sought(0.75f, 0.25f, 300).toDouble(), long * 0.1)
+    }
+
+    @Test fun aSwipeThatComesBackChangesNothing() {
+        rule.onAllNodes(isRoot()).onFirst().performTouchInput {
+            down(Offset(width * 0.3f, height * 0.5f))
+            // So fast that the first bit of the way is already long.
+            repeat(4) { moveBy(Offset(width * 0.1f, 0f)) }
+            repeat(4) { moveBy(Offset(width * -0.1f, 0f)) }
+            up()
+        }
+        rule.waitForIdle()
+        assertTrue("${engine.told}", engine.told.isEmpty())
+        assertEquals(null, model.aim)
+    }
+
+    @Test fun moreTapsOnOneSideAddUp() {
+        fun tapRight() = rule.onAllNodes(isRoot()).onFirst().performTouchInput { click(Offset(width * 0.85f, height * 0.5f)) }
+        rule.onAllNodes(isRoot()).onFirst().performTouchInput { doubleClick(Offset(width * 0.85f, height * 0.5f)) }
+        rule.waitUntil(5_000) { there("+10 s") }
+        tapRight()
+        rule.waitUntil(5_000) { there("+20 s") }
+        rule.waitUntil(5_000) { engine.told.isNotEmpty() }
+        assertEquals(listOf("seek 1020000"), engine.told)
+        rule.waitUntil(5_000) { !there("+20 s") }
+        assertFalse("the taps don't show the controls", there("Pause") || there("Play"))
+    }
+
+    @Test fun aSwipeRightAfterTheTapsGoesOnFromThere() {
+        rule.onAllNodes(isRoot()).onFirst().performTouchInput {
+            doubleClick(Offset(width * 0.85f, height * 0.5f))
+            advanceEventTime(100)
+            swipe(Offset(width * 0.4f, height * 0.5f), Offset(width * 0.5f, height * 0.5f), 300)
+        }
+        rule.waitForIdle()
+        assertEquals("${engine.told}", "seek 1010000", engine.told.first())
+        assertTrue("${engine.told}", engine.told.last().removePrefix("seek ").toLong() in 1_011_000L..1_025_000L)
+    }
+
+    @Test fun aChapterIsChosenFromTheList() {
+        swipe(Offset(0.5f, 0.3f), Offset(0.5f, 0.3f), 20)
+        rule.waitUntil(5_000) { there("Chapters: Two") }
+        tap("Chapters: Two")
+        rule.waitUntil(5_000) { there("Three") }
+        tap("Three")
+        rule.waitUntil(5_000) { engine.told == listOf("seek 2000000") }
     }
 
     @Test fun theLeftSideIsForBrightness() {

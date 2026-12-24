@@ -58,6 +58,10 @@ class AppModel(val core: AppCore) : ViewModel() {
     private var systemIsLight = false
     private val languageNow = MutableStateFlow<Language?>(null)
     val language = languageNow.asStateFlow()
+    private val cardsNow = MutableStateFlow<Float?>(null)
+
+    /** How big the signed-in profile wants cards; 1 is the usual size. */
+    val cards = cardsNow.asStateFlow()
 
     init {
         val events = core.events
@@ -68,6 +72,7 @@ class AppModel(val core: AppCore) : ViewModel() {
         }
         viewModelScope.launch {
             events.keepLoaded({ it == CoreEvent.LibraryChanged || it == CoreEvent.AccountChanged }) {
+                events.attempt { cardsNow.value = core.ask { homeSettings() }.cardPercent.toFloat() / 100 }
                 events.attempt { librariesNow.value = core.ask { libraries() } }
             }
         }
@@ -138,13 +143,14 @@ fun AppRoot(graph: Graph) {
         activity?.enableEdgeToEdge(bars, bars)
     }
     val accounts by app.accounts.collectAsStateWithLifecycle()
+    val cards by app.cards.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    Look(palette, graph.isTv) {
+    Look(palette, graph.isTv, cards ?: 1f) {
         Box(Modifier.fillMaxSize().background(colors.canvas)) {
             val now = accounts
             val active = now?.active
             when {
-                now == null || language == null -> {}
+                now == null || language == null || cards == null -> {}
                 active == null || now.expired -> SignInScreen(core, now, expired = active.takeIf { now.expired })
                 // Another profile starts over at its own Home.
                 else -> key(active.serverId, active.userId) { Main(app, now) { PlayerActivity.start(context, it) } }

@@ -68,7 +68,7 @@ fn episode(key: &str, season: i32, number: i32) -> Value {
     let mut episode = movie(&id, &format!("Episode {number}"), "");
     let own = json!({
         "Type": "Episode", "ProviderIds": {}, "SeriesId": format!("{key}-show"), "SeriesName": "The Show",
-        "SeasonId": format!("{key}-s{season}"), "ParentIndexNumber": season, "IndexNumber": number,
+        "SeasonId": format!("{key}-s{season}"), "ParentIndexNumber": season, "IndexNumber": number, "RunTimeTicks": 72_000_000_000_i64,
     });
     episode
         .as_object_mut()
@@ -218,6 +218,11 @@ impl Fake {
             _ if route.starts_with("/MediaSegments/") => json!({ "Items": [
                 { "Type": "Intro", "StartTicks": 100_000_000, "EndTicks": 900_000_000 },
             ] }),
+            "/Items" if query.contains("Fields=Chapters") => json!({ "Items": [{ "Chapters": [
+                { "Name": "Opening Credits", "StartPositionTicks": 0 },
+                { "Name": "Part 1", "StartPositionTicks": 900_000_000 },
+                { "Name": "Ending Credits", "StartPositionTicks": 65_000_000_000_i64 },
+            ] }] }),
             "/Items" if query.contains("Fields=Trickplay") => {
                 let id = query
                     .split('&')
@@ -422,6 +427,24 @@ fn copy_on(item: &MediaItem, server_id: &str) -> ItemRef {
         series_id: None,
         season_id: None,
     }
+}
+
+#[tokio::test]
+async fn a_linked_profile_that_leaves_is_told_like_a_sign_out() {
+    let (a, b) = (Fake::start("a", "", 0).await, Fake::start("b", "", 0).await);
+    let (store, mut events, [_, second]) = unified(&a, &b).await;
+    let user = store.unified_library().members[0].user_id.clone();
+    let mut told = || {
+        let all = std::iter::from_fn(|| events.try_recv().ok());
+        all.filter(|e| *e == StoreEvent::AccountChanged).count()
+    };
+    told();
+    store.link_profile(&second, None).unwrap();
+    assert_eq!(told(), 1);
+    store.link_profile(&second, Some(&user)).unwrap();
+    assert_eq!(told(), 0, "nobody left");
+    store.forget_profile(&second, &user).unwrap();
+    assert_eq!(told(), 1);
 }
 
 /// The request for a whole movie library, not the few newest that Home asks for.

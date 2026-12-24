@@ -4,6 +4,7 @@ import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -72,6 +74,10 @@ import io.github.denindavis01.crustyfin.tr
 import io.github.denindavis01.crustyfin.trf
 
 val CardShape = RoundedCornerShape(12.dp)
+
+/** Lists make ready one screenful more than they show, so its pictures are there when it is scrolled to. */
+@OptIn(ExperimentalFoundationApi::class)
+val Ahead = LazyLayoutCacheWindow(aheadFraction = 1f, behindFraction = 0.5f)
 
 @Composable
 fun Label(

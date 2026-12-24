@@ -265,8 +265,6 @@ pub struct Home {
     pub spotlight: Vec<Spotlight>,
     /// The rows this profile wants, in its order, without the empty ones.
     pub rows: Vec<CardRow>,
-    /// How big the rows' cards are; 1 is the usual size.
-    pub card_scale: f32,
     /// A server may still add to it.
     pub loading: bool,
 }
@@ -282,7 +280,7 @@ pub struct HomeSectionChoice {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct HomeSettings {
     pub sections: Vec<HomeSectionChoice>,
-    /// The size of the cards in Home's rows, from 50 to 130.
+    /// The size of the cards, from 50 to 130.
     pub card_percent: u32,
 }
 

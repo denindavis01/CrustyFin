@@ -1,6 +1,7 @@
 package io.github.denindavis01.crustyfin.player
 
 import android.content.Context
+import android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED
 import android.media.AudioManager
 import android.provider.Settings
 import android.view.Window
@@ -16,11 +17,13 @@ import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
@@ -29,6 +32,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +57,7 @@ import io.github.denindavis01.crustyfin.ui.fonts
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sign
 import kotlin.math.sqrt
 import kotlinx.coroutines.delay
 
@@ -66,10 +71,14 @@ private const val WHOLE_SWIPE = 0.8f
 private const val DARKEST = 0.004f
 
 /**
- * How many milliseconds a sideways swipe over [dp] seeks, at [speed] in dp per second. Slowly it is precise, about
- * a minute and a half over the whole screen. The faster it goes, the more each bit of the way counts.
+ * How many milliseconds a sideways swipe seeks that went over this [part] of the screen, in a video of [length]. The
+ * further it goes, the more each bit of the way counts: first seconds, then minutes. It only depends on where the
+ * finger is, so going back to where it began takes everything back.
  */
-internal fun swipeSeek(dp: Float, speed: Float): Float = dp * 80f * (1f + (abs(speed).coerceAtMost(3_000f) / 400f).pow(1.5f))
+internal fun swipeSeek(part: Float, length: Long): Float {
+    val most = (length / 8f).coerceIn(180_000f, 900_000f)
+    return part.sign * (30_000f * abs(part) + most * abs(part).pow(2.4f))
+}
 
 /** What a finger does that swipes over the video: seeks, or changes the brightness or the volume. */
 @Stable
@@ -92,13 +101,13 @@ class Swipes(private val model: PlayerModel, private val context: Context, priva
     var way by mutableLongStateOf(0L)
         private set
     private var from = 0L
-    private var target = 0f
 
     fun begin(kind: Kind) {
         when (kind) {
             Kind.SEEK -> {
                 from = model.aim ?: model.position
-                target = from.toFloat()
+                // Taps just before count, also when this swipe is called off.
+                model.land()
                 way = 0
             }
             Kind.BRIGHTNESS -> level = chosen.value ?: systemBrightness()
@@ -108,9 +117,9 @@ class Swipes(private val model: PlayerModel, private val context: Context, priva
         active = true
     }
 
-    fun seek(millis: Float) {
-        target = (target + millis).coerceIn(0f, model.duration.toFloat())
-        model.aimAt(target.toLong())
+    /** The finger is this [part] of the screen's width from where it began. */
+    fun seek(part: Float) {
+        model.aimAt(from + swipeSeek(part, model.duration).toLong())
         way = (model.aim ?: from) - from
     }
 
@@ -132,7 +141,8 @@ class Swipes(private val model: PlayerModel, private val context: Context, priva
     }
 
     fun end(finished: Boolean) {
-        if (kind == Kind.SEEK) if (finished) model.land() else model.forgetAim()
+        // Back where it began, it is as if nothing happened.
+        if (kind == Kind.SEEK) if (finished && abs(way) >= 1_000) model.land() else model.forgetAim()
         active = false
     }
 
@@ -153,10 +163,20 @@ class Swipes(private val model: PlayerModel, private val context: Context, priva
     }
 }
 
+/** [locked]: the screen also stays the way round it is now held. */
 @Composable
-fun rememberSwipes(model: PlayerModel): Swipes {
+fun rememberSwipes(model: PlayerModel, locked: Boolean): Swipes {
     val context = LocalContext.current
-    val window = LocalActivity.current?.window
+    val activity = LocalActivity.current
+    val window = activity?.window
+    LaunchedEffect(activity, locked) {
+        if (activity == null) return@LaunchedEffect
+        if (locked) {
+            activity.requestedOrientation = SCREEN_ORIENTATION_LOCKED
+        } else if (activity.requestedOrientation == SCREEN_ORIENTATION_LOCKED) {
+            activity.requestedOrientation = activity.packageManager.getActivityInfo(activity.componentName, 0).screenOrientation
+        }
+    }
     val chosen = rememberSaveable { mutableStateOf<Float?>(null) }
     val swipes = remember(model, window) { Swipes(model, context, window, chosen) }
     // After a change of a system setting the window is a new one.
@@ -168,10 +188,13 @@ fun Modifier.swipes(swipes: Swipes) = pointerInput(swipes) {
     awaitEachGesture {
         val down = awaitFirstDown()
         val (x, y) = down.position
+        val still = viewConfiguration.touchSlop
         val edge = Edge.toPx()
         if (x < edge || y < edge || x > size.width - edge || y > size.height - edge) return@awaitEachGesture
         val start = awaitTouchSlopOrCancellation(down.id) { change, _ -> change.consume() } ?: return@awaitEachGesture
         val gone = start.position - down.position
+        // The first bit of the way only tells a swipe from a tap. It counts for nothing in both directions.
+        fun counted(way: Float) = way.sign * (abs(way) - still).coerceAtLeast(0f)
         swipes.begin(
             when {
                 abs(gone.x) > abs(gone.y) -> Swipes.Kind.SEEK
@@ -179,21 +202,14 @@ fun Modifier.swipes(swipes: Swipes) = pointerInput(swipes) {
                 else -> Swipes.Kind.VOLUME
             },
         )
-        var speed = 0f
         var finished = false
+        fun seek(to: Float) = swipes.seek(counted(to - x) / size.width)
+        fun change(by: Float) = swipes.change(-by / (size.height * WHOLE_SWIPE))
         try {
-            finished = drag(start.id) { change ->
-                val moved = change.positionChange()
-                if (swipes.kind == Swipes.Kind.SEEK) {
-                    val dp = moved.x.toDp().value
-                    val millis = (change.uptimeMillis - change.previousUptimeMillis).coerceAtLeast(1)
-                    // A finger's speed jumps from one report to the next.
-                    speed += (dp * 1_000 / millis - speed) * 0.4f
-                    swipes.seek(swipeSeek(dp, speed))
-                } else {
-                    swipes.change(-moved.y / (size.height * WHOLE_SWIPE))
-                }
-                change.consume()
+            if (swipes.kind == Swipes.Kind.SEEK) seek(start.position.x) else change(counted(gone.y))
+            finished = drag(start.id) { now ->
+                if (swipes.kind == Swipes.Kind.SEEK) seek(now.position.x) else change(now.positionChange().y)
+                now.consume()
             }
         } finally {
             swipes.end(finished)
@@ -201,38 +217,92 @@ fun Modifier.swipes(swipes: Swipes) = pointerInput(swipes) {
     }
 }
 
-/** Says what the swipe is doing. */
+/** Shows the brightness or the volume while a swipe changes it. */
 @Composable
 fun BoxScope.SwipeSays(swipes: Swipes, modifier: Modifier) {
     var visible by remember { mutableStateOf(false) }
-    LaunchedEffect(swipes.active) {
-        if (!swipes.active && swipes.kind != Swipes.Kind.SEEK) delay(500)
-        visible = swipes.active
+    val changing = swipes.active && swipes.kind != Swipes.Kind.SEEK
+    LaunchedEffect(changing) {
+        if (!changing) delay(500)
+        visible = changing
     }
     AnimatedVisibility(visible, modifier.align(Alignment.TopCenter), fadeIn(), fadeOut()) {
+        val level = swipes.level
+        val (icon, name) = when {
+            swipes.kind == Swipes.Kind.BRIGHTNESS -> R.drawable.ic_sun to tr("Brightness")
+            else -> (if (level == 0f) R.drawable.ic_volume_x else R.drawable.ic_volume) to tr("Volume")
+        }
         Row(
-            Modifier.background(Color(0xB3000000), CircleShape).height(44.dp).padding(horizontal = 18.dp),
-            Arrangement.spacedBy(12.dp),
+            Modifier.background(OnVideo, CircleShape).height(32.dp).padding(horizontal = 14.dp).semantics(mergeDescendants = true) {
+                contentDescription = name
+                stateDescription = "${(level * 100).roundToInt()}%"
+            },
+            Arrangement.spacedBy(10.dp),
             Alignment.CenterVertically,
         ) {
-            val level = swipes.level
-            val (icon, name) = when (swipes.kind) {
-                Swipes.Kind.SEEK -> {
-                    Label((if (swipes.way < 0) "−" else "+") + clock(abs(swipes.way)), style = fonts.section)
-                    return@Row
-                }
-                Swipes.Kind.BRIGHTNESS -> R.drawable.ic_sun to tr("Brightness")
-                Swipes.Kind.VOLUME -> (if (level == 0f) R.drawable.ic_volume_x else R.drawable.ic_volume) to tr("Volume")
+            Glyph(icon, Color.White, 16.dp)
+            Box(Modifier.width(120.dp).height(3.dp).clip(CircleShape).background(Color(0x4DFFFFFF))) {
+                Box(Modifier.fillMaxHeight().fillMaxWidth(level).background(Color.White))
             }
-            val percent = "${(level * 100).roundToInt()}%"
-            Glyph(icon, Color.White, 20.dp)
-            Box(
-                Modifier.width(150.dp).height(5.dp).clip(CircleShape).background(Color(0x4DFFFFFF)).semantics {
-                    contentDescription = name
-                    stateDescription = percent
-                },
-            ) { Box(Modifier.fillMaxHeight().fillMaxWidth(level).background(Color.White)) }
-            Label(percent, Modifier.width(48.dp), fonts.label)
         }
     }
+}
+
+/** Taps twice on one side of the video to go ten seconds that way, and each further tap goes on. */
+@Stable
+class Jumps(private val model: PlayerModel) {
+    /** -1 for back, 1 for ahead. It stays while the text fades. */
+    var side by mutableIntStateOf(0)
+        private set
+
+    /** How far they went together. */
+    var way by mutableLongStateOf(0L)
+        private set
+
+    /** Counts the taps, so each can keep the text a little longer. */
+    var taps by mutableIntStateOf(0)
+        private set
+    var active by mutableStateOf(false)
+        private set
+
+    /** Whether one more tap on this side belongs to those before it. */
+    fun goOn(side: Int) = active && side == this.side
+
+    fun tap(side: Int) {
+        val before = if (goOn(side)) way else 0L
+        val went = model.aimBy(side * STEP)
+        if (model.aim == null) return
+        this.side = side
+        way = before + went
+        active = true
+        taps++
+    }
+
+    suspend fun fade() {
+        delay(JUMPS_STAY)
+        active = false
+    }
+}
+
+private const val JUMPS_STAY = 700L
+
+/** Says on the tapped side how far the taps went. */
+@Composable
+fun BoxScope.JumpsSay(jumps: Jumps) {
+    LaunchedEffect(jumps.taps) { if (jumps.active) jumps.fade() }
+    val place = if (jumps.side < 0) Alignment.CenterStart else Alignment.CenterEnd
+    AnimatedVisibility(jumps.active, Modifier.align(place).padding(horizontal = 72.dp), fadeIn(), fadeOut()) {
+        Column(
+            Modifier.size(84.dp).background(OnVideo, CircleShape), Arrangement.spacedBy(2.dp, Alignment.CenterVertically), Alignment.CenterHorizontally,
+        ) {
+            Glyph(if (jumps.side < 0) R.drawable.ic_rewind else R.drawable.ic_fast_forward, Color.White, 20.dp)
+            Label(signed(jumps.way), style = fonts.label)
+        }
+    }
+}
+
+/** A way to go, as "+20 s" or "−1:30". */
+internal fun signed(millis: Long): String {
+    val way = abs(millis)
+    return (if (millis < 0) "−" else "+") + if (way < 60_000) "${way / 1000} s" else clock(way)
 }

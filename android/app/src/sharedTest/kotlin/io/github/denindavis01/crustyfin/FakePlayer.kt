@@ -7,6 +7,7 @@ import io.github.denindavis01.crustyfin.core.Card
 import io.github.denindavis01.crustyfin.core.NoHandle
 import io.github.denindavis01.crustyfin.core.NowPlaying
 import io.github.denindavis01.crustyfin.core.PlayChange
+import io.github.denindavis01.crustyfin.core.PlayChapter
 import io.github.denindavis01.crustyfin.core.PlayCue
 import io.github.denindavis01.crustyfin.core.PlayMoment
 import io.github.denindavis01.crustyfin.core.PlayStream
@@ -69,17 +70,32 @@ open class FakePlayback(val name: String = "a", private val start: Double = 0.0)
         told += "stop ${positionSecs.at()} of ${durationSecs.at()}" + (if (ended) " ended" else "") + (if (failed) " failed" else "")
     }
 
+    override suspend fun loadChapters() = Unit
+
     override suspend fun loadExtras() {
         extras = true
     }
 
     override fun pictureAt(positionSecs: Double): SeekPicture? = null
 
+    var parts = emptyList<PlayChapter>()
+    override fun chapters() = parts
+
     override fun nextEpisode(): Card? = after?.let { card(it.name) }
 
     override suspend fun playNext(): Playback = after ?: throw failure("There is no next episode")
 
-    override fun moment(positionSecs: Double, durationSecs: Double) = now
+    var mayMove = true
+    override fun moment(positionSecs: Double, durationSecs: Double, mayMove: Boolean): PlayMoment {
+        this.mayMove = mayMove
+        return now
+    }
+
+    /** Where the viewer went. */
+    val went = mutableListOf<Double>()
+    override fun wentTo(positionSecs: Double) {
+        went += positionSecs
+    }
 
     override fun stay() {
         told += "stay"
@@ -96,6 +112,7 @@ class FakeEngine : VideoEngine {
     override var position = 0L
     override var duration = 0L
     override var buffered = 0L
+    override val shape = 16f / 9f
     val told = mutableListOf<String>()
     var playing = false
     var stream: PlayStream? = null

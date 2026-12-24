@@ -9,6 +9,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
@@ -44,16 +45,19 @@ class Palette(colors: ThemeColors) {
     val success = Color(colors.success.toInt())
 }
 
-/** Sizes that differ between a phone in the hand and a TV across the room. */
+/** Sizes that differ between a phone in the hand and a TV across the room. [cards] makes cards larger or smaller. */
 @Immutable
-class Sizes(val isTv: Boolean) {
+class Sizes(val isTv: Boolean, cards: Float = 1f) {
     /** TVs may cut off the edges of the picture. */
     val sideMargin: Dp = if (isTv) 48.dp else 16.dp
     /** The same for buttons, which keep 3 dp around them for the focus ring. */
     val buttonMargin: Dp = sideMargin - 3.dp
     val topMargin: Dp = if (isTv) 28.dp else 8.dp
-    val poster: Dp = if (isTv) 124.dp else 112.dp
-    val wide: Dp = if (isTv) 220.dp else 232.dp
+    val poster: Dp = (if (isTv) 124.dp else 112.dp) * cards
+    val wide: Dp = (if (isTv) 220.dp else 232.dp) * cards
+
+    /** The least a poster in a grid is wide. What is left of a line makes them all a little wider. */
+    val gridPoster: Dp = (if (isTv) 124.dp else 104.dp) * cards
     val gap: Dp = if (isTv) 18.dp else 12.dp
     val rowGap: Dp = if (isTv) 24.dp else 22.dp
     val button: Dp = if (isTv) 40.dp else 44.dp
@@ -90,7 +94,7 @@ class Fonts(isTv: Boolean) {
 }
 
 val LocalPalette = staticCompositionLocalOf<Palette> { error("No palette") }
-val LocalSizes = staticCompositionLocalOf { Sizes(isTv = false) }
+val LocalSizes = compositionLocalOf { Sizes(isTv = false) }
 val LocalFonts = staticCompositionLocalOf<Fonts> { error("No fonts") }
 
 /** Short names for what every screen reads. */
@@ -99,8 +103,8 @@ val sizes: Sizes @Composable get() = LocalSizes.current
 val fonts: Fonts @Composable get() = LocalFonts.current
 
 @Composable
-fun Look(palette: Palette, isTv: Boolean, content: @Composable () -> Unit) {
-    val look = remember(isTv) { Sizes(isTv) to Fonts(isTv) }
+fun Look(palette: Palette, isTv: Boolean, cards: Float = 1f, content: @Composable () -> Unit) {
+    val fonts = remember(isTv) { Fonts(isTv) }
     // For Material's own parts: text fields, switches, progress circles.
     val base = if (palette.isLight) lightColorScheme() else darkColorScheme()
     val material = base.copy(
@@ -110,11 +114,11 @@ fun Look(palette: Palette, isTv: Boolean, content: @Composable () -> Unit) {
         surfaceContainerHighest = palette.recessed,
         outline = palette.borderStrong, outlineVariant = palette.border, error = palette.error,
     )
-    MaterialTheme(material, typography = look.second.material) {
+    MaterialTheme(material, typography = fonts.material) {
         CompositionLocalProvider(
             LocalPalette provides palette,
-            LocalSizes provides look.first,
-            LocalFonts provides look.second,
+            LocalSizes provides remember(isTv, cards) { Sizes(isTv, cards) },
+            LocalFonts provides fonts,
             LocalTextSelectionColors provides TextSelectionColors(palette.accent, palette.textFaint),
             content = content,
         )

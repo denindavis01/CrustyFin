@@ -13,6 +13,7 @@ import io.github.denindavis01.crustyfin.core.DeviceCaps
 import io.github.denindavis01.crustyfin.core.ItemKey
 import io.github.denindavis01.crustyfin.core.NowPlaying
 import io.github.denindavis01.crustyfin.core.PlayChange
+import io.github.denindavis01.crustyfin.core.PlayChapter
 import io.github.denindavis01.crustyfin.core.PlayCue
 import io.github.denindavis01.crustyfin.core.PlayStream
 import io.github.denindavis01.crustyfin.core.PlaybackInterface
@@ -65,6 +66,12 @@ class PlayerModel(
         private set
     var next by mutableStateOf<Card?>(null)
         private set
+    var chapters by mutableStateOf(emptyList<PlayChapter>())
+        private set
+
+    /** What comes with the video was loaded: the next episode, the chapters and the pictures for seeking. */
+    var complete by mutableStateOf(false)
+        private set
     var paused by mutableStateOf(false)
         private set
 
@@ -91,16 +98,21 @@ class PlayerModel(
     private var playback: PlaybackInterface? = null
 
     /** The first picture was on screen, so the server knows of it. */
-    private var seen = false
+    var seen by mutableStateOf(false)
+        private set
     private var ended = false
     private var ticks = 0
     private var landing: Job? = null
+    private var passing = false
 
     /** One change of stream at a time. */
     private val turns = Mutex()
 
     /** The next episode is being asked for. */
     private var moving = false
+
+    /** The viewer did something else meanwhile. */
+    private var calledOff = false
 
     /** The app isn't on screen. Then nothing plays, and the system may take the decoder away. */
     private var away = false
@@ -123,6 +135,11 @@ class PlayerModel(
             }
         }
     }
+
+    val shape get() = engine.shape
+
+    /** A picture is on screen and moves. */
+    val playsNow get() = seen && !paused && problem == null && !closed
 
     @Composable
     fun Picture(modifier: Modifier, raised: Boolean) = engine.Picture(modifier, raised)
@@ -149,7 +166,9 @@ class PlayerModel(
         playback = ready.playback
         playing = ready.playing
         seen = false
+        complete = false
         next = null
+        chapters = emptyList()
         cue = null
         aim = null
         duration = ready.playing.durationSecs.millis()
@@ -157,6 +176,24 @@ class PlayerModel(
             core.events.say(tr("This device can't show these subtitles, and the server can't draw them"), isError = true)
         }
         open(ready.stream, ready.playing.startSecs.millis())
+        complete(ready.playback)
+    }
+
+    /** Loads what comes with the video. It is asked for at once, so that an intro at the very start is known in time. */
+    private fun complete(playback: PlaybackInterface) {
+        load(playback, { loadChapters() }) { chapters = playback.chapters() }
+        load(playback, { loadExtras() }) {
+            next = playback.nextEpisode()
+            complete = true
+        }
+    }
+
+    private fun load(playback: PlaybackInterface, what: suspend PlaybackInterface.() -> Unit, then: () -> Unit) = scope.launch {
+        // The video plays without these.
+        trying({
+            core.ask { playback.what() }
+            if (playback === this@PlayerModel.playback) then()
+        }) {}
     }
 
     private fun open(stream: PlayStream, from: Long) {
@@ -175,11 +212,11 @@ class PlayerModel(
         engine.duration.let { if (it > 0) duration = it }
         if (!seen || ended) return
         if (++ticks % REPORT_TICKS == 0) report(PlayChange.TIME)
-        if (paused) return
-        val now = playback.moment(position.secs(), duration.secs())
+        // Also while paused, when a seek can lead somewhere else.
+        val now = playback.moment(position.secs(), duration.secs(), mayMove = !paused && aim == null)
         cue = now.cue
-        now.seekTo?.let { goTo(it) }
-        if (now.playNext) playNext()
+        now.seekTo?.let(::pass)
+        if (now.playNext) playNext(byItself = true)
     }
 
     private fun report(change: PlayChange) {
@@ -192,14 +229,6 @@ class PlayerModel(
         val playback = playback ?: return
         seen = true
         playback.started(engine.position.secs(), paused)
-        scope.launch {
-            // The video plays without these.
-            trying({
-                core.ask { playback.loadExtras() }
-                val found = playback.nextEpisode()
-                if (playback === this@PlayerModel.playback) next = found
-            }) {}
-        }
     }
 
     override fun onWaiting(waiting: Boolean) {
@@ -213,13 +242,20 @@ class PlayerModel(
 
     override fun onSeeked() {
         position = engine.position
+        ended = false
+        if (!passing) {
+            calledOff = true
+            playback?.wentTo(position.secs())
+        }
         report(PlayChange.TIME)
     }
 
     override fun onEnded() {
         val playback = playback ?: return
+        // A step back in the last second still counts.
+        if (aim != null) return land()
         ended = true
-        if (playback.goesOn()) playNext() else close()
+        if (playback.goesOn()) playNext(byItself = true) else close()
     }
 
     override fun onStopped(trouble: Trouble) {
@@ -270,15 +306,28 @@ class PlayerModel(
         if (paused) engine.play() else engine.pause()
     }
 
-    fun goTo(secs: Double) = engine.seekTo(secs.millis())
+    fun goTo(secs: Double) {
+        // Otherwise a step just before would still land.
+        forgetAim()
+        engine.seekTo(secs.millis())
+    }
 
-    /** Moves where a seek will go. It goes there after a moment without another step. */
-    fun aimBy(step: Long) {
-        aimAt((aim ?: engine.position) + step)
+    /** Goes past a part. Unlike another seek, this doesn't choose what follows. */
+    fun pass(secs: Double) {
+        passing = true
+        goTo(secs)
+        passing = false
+    }
+
+    /** Moves where a seek will go, and returns how far. It goes there after a moment without another step. */
+    fun aimBy(step: Long): Long {
+        val from = aim ?: engine.position
+        aimAt(from + step)
         landing = scope.launch {
             delay(LAND)
             land()
         }
+        return (aim ?: from) - from
     }
 
     fun aimAt(target: Long) {
@@ -298,6 +347,8 @@ class PlayerModel(
         landing?.cancel()
         aim = null
     }
+
+    fun chapterAt(position: Long): PlayChapter? = chapters.lastOrNull { it.startSecs.millis() <= position }
 
     /** What the video shows at [position], if the server has pictures of it. */
     fun pictureAt(position: Long): SeekPicture? = playback?.pictureAt(position.secs())
@@ -321,16 +372,23 @@ class PlayerModel(
         }
     }
 
-    fun playNext() {
+    /** [byItself]: nobody asked for it, so until it is there it can be called off. */
+    fun playNext(byItself: Boolean = false) {
         if (moving) return
         moving = true
+        calledOff = false
         scope.launch {
             turns.withLock {
                 val before = playback ?: return@withLock
                 trying({
                     val ready = core.ask { Ready(before.playNext()) }
-                    end()
-                    show(ready)
+                    if (byItself && calledOff) {
+                        core.act { ready.playback.stop(0.0, 0.0, false, false) }
+                        if (ended) close()
+                    } else {
+                        end()
+                        show(ready)
+                    }
                 }) {
                     core.events.say(it, isError = true)
                     // Without it, the end of this one asks again, and then closes the player.
@@ -344,6 +402,7 @@ class PlayerModel(
 
     /** Doesn't go on to the next episode. */
     fun stay() {
+        calledOff = true
         playback?.stay()
         cue = null
     }

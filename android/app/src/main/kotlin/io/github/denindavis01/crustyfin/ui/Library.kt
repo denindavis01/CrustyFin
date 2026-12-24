@@ -157,11 +157,12 @@ fun LibraryScreen(model: LibraryModel, libraries: List<MediaLibrary>) {
     }
     val body: @Composable () -> Unit = {
         LazyVerticalGrid(
-            GridCells.Adaptive(if (sizes.isTv) sizes.poster else 104.dp),
+            GridCells.Adaptive(sizes.gridPoster),
             Modifier.fillMaxSize(), state,
             PaddingValues(start = sizes.sideMargin, end = sizes.sideMargin, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
             horizontalArrangement = Arrangement.spacedBy(sizes.gap),
+            cacheWindow = Ahead,
         ) {
             item("header", { GridItemSpan(maxLineSpan) }) { LibraryHeader(model, libraries) }
             if (listing != null) {

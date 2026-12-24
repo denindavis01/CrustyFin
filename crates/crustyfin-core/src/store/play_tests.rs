@@ -313,13 +313,16 @@ async fn an_episode_leads_to_the_next_one_across_seasons() {
     let playing = play(&store, show).await;
     assert_eq!(playing.item().id, "a-s1e2");
     assert!(playing.next().is_none());
+    playing.load_chapters().await;
     let pictures = playing.load_extras().await.unwrap();
     let sheet = format!(
         "{}/Videos/a-s1e2/Trickplay/320/2.jpg?MediaSourceId=src-a-s1e2",
         a.url
     );
     assert_eq!(playing.picture_sheet_url(&pictures, 2), sheet);
-    let skip = playing.moment(20.0, 1400.0).cue;
+    // The server's own mark counts, not the chapter from 0:00.
+    assert_eq!(playing.moment(5.0, 1400.0, true).cue, None);
+    let skip = playing.moment(20.0, 1400.0, true).cue;
     assert!(
         matches!(
             skip,
@@ -331,8 +334,11 @@ async fn an_episode_leads_to_the_next_one_across_seasons() {
         ),
         "{skip:?}"
     );
+    assert_eq!(playing.chapters()[2].name, "Ending Credits");
     assert_eq!(playing.next().unwrap().id, "a-s2e1");
-    let end = playing.moment(1390.0, 1400.0).cue;
+    // The server knows only of the intro. The credits come from the chapters.
+    assert_eq!(playing.moment(6499.0, 7200.0, true).cue, None);
+    let end = playing.moment(6501.0, 7200.0, true).cue;
     assert!(
         matches!(end, Some(Cue::UpNext { starts_in: Some(_) })),
         "{end:?}"

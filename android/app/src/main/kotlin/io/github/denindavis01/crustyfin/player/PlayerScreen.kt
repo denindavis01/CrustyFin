@@ -1,8 +1,10 @@
 package io.github.denindavis01.crustyfin.player
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
@@ -35,16 +37,19 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +58,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -77,16 +83,23 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -99,6 +112,7 @@ import io.github.denindavis01.crustyfin.BuildConfig
 import io.github.denindavis01.crustyfin.R
 import io.github.denindavis01.crustyfin.core.PlayCue
 import io.github.denindavis01.crustyfin.core.SeekPicture
+import io.github.denindavis01.crustyfin.fetchAhead
 import io.github.denindavis01.crustyfin.tr
 import io.github.denindavis01.crustyfin.trf
 import io.github.denindavis01.crustyfin.ui.CardShape
@@ -107,19 +121,23 @@ import io.github.denindavis01.crustyfin.ui.Label
 import io.github.denindavis01.crustyfin.ui.Messages
 import io.github.denindavis01.crustyfin.ui.Notice
 import io.github.denindavis01.crustyfin.ui.PillButton
-import io.github.denindavis01.crustyfin.ui.RoundButton
 import io.github.denindavis01.crustyfin.ui.colors
 import io.github.denindavis01.crustyfin.ui.fonts
 import io.github.denindavis01.crustyfin.ui.pressable
 import io.github.denindavis01.crustyfin.ui.sizes
 import io.github.denindavis01.crustyfin.ui.take
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
-private const val STEP = 10_000L
-private const val CONTROLS_STAY = 4_000L
-private const val LOCK_STAYS = 3_000L
+internal const val STEP = 10_000L
+private const val CONTROLS_STAY = 3_000L
+
+/** A seek mostly takes less, and then nothing needs to turn. */
+private const val WAIT_SHOWS = 400L
 
 /** Keys that the locked screen keeps to itself. Those for playing, as on a headset, still work. */
 private val Steering = setOf(
@@ -129,11 +147,28 @@ private val Steering = setOf(
 /** What has the focus when a remote is used. */
 private enum class Place { ROOT, CONTROLS, CUE, PANEL, PROBLEM, LOCK }
 
+/** What the list at the side is for. */
+private enum class Side { TRACKS, CHAPTERS }
+
+/** [floating]: it is a small window over other apps, with room for the picture only. */
 @Composable
-fun PlayerScreen(model: PlayerModel, core: AppCore) {
+fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
     val isTv = sizes.isTv
     var controls by remember { mutableStateOf(false) }
     var panel by remember { mutableStateOf(false) }
+    var side by remember { mutableStateOf(Side.TRACKS) }
+    fun open(which: Side) {
+        side = which
+        panel = true
+    }
+    LaunchedEffect(floating) {
+        if (floating) {
+            controls = false
+            panel = false
+        }
+    }
+    // The next episode has other chapters and tracks.
+    LaunchedEffect(model.playing) { panel = false }
     // Each key or tap keeps the controls a little longer.
     var touched by remember { mutableIntStateOf(0) }
     val problem = model.problem
@@ -141,7 +176,9 @@ fun PlayerScreen(model: PlayerModel, core: AppCore) {
     // Each try to use the locked screen shows how to unlock it.
     var tries by remember { mutableIntStateOf(0) }
     val shut = locked && problem == null
-    val offered = model.cue?.takeIf { !shut && (it !is PlayCue.Skip || it.fresh || controls) }
+    // The list at the side stands alone.
+    val shown = controls && !panel
+    val offered = model.cue?.takeIf { !shut && !floating && !panel && (it !is PlayCue.Skip || it.fresh || controls) }
 
     val place = when {
         problem != null -> Place.PROBLEM
@@ -157,9 +194,10 @@ fun PlayerScreen(model: PlayerModel, core: AppCore) {
 
     val view = LocalView.current
     SideEffect { view.keepScreenOn = !model.paused && problem == null }
+    val stay = controlsStay()
     LaunchedEffect(controls, touched, model.paused, model.aim != null, panel) {
         if (controls && !model.paused && model.aim == null && !panel) {
-            delay(CONTROLS_STAY)
+            delay(stay)
             controls = false
         }
     }
@@ -208,23 +246,47 @@ fun PlayerScreen(model: PlayerModel, core: AppCore) {
             .focusRequester(at(Place.ROOT))
             .focusable(),
     ) {
-        model.Picture(Modifier.fillMaxSize(), raised = controls || model.aim != null)
-        val swipes = if (isTv) null else rememberSwipes(model)
+        val swipes = if (isTv) null else rememberSwipes(model, locked)
+        val jumps = remember(model) { Jumps(model) }
+        val seeking = swipes?.takeIf { it.active && it.kind == Swipes.Kind.SEEK }
+        // Double taps say themselves how far they go.
+        val bar = shown || seeking != null || model.aim != null && !jumps.active
+        model.Picture(Modifier.fillMaxSize(), raised = bar)
+        if (floating) {
+            problem?.let { Label(it.text, Modifier.align(Alignment.Center).padding(12.dp), fonts.small, lines = 3, align = TextAlign.Center) }
+            return@Box
+        }
         if (swipes != null && problem == null) {
-            val shown by rememberUpdatedState(controls)
+            val visible by rememberUpdatedState(controls)
             Box(
-                Modifier.fillMaxSize().pointerInput(Unit) {
+                // The same for those who can't see where to tap.
+                Modifier.fillMaxSize().semantics {
+                    contentDescription = model.playing?.title.orEmpty()
+                    onClick(tr("Show the controls")) { touched++; controls = true; true }
+                    customActions = listOf(
+                        CustomAccessibilityAction(tr("Back 10 seconds")) { model.aimBy(-STEP); true },
+                        CustomAccessibilityAction(tr("Forward 10 seconds")) { model.aimBy(STEP); true },
+                    )
+                }.pointerInput(jumps) {
+                    fun side(at: Offset) = when {
+                        at.x < size.width / 3f -> -1
+                        at.x > size.width * 2 / 3f -> 1
+                        else -> 0
+                    }
+                    var counted = false
                     detectTapGestures(
+                        onPress = {
+                            counted = jumps.goOn(side(it))
+                            if (counted && tryAwaitRelease()) jumps.tap(side(it))
+                        },
                         onDoubleTap = {
-                            when {
-                                it.x < size.width / 3f -> model.aimBy(-STEP)
-                                it.x > size.width * 2 / 3f -> model.aimBy(STEP)
-                                else -> model.togglePause()
-                            }
+                            if (!counted) if (side(it) == 0) model.togglePause() else jumps.tap(side(it))
                         },
                         onTap = {
-                            touched++
-                            controls = !shown
+                            if (!counted) {
+                                touched++
+                                controls = !visible
+                            }
                         },
                     )
                 }.swipes(swipes),
@@ -242,59 +304,78 @@ fun PlayerScreen(model: PlayerModel, core: AppCore) {
             }
             return@Box
         }
-        if (model.waiting) CircularProgressIndicator(Modifier.align(Alignment.Center).size(44.dp), Color.White, strokeWidth = 3.dp)
+        var slow by remember { mutableStateOf(false) }
+        LaunchedEffect(model.waiting) {
+            if (model.waiting) delay(WAIT_SHOWS)
+            slow = model.waiting
+        }
+        if (slow) CircularProgressIndicator(Modifier.align(Alignment.Center).size(36.dp), Color.White, strokeWidth = 2.dp)
 
-        AnimatedVisibility(controls, Modifier.fillMaxSize(), fadeIn(), fadeOut()) {
+        AnimatedVisibility(shown, Modifier.fillMaxSize(), fadeIn(), fadeOut()) {
             Box(Modifier.fillMaxSize().background(Scrim)) {
-                TopLine(model, onPanel = { panel = true }, onLock = { locked = true; controls = false })
-                if (!isTv && !model.waiting) {
-                    Row(Modifier.align(Alignment.Center), Arrangement.spacedBy(36.dp), Alignment.CenterVertically) {
-                        val dark = Modifier.background(Color(0x80000000), CircleShape)
-                        RoundButton(R.drawable.ic_rewind_10, tr("Back 10 seconds"), { touched++; model.aimBy(-STEP) }, dark)
-                        PauseButton(model, dark.focusRequester(at(Place.CONTROLS)))
-                        RoundButton(R.drawable.ic_forward_10, tr("Forward 10 seconds"), { touched++; model.aimBy(STEP) }, dark)
-                    }
+                TopLine(model, onLock = { locked = true; controls = false })
+                if (!isTv && !slow) {
+                    val button = Modifier.align(Alignment.Center).background(Color(0x66000000), CircleShape)
+                    PauseButton(model, button.focusRequester(at(Place.CONTROLS)), 56.dp)
                 }
             }
         }
         Column(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth().windowInsetsPadding(WindowInsets.displayCutout)
-                .padding(sizes.sideMargin, if (isTv) 28.dp else 14.dp),
-            Arrangement.spacedBy(8.dp),
+                .padding(sizes.sideMargin, if (isTv) 28.dp else 10.dp),
         ) {
-            offered?.let { Box(Modifier.align(Alignment.End)) { Offer(model, it, Modifier.focusRequester(at(Place.CUE))) } }
-            AnimatedVisibility(controls || model.aim != null, enter = fadeIn(), exit = fadeOut()) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SeekBar(model)
-                    if (isTv && controls) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            offered?.let { Box(Modifier.align(Alignment.End).padding(bottom = 8.dp)) { Offer(model, it, Modifier.focusRequester(at(Place.CUE))) } }
+            AnimatedVisibility(bar, enter = fadeIn(), exit = fadeOut()) {
+                Column {
+                    if (!isTv && shown && model.aim == null) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Label("${clock(model.position)} / ${clock(model.duration)}", Modifier.padding(end = 6.dp), fonts.small)
+                            Box(Modifier.weight(1f)) { ChapterButton(model) { open(Side.CHAPTERS) } }
+                            model.next?.let { PlainButton(R.drawable.ic_skip_forward, tr("Next episode"), model::playNext) }
+                            PlainButton(R.drawable.ic_subtitles, tr("Sound and subtitles"), { open(Side.TRACKS) })
+                        }
+                    }
+                    SeekBar(model, seeking?.way)
+                    if (isTv && shown) {
+                        Row(Modifier.padding(top = 4.dp), Arrangement.spacedBy(4.dp), Alignment.CenterVertically) {
                             PauseButton(model, Modifier.focusRequester(at(Place.CONTROLS)))
-                            model.next?.let { RoundButton(R.drawable.ic_skip_forward, tr("Next episode"), model::playNext) }
-                            RoundButton(R.drawable.ic_subtitles, tr("Sound and subtitles"), { panel = true })
+                            model.next?.let { PlainButton(R.drawable.ic_skip_forward, tr("Next episode"), model::playNext) }
+                            PlainButton(R.drawable.ic_subtitles, tr("Sound and subtitles"), { open(Side.TRACKS) })
+                            ChapterButton(model) { open(Side.CHAPTERS) }
                         }
                     }
                 }
             }
         }
+        // A tap beside the panel closes it.
+        if (panel && !isTv) Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { panel = false } })
         AnimatedVisibility(panel, Modifier.align(Alignment.CenterEnd), fadeIn(), fadeOut()) {
-            TrackPanel(model, panel, Modifier.focusRequester(at(Place.PANEL))) { panel = false }
+            val first = Modifier.focusRequester(at(Place.PANEL))
+            when (side) {
+                Side.TRACKS -> TrackPanel(model, panel, first) { panel = false }
+                Side.CHAPTERS -> ChapterPanel(model, panel, first) { panel = false }
+            }
         }
-        if (panel && !isTv) {
-            // A tap beside the panel closes it.
-            Box(Modifier.fillMaxHeight().fillMaxWidth(0.5f).pointerInput(Unit) { detectTapGestures { panel = false } })
-        }
-        swipes?.let { SwipeSays(it, Modifier.padding(top = if (controls) 84.dp else 28.dp)) }
+        swipes?.let { SwipeSays(it, Modifier.padding(top = 20.dp)) }
+        JumpsSay(jumps)
+        SheetsAhead(model)
         if (shut) Locked(tries, Modifier.focusRequester(at(Place.LOCK)), onTry = { tries++ }, onUnlock = { locked = false; controls = true })
         Messages(core)
     }
 }
 
+/** Dark only where text stands. The rest of the picture stays as it is. */
 private val Scrim = Brush.verticalGradient(
-    0f to Color(0xB3000000), 0.3f to Color(0x33000000), 0.6f to Color(0x33000000), 1f to Color(0xCC000000),
+    0f to Color(0x99000000), 0.25f to Color.Transparent, 0.6f to Color.Transparent, 1f to Color(0xB3000000),
 )
 
-/** Behind something to choose that is drawn straight over the video. */
-private val OnVideo = Color(0xF01E1E21)
+/** Behind what is drawn straight over the video. */
+internal val OnVideo = Color(0x99000000)
+
+/** Longer for those who asked Android for more time, and for TalkBack. */
+@Composable
+private fun controlsStay(): Long =
+    LocalAccessibilityManager.current?.calculateRecommendedTimeoutMillis(CONTROLS_STAY, containsControls = true) ?: CONTROLS_STAY
 
 private inline fun once(held: Int, act: () -> Unit): Boolean {
     if (held == 0) act()
@@ -323,32 +404,62 @@ private class Keys {
     }
 }
 
+/** Only its icon, so that little of the video is covered. */
+@Composable
+private fun PlainButton(@DrawableRes icon: Int, description: String, onClick: () -> Unit, modifier: Modifier = Modifier, size: Dp = 44.dp) = Box(
+    modifier
+        .semantics {
+            role = Role.Button
+            contentDescription = description
+        }
+        .pressable(CircleShape, onClick)
+        .size(size),
+    Alignment.Center,
+) { Glyph(icon, Color.White, size * 0.45f) }
+
 /** One button for both, so it keeps the focus. */
 @Composable
-private fun PauseButton(model: PlayerModel, modifier: Modifier) {
+private fun PauseButton(model: PlayerModel, modifier: Modifier, size: Dp = 44.dp) {
     val (icon, name) = if (model.paused) R.drawable.ic_play_filled to tr("Play") else R.drawable.ic_pause to tr("Pause")
-    RoundButton(icon, name, model::togglePause, modifier)
+    PlainButton(icon, name, model::togglePause, modifier, size)
+}
+
+/** The chapter the video is in, if it has any. Pressed, it opens the list of them. */
+@Composable
+private fun ChapterButton(model: PlayerModel, onClick: () -> Unit) {
+    if (model.chapters.size < 2) return
+    val name = model.chapterAt(model.position)?.name ?: tr("Chapters")
+    Row(
+        Modifier
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                contentDescription = "${tr("Chapters")}: $name"
+            }
+            .pressable(CircleShape, onClick, grow = 1f).height(44.dp).padding(horizontal = 10.dp),
+        Arrangement.spacedBy(2.dp),
+        Alignment.CenterVertically,
+    ) {
+        Label(name, Modifier.weight(1f, fill = false), fonts.small, colors.textSecondary)
+        Glyph(R.drawable.ic_chevron_right, colors.text, 14.dp)
+    }
 }
 
 @Composable
-private fun BoxScope.TopLine(model: PlayerModel, onPanel: () -> Unit, onLock: () -> Unit) {
+private fun BoxScope.TopLine(model: PlayerModel, onLock: () -> Unit) {
     val playing = model.playing ?: return
+    val isTv = sizes.isTv
     Row(
         Modifier.align(Alignment.TopStart).fillMaxWidth().windowInsetsPadding(WindowInsets.displayCutout)
-            .padding(horizontal = sizes.sideMargin, vertical = if (sizes.isTv) 28.dp else 14.dp),
-        Arrangement.spacedBy(12.dp),
+            .padding(horizontal = if (isTv) sizes.sideMargin else 6.dp, vertical = if (isTv) 28.dp else 6.dp),
+        Arrangement.spacedBy(4.dp),
         Alignment.CenterVertically,
     ) {
-        if (!sizes.isTv) RoundButton(R.drawable.ic_arrow_left, tr("Back"), model::close)
+        if (!isTv) PlainButton(R.drawable.ic_arrow_left, tr("Back"), model::close)
         Column(Modifier.weight(1f)) {
-            Label(playing.title, style = if (sizes.isTv) fonts.title else fonts.section)
-            if (playing.subtitle.isNotEmpty()) Label(playing.subtitle, color = colors.textSecondary)
+            Label(playing.title, style = if (isTv) fonts.section else fonts.label)
+            if (playing.subtitle.isNotEmpty()) Label(playing.subtitle, style = fonts.small, color = colors.textSecondary)
         }
-        if (!sizes.isTv) {
-            model.next?.let { RoundButton(R.drawable.ic_skip_forward, tr("Next episode"), model::playNext) }
-            RoundButton(R.drawable.ic_lock, tr("Lock the screen"), onLock)
-            RoundButton(R.drawable.ic_subtitles, tr("Sound and subtitles"), onPanel)
-        }
+        if (!isTv) PlainButton(R.drawable.ic_lock, tr("Lock the screen"), onLock)
     }
 }
 
@@ -356,9 +467,10 @@ private fun BoxScope.TopLine(model: PlayerModel, onPanel: () -> Unit, onLock: ()
 @Composable
 private fun BoxScope.Locked(tries: Int, button: Modifier, onTry: () -> Unit, onUnlock: () -> Unit) {
     var shown by remember { mutableStateOf(true) }
+    val stay = controlsStay()
     LaunchedEffect(tries) {
         shown = true
-        delay(LOCK_STAYS)
+        delay(stay)
         shown = false
     }
     Box(
@@ -379,13 +491,13 @@ private fun BoxScope.Locked(tries: Int, button: Modifier, onTry: () -> Unit, onU
     val alpha by animateFloatAsState(if (shown) 1f else 0f, label = "unlock")
     PillButton(
         tr("Unlock"), { if (shown) onUnlock() else onTry() },
-        button.align(Alignment.BottomCenter).padding(bottom = 40.dp).alpha(alpha).background(OnVideo, CircleShape), R.drawable.ic_lock_open,
+        button.align(Alignment.BottomCenter).padding(bottom = 32.dp).alpha(alpha).background(OnVideo, CircleShape), R.drawable.ic_lock_open,
     )
 }
 
-/** Where the video is, and where a seek will go, with a picture of it. */
+/** Where the video is, and where a seek will go, with a picture of it. [way]: how far a swipe has gone. */
 @Composable
-private fun SeekBar(model: PlayerModel) {
+private fun SeekBar(model: PlayerModel, way: Long?) {
     val isTv = sizes.isTv
     val at = model.aim ?: model.position
     val duration = model.duration
@@ -394,22 +506,35 @@ private fun SeekBar(model: PlayerModel) {
     var width by remember { mutableIntStateOf(0) }
     var focused by remember { mutableStateOf(false) }
     val keys = remember { Keys() }
+    val parts = remember(model.chapters, duration) { barParts(model.chapters.map { it.startSecs }, duration) }
     Column {
         model.aim?.let { aim ->
-            val picture = remember(aim) { model.pictureAt(aim) } ?: return@let
+            val picture = remember(aim) { model.pictureAt(aim) }
             val shown = if (isTv) 224.dp else 168.dp
-            Box(
+            Column(
                 Modifier.offset {
                     val wide = shown.roundToPx()
                     IntOffset((part * width - wide / 2f).roundToInt().coerceIn(0, (width - wide).coerceAtLeast(0)), 0)
-                }.padding(bottom = 8.dp),
-            ) { SeekPreview(picture, Modifier.width(shown)) }
+                }.width(shown).padding(bottom = if (isTv) 8.dp else 0.dp),
+                Arrangement.spacedBy(6.dp),
+                Alignment.CenterHorizontally,
+            ) {
+                picture?.let { SeekPreview(it, Modifier.fillMaxWidth()) }
+                Column(
+                    Modifier.background(OnVideo, CardShape).padding(horizontal = 12.dp, vertical = 5.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Label(listOfNotNull(clock(aim), way?.let(::signed)).joinToString("  "), style = fonts.label)
+                    model.chapterAt(aim)?.takeIf { model.chapters.size > 1 }?.let { Label(it.name, style = fonts.small, color = colors.textSecondary) }
+                }
+            }
         }
         Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(14.dp), Alignment.CenterVertically) {
-            Label(clock(at), style = fonts.label)
+            // On a phone the times stand above the bar.
+            if (isTv) Label(clock(at), style = fonts.label)
             Box(
                 Modifier
                     .weight(1f)
+                    // Taller than it looks, for fingers.
                     .height(if (isTv) 28.dp else 40.dp)
                     .onSizeChanged { width = it.width }
                     .semantics {
@@ -426,12 +551,18 @@ private fun SeekBar(model: PlayerModel) {
                         awaitEachGesture {
                             fun aim(x: Float) = model.aimAt((x / size.width * model.duration).toLong())
                             val down = awaitFirstDown()
-                            aim(down.position.x)
-                            drag(down.id) {
-                                aim(it.position.x)
-                                it.consume()
+                            // The system may take the finger away.
+                            var finished = false
+                            try {
+                                aim(down.position.x)
+                                finished = drag(down.id) {
+                                    // Far from the bar it is called off. A swipe that leaves the app ends there too.
+                                    if (abs(it.position.y - size.height / 2f) < Away.toPx()) aim(it.position.x) else model.forgetAim()
+                                    it.consume()
+                                }
+                            } finally {
+                                if (finished) model.land() else model.forgetAim()
                             }
-                            model.land()
                         }
                     }
                     .onFocusChanged { focused = it.isFocused }
@@ -447,29 +578,69 @@ private fun SeekBar(model: PlayerModel) {
                     }
                     .focusable()
                     .drawBehind {
-                        val thick = (if (focused || model.aim != null) 6.dp else 4.dp).toPx()
-                        fun line(to: Float, color: Color) = drawRoundRect(
-                            color, Offset(0f, (size.height - thick) / 2), Size(size.width * to, thick), CornerRadius(thick / 2),
-                        )
+                        val large = focused || model.aim != null
+                        val thick = (if (large) 5.dp else 3.dp).toPx()
+                        val gap = if (parts.size > 1) 2.dp.toPx() else 0f
+                        fun line(to: Float, color: Color) = parts.forEach { (from, until) ->
+                            val end = minOf(to, until)
+                            if (end <= from) return@forEach
+                            val right = size.width * end - if (end == until && until < 1f) gap else 0f
+                            val left = size.width * from
+                            if (right > left) {
+                                drawRoundRect(color, Offset(left, (size.height - thick) / 2), Size(right - left, thick), CornerRadius(thick / 2))
+                            }
+                        }
                         line(1f, Color(0x4DFFFFFF))
                         line(loaded, Color(0x66FFFFFF))
                         line(part, Color.White)
-                        val knob = (if (focused || model.aim != null) 9.dp else 6.dp).toPx()
-                        drawCircle(Color.White, knob, Offset(size.width * part, size.height / 2))
+                        drawCircle(Color.White, (if (large) 8.dp else 5.dp).toPx(), Offset(size.width * part, size.height / 2))
                     },
             )
-            Label(clock(duration), style = fonts.label, color = colors.textSecondary)
+            if (isTv) Label(clock(duration), style = fonts.label, color = colors.textSecondary)
         }
     }
 }
+
+private val Away = 96.dp
+
+/** The parts of the time bar, one for each chapter, as shares of its length. */
+internal fun barParts(starts: List<Double>, duration: Long): List<Pair<Float, Float>> {
+    val inside = starts.map { (it * 1000 / duration).toFloat() }.filter { it > 0f && it < 1f }.distinct().sorted()
+    // With this many there would be more gaps than bar.
+    if (duration <= 0 || inside.size > MOST_PARTS) return listOf(0f to 1f)
+    return (listOf(0f) + inside + 1f).zipWithNext()
+}
+
+private const val MOST_PARTS = 60
+
+/** Loads the pictures for seeking around the present position, and soon the next, so a swipe already shows them. */
+@Composable
+private fun SheetsAhead(model: PlayerModel) {
+    val context = LocalContext.current
+    LaunchedEffect(model, model.complete) {
+        if (!model.complete) return@LaunchedEffect
+        fun sheet(check: Long) = model.pictureAt(check * SHEET_CHECK)?.sheet
+        snapshotFlow { model.position / SHEET_CHECK }.map { sheet(it) to sheet(it + SHEETS_LOOK) }.distinctUntilChanged().collect { (here, soon) ->
+            here?.let { SingletonImageLoader.get(context).enqueue(sheetRequest(context, it)) }
+            // A sheet takes much memory, so the next one waits on the disk.
+            if (soon != here) context.fetchAhead(soon)
+        }
+    }
+}
+
+private const val SHEET_CHECK = 10_000L
+
+/** So many checks ahead. */
+private const val SHEETS_LOOK = 3
+
+private fun sheetRequest(context: Context, sheet: String) = ImageRequest.Builder(context).data(sheet).size(PictureSize.ORIGINAL).build()
 
 /** One picture out of a sheet of many. */
 @Composable
 private fun SeekPreview(picture: SeekPicture, modifier: Modifier) {
     val context = LocalContext.current
     val sheet by produceState<Pair<String, Bitmap>?>(null, picture.sheet) {
-        val request = ImageRequest.Builder(context).data(picture.sheet).size(PictureSize.ORIGINAL).build()
-        val image = SingletonImageLoader.get(context).execute(request).image as? BitmapImage
+        val image = SingletonImageLoader.get(context).execute(sheetRequest(context, picture.sheet)).image as? BitmapImage
         value = image?.let { picture.sheet to it.bitmap }
     }
     val (width, height) = picture.width.toInt() to picture.height.toInt()
@@ -488,22 +659,53 @@ private fun SeekPreview(picture: SeekPicture, modifier: Modifier) {
 
 /** Something to skip, or the next episode. */
 @Composable
-private fun Offer(model: PlayerModel, cue: PlayCue, modifier: Modifier) = when (cue) {
-    is PlayCue.Skip -> PillButton(cue.label, { model.goTo(cue.toSecs) }, modifier, R.drawable.ic_skip_forward, filled = true)
-    is PlayCue.Skipped -> Box(Modifier.background(OnVideo, CircleShape)) {
-        PillButton("${cue.label} • ${tr("Watch it")}", { model.goTo(cue.backToSecs) }, modifier, R.drawable.ic_rotate_ccw)
+private fun Offer(model: PlayerModel, cue: PlayCue, modifier: Modifier) = Row(
+    Modifier.background(OnVideo, CircleShape), verticalAlignment = Alignment.CenterVertically,
+) {
+    when (cue) {
+        is PlayCue.Skip -> PillButton(cue.label, { model.pass(cue.toSecs) }, modifier, R.drawable.ic_skip_forward)
+        is PlayCue.Skipped -> PillButton("${cue.label} • ${tr("Watch it")}", { model.goTo(cue.backToSecs) }, modifier, R.drawable.ic_rotate_ccw)
+        is PlayCue.UpNext -> {
+            val name = cue.startsIn?.let { trf("Next episode in {} s", ceil(it).toInt()) } ?: tr("Next episode")
+            PillButton(name, model::playNext, modifier, R.drawable.ic_skip_forward)
+            PlainButton(R.drawable.ic_x, tr("Not now"), model::stay)
+        }
     }
-    is PlayCue.UpNext -> Column(
-        Modifier.widthIn(max = 380.dp).background(OnVideo, CardShape).border(1.dp, colors.border, CardShape).padding(16.dp),
-        Arrangement.spacedBy(4.dp),
-    ) {
-        Label(
-            cue.startsIn?.let { trf("Next episode in {} s", ceil(it).toInt()) } ?: tr("Next episode"),
-            style = fonts.small, color = colors.textSecondary)
-        model.next?.let { Label(it.title, style = fonts.section) }
-        Row(Modifier.offset(x = (-3).dp).padding(top = 6.dp), Arrangement.spacedBy(4.dp)) {
-            PillButton(tr("Play now"), model::playNext, modifier, R.drawable.ic_play_filled, filled = true)
-            PillButton(tr("Not now"), model::stay)
+}
+
+/** A list at the side of the video. */
+@Composable
+private fun SidePanel(open: Boolean, state: LazyListState = rememberLazyListState(), lines: LazyListScope.() -> Unit) = LazyColumn(
+    Modifier
+        .fillMaxHeight()
+        .width(if (sizes.isTv) 380.dp else 320.dp)
+        .background(Color(0xE617171A))
+        .windowInsetsPadding(WindowInsets.displayCutout)
+        // The arrows stay inside. Closing it gives the focus back while it is still fading out.
+        .focusProperties { onExit = { if (open) cancelFocusChange() } }
+        .focusGroup(),
+    state,
+    contentPadding = PaddingValues(horizontal = 14.dp, vertical = if (sizes.isTv) 28.dp else 10.dp),
+    content = lines,
+)
+
+private fun LazyListScope.heading(text: String) = item(text) {
+    Label(text, Modifier.padding(start = 12.dp, top = 14.dp, bottom = 6.dp), fonts.label, colors.textMuted)
+}
+
+@Composable
+private fun ChapterPanel(model: PlayerModel, open: Boolean, first: Modifier, onClose: () -> Unit) {
+    val chapters = model.chapters
+    val now by remember(chapters) { derivedStateOf { chapters.indexOf(model.chapterAt(model.position)) } }
+    // It opens at the chapter that is playing, which then stays the one with the focus.
+    val start = remember { now.coerceAtLeast(0) }
+    SidePanel(open, rememberLazyListState(start)) {
+        heading(tr("Chapters"))
+        itemsIndexed(chapters) { i, it ->
+            Line(it.name, i == now, if (i == start) first else Modifier, clock((it.startSecs * 1000).toLong())) {
+                onClose()
+                model.goTo(it.startSecs)
+            }
         }
     }
 }
@@ -516,20 +718,7 @@ private fun TrackPanel(model: PlayerModel, open: Boolean, first: Modifier, onClo
         onClose()
         model.pick(audio, subtitle, drawn)
     }
-    fun LazyListScope.heading(text: String) = item(text) {
-        Label(text, Modifier.padding(start = 12.dp, top = 14.dp, bottom = 6.dp), fonts.label, colors.textMuted)
-    }
-    LazyColumn(
-        Modifier
-            .fillMaxHeight()
-            .width(if (sizes.isTv) 380.dp else 340.dp)
-            .background(Color(0xF517171A))
-            .windowInsetsPadding(WindowInsets.displayCutout)
-            // The arrows stay inside. Closing it gives the focus back while it is still fading out.
-            .focusProperties { onExit = { if (open) cancelFocusChange() } }
-            .focusGroup(),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = if (sizes.isTv) 28.dp else 10.dp),
-    ) {
+    SidePanel(open) {
         if (playing.audio.isNotEmpty()) heading(tr("Sound"))
         items(playing.audio, { "sound/${it.index}" }) {
             val chosen = it.index == stream.audio
@@ -552,14 +741,15 @@ private fun TrackPanel(model: PlayerModel, open: Boolean, first: Modifier, onClo
 }
 
 @Composable
-private fun Line(name: String, chosen: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) = Row(
+private fun Line(name: String, chosen: Boolean, modifier: Modifier = Modifier, detail: String = "", onClick: () -> Unit) = Row(
     modifier.semantics { selected = chosen }.pressable(CardShape, onClick, grow = 1f).fillMaxWidth().heightIn(min = 44.dp)
         .padding(horizontal = 12.dp, vertical = 6.dp),
     Arrangement.spacedBy(12.dp),
     Alignment.CenterVertically,
 ) {
     Box(Modifier.size(18.dp)) { if (chosen) Glyph(R.drawable.ic_check, colors.text) }
-    Label(name, style = fonts.label, color = if (chosen) colors.text else colors.textSecondary, lines = 2)
+    Label(name, Modifier.weight(1f), fonts.label, if (chosen) colors.text else colors.textSecondary, 2)
+    if (detail.isNotEmpty()) Label(detail, style = fonts.small, color = colors.textMuted)
 }
 
 internal fun clock(millis: Long): String {

@@ -860,23 +860,43 @@ Everything else in 0.9.7 came to Android on 2026-12-22, see §24.
 A real phone and a real library showed that §6 leaned too much on the server. The phone had no decoder for AC3, E-AC3, DTS or TrueHD. The server's account may not convert, or the server can't. Then most films didn't play: 335 of 445 were refused, for their sound alone.
 
 - **The app decodes these sounds itself**, with FFmpeg's decoders (LGPL, sound only) behind Media3's own extension. It prefers the device's decoder where there is one. See `android/ffmpeg/README.md`. GPL builds, such as the ready-made ones, don't fit the app's licence.
-- **Two-layer Dolby Vision (profile 7, from discs)** plays as the HDR10 in its first layer. Media3 gives up on it, so `FirstLayers.kt` renames the track.
+- **Two-layer Dolby Vision (profile 7, from discs)** plays as the HDR10 in its first layer. Media3 gives up on it, so `FileReaders.kt` renames the track.
 - **No bitrate limit.** It was 120 Mbit/s, and 4K discs go to 150.
 - **DVD subtitles** are read from the file. When the subtitles that the settings ask for can only be drawn by the server, and it doesn't, the film plays without them and a message says so.
 - **The size setting** also counts for styled (ASS) subtitles, as on the desktop.
 - **Messages** are shown by the screen in front. The page under the player could take them while the player opened.
 
-With that, the phone can play 423 of the 445 films. **Not playable without a server that converts:** VC-1, 10-bit H.264, HEVC 4:2:2 and 4:4:4, Dolby Vision profile 5 on a screen without it, Xvid with B-frames (Android's decoder stops), and `.m2ts` files, whose packets Media3 doesn't know.
+See §27 for how much of a real library opens. **Not playable without a server that converts:** VC-1, 10-bit H.264, HEVC 4:2:2 and 4:4:4, Dolby Vision profile 5 on a screen without it, Xvid with B-frames (Android's decoder stops), and `.m2ts` files, whose packets Media3 doesn't know.
 
 ## 26. Swipes and a lock on the phone
 
 On a touch screen the player also takes swipes over the video (`player/Swipes.kt`):
 
-- **Sideways seeks.** Slowly it is precise, about a minute and a half over the whole screen. The faster the finger, the further each bit of the way goes. The video jumps when the finger lets go.
+- **Sideways seeks.** How far depends on the way the finger went, not on its speed: a short way is precise, and the whole screen goes 3 to 15 minutes, by the length of the video. Going back the same way takes it back, and near the start it is called off. The video jumps when the finger lets go.
 - **Up and down on the left** changes the brightness, only in the player. The phone's own brightness comes back when it closes.
 - **Up and down on the right** changes the phone's media volume.
 - **The outer 32 dp** belong to the system: its bars, and going back.
 
-**The lock button** at the top right shuts everything off, the back button too. A tap then only shows "Unlock" for three seconds. When the video fails, the lock opens by itself, so the message can be answered.
+**The lock button** at the top right shuts everything off, the back button too, and keeps the screen the way it is turned. A tap then only shows "Unlock" for three seconds. When the video fails, the lock opens by itself, so the message can be answered.
 
 A video whose length isn't known can't be sought in any more. It went back to its start, with every way to seek.
+
+## 27. After the first days on a phone
+
+**The player shows less.** Icons without circles, one thin bar, and shade only at the top and bottom. The controls go after three seconds. Offers ("Skip intro", "Next episode in 9 s") are small and in the corner. Swipes and double taps show only what they change.
+
+- **Double taps** go 10 seconds, and each further tap adds 10. The sum stands on that side.
+- **For TalkBack** the video itself can show the controls and jump 10 seconds either way.
+- **Chapters** are gaps in the bar. The current one has its name by the bar, and pressing that opens the list.
+- **Seeking** shows the picture, the time, how far it is and the chapter. Letting go far above the bar calls it off.
+- **Picture-in-picture:** leaving a playing video for the home screen keeps it in a small window (Android 8 and later, not on a TV). Playing something else ends it, and so does another profile, also one for a linked server.
+
+**Skipping without Intro Skipper.** When the server has no marks for an episode, chapters named like "Intro" or "Credits" stand in for them (`chapters.rs`, on the desktop too). Credits only count when no more of the story follows, since the next episode starts during them. Films are left alone. With neither, the next episode is offered in the last 25 seconds, as before. An intro at 0:00 is skipped too: marks that arrive after the start count as a fresh start, as on the desktop. What the viewer goes to themselves plays: an intro only offers its button then, and a preview after the credits runs to its end before the next episode starts. The app tells the core where they went (`went_to`), since choosing the intro and skipping the recap before it lead to the same place. Nothing moves by itself while the video is paused or someone is seeking.
+
+**MKV files with packed tracks.** MKVToolNix packs picture subtitles with zlib unless told not to, and Media3 refuses the whole file for it. `PackedTracks.kt` unpacks them. A subtitle that can't be unpacked is left out; for picture or sound the player falls back as with any file it can't play. A survey of 947 files opened 837 before and 926 now. Opening isn't playing: the phone still needs a decoder for the picture (§25). Of the other 21, 18 are raw Blu-ray streams (`.ts` and `.m2ts` with 192-byte packets), two are damaged, and one has 183 MB of attachments before the film and starts very late.
+
+**Card size** counts everywhere, not only on Home. Phones start at 130 %, TVs and the desktop at 100 %.
+
+**Settings** are in groups. Home's rows are dragged by a handle. With a remote, press the handle, move with up and down, and press again; the row says so meanwhile.
+
+**What is loaded early:** pictures one screen ahead in every list of titles, episodes and people, the next Spotlight picture, the seek pictures for the next half minute, and with the start of a video its marks, its chapters and which episode comes next. That episode's video isn't, and starts after about two seconds. Loading it would open a second play session on the server, often for nothing.

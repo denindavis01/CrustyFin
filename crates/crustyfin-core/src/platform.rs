@@ -55,6 +55,8 @@ pub struct CorePlatform {
     /// Which addresses may be contacted; `None`, as on the desktop, leaves it to the redirect rules
     /// of each client.
     pub host_policy: Option<Arc<HostPolicy>>,
+    /// How big cards are until someone chooses, in percent of their usual size.
+    pub card_pct: u8,
 }
 
 impl CorePlatform {
@@ -63,6 +65,7 @@ impl CorePlatform {
             identity: ClientIdentity::desktop(version),
             sqlite_mmap_bytes: 256 * 1024 * 1024,
             host_policy: None,
+            card_pct: crate::models::HOME_CARD_PCT_DEFAULT,
         }
     }
 }

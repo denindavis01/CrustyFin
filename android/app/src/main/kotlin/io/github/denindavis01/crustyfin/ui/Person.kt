@@ -19,7 +19,6 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -89,11 +88,12 @@ fun PersonScreen(model: PersonModel) {
     val about = page?.about.orEmpty()
     val body: @Composable () -> Unit = {
         LazyVerticalGrid(
-            GridCells.Adaptive(if (sizes.isTv) sizes.poster else 104.dp),
-            Modifier.fillMaxSize(), rememberLazyGridState(),
-            PaddingValues(start = sizes.sideMargin, end = sizes.sideMargin, bottom = 32.dp),
+            GridCells.Adaptive(sizes.gridPoster),
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = sizes.sideMargin, end = sizes.sideMargin, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
             horizontalArrangement = Arrangement.spacedBy(sizes.gap),
+            cacheWindow = Ahead,
         ) {
             item("header", { GridItemSpan(maxLineSpan) }) { PersonHeader(model, focus) }
             if (page == null) {

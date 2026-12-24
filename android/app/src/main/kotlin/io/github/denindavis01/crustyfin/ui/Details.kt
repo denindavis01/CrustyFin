@@ -1,5 +1,6 @@
 package io.github.denindavis01.crustyfin.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -131,6 +132,7 @@ class DetailsModel(private val core: AppCore, private val key: ItemKey, private 
     fun setFavorite(favorite: Boolean) = page?.card?.key?.let { core.act { setFavorite(it, favorite) } }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DetailsScreen(model: DetailsModel) {
     val navigator = LocalNavigator.current
@@ -148,7 +150,10 @@ fun DetailsScreen(model: DetailsModel) {
         // On a TV the picture stays behind the page; on a phone it scrolls away with the title.
         if (sizes.isTv) Backdrop(art, Modifier.fillMaxSize())
         val list = rememberLazyListState()
-        LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 40.dp), verticalArrangement = Arrangement.spacedBy(sizes.rowGap)) {
+        LazyColumn(
+            Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 40.dp), verticalArrangement = Arrangement.spacedBy(sizes.rowGap),
+            cacheWindow = Ahead,
+        ) {
             item("title") {
                 val window = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
                 Box(Modifier.fillMaxWidth()) {
@@ -304,11 +309,14 @@ private fun EpisodeLine(episode: Episode, navigator: Navigator) = Row(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Cast(people: List<Person>, focus: FocusKeeper) = Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
     val navigator = LocalNavigator.current
     Label(tr("Cast"), Modifier.padding(horizontal = sizes.sideMargin), fonts.section)
-    LazyRow(contentPadding = PaddingValues(horizontal = sizes.sideMargin), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = sizes.sideMargin), horizontalArrangement = Arrangement.spacedBy(14.dp), cacheWindow = Ahead,
+    ) {
         itemsIndexed(people.take(MOST_CAST)) { i, person ->
             Column(
                 Modifier.keepsFocus(focus, "person/$i").pressable(CardShape, dropUnlessResumed { navigator.open(person) }).width(84.dp)

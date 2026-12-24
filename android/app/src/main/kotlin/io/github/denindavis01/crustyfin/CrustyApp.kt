@@ -12,9 +12,11 @@ import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import io.github.denindavis01.crustyfin.core.CoreConfig
+import io.github.denindavis01.crustyfin.core.CoreEvent
 import io.github.denindavis01.crustyfin.core.CrustyCore
 import io.github.denindavis01.crustyfin.core.CrustyCoreInterface
 import io.github.denindavis01.crustyfin.player.PlayOrder
+import io.github.denindavis01.crustyfin.player.PlayerModel
 import java.util.Locale
 import java.util.UUID
 import kotlin.random.Random
@@ -80,11 +82,19 @@ class Graph(app: Application) {
 
     /** Opening reads the disk, so it happens in the background. */
     val core: Deferred<CrustyCoreInterface> = scope.async(Dispatchers.IO) {
-        CrustyCore.open(app.coreConfig(), DeviceKeys(), events)
+        CrustyCore.open(app.coreConfig(isTv), DeviceKeys(), events)
     }
 
     /** What the player is being opened for. */
     var order: PlayOrder? = null
+
+    /** The last player opened. It may still play in its small window when another title is chosen. */
+    var player: PlayerModel? = null
+
+    init {
+        // What still plays belongs to the profile that was signed in, and would go on with the new one's sign-in.
+        scope.launch { events.changes.collect { if (it == CoreEvent.AccountChanged || it == CoreEvent.SessionExpired) player?.close() } }
+    }
 
     val http = httpClient { if (core.isCompleted && !core.isCancelled) core.getCompleted() else null }
 
@@ -93,10 +103,11 @@ class Graph(app: Application) {
     }
 }
 
-private fun Context.coreConfig() = CoreConfig(
+private fun Context.coreConfig(isTv: Boolean) = CoreConfig(
     dataDir = noBackupFilesDir.resolve("core").path,
     appVersion = BuildConfig.VERSION_NAME,
     deviceName = deviceName(),
+    isTv = isTv,
     language = Locale.getDefault().language,
     installSeed = UUID.randomUUID().toString(),
     launchSeed = Random.nextULong(),

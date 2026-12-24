@@ -35,6 +35,7 @@ import io.github.denindavis01.crustyfin.ui.StartColors
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import org.junit.After
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -246,6 +247,8 @@ class FocusTest {
     }
 
     @Test fun aLibraryKeepsTheFocusWhenItsLastTitleGoes() {
+        // An upright phone has two side by side, and this needs three.
+        assumeTrue(rule.activity.resources.configuration.screenWidthDp >= 600)
         rule.runOnIdle {
             repeat(17) { core.movies.removeAt(core.movies.lastIndex) }
             core.change()

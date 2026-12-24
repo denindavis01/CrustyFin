@@ -91,7 +91,7 @@ class ExoEngine(private val context: Context, http: OkHttpClient) : VideoEngine,
     override var listener: VideoEngine.Listener? = null
     // What the device can't decode itself, android/ffmpeg does.
     private val player = ExoPlayer.Builder(context, DefaultRenderersFactory(context).setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON))
-        .setMediaSourceFactory(DefaultMediaSourceFactory(OkHttpDataSource.Factory(http), FirstLayers()))
+        .setMediaSourceFactory(DefaultMediaSourceFactory(OkHttpDataSource.Factory(http), FileReaders()))
         .setLoadControl(DefaultLoadControl.Builder().setTargetBufferBytes(context.bufferBytes()).build())
         .setAudioAttributes(
             AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
@@ -106,7 +106,8 @@ class ExoEngine(private val context: Context, http: OkHttpClient) : VideoEngine,
         .build()
     private var playing: NowPlaying? = null
     private var stream: PlayStream? = null
-    private var shape by mutableFloatStateOf(16f / 9f)
+    override var shape by mutableFloatStateOf(16f / 9f)
+        private set
     private var cues by mutableStateOf(emptyList<Cue>())
 
     private var textFailures = 0

@@ -298,7 +298,7 @@ class ModelTest {
 
     @Test fun `values go into a text in order`() {
         assertEquals("3 of 10", trf("{} of {}", 3, 10))
-        assertEquals("Move {} up", trf("Move {} up", "{}"))
+        assertEquals("a {} b", trf("a {} {}", "{}", "b"))
         assertEquals("a and ", trf("{} and {}", "a"))
     }
 

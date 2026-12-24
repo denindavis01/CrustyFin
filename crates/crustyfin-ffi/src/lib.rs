@@ -19,7 +19,9 @@ use crustyfin_core::jellyfin::{
     HttpStatusError, JellyfinService, is_unauthorized, user_facing_error,
 };
 use crustyfin_core::library::{collect_sorted_genres_uncached, filter_and_sort_catalog_uncached};
-use crustyfin_core::models::{HomeSectionConfig, HomeSectionKind, built_in_theme_presets};
+use crustyfin_core::models::{
+    HOME_CARD_PCT_DEFAULT, HOME_CARD_PCT_MAX, HomeSectionConfig, HomeSectionKind, built_in_theme_presets,
+};
 use crustyfin_core::normalizer::{build_user_avatar_url, set_client_device_id, strip_url_api_key};
 use crustyfin_core::secrets::SecretStore;
 use crustyfin_core::store::{self, LibraryStore};
@@ -124,6 +126,7 @@ pub struct CoreConfig {
     pub app_version: String,
     /// What the server's device list calls this device.
     pub device_name: String,
+    pub is_tv: bool,
     /// The code of the language the device is set to, as "fr".
     pub language: String,
     /// Anything unique to this installation; the first start makes the device id from it.
@@ -232,6 +235,12 @@ impl CrustyCore {
                 0
             },
             host_policy: Some(policy.clone()),
+            // A phone is held close, but its screen is small.
+            card_pct: if config.is_tv {
+                HOME_CARD_PCT_DEFAULT
+            } else {
+                HOME_CARD_PCT_MAX
+            },
         });
 
         let secrets: Arc<dyn SecretStore> = Arc::new(DeviceSecrets(keys));
@@ -495,7 +504,6 @@ impl CrustyCore {
                 let mut home = Home {
                     spotlight: Vec::new(),
                     rows: Vec::new(),
-                    card_scale: settings.card_percent as f32 / 100.0,
                     loading,
                 };
                 for section in settings.sections.into_iter().filter(|s| s.enabled) {

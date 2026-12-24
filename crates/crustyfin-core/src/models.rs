@@ -531,6 +531,10 @@ pub const UP_NEXT_LEAD_SECS: f64 = 25.0;
 /// Seconds of credits that play, with a countdown, before the next episode starts.
 pub const UP_NEXT_CREDITS_COUNTDOWN_SECS: f64 = 15.0;
 
+/// Who goes to a place this close before a part means that part: the server's mark and the chapter
+/// for it can begin a little apart.
+pub const CHOSEN_LEAD_SECS: f64 = 3.0;
+
 /// When the "Up next" card shows during an item, and when its countdown starts the next episode.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UpNextWindow {
@@ -1956,15 +1960,16 @@ fn default_hero_height_pct() -> u8 {
 /// How big Home's row cards are, as a percentage of their usual size.
 pub const HOME_CARD_PCT_MIN: u8 = 50;
 pub const HOME_CARD_PCT_MAX: u8 = 130;
+/// The desktop's; see [`crate::CorePlatform::card_pct`].
 pub const HOME_CARD_PCT_DEFAULT: u8 = 100;
 
 fn default_home_card_pct() -> u8 {
-    HOME_CARD_PCT_DEFAULT
+    crate::platform().card_pct
 }
 
 pub fn normalize_home_card_pct(pct: u8) -> u8 {
     if pct == 0 {
-        HOME_CARD_PCT_DEFAULT
+        default_home_card_pct()
     } else {
         pct.clamp(HOME_CARD_PCT_MIN, HOME_CARD_PCT_MAX)
     }
@@ -2057,7 +2062,7 @@ impl Default for UserHomePreferences {
             hidden_nav_views: Vec::new(),
             nav_view_order: Vec::new(),
             shows_next_up: true,
-            home_card_size_pct: HOME_CARD_PCT_DEFAULT,
+            home_card_size_pct: default_home_card_pct(),
             home_hover_info: false,
         }
     }

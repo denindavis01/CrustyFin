@@ -38,6 +38,7 @@
             android:exported="false"
             android:launchMode="singleTop"
             android:screenOrientation="userLandscape"
+            android:supportsPictureInPicture="true"
             android:theme="@style/Theme.CrustyFin.Player"
             tools:ignore="DiscouragedApi" />
     </application>

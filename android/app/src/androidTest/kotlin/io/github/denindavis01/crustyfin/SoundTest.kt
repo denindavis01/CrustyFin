@@ -34,15 +34,17 @@ import org.junit.Test
  */
 private val Tones = listOf(400, 600, 800, 60, 1000, 1200)
 
-@OptIn(UnstableApi::class)
-class SoundTest {
-    private val test = InstrumentationRegistry.getInstrumentation()
-
-    /** The test's own files. Its context alone won't do, as it has no application. */
-    private val samples = object : ContextWrapper(test.targetContext) {
+/** The test's own files. Its context alone won't do, as it has no application. */
+internal fun samples(): Context = InstrumentationRegistry.getInstrumentation().let { test ->
+    object : ContextWrapper(test.targetContext) {
         override fun getApplicationContext() = this
         override fun getAssets() = test.context.assets
     }
+}
+
+@OptIn(UnstableApi::class)
+class SoundTest {
+    private val test = InstrumentationRegistry.getInstrumentation()
 
     private class Heard : TeeAudioProcessor.AudioBufferSink {
         var channels = 0
@@ -81,7 +83,7 @@ class SoundTest {
                     DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(TeeAudioProcessor(heard))).build()
             }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
             player = ExoPlayer.Builder(test.targetContext, renderers)
-                .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(samples))).build()
+                .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(samples()))).build()
             player.addAnalyticsListener(object : AnalyticsListener {
                 override fun onAudioDecoderInitialized(
                     time: AnalyticsListener.EventTime, decoderName: String, initializedTimestampMs: Long, initializationDurationMs: Long,

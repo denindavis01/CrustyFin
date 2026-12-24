@@ -5,6 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 use anyhow::{Context as _, ensure};
 
 use super::{Epoch, ItemRef, LibraryStore, State};
+use crate::chapters::{self, Chapter};
 use crate::cues::{Cues, Moment};
 use crate::federation;
 use crate::i18n::tr;
@@ -63,6 +64,7 @@ pub struct Playback {
     now: Mutex<Now>,
     cues: Mutex<Cues>,
     next: Mutex<Option<MediaItem>>,
+    chapters: Mutex<Vec<Chapter>>,
     without_subtitle: bool,
 }
 
@@ -201,6 +203,7 @@ impl LibraryStore {
             }),
             cues: Mutex::new(cues),
             next: Mutex::default(),
+            chapters: Mutex::default(),
             without_subtitle,
             item,
         })
@@ -446,9 +449,13 @@ impl Playback {
     /// The server marks the copy it played as watched. The others follow, as the profile's
     /// settings say.
     async fn mark_other_copies(&self) {
-        let (pool, _) = self.store.pool();
+        let (pool, generation) = self.store.pool();
         let targets = {
             let st = self.store.lock();
+            // Another profile may have signed in since. These would be its copies.
+            if generation != self.generation || st.generation != self.generation {
+                return;
+            }
             let cross_server = st.members.len() > 1 && st.links.sync_watched;
             let card = st.full_card(&self.card);
             pool.write_targets(card, &self.server_id, &self.item.id, cross_server, true)
@@ -468,26 +475,39 @@ impl Playback {
         });
     }
 
-    /// Load what the player shows besides the video: the parts to skip and the next episode.
-    /// Call it once playback has begun, so the video comes first. Returns the pictures for
-    /// seeking, if the server has them.
+    /// Load the chapters and the parts to skip.
+    pub async fn load_chapters(&self) {
+        let jf = &self.store.0.jf;
+        let (url, token) = (&self.session.server_url, &self.session.token);
+        let (segments, chapters) = tokio::join!(
+            jf.fetch_media_segments(url, &self.item.id, token),
+            jf.fetch_chapters(url, &self.session.user_id, &self.source.id, token),
+        );
+        let mut segments = noted(segments, "the parts to skip").unwrap_or_default();
+        let (chapters, duration) = noted(chapters, "the chapters").unwrap_or_default();
+        if self.item.series_id.is_some() {
+            // Another copy of the episode can be longer or shorter.
+            let duration =
+                duration.unwrap_or(self.item.total_duration_seconds.unwrap_or(0) as f64);
+            chapters::add_skips(&mut segments, &chapters, duration);
+        }
+        *locked(&self.chapters) = chapters;
+        locked(&self.cues).know(segments);
+    }
+
+    /// Load the next episode. Returns the pictures for seeking, if the server has them.
     pub async fn load_extras(&self) -> Option<TrickplayInfo> {
         let jf = &self.store.0.jf;
         let (url, token) = (&self.session.server_url, &self.session.token);
         let (id, source) = (&self.item.id, Some(self.source.id.as_str()));
         let user = &self.session.user_id;
-        let (segments, pictures, next) = tokio::join!(
-            jf.fetch_media_segments(url, id, token),
-            jf.fetch_trickplay_info(url, user, id, source, PREVIEW_WIDTH, token),
-            self.find_next(),
-        );
-        {
-            let mut cues = locked(&self.cues);
-            cues.segments = noted(segments, "the parts to skip").unwrap_or_default();
-            let next = noted(next, "the next episode").flatten();
-            cues.has_next = next.is_some();
+        let next = async {
+            let next = noted(self.find_next().await, "the next episode").flatten();
+            locked(&self.cues).has_next = next.is_some();
             *locked(&self.next) = next;
-        }
+        };
+        let pictures = jf.fetch_trickplay_info(url, user, id, source, PREVIEW_WIDTH, token);
+        let (_, pictures) = tokio::join!(next, pictures);
         noted(pictures, "the seek pictures").flatten()
     }
 
@@ -536,6 +556,11 @@ impl Playback {
         Ok(next_episode_after(server, id, &current, Some(&following)).cloned())
     }
 
+    /// The chapters, once [`Self::load_chapters`] found them.
+    pub fn chapters(&self) -> Vec<Chapter> {
+        locked(&self.chapters).clone()
+    }
+
     /// The episode after this one, once [`Self::load_extras`] found it.
     pub fn next(&self) -> Option<MediaItem> {
         locked(&self.next).clone()
@@ -561,8 +586,13 @@ impl Playback {
     }
 
     /// What to show and do at `position_secs`. Ask a few times a second.
-    pub fn moment(&self, position_secs: f64, duration_secs: f64) -> Moment {
-        locked(&self.cues).at(position_secs, duration_secs)
+    pub fn moment(&self, position_secs: f64, duration_secs: f64, may_move: bool) -> Moment {
+        locked(&self.cues).at(position_secs, duration_secs, may_move)
+    }
+
+    /// The viewer went here, other than by skipping a part.
+    pub fn went_to(&self, position_secs: f64) {
+        locked(&self.cues).went_to(position_secs);
     }
 
     /// Don't go on to the next episode.

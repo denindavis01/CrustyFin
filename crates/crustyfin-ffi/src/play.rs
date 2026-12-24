@@ -162,6 +162,13 @@ pub struct SeekPicture {
     pub height: u32,
 }
 
+/// Where a part of the title begins.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct PlayChapter {
+    pub name: String,
+    pub start_secs: f64,
+}
+
 /// One title being played, until [`Self::stop`].
 #[derive(uniffi::Object)]
 pub struct Playback {
@@ -319,7 +326,16 @@ impl Playback {
         .await
     }
 
-    /// Load the parts to skip, the seek pictures and the next episode, once the video plays.
+    /// Load the chapters and the parts to skip.
+    pub async fn load_chapters(self: Arc<Self>) -> Result<()> {
+        run(async move {
+            self.playing.load_chapters().await;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Load the seek pictures and the next episode.
     pub async fn load_extras(self: Arc<Self>) -> Result<()> {
         run(async move {
             let pictures = self.playing.load_extras().await;
@@ -343,6 +359,16 @@ impl Playback {
         })
     }
 
+    /// The chapters, once they are loaded.
+    pub fn chapters(&self) -> Vec<PlayChapter> {
+        let chapters = self.playing.chapters().into_iter();
+        let chapters = chapters.map(|c| PlayChapter {
+            name: c.name,
+            start_secs: c.start_secs,
+        });
+        chapters.collect()
+    }
+
     /// The episode after this one, once the extras are loaded.
     pub fn next_episode(&self) -> Option<Card> {
         let next = self.playing.next()?;
@@ -354,9 +380,10 @@ impl Playback {
         run(async move { Ok(Playback::new(store, playing.play_next().await?)) }).await
     }
 
-    /// Ask a few times a second while it plays.
-    pub fn moment(&self, position_secs: f64, duration_secs: f64) -> PlayMoment {
-        let now = self.playing.moment(position_secs, duration_secs);
+    /// Ask a few times a second. `may_move` is false while it is paused or the viewer is seeking,
+    /// when nothing happens by itself.
+    pub fn moment(&self, position_secs: f64, duration_secs: f64, may_move: bool) -> PlayMoment {
+        let now = self.playing.moment(position_secs, duration_secs, may_move);
         PlayMoment {
             cue: now.cue.map(|cue| match cue {
                 Cue::Skip {
@@ -377,6 +404,11 @@ impl Playback {
             seek_to: now.seek_to,
             play_next: now.play_next,
         }
+    }
+
+    /// The viewer went here, other than by skipping a part.
+    pub fn went_to(&self, position_secs: f64) {
+        self.playing.went_to(position_secs);
     }
 
     /// Don't go on to the next episode.

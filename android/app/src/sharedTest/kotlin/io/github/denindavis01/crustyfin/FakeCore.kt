@@ -90,7 +90,7 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
             CardRow(HomeSection.CONTINUE_WATCHING, "Continue Watching", watching.toList()),
             CardRow(HomeSection.RECENT_MOVIES, "Recently Added Movies", movies.take(20)),
         ).filter { it.cards.isNotEmpty() },
-        cardScale = 1f, loading = false,
+        loading = false,
     )
 
     override suspend fun library(query: LibraryQuery, offset: UInt, limit: UInt): LibraryPart? {
