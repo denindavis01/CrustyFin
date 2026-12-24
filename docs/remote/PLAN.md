@@ -1,6 +1,6 @@
 # The phone as a remote: plan
 
-Status: revision 4, after three council rounds (Claude Fable 7.5, 8.5, 9.0; GPT Astra 6.7, 7.6, 8.2; Gemini was out of usage). §12 lists what changed. Nothing is built. Written on `feat/remote-control`, which starts from `android/port` at `6c0bb7b`. File and line numbers are from that commit.
+Status: ready to build from, after four council rounds. Claude Fable: 7.5, 8.5, 9.0, 9.2, satisfied. GPT Astra: 6.7, 7.6, 8.2, not satisfied, then out of usage before it could review the fixes for its last findings; Fable checked those. Gemini was out of usage throughout. §12 lists what changed. Nothing is built. Written on `feat/remote-control`, which starts from `android/port` at `6c0bb7b`. File and line numbers are from that commit.
 
 ## 1. Goal and scope
 
@@ -154,7 +154,7 @@ pub enum RemoteAction {
 3. **`Play` is refused** while an external player is being started or is open, and when libmpv is missing. It's checked before anything that plays is touched, when the command comes and again right before playing. The count of external players belongs to the device, not to the profile. Nothing opens on the PC; the phone says that it didn't start.
 4. **A waiting `Play` is called off** by a newer `Play`, by `Stop`, by a title started on the device itself, and when `is_current()` turns false (signing out, another profile, the setting, leaving the screen on Android). A link that only dropped and came back calls nothing off. Fetching the title doesn't hold up the commands after it: each `Play` takes a number, and only the newest may start.
 5. One loop carries them out in order: on the desktop an App-level loop like the one in `media_controls::attach`, never inside a state update; on Android one collector in `Graph`. At most 64 wait; more are dropped.
-6. **A report follows every command that rule 1 lets through**: once the player shows the effect, or after 0.3 s if nothing changed. mpv confirms a pause or a track only by an event, so a report made at once would still show the old state. That report is the phone's answer (§5.3). Before the video has started nothing is reported, so a command that comes while it loads can't make it look as if it plays.
+6. **A report follows every command that rule 1 lets through**: once the player shows the effect, or after 0.3 s if nothing changed. mpv confirms a pause or a track only by an event, so a report made at once would still show the old state. That report is the phone's answer (§5.3). Before the file has loaded nothing is reported, whoever started the title (the check `LiveReportThrottle` makes today), so a command that comes while it loads can't make it look as if it plays.
 
 ### 4.4 Desktop
 
@@ -184,7 +184,7 @@ pub enum RemoteAction {
   - From the moment a channel is open, a small owner holds it and closes it when dropped. The reporter takes it over once the player runs. That covers every way in which playing doesn't start. If mpv fails later, the channel is closed right then, while the error is still on screen.
   - On stopping, the worker sends the stop and `POST /LiveStreams/Close` side by side, within the same time limit when the app quits. The close is only tried again if it never got a connection, since a second one would cut someone else off.
   - Signing out on the desktop ends playback first, then the session, so the stop and the close still have a valid sign-in.
-  - All of this applies whether remote control is on or not, so there's one way to close a channel. A crash leaves the tuner open as today. So does an external player that can't be tracked: the owner lets go of the channel without closing it, since someone is watching.
+  - All of this applies whether remote control is on or not, so there's one way to close a channel. A crash leaves the tuner open as today, though Jellyfin ends a converted channel by itself after a minute. So does an external player that can't be tracked: the owner lets go of the channel without closing it, since someone is watching.
 
 ### 4.7 The name of the PC
 
@@ -278,7 +278,7 @@ Every text goes through `tr`/`trf` with French in `fr.rs`; the existing test fai
 
 - Everything goes through the person's own Jellyfin server, with the sign-in the app already has. The server is trusted: whoever runs it could forge a command.
 - Someone who shares the account can play something on the PC. That is how Jellyfin works, and the reason for the switch and the one-time message.
-- Commands sent in another account's name are ignored, an administrator's too. So are those sent with an API key, which name no account.
+- Commands sent in another account's name are ignored, an administrator's too. So are those sent with an API key, unless they name this account.
 - A command can only do what §4.3 lists. No text, address or path from a message is shown or opened.
 - The phone never sends a token to the device or the other way round.
 
@@ -288,8 +288,8 @@ Each phase ends with a gate, noted in `docs/remote/gates/`. Nothing is pushed, m
 
 | Phase | What | Gate |
 |---|---|---|
-| 0 | The link on Android, with its own protocol list. A small TLS tunnel for the sandbox that passes every byte on and offers HTTP/2 like real proxies, on the allowed ports 8443–8445 in place of `proxy.py`, which drops upgrades | On the emulator, over HTTP and HTTPS, also under `/jf`: the link connects, and the tunnel notes `http/1.1`. An instrumented test drives the link alone, with a token from the plain address, because Jellyfin behind the tunnel can't speak the HTTP/2 that the normal client would pick. Refused: a wrong host name, an untrusted certificate, a redirect to another address (sent by `fake_jellyfin.py`). The banned-crates check passes for all three Android targets |
-| 1 | Core: messages, link, target, reports, their order, Live TV closing, name and header | Core tests (§9). In the report goldens only the Live TV case changes, and only by `LiveStreamId`, `CanSeek` and the close call, which may come before or after the stop; volume, mute and tracks appear only when set. J13 and J17 again with the real reporter and header, as a normal user, with a converted channel too; once, wait more than a minute after leaving it, since Jellyfin ends abandoned conversions by itself |
+| 0 | The link on Android, with its own protocol list. A small TLS tunnel for the sandbox that passes every byte on and offers HTTP/2 like real proxies, on the allowed ports 8443–8445 in place of `proxy.py`, which drops upgrades | On the emulator, over HTTP and HTTPS, also under `/jf`: the link connects, and the tunnel notes `http/1.1`. An instrumented test drives the link alone, with a token from the plain address, because Jellyfin behind the tunnel can't speak the HTTP/2 that the normal client would pick. Refused: a wrong host name, an untrusted certificate, a redirect to another address (on `/socket`, to be added to `fake_jellyfin.py`). The banned-crates check passes for all three Android targets |
+| 1 | Core: messages, link, target, reports, their order, Live TV closing, name and header | Core tests (§9). In the report goldens only the Live TV case changes, and only by `LiveStreamId`, `CanSeek` and the close call, which may come before or after the stop; volume, mute and tracks appear only when set. J13 and J17 again with the real reporter and header, as a normal user, with a converted channel too |
 | 2 | Desktop as a device, its setting, the one-time message | From the command line (§9): play with position and tracks, every command, picture-in-picture, a film from the other server, an external player being started, open, and started just before a change of profile, libmpv missing, a sent file that mpv can't open, a sent title while the window is minimised, behind another or showing a dialog, a server restart in the middle of a film, and in the middle of a channel: a dropped link, quitting, signing out, a failing player with its error left on screen |
 | 3 | Phone: devices, title page, remote page | Phone emulator against the desktop on the sandbox, also with the PC opened after the phone, and a next episode that loads slowly from the other server. **Screens go to the council first, as pictures.** Then the user's own phone and PC |
 | 4 | TV app as a device | TV emulator: play from Home, play while a film is open, commands, leaving the app also while a sent title still loads, a dropped link while the server converts |
@@ -322,6 +322,7 @@ The rules of `docs/android/PLAN.md` §10 apply: sandbox servers and accounts, a 
 - The TV must have CrustyFin on screen. A screensaver ends the link.
 - Two CrustyFin windows on one PC share one session, and a command goes to either one (J11).
 - "Next" does nothing in the desktop's picture-in-picture or on the last episode, as with the media keys today.
+- When two CrustyFins watch the same converted channel, and the close from one arrives but its stop doesn't, Jellyfin closes the channel a second time after a minute and the other one loses the picture.
 - Signing out in the second or two while a channel is being opened leaves the tuner on, as today.
 - A device that starts a title after the phone gave up on it plays it anyway.
 - A sent episode that the device hasn't loaded itself may be marked as watched only on the server it played from. Phase 2 checks this; if so, it's written down rather than built.
@@ -350,7 +351,9 @@ An arrow pad for the TV app (`MoveUp`… `Select`, `Back`). External mpv through
 | Astra | The page waits for a next episode that is still loading (§5.3). Home finds a PC opened later (§5.1) |
 | Astra | Open dialogs, full screen in picture-in-picture, libmpv installed meanwhile, the real name of the settings tab (§4.2, §4.4, §6) |
 | Fable | A channel in a player that can't be tracked is left alone (§4.6) |
-| Fable | A phone is never a device (§4.1). API keys (§7). Where the redirect and the ports of phase 0 come from, and waiting out Jellyfin's own clean-up in phase 1 (§8). An instrumented test that phase 4 already covers is gone (§9) |
+| Fable | A phone is never a device (§4.1). API keys (§7). Where the ports of phase 0 come from (§8). An instrumented test that phase 4 already covers is gone (§9) |
+
+**Round 4** (Fable 9.2 and satisfied; Astra no score, out of usage). Four small corrections: rule 6 covers titles started on the PC too, where phase 0's redirect comes from, API keys, and what Jellyfin does by itself with a converted channel (§4.6, §10), instead of a wait in phase 1 that couldn't have failed.
 
 **Not taken over**
 - Off by default for people who update (Astra, round 1). It's the user's choice, listed in §1; the one-time message makes it visible.
