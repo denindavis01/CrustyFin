@@ -1,12 +1,12 @@
 # The phone as a remote: plan
 
-Status: revision 1, waiting for the council. Nothing is built. Written on `feat/remote-control`, which starts from `android/port` at `6c0bb7b`. File and line numbers are from that commit.
+Status: revision 2, after the council's first round (Claude Fable 7.5, GPT Astra 6.7; Gemini was out of usage). §12 lists what changed. Nothing is built. Written on `feat/remote-control`, which starts from `android/port` at `6c0bb7b`. File and line numbers are from that commit.
 
 ## 1. Goal and scope
 
 Someone holding the CrustyFin phone app can send a film or episode to CrustyFin on a PC or TV, and control what plays there.
 
-It uses Jellyfin's own remote control. The phone asks the server, and the server passes it on to the other device. There is no pairing: the devices only have to be signed in to the same account on the same server. It works away from home, and other Jellyfin apps can control CrustyFin the same way.
+It uses Jellyfin's own remote control. The phone asks the server, and the server passes it on to the other device. There is no pairing: the devices only have to be signed in to the same account on the same server. It works away from home too.
 
 **Agreed with the user (2026-12-25):**
 - Jellyfin's remote control, not our own protocol.
@@ -16,58 +16,63 @@ It uses Jellyfin's own remote control. The phone asks the server, and the server
 - Work starts after Android's first release (0.9.7), so it doesn't delay it.
 
 **Chosen here, for the user to overrule:**
-- Remote control is **on by default** on the PC and TV, as in Jellyfin's own apps.
+- Remote control is **on by default** on the PC and TV, as in Jellyfin's own apps. The first time it's ready, the PC and the TV each say so once and name the setting.
 - A device only obeys **its own account**. The server also lets administrators control everyone's devices; CrustyFin ignores that.
-- The PC shows up under its **computer name**. Today every Windows PC is called "Windows Desktop".
+- While remote control is on, the PC shows up under its **computer name**. Today every Windows PC is called "Windows Desktop", and it's called that again when remote control is off.
 
-**Not in this version:** an arrow pad for the TV app; controlling external players; queues ("play next", shuffle); music sent to a device; the PC or TV as the remote; a notification or lock-screen remote on the phone; waking a device up; showing messages from the server.
+**Not in this version:**
+- on the device: external players, music, starting a Live TV channel, queues ("play next", shuffle), waking a device up, messages from the server, an arrow pad for the TV app;
+- on the phone: controlling other apps than CrustyFin, a notification or lock-screen remote. The PC and TV aren't remotes themselves.
 
 ## 2. Facts
 
 ### 2.1 Checked against real servers
 
-Measured on 2026-12-25 on the two throwaway Jellyfin 12.4 servers of `tools/test-servers` (B runs under `/jf`), with a Python probe and a small Rust program. No other server was used. §9 makes the probe a permanent tool.
+Measured on 2026-12-25 on the two throwaway Jellyfin 12.4 servers of `tools/test-servers` (B runs under `/jf`), with Python probes and small Rust programs. No other server was used.
 
 | # | Fact |
 |---|---|
 | J1 | `GET {base}/socket` upgrades with our `Authorization` header alone, also under a base path. Without a valid token it answers **403**, not 401. |
-| J2 | The server sends `ForceKeepAlive` with `60`. It answers each `{"MessageType":"KeepAlive"}` with one of its own. Without them it ends the session at 60 s but **leaves the socket open**, so a client can't rely on being told. |
-| J3 | A device can be controlled when it has posted its capabilities **and** has an open socket. The capabilities are remembered, so a new socket is enough. The session keeps its id. |
+| J2 | The server sends `ForceKeepAlive` with `60`. It answers each `{"MessageType":"KeepAlive"}` with one of its own. Without them the session was gone after 60 s, while our end of the socket still looked open at 78 s. |
+| J3 | A device is listed as controllable when it has posted its capabilities **and** has an open socket. The capabilities are remembered per device, so a new socket is enough. The session keeps its id. Capabilities only inform: the server passes on commands that a device didn't list. |
 | J4 | When the last socket closes, the session goes at once. A command to it then gets 404. The next playback report brings back the session with what is playing. |
-| J5 | Commands arrive in 7–60 ms. A report from the player shows in `GET /Sessions` and in pushes within 10–180 ms. |
-| J6 | `Play` arrives as `{ItemIds, PlayCommand, ControllingUserId, StartPositionTicks?, StartIndex?, AudioStreamIndex?, SubtitleStreamIndex?, MediaSourceId?}`. One episode arrives **with the ones after it**. An unknown id gives an empty list and still 204. |
+| J5 | Commands arrive in 7–60 ms. A report from the player shows in `GET /Sessions` within 10–180 ms. |
+| J6 | `Play` arrives as `{ItemIds, PlayCommand, ControllingUserId, StartPositionTicks?, StartIndex?, AudioStreamIndex?, SubtitleStreamIndex?, MediaSourceId?}`. One episode arrives **with the ones after it** when the account plays next episodes by itself. An unknown id gives an empty list and still 204. |
 | J7 | `Playstate` arrives as `{Command, SeekPositionTicks?, ControllingUserId}`, and `GeneralCommand` as `{Name, Arguments, ControllingUserId}`, with arguments as **text** (`{"Volume":"40"}`, `{"Index":"-1"}`). |
 | J8 | Every report **replaces** volume, mute and tracks. What a report leaves out is gone. |
-| J9 | Between reports the server moves the position along by itself. |
-| J10 | An administrator sees and can control everyone's devices. A normal user gets 403 for someone else's. `ControllingUserId` says who asked. |
+| J9 | Between reports the server moves the position along by itself. `LastPlaybackCheckIn` only changes with a real report. |
+| J10 | The sandbox's administrator could see and control another user's device. A normal user got 403. `ControllingUserId` says who asked. |
 | J11 | With two sockets for one session, a command goes to the one that last sent something. |
 | J12 | After `/Sessions/Logout` the server closes the socket within 0.03 s. |
-| J13 | **Live TV:** if reports name the `LiveStreamId`, the server closes the channel **as soon as the socket drops**. If only the stop names it, the channel survives a drop, but when another app watches the same channel the tuner **is never released**. Leaving it out everywhere and calling `POST /LiveStreams/Close?liveStreamId=` after the stop is right in all three cases tried (alone, we leave first, the other app leaves first). |
-| J14 | From Rust: reqwest 0.12.28 with `http1_only()`, then `Response::upgrade()`, then `tokio_tungstenite::WebSocketStream::from_raw_socket` works over HTTP, over HTTPS where the server also offers HTTP/2, and under a base path. |
+| J13 | **Live TV:** if reports name the `LiveStreamId`, the server closes the channel **as soon as the socket drops**. If only the stop names it, the channel survives a drop, but when another app watches the same channel the tuner **is never released**. Leaving it out everywhere and calling `POST /LiveStreams/Close?liveStreamId=` works: alone, when we leave first, when the other app leaves first, as an administrator, as a normal user, and before, after or together with the stop. |
+| J14 | From Rust: reqwest 0.12.28 with `http1_only()`, then `Response::upgrade()`, then `tokio_tungstenite::WebSocketStream::from_raw_socket` works over HTTP, under a base path, and over HTTPS with the desktop's TLS. |
+| J15 | **Not with Android's TLS as it is.** With a ready-made rustls setup, reqwest leaves its protocol list alone. Offering `h2` and `http/1.1`, the server picked `h2` and the request failed. Offering only `http/1.1` worked. |
+| J16 | `HeaderValue::from_str` refuses "Büro" and "電脳". Percent-encoded, the server shows the name correctly. |
+| J17 | A signed-in device that sends another name, with an accent, a comma and quotes, is renamed. Its token still works and there is still one device. |
 
 Read in Jellyfin 12.4's source, not measured:
+- A show or season sent to a device becomes all its episodes by name, not the one to go on with.
+- A stop clears whatever the session plays, also when that is already the next title.
 - With `InactiveSessionThreshold` set, the server sends `Stop` to a session paused for too long, in that session's own name.
 - When an account remembers its track choices, reported track indexes are stored for the title.
 - Each connection and disconnection is a line in the server's activity log, as with Jellyfin's own apps.
-- The values in the `Authorization` header are percent-decoded.
-- A new device name with a known token renames the device. Nobody is signed out.
 
 ### 2.2 In our code
 
 | Area | Fact |
 |---|---|
 | HTTP | One `client_builder()` for each platform (`http.rs:83/90`), with an IPv4-first resolver, redirects only within one origin, and `HostPolicy` checked in `send_checked` (`:103`). No WebSocket crate in `Cargo.lock`. `android.yml:61` fails the build when `aws-lc`, `native-tls` or `openssl` gets in |
-| Header | `auth_headers` (`jellyfin.rs:416`) builds the header with `HeaderValue::from_str` and **leaves it out silently** when that fails. It fails for any letter outside ASCII |
+| Header | `authorization` (`jellyfin.rs:392`) writes the value, for image loading too. `auth_headers` (`:411`) **leaves the header out silently** when it can't be made |
 | Name | `ClientIdentity::desktop` (`platform.rs:22`) has three fixed names. `host_label` falls back to `USER`, which is what a Mac app started from Finder gets |
-| Reports | `playing_json` (`jellyfin.rs:1586`) always says `IsMuted: false` and never gives a volume. The desktop never names its tracks. `base_playstate_json` puts `LiveStreamId` in every report |
-| Reporter | One worker per playback (`reporter.rs`). `Command::Tracks` changes what the next report says without sending one |
-| Desktop timing | `LiveReportThrottle` (`inbuilt_player_view.rs:114`), for the player and picture-in-picture: every 5 s, on pause, and on jumps of 8 s or more |
-| Desktop commands | `media_controls::run_command` (`:357`) already does play, pause, seek, next, stop and volume for the player, then picture-in-picture, then music |
-| Desktop playing | `play_item` (`app_state.rs:2872`) → `spawn_mpv_for_item` (`:3732`), which uses the external player when `playback_mode` says so. `resume` is a yes or no; there is no start position to pass |
-| External players | Tracked in `active_external_sessions` (`app_state.rs:342`). Starting another title doesn't close them |
-| Tracks | mpv numbers tracks by place; Jellyfin has its own indexes. `build_inbuilt_playback_request_with_mode` (`:3240–3300`) converts from Jellyfin to mpv. Nothing converts back |
-| Core play | `LibraryStore::play` (`store/play.rs:84`) needs the title to be loaded already. `fetch_typed_item_details` (`jellyfin.rs:2636`) gets one by id |
-| TV player | `PlayerActivity` is `singleTop` and has no `onNewIntent`. Starting it again while it's open **does nothing** |
+| Reports | `playing_json` (`jellyfin.rs:1586`) always says `CanSeek: true` and `IsMuted: false`, and never gives a volume. The desktop never names its tracks. `base_playstate_json` puts `LiveStreamId` in every report |
+| Reporter | One worker per playback (`reporter.rs`), so nothing orders the stop of one title and the start of the next. The desktop (`app_state.rs:3047`) and Android (`PlayerModel.kt:298`) both send the stop in the background and go on |
+| Desktop timing | `LiveReportThrottle` (`inbuilt_player_view.rs:114`), for the player and picture-in-picture: every 5 s, on pause, and on jumps of 8 s or more since the last report |
+| Desktop commands | `media_controls::run_command` (`:357`) does play, pause, seek, next, stop and volume for the player, then picture-in-picture, then music, whichever server they are from |
+| Desktop playing | `play_item` (`app_state.rs:2872`) → `spawn_mpv_for_item` (`:3732`), which uses the external player when `playback_mode` says so, and opens Settings when libmpv is missing. `resume` is a yes or no; there is no start position to pass |
+| External players | Tracked in `active_external_sessions` (`app_state.rs:342`) from the moment they run. Starting another title doesn't close them. Two ways of starting one on a Mac (IINA without its helper, QuickTime) can't be tracked |
+| Tracks | mpv numbers tracks by place; Jellyfin has its own indexes. `build_inbuilt_playback_request_with_mode` (`:3240–3300`) converts from Jellyfin to mpv. Nothing converts back. A subtitle file that fails to load shifts the numbers after it |
+| Core play | `LibraryStore::play` (`store/play.rs:84`) finds the episode to go on with, but needs the title to be loaded already. `fetch_typed_item_details` (`jellyfin.rs:2636`) gets one by id |
+| Android player | `PlayerActivity` is `singleTop` and has no `onNewIntent`: starting it again while it's open **does nothing**. Its screen holds one model for good, and `model.closed` finishes the activity |
 | On screen | `Graph.showing` → `set_foreground` already follows whether the Android app is on screen |
 
 ## 3. How it fits together
@@ -89,9 +94,9 @@ A new module `crustyfin_core::remote` holds everything both apps share:
 
 The desktop and `crustyfin-ffi` stay thin: they feed `RemoteTarget` and carry out `RemoteAction`s.
 
-**The device needs a socket. The phone doesn't.** The phone asks `GET /Sessions` when it needs to know (§5.2). That has no connection to look after, works behind a proxy that blocks WebSockets, and gets only the one session instead of everyone's.
+**The device needs a socket. The phone doesn't.** The phone asks `GET /Sessions` when it needs to know (§5.2). That has no connection to look after, works behind a proxy that blocks WebSockets, and gets only the one device instead of everyone's.
 
-**New crate:** `tokio-tungstenite` 0.28 with only its `handshake` feature, which brings `tungstenite`, `sha1`, `data-encoding` and `utf-8`. TLS, DNS, redirects and the host rules stay reqwest's (J14).
+**New crate:** `tokio-tungstenite` 0.28 with only its `handshake` feature, which brings `tungstenite`, `sha1`, `data-encoding` and `utf-8`. TLS, DNS, redirects and the host rules stay ours (J14). `client_builder` takes the protocols to offer, and the link's client offers only `http/1.1` (J15). The normal API client keeps HTTP/2.
 
 ## 4. The device being controlled
 
@@ -100,13 +105,13 @@ The desktop and `crustyfin-ffi` stay thin: they feed `RemoteTarget` and carry ou
 - **Where to:** every member server that is online, with its current address. For one server without Unified Library, that is the signed-in one.
 - **Kept right by comparing, not by hooks.** The desktop's 2 s monitor loop and the core's `watch_servers` tick both call `RemoteTarget::set_servers(wanted)`. It does nothing when the list is the same. That covers signing in and out, switching profile, a server coming and going, a changed address, and the setting. Signing out, switching profile and leaving the screen on Android also call it directly, so the link closes at once.
 - **On Android only while the app is on screen.**
-- **Connecting:** post the capabilities, then open the socket. The request has the normal headers, a 10 s limit, `http1_only`, and passes `HostPolicy`. It checks `Sec-WebSocket-Accept`. The token is never in the address or the log.
+- **Connecting:** post the capabilities, then open the socket. The request has the normal headers and a 10 s limit, and passes `HostPolicy`. It checks `Sec-WebSocket-Accept`. The token is never in the address or the log.
 - **Alive:** a `KeepAlive` every 30 s. If nothing at all arrived within 10 s after one, the link is dead (J2): close it and connect again. This also covers waking from sleep.
-- **Reconnecting:** after 1, 2, 4… up to 60 s, with some randomness, and from 1 s again once a link has lasted a minute.
-- **403 or 401:** stop until `set_servers` gives another token. The existing health checks deal with expired sign-ins.
-- **Any other answer than 101** means that something in between doesn't pass WebSockets on. Try again every 10 min, and say so in Settings (§6).
+- **Reconnecting:** after 1, 2, 4… up to 60 s, with some randomness, and from 1 s again once a link has lasted a minute. A server error (5xx) counts as a dropped link.
+- **401 or 403:** ask `validate_session` once. If the sign-in is refused there too, stop until `set_servers` gives another token; telling the person is left to the checks the app already has. If it's fine, something in between refused the socket.
+- **Something in between** also explains any other answer than 101. Try again every 10 min and whenever the address changes, and say so in Settings (§6).
 - **Messages** over 16 MiB close the link. Only `MessageType` is read first; kinds we don't use are dropped without reading further.
-- **After connecting while something plays**, the player reports at once, so the session shows it again (J4).
+- **After connecting**, a player that has already started reports once, so the session shows it again (J4).
 
 ### 4.2 Capabilities
 
@@ -117,14 +122,16 @@ The desktop and `crustyfin-ffi` stay thin: they feed `RemoteTarget` and carry ou
 | `PlayableMediaTypes` | `Video`; empty when libmpv is missing | `Video` |
 | `SupportedCommands` | `PlayState`, `SetVolume`, `VolumeUp`, `VolumeDown`, `Mute`, `Unmute`, `ToggleMute`, `SetAudioStreamIndex`, `SetSubtitleStreamIndex`, `ToggleFullscreen` | The same without `ToggleFullscreen`, and without the volume ones when `AudioManager.isVolumeFixed` |
 
-**While an external player is open** the desktop posts an empty `SupportedCommands` and an empty `PlayableMediaTypes`, and the full lists again when it closes. The phone then says "Playing in another player" instead of showing buttons that do nothing. Without this, a "Play on…" would also start a second film next to the first, because nothing closes an external player.
+While an external player is open, the desktop posts both lists empty, and the full ones again when it closes. This only tells the phone what to show. The device itself refuses too (§4.3), because the server passes everything on (J3).
 
 Turning the setting off posts `SupportsMediaControl: false` and closes the links.
 
 ### 4.3 Commands
 
 ```rust
-pub struct RemoteCommand { pub server_id: String, pub action: RemoteAction }
+pub struct RemoteCommand { pub server_id: String, pub action: RemoteAction, /* which link it came over */ }
+impl RemoteCommand { pub fn is_current(&self) -> bool }   // false once that link was closed
+
 pub enum RemoteAction {
     Play { item_id: String, start_secs: f64, source_id: Option<String>,
            audio: Option<i32>, subtitle: Option<Option<i32>> },
@@ -134,40 +141,47 @@ pub enum RemoteAction {
 }
 ```
 
-Rules, all in the core and tested there:
+**Read and checked in the core:**
 - **Who:** `ControllingUserId`, compared as a GUID, must be the account this link is signed in with. Anything else is dropped. The server's own idle `Stop` passes, because it carries our id.
 - **Play:** only `PlayNow`. It plays `ItemIds[StartIndex or 0]` and ignores the rest; the device's own Up Next goes on from there. No `StartPositionTicks` means from the beginning, as in Jellyfin's web app. A missing track means "as this device prefers", and subtitle `-1` means off.
-- **Checked values:** ids must be GUIDs, since they go into request paths. Positions are clamped to 0 or more, volume to 0–100. Numbers come as text (J7) and both forms are read.
+- **Values:** item ids must be GUIDs, since they go into request paths. A source id is only looked up among the title's own versions; an unknown one is ignored. Positions are clamped to 0 or more, volume to 0–100. Numbers come as text (J7) and both forms are read.
 - Everything else is ignored and noted in the debug log without its contents.
 
-Commands are carried out in the order they came, on the app's UI thread. A `Play` while another is still being fetched replaces it. A `Play` that comes back after the profile changed is dropped, through the existing generation counters.
+**Rules for carrying them out, the same in both apps:**
+1. **Only what plays from that server.** Anything but `Play` acts on the video in the built-in player or picture-in-picture, and only if that video is from the command's server. Otherwise it's dropped. It never reaches music or a film from another server.
+2. **`Play` replaces** the video that plays, whichever server it is from, as choosing a title by hand does.
+3. **`Play` is refused** while an external player is being started or is open, and when libmpv is missing. It's checked when the command comes and again right before playing. Nothing opens on the PC; the phone says that it didn't start.
+4. **A waiting `Play` is called off** by a newer `Play`, by `Stop`, by a title started on the device itself, and when `is_current()` turns false (signing out, another profile, the setting, leaving the screen on Android).
+5. One loop carries them out in order: on the desktop an App-level loop like the one in `media_controls::attach`, never inside a state update; on Android one collector in `Graph`. At most 64 wait; more are dropped.
+6. **A report follows every command within 0.3 s**, whether it changed anything or not. That is the phone's answer (§5.3).
 
 ### 4.4 Desktop
 
-- `play_remote(server_id, item_id, …)` gets the title from that member with `fetch_typed_item_details`, tags it with its server, and calls `spawn_mpv_for_item`. A channel goes through `play_live_channel`. Something that isn't a video or a channel gets a message on the PC.
+- `play_remote(server_id, item_id, …)` gets the title from that member with `fetch_typed_item_details`, tags it with its server, and calls `spawn_mpv_for_item`. Only films, episodes and other videos.
 - `spawn_mpv_for_item` gets two more inputs: a start position that replaces the resume point, and "use the built-in player". The second is a copy of the settings with `playback_mode = Inbuilt`, so the saved choice stays as it is.
 - The window comes to the front and is restored if minimised, as for any title played there (`activate_window` already does both).
-- The rest goes to `run_command`. New there: muting, the two track choices, skipping by the app's usual step, and full screen for the window the video is in.
-- **Tracks:** the code that turns Jellyfin's indexes into mpv's numbers also returns the list to go back. It's kept with the session and used for choosing a track and for reporting. Subtitles that are off or hidden are `-1`.
+- `run_command` does what it can already do, after rule 1. New: muting, the two track choices, skipping by the app's usual step, and full screen for the window the video is in.
+- **Tracks:** tracks inside the file keep the place-based numbers used today. `PlayerTrack` also reads mpv's `external-filename`, so a subtitle file is recognised by its address instead of a predicted number. Choosing an index that didn't load does nothing. Reports say `-1` for subtitles that are off or hidden, and leave out a track that can't be matched.
 
 ### 4.5 TV app
 
 - `LibraryStore::play_by_id(server_id, item_id, start, source, tracks)` gets the title and joins the normal path at `play_card`, which gets a start position and tracks to use.
-- The core sends `CoreEvent::Remote(action)`. It must not get lost, so `AppEvents` gives it its own unlimited channel, like `messages`, instead of the shared flow that drops the oldest.
-- **Playing while the player is open:** `PlayerActivity.onNewIntent` closes the current `PlayerModel`, waits for its stop report, and makes a new one. This is needed whether it was started by hand or remotely.
+- The core sends `CoreEvent::Remote` with the command as an object. `AppEvents` gives it its own channel, like `messages`, instead of the shared flow that drops the oldest.
+- **Playing while the player is open:** `PlayerKeeper.model` becomes Compose state and the screen is keyed by it. `onNewIntent` takes the new order, puts the new model in place and closes the old one. Only the current model's `closed` finishes the activity.
 - Volume is the TV's own media volume through `AudioManager`, as the phone's volume swipe already does.
 
 ### 4.6 Reports
 
-- The reporter learns the volume and mute with a `Command::Sound`, next to `Command::Tracks`. `playing_json` sends `VolumeLevel` and the real `IsMuted`. When the app doesn't know the volume, it leaves it out.
+- **One at a time per server.** A new playback's first report waits until the one before it on the same server has sent its stop, for 3 s at most. The worker does this itself, so neither app waits. Without it, a late stop clears the new title from the session. This also fixes today's behaviour when one title replaces another.
+- The reporter learns volume and mute with a `Command::Sound`, next to `Command::Tracks`. `playing_json` sends `VolumeLevel` and the real `IsMuted`. When the app doesn't know the volume, it leaves it out.
 - The desktop reports its tracks too, as the Android app already does. **This is visible elsewhere:** Jellyfin then remembers the choice for that title when the account asks it to.
-- Changes in volume, mute or tracks, and seeks of 2 s or more, are reported at once, at most four times a second. The regular pace stays 5 s on the desktop and 10 s on Android.
-- **Live TV (J13):** `LiveStreamId` leaves the reports. After the stop, the worker calls `POST /LiveStreams/Close`. This applies whether remote control is on or not, so there's one way to close a channel. A crash leaves the tuner open until the server restarts, as today: the server's own idle check doesn't name the stream either.
+- Changes in volume, mute or tracks are reported at once, at most four times a second. The regular pace stays 5 s on the desktop and 10 s on Android, and the 8 s jump rule stays.
+- **Live TV (J13):** `LiveStreamId` leaves the reports. On stopping, the worker sends the stop and `POST /LiveStreams/Close` together, within the same time limit when the app quits, and with the same one retry. A channel that was tuned but never played, because the profile changed meanwhile, is closed too. `CanSeek` is false for channels. All of this applies whether remote control is on or not, so there's one way to close a channel. A crash leaves the tuner open until the server restarts, as today.
 
 ### 4.7 The name of the PC
 
-- `device_name` becomes the computer's name: `COMPUTERNAME` on Windows, `scutil --get ComputerName` on macOS, `/proc/sys/kernel/hostname` on Linux. Without one it stays as it is today. The user name is no longer used for `host_label`. Existing device ids are saved and don't change.
-- Values in the `Authorization` header are percent-encoded where they aren't plain ASCII letters, digits, spaces or `-._`. Without this, a PC called "Büro" would send **no sign-in at all** (§2.2). The device id must come out unchanged for every id we make.
+- The computer's name is `COMPUTERNAME` on Windows, `scutil --get ComputerName` on macOS, and `/proc/sys/kernel/hostname` on Linux. `authorization` uses it as `Device` while remote control is on, and today's name otherwise or when there is none. The user name is no longer used for `host_label`. Existing device ids are saved and don't change.
+- `authorization` percent-encodes its values where they aren't plain ASCII letters, digits, spaces or `-._` (J16). Every device id we make must come out unchanged.
 - `auth_headers` logs an error if the header still can't be made.
 - An administrator of the server sees this name in the device list. The release notes say so.
 
@@ -177,22 +191,24 @@ Only on phones and tablets (`!isTv`).
 
 ### 5.1 Which devices
 
-- `control::devices()` asks each online member for `GET /Sessions?controllableByUserId={me}` and keeps sessions of **our own account** that aren't this phone.
-- One device on several servers is one entry, joined by `DeviceId` and `Client`. It remembers its session on each server.
-- It asks when Home or a title's page opens, and every 20 s while one of them is on screen.
+- `control::devices()` asks each online member for `GET /Sessions?controllableByUserId={me}` and keeps sessions of **our own account** and of **CrustyFin** that aren't this phone.
+- One device on several servers is one entry, joined by `DeviceId`. It remembers its session on each server.
+- It asks when Home, a title's page or the player's controls open, and when the app comes back on screen, but not twice within 10 s. It repeats every 20 s only while the "Playing on" line shows.
 
 ### 5.2 What is on the screen
 
-**Title page.** A round button "Play on…" after Play, only when a device is there. It opens the usual menu with one line per device: its name, and what it plays now. Choosing one sends the title with the chosen version and the resume point, and opens the remote page. "Play from the start" keeps meaning this phone.
+**Title page.** A round button "Play on…" after Play, only when a device is there. It opens the usual menu with one line per device: its name, and what it plays now. Choosing one sends the title and opens the remote page. "Play from the start" keeps meaning this phone.
 
-A device that isn't signed in to a server with this title is shown greyed out with the reason. When the title is on several servers, the chosen version's server is used if the device is there, else the first server in the usual order where it is.
+What is sent is worked out exactly as for playing here: `LibraryStore::play` is split so that both use the same part, which finds the episode a show goes on with, the copy, its version and its own resume point. If the chosen version's server doesn't have the device, the first server in the usual order that does is used.
 
-**"Playing on" line.** Above the bottom bar, only while one of our devices plays something: the title and the device's name. A tap opens the remote page. This is how to control something started on the PC itself.
+A device is greyed out, with the reason, when it isn't signed in to a server with this title, or can't play now (another player is open, or its player is missing).
+
+**"Playing on" line.** Above the bottom bar, only while one of our devices plays a video: the title and the device's name. With several, the one that reported last. A tap opens the remote page. This is how to control something started on the PC itself.
 
 **Remote page.** Everything is on one screen:
 
 ```
- ‹   Living room PC                    ⋮   (Move here, Full screen, Stop)
+ ‹   Living room PC ▾                  ⋮   (Move here, Full screen, Stop)
 
               [ poster ]
         Show • Season 2, episode 5
@@ -200,46 +216,56 @@ A device that isn't signed in to a server with this title is shown greyed out wi
 
    0:41:12 ───────●──────────── 1:32:40
 
-        ⏮    ↺10     ❚❚     10↻    ⏭
+           ↺10     ❚❚     10↻     ⏭
 
    🔈 ────────●────────────   Sound and subtitles
 ```
 
+- Pause and the two skips are the largest and in reach of one thumb. On a short screen the poster gives way first.
+- The name changes to another device when there are several.
 - The phone's volume buttons change the device's volume while this page is open.
-- Parts that the device doesn't offer are left out: volume, full screen, tracks when there is nothing to choose, previous and next for films.
+- Parts that don't apply are left out: volume and full screen when the device doesn't list them, next when it isn't an episode, the seek bar, the skips and Move here for a channel.
 - Dragging the seek bar sends one command, on letting go. Dragging the volume sends at most one every 150 ms, and the last one always.
-- When the device plays in an external player, the page says so in place of the buttons.
+- When the device plays in another player, the page says so in place of the buttons.
+- The track names come from the title itself, fetched once for the version that plays, and shown like in the phone's own player. The session's list can be another version's.
 - The page has its own simple bars. The phone player's seek bar and swipes stay untouched.
 
-**Keeping up.** The page asks for that one session every 2 s, moves the position along itself in between, and asks 0.3 s and 1 s after each command. It stops when the page or the app isn't on screen. The seek bar and pause button move at once and go back if the device disagrees.
+### 5.3 Did it arrive?
 
-**Did it arrive?** A 204 only means that the server took it. The phone waits for the device's own report to show the change: 4 s for a command, 15 s for a title to start. If that doesn't come, it says "Living room PC didn't react". That one rule covers a closed app, a dropped link, no libmpv and an older CrustyFin.
+- **Asking:** `GET /Sessions?deviceId=…&controllableByUserId=…` on the server it plays from, then our session is picked by its id. Every 2 s, and 0.3 s and 1 s after a command; during a drag only after the last one. The position moves along by itself in between. It stops when the page or the app isn't on screen.
+- One question at a time. An answer to a question asked before the last command is thrown away.
+- **Shown at once:** the seek bar, pause and volume move immediately, and follow the device's next answer.
+- **The answer** is a newer `LastPlaybackCheckIn` than before the command (J9, rule 6). What the device then says is what is shown, also if someone else changed it meanwhile. Without one in 4 s: "Living room PC didn't react".
+- **For a title** the answer is that this title plays there, within 15 s. For `Stop` it's that the session is still there and plays nothing.
+- A 204 only means that the server took it. A 404 is "didn't react" at once.
 
-### 5.3 Moving playback
+### 5.4 Moving playback
 
-- **Move here** (remote page): read the position, send `Stop`, wait up to 3 s until the session shows nothing playing, then play here from that position. Waiting makes the device's last report come before our first one. If the stop doesn't go through, nothing starts here and the phone says so.
-- **Play on…** (phone player): pause here, send the title with position, version and tracks, and wait until the device plays it. Then close the player and open the remote page. If the device doesn't start, playback goes on here. The button sits in the top line next to the lock, only when a device is there.
-
-Version and track indexes belong to one server. If the title moves to another server's copy, they are left out and only the position goes along.
+- **Move here** (remote page): send `Pause` and wait for the answer, which has the exact position. Send `Stop` and wait for its answer. Then play here from that position with `play_by_id`. If either answer doesn't come, or the session is gone, nothing starts here and the phone says so.
+- **Play on…** (phone player): pause here, send the title with position, version and tracks, and wait until it plays there. Then close the player and open the remote page. If it doesn't start, playback goes on here. The button sits in the top line next to the lock, only when a device is there.
+- In both cases the side that goes on reports last, so its position is the one that stays. Our stop can put the saved position back by the few seconds the device was ahead, until its next report.
+- `NowPlaying` tells the phone which server, title and version really play, also after the next episode started. `PlayOrder` gets a start position and tracks.
+- Version and track indexes belong to one server. If the title moves to another server's copy, they are left out and only the position goes along.
 
 ## 6. Settings and texts
 
 | Where | What |
 |---|---|
-| Desktop, Settings → Preferences | "Remote control", two cards like the picture-in-picture ones: **On** "Your phone and other Jellyfin apps can play and control videos here" / **Off** "Nothing can control this computer" |
+| Desktop, Settings → Preferences | "Remote control", two cards like the picture-in-picture ones: **On** "Your phone can play and control videos here" / **Off** "Nothing can control this computer" |
 | TV app, Settings → Playback | The same as a switch |
 | Under both, only when a link can't be made | "Remote control doesn't get through to {server}. Its proxy may not allow WebSockets." |
+| Desktop and TV, once, when the first link is ready | "Your phone can now control CrustyFin here. You can turn this off in Settings." |
 | Phone | No setting |
 
-The setting belongs to the device, not the profile, and is read before the first link is made.
+The setting belongs to the device, not the profile. It's saved next to `client_device_id` and read before the first link is made.
 
 Every text goes through `tr`/`trf` with French in `fr.rs`; the existing test fails when one is missing. To be decided with the screens: "Play on…" (*Lire sur…*), "Playing on {}" (*Lecture sur {}*), "Move here" (*Continuer ici*), "{} didn't react" (*{} n'a pas réagi*), "Playing in another player" (*Lecture dans un autre lecteur*).
 
 ## 7. Privacy and safety
 
-- Everything goes through the person's own Jellyfin server, with the sign-in the app already has.
-- Someone who shares the account can play something on the PC. That is how Jellyfin works, and the reason for the switch.
-- An administrator of the server can't start or control anything on someone's CrustyFin, unlike with other Jellyfin apps.
+- Everything goes through the person's own Jellyfin server, with the sign-in the app already has. The server is trusted: whoever runs it could forge a command.
+- Someone who shares the account can play something on the PC. That is how Jellyfin works, and the reason for the switch and the one-time message.
+- Commands sent in another account's name are ignored, an administrator's too.
 - A command can only do what §4.3 lists. No text, address or path from a message is shown or opened.
 - The phone never sends a token to the device or the other way round.
 
@@ -249,38 +275,63 @@ Each phase ends with a gate, noted in `docs/remote/gates/`. Nothing is pushed, m
 
 | Phase | What | Gate |
 |---|---|---|
-| 0 | The link on Android: J14 in an Android build, against the sandbox over plain HTTP and the TLS proxy | Connects on the emulator with rustls and the platform's certificate check; a wrong or untrusted certificate is refused; the banned-crates check passes for all three Android targets |
-| 1 | Core: messages, link, target, reports, Live TV closing, name and header | Core tests (§9). Desktop behaves as before with remote control off. The live channel cases of J13 pass with the real reporter |
-| 2 | Desktop as a device, and its setting | From the probe: play with position and tracks, every command, picture-in-picture, external player open, a server restart in the middle of a film, a dropped link in the middle of a live channel. The user tries it from Jellyfin's web app |
+| 0 | The link on Android, with its own protocol list. A small TLS tunnel for the sandbox that passes every byte on and offers HTTP/2 like real proxies, on the allowed ports 8443–8445, since `proxy.py` drops upgrades | On the emulator, over HTTP and HTTPS, also under `/jf`: connects, and the tunnel notes `http/1.1`. Refused: a wrong host name, an untrusted certificate, a redirect to another address. The banned-crates check passes for all three Android targets |
+| 1 | Core: messages, link, target, reports, their order, Live TV closing, name and header | Core tests (§9). In the report goldens only the Live TV case changes, and only by `LiveStreamId`, `CanSeek` and the close call; volume, mute and tracks appear only when set. J13 and J17 again with the real reporter and header, as a normal user |
+| 2 | Desktop as a device, its setting, the one-time message | From the command line (§9): play with position and tracks, every command, picture-in-picture, a film from the other server, an external player being started and open, libmpv missing, a server restart in the middle of a film, a dropped link and quitting in the middle of a channel |
 | 3 | Phone: devices, title page, remote page | Phone emulator against the desktop on the sandbox. **Screens go to the council first, as pictures.** Then the user's own phone and PC |
-| 4 | TV app as a device | TV emulator: play from Home, play while a film is open, commands, leaving the app |
-| 5 | Moving playback both ways | Positions stay within 2 s; the resume point on the server is right afterwards; a device that doesn't answer loses nothing |
+| 4 | TV app as a device | TV emulator: play from Home, play while a film is open, commands, leaving the app, a dropped link while the server converts |
+| 5 | Moving playback both ways | Positions within 2 s; the resume point on the server is right afterwards, also near the end of a film; a device that doesn't answer loses nothing |
 
-Phases 2 and 3 are useful by themselves, so a release can come after phase 3.
+What was agreed is complete after phase 5. Phase 3 is a good point to try it out, and a release can come there if the user wants one.
 
-**Keeping it small.** Expected size without tests: about 900 lines in the core, 500 on the desktop, 250 in the FFI and 900 in Kotlin. If a phase needs much more, stop and ask the user.
+**Keeping it small.** If something needs a change to how either app plays videos beyond what is written here, stop and ask the user.
 
 ## 9. Testing
 
-**Never on the user's home server.** Opening a link posts capabilities and shows a session, so it writes. The user does the last check of phase 3 with their own devices.
+The rules of `docs/android/PLAN.md` §10 apply: sandbox servers and accounts, a separate data folder, test builds that refuse other addresses.
 
-- **Probe:** `tools/test-servers/remote.py`, from the program behind §2.1. It plays the phone's part from the command line (`devices`, `play`, `send`, `watch`) and has `check`, which repeats J1–J13 so that a new Jellyfin version can be checked in about a minute.
+**Never on the user's home server.** Opening a link posts capabilities and shows a session, so it writes. The last check of phase 3 is the user's own. Tell them first what their server will see: the PC under its new name, remembered tracks, and connection lines in the activity log.
+
+- **Tool:** `tools/test-servers/remote.py` plays the phone's part from the command line: `devices`, `play`, `send`, `watch`. Its `live-tv` repeats the shared-channel cases of J13.
 - **Core, without a server:**
   - real recorded messages in, `RemoteAction`s out, with the refusals of §4.3;
-  - a small socket server in the test for: capabilities before the socket, silence after a `KeepAlive`, reconnecting, 403, an answer that isn't 101, changing the server list;
-  - reports with volume, mute and tracks; no `LiveStreamId` in any report, and one `LiveStreams/Close` after the stop;
-  - a PC name with accents, quotes and commas, and an unchanged device id.
-- **Desktop:** track numbers both ways, with embedded and external subtitles. End to end with a separate profile folder, silent, without taking the mouse. Full screen isn't scripted; the user tries it.
-- **Android:** the remote page's model with the fake core: the 4 s and 15 s limits, a drag, going back when the device disagrees, both moves with a device that doesn't answer. The TV's second "play" in an instrumented test.
+  - a small socket server in the test for: capabilities before the socket, silence after a `KeepAlive`, reconnecting, 403 with a good and a refused sign-in, an answer that isn't 101, changing the server list, a command from a link that was closed;
+  - a slow stop followed by a new start arrives in order; a stop that never ends holds the next one up for 3 s at most;
+  - reports with volume, mute and tracks; no `LiveStreamId` in any report, and one `LiveStreams/Close`;
+  - a PC name with accents, quotes and commas, and unchanged device ids.
+- **Desktop:** rule 1 and the refusals of rule 3; track numbers both ways, with a subtitle file that fails to load. End to end with a separate profile folder, silent, without taking the mouse. Full screen isn't scripted; the user tries it.
+- **Android:** the remote page's model with the fake core: the 4 s and 15 s limits, a late answer, going back when the device disagrees, both moves with a device that doesn't answer. The TV's second "play" in an instrumented test.
+- **CI:** `ci.yml` only runs for branches named `android/**`. This branch adds itself to that list, for when the user wants it pushed.
 
 ## 10. Known limits
 
 - The TV must have CrustyFin on screen. A screensaver ends the link.
 - Two CrustyFin windows on one PC share one session, and a command goes to either one (J11).
-- "Next" does nothing in the desktop's picture-in-picture, as with the media keys today.
+- "Next" does nothing in the desktop's picture-in-picture or on the last episode, as with the media keys today.
+- On a Mac, a player that can't be tracked (§2.2) isn't noticed, so a sent film starts next to it.
 - Volume on a TV that leaves it to the amplifier or HDMI can't be changed from here.
 - A PC with its screen off starts playing, but the screen may stay off.
 
 ## 11. Later
 
-An arrow pad for the TV app (`MoveUp`… `Select`, `Back`). External mpv through the IPC pipe it already has. Queues and music. A notification with controls on the phone.
+An arrow pad for the TV app (`MoveUp`… `Select`, `Back`). External mpv through the IPC pipe it already has. Live TV channels, queues and music. Other Jellyfin apps as devices. A notification with controls on the phone.
+
+## 12. What the first round changed
+
+| From | Change |
+|---|---|
+| Both | Android's link offers only HTTP/1.1, tested in J15; phase 0 gets a tunnel that can pass a socket (§3, §8) |
+| Both | A command only touches a video from its own server, and never music (§4.3, rule 1) |
+| Both | The device refuses `Play` itself when an external player is open or libmpv is missing (rule 3) |
+| Both | A show is sent as the episode to go on with, found the same way as for playing here (§5.2) |
+| Both | A new, simpler sign that the device reacted: any real report after the command (§5.3). The 2 s seek rule is gone |
+| Both | Live TV: closing has a retry, a place on the quit path, and covers a channel that never played. Measured as a normal user (J13) |
+| Astra | Stop and start are reported in order (§4.6). Moving here pauses first and needs a confirmed stop (§5.4) |
+| Astra | Replacing the player on the TV is spelled out (§4.5). Waiting commands end with their link (rule 4) |
+| Astra | A 403 is checked before the sign-in is blamed (§4.1). Subtitle files are recognised by address (§4.4). The computer's name is only sent while remote control is on (§4.7). A one-time message (§6) |
+| Astra | Remote page: larger main buttons, changing device, no "previous", devices looked up from the player too |
+| Fable | Only CrustyFin devices are listed (§5.1). Fewer questions to the server. The setting's place, the App-level loop, `play_by_id` for moving here |
+| Fable | Accented names measured on a signed-in device (J16, J17). What the server's owner can do is stated honestly (§7) |
+| Cut | Starting channels remotely, a tool that repeats every fact, a test for dragging, a line count per phase |
+
+**Not taken over:** remote control off by default for people who update (Astra). It's the user's choice, listed in §1; the one-time message makes it visible.
