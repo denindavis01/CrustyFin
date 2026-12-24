@@ -195,7 +195,7 @@ class PlayerModelTest {
 
     @Test fun `it goes on without subtitles that don't load`() = check {
         shows()
-        model.pick(1, 4, false)
+        model.pickSubtitle(4)
         runCurrent()
         engine.told.clear()
         model.onStopped(Trouble.SUBTITLES)
@@ -214,7 +214,7 @@ class PlayerModelTest {
         }
         check {
             shows()
-            model.pick(1, 4, false)
+            model.pickSubtitle(4)
             runCurrent()
             engine.told.clear()
             model.onStopped(Trouble.SUBTITLES)
@@ -245,17 +245,25 @@ class PlayerModelTest {
     @Test fun `only another address loads the video again`() = check {
         shows()
         engine.position = 30_000
-        model.pick(2, 3, false)
+        model.pickSubtitle(3)
         runCurrent()
-        assertEquals(listOf("choose 2 3"), engine.told)
-        assertEquals(listOf("pick 2 3", "time 30"), playback.told)
-        model.pick(2, 3, true)
+        assertEquals(listOf("choose 1 3"), engine.told)
+        assertEquals(listOf("pick 1 3", "time 30"), playback.told)
+        model.pickSubtitle(3, drawn = true)
         runCurrent()
         assertEquals("open a/drawn 30000", engine.told.last())
         assertTrue(model.waiting)
         // The same viewing goes on.
         engine.loaded()
         assertFalse(playback.told.any { it.startsWith("started") })
+    }
+
+    @Test fun `sound and subtitles chosen right after each other both count`() = check {
+        shows()
+        model.pickSound(2)
+        model.pickSubtitle(4)
+        runCurrent()
+        assertEquals("choose 2 4", engine.told.last())
     }
 
     // Seeking
@@ -389,6 +397,41 @@ class PlayerModelTest {
             }
         }
     }
+
+    /** What happens to this episode while the next one loads has nothing to do with that one. */
+    private fun whileTheNextLoads(what: () -> Unit) {
+        val gate = CompletableDeferred<Unit>()
+        val second = object : FakePlayback("b") {
+            init {
+                picked = picked.copy(subtitle = 4)
+            }
+        }
+        core.playback = object : FakePlayback() {
+            override suspend fun playNext(): Playback {
+                gate.await()
+                return second
+            }
+        }
+        check {
+            shows()
+            model.playNext()
+            runCurrent()
+            what()
+            runCurrent()
+            gate.complete(Unit)
+            runCurrent()
+            assertEquals("Title b", model.playing?.title)
+            assertEquals(listOf("open b/file 0"), engine.told)
+            assertEquals(emptyList<String>(), second.told)
+            assertNull(model.problem)
+        }
+    }
+
+    @Test fun `a track chosen while the next episode loads isn't chosen in that one`() = whileTheNextLoads { model.pickSound(2) }
+
+    @Test fun `subtitles that fail while the next episode loads don't stop that one`() = whileTheNextLoads { model.onStopped(Trouble.SUBTITLES) }
+
+    @Test fun `a video that fails while the next episode loads isn't put over that one`() = whileTheNextLoads { model.onStopped(Trouble.FORMAT) }
 
     @Test fun `a step back just before the end still counts`() = check {
         shows()

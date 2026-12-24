@@ -147,6 +147,26 @@ class TouchTest {
         rule.waitUntil(5_000) { engine.told == listOf("seek 2000000") }
     }
 
+    @Test fun aTapBesideTheMenuOnlyClosesIt() {
+        swipe(Offset(0.5f, 0.3f), Offset(0.5f, 0.3f), 20)
+        rule.waitUntil(5_000) { there("Sound and subtitles") }
+        tap("Sound and subtitles")
+        rule.waitUntil(5_000) { there("English text") && !there("Dutch") }
+        tap("Sound")
+        rule.waitUntil(5_000) { there("Dutch") && !there("English text") }
+        // The empty place beside the tabs is still the menu.
+        val tab = rule.onAllNodes(hasText("Sound")).onFirst().fetchSemanticsNode().boundsInRoot
+        rule.onAllNodes(isRoot()).onFirst().performTouchInput { click(Offset(tab.right + 40f * density, tab.center.y)) }
+        rule.waitForIdle()
+        assertTrue(there("Dutch"))
+        // On the time bar, which stays in view.
+        rule.onAllNodes(isRoot()).onFirst().performTouchInput { click(Offset(width * 0.1f, height - 30f * density)) }
+        rule.waitUntil(5_000) { !there("Dutch") }
+        assertTrue("${engine.told}", engine.told.isEmpty())
+        tap("Sound and subtitles")
+        rule.waitUntil("it is still at the sound", 5_000) { there("Dutch") }
+    }
+
     @Test fun theLeftSideIsForBrightness() {
         swipe(Offset(0.25f, 0.8f), Offset(0.25f, 0.2f), 400)
         val bright = brightness

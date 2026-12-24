@@ -65,7 +65,7 @@ fn name_in_sentence(code: &str) -> String {
 }
 
 /// Codes that name no language.
-fn is_unknown(code: &str) -> bool {
+pub fn is_unknown(code: &str) -> bool {
     matches!(code, "" | "und" | "unk" | "mis" | "zxx" | "mul" | "qaa" | "none")
 }
 

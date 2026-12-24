@@ -265,12 +265,15 @@ class PlayerModel(
             trouble == Trouble.CONNECTION -> offerRetry()
             trouble == Trouble.SUBTITLES -> scope.launch {
                 core.events.say(tr("The subtitles didn't load"), isError = true)
-                pick(stream?.audio, null, drawn = false).join()
+                pickSubtitle(null).join()
+                // Meanwhile the next episode may have come, which has no trouble.
+                if (playback !== this@PlayerModel.playback) return@launch
                 if (stream?.subtitle == null) engine.retry() else offerRetry()
             }
             else -> scope.launch {
                 waiting = true
                 turns.withLock {
+                    if (playback !== this@PlayerModel.playback) return@withLock
                     val at = engine.position
                     trying({
                         val other = core.ask { playback.convert(at.secs()) }
@@ -353,21 +356,31 @@ class PlayerModel(
     /** What the video shows at [position], if the server has pictures of it. */
     fun pictureAt(position: Long): SeekPicture? = playback?.pictureAt(position.secs())
 
-    /** Changes tracks, which takes another stream when the player can't do it by itself. */
-    fun pick(audio: Int?, subtitle: Int?, drawn: Boolean): Job = scope.launch {
-        turns.withLock {
-            val playback = playback ?: return@withLock
-            core.events.attempt {
-                val at = engine.position.secs()
-                val after = core.ask { playback.pick(audio, subtitle, drawn, at) }
-                if (playback !== this@PlayerModel.playback) return@attempt
-                if (after.url == stream?.url) {
-                    stream = after
-                    engine.choose(after)
-                } else {
-                    open(after, engine.position)
+    /** Changes the sound. The subtitles stay as they are by the time it happens. */
+    fun pickSound(track: Int) = change { playback, now, at -> playback.pick(track, now.subtitle, now.drawn, at) }
+
+    /** Changes the subtitles, or turns them off. [drawn]: the server draws them into the picture. */
+    fun pickSubtitle(track: Int?, drawn: Boolean = false) = change { playback, now, at -> playback.pick(now.audio, track, drawn, at) }
+
+    /** Changes a track, which takes another stream when the player can't do it by itself. */
+    private fun change(pick: suspend (PlaybackInterface, PlayStream, Double) -> PlayStream): Job {
+        val meant = playback
+        return scope.launch {
+            turns.withLock {
+                // Meanwhile the next episode may have come, which has other tracks.
+                val playback = playback?.takeIf { it === meant } ?: return@withLock
+                core.events.attempt {
+                    val (now, at) = (stream ?: return@attempt) to engine.position.secs()
+                    val after = core.ask { pick(playback, now, at) }
+                    if (playback !== this@PlayerModel.playback) return@attempt
+                    if (after.url == stream?.url) {
+                        stream = after
+                        engine.choose(after)
+                    } else {
+                        open(after, engine.position)
+                    }
+                    report(PlayChange.TIME)
                 }
-                report(PlayChange.TIME)
             }
         }
     }

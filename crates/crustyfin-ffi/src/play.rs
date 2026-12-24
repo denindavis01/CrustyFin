@@ -3,7 +3,8 @@
 use std::sync::{Arc, Mutex};
 
 use crustyfin_core::cues::Cue;
-use crustyfin_core::i18n::tr;
+use crustyfin_core::i18n::{tr, trf};
+use crustyfin_core::languages::{canonical_code, is_unknown, language_name};
 use crustyfin_core::models::{
     AUDIO_LANGS, MediaItem, MediaStreamTrack, SUB_LANGS, SubtitleBgStyle, SubtitleColorPreset,
     SubtitleSizePreset, SubtitleStyleSettings, TrickplayInfo,
@@ -57,6 +58,8 @@ impl From<DeviceCaps> for playback::DeviceCaps {
 pub struct PlayTrack {
     pub index: i32,
     pub name: String,
+    /// What else there is to know, such as the format. Can be empty.
+    pub detail: String,
     pub language: Option<String>,
     /// Which one it is of its kind inside the file, from 0. `None` for a file next to it.
     pub place: Option<u32>,
@@ -430,22 +433,86 @@ fn subtitle(item: &MediaItem) -> String {
     parts.into_iter().flatten().collect::<Vec<_>>().join(" • ")
 }
 
+fn filled(text: &Option<String>) -> Option<String> {
+    text.clone().filter(|s| !s.trim().is_empty())
+}
+
+/// What a track is called, and what else there is to know about it. The language comes first, as
+/// titles are often only "DD 5.1" or "Forced". `number` is the track's place in the list, from 1.
+/// It tells those apart that have neither, as in raw Blu-ray files.
+fn track_name(track: &MediaStreamTrack, number: usize) -> (String, String) {
+    let language = filled(&track.language).filter(|l| !is_unknown(&canonical_code(l)));
+    let title = filled(&track.title);
+    // The server writes "Commentary - English - Dolby Digital - Stereo - Default".
+    let known = filled(&track.display_title).unwrap_or_else(|| {
+        let first = title
+            .clone()
+            .or_else(|| language.as_deref().map(language_name));
+        let parts = first.into_iter().chain([track.codec.to_uppercase()]);
+        parts.collect::<Vec<_>>().join(" - ")
+    });
+    let rest = title.as_deref().and_then(|t| known.strip_prefix(t));
+    let mut parts: Vec<&str> = rest.unwrap_or(&known).split(" - ").map(str::trim).collect();
+    parts.retain(|p| !p.is_empty());
+    // For subtitles without a language it says "Undefined" in its place.
+    let is_subtitle = track.stream_type.eq_ignore_ascii_case("Subtitle");
+    if language.is_none() && is_subtitle && parts.len() > 1 {
+        parts.remove(0);
+    }
+    let title = title.as_deref().map(str::trim);
+    let has = |t: &str, name: &str| t.to_lowercase().contains(&name.to_lowercase());
+    let name = match (language.as_deref().and_then(known_language), title) {
+        (Some(name), title) if !title.is_some_and(|t| has(t, &name)) => {
+            let said = parts.first().and_then(|p| region(p, &name));
+            if said.is_some() {
+                parts.remove(0);
+            }
+            parts.splice(0..0, title);
+            name + said.unwrap_or_default()
+        }
+        (_, Some(title)) => title.to_string(),
+        // The server's word for a language this app has no name for.
+        (_, None) if language.is_some() && !parts.is_empty() => parts.remove(0).to_string(),
+        _ => trf("Track {}", &[&number]),
+    };
+    (name, parts.join(" • "))
+}
+
+/// The name of a language, unless this app only knows its code.
+fn known_language(code: &str) -> Option<String> {
+    Some(language_name(code)).filter(|n| *n != n.to_uppercase())
+}
+
+/// If `said` is the server's word for the language `name`, what it adds: " (UK)" in "English (UK)",
+/// and nothing in "Spanish; Castilian".
+fn region<'a>(said: &'a str, name: &str) -> Option<&'a str> {
+    let (word, more) = said.split_at(said.find([';', ',', '(']).unwrap_or(said.len()));
+    let word = word.trim_end();
+    // The server's language may be another than the app's.
+    let same = word.eq_ignore_ascii_case(name) || known_language(word).as_deref() == Some(name);
+    let more = if more.starts_with('(') {
+        &said[word.len()..]
+    } else {
+        ""
+    };
+    same.then_some(more)
+}
+
 fn tracks(streams: &[MediaStreamTrack], kind: &str) -> Vec<PlayTrack> {
     let mut place = 0;
     let of_kind = |t: &&MediaStreamTrack| t.stream_type.eq_ignore_ascii_case(kind);
     streams
         .iter()
         .filter(of_kind)
-        .map(|t| {
-            let filled = |s: &Option<String>| s.clone().filter(|s| !s.trim().is_empty());
+        .enumerate()
+        .map(|(i, t)| {
+            let (name, detail) = track_name(t, i + 1);
             let inside = (!t.is_external).then_some(place);
             place += u32::from(!t.is_external);
             PlayTrack {
                 index: t.index,
-                name: filled(&t.display_title)
-                    .or_else(|| filled(&t.title))
-                    .or_else(|| filled(&t.language))
-                    .unwrap_or_else(|| t.codec.to_uppercase()),
+                name,
+                detail,
                 language: filled(&t.language),
                 place: inside,
             }
@@ -619,7 +686,88 @@ mod tests {
         };
         assert_eq!(places("Audio"), [(2, Some(0)), (4, Some(1))]);
         assert_eq!(places("Subtitle"), [(0, None), (3, Some(0)), (5, Some(1))]);
-        assert_eq!(tracks(&streams, "Audio")[0].name, "eng");
-        assert_eq!(tracks(&streams, "Subtitle")[0].name, "English - SRT");
+    }
+
+    #[test]
+    fn tracks_can_be_told_apart() {
+        let named = |kind: &str, language: &str, title: &str, whole: &str| {
+            let mut track = stream(kind, 1, false, Some(whole));
+            track.language = Some(language.to_string());
+            track.title = Some(title.to_string());
+            let (name, detail) = track_name(&track, 3);
+            format!("{name} | {detail}")
+        };
+        for (language, title, whole, expected) in [
+            (
+                "eng",
+                "",
+                "English - Dolby Digital - 5.1 - Default",
+                "English | Dolby Digital • 5.1 • Default",
+            ),
+            ("spa", "", "Spanish; Castilian - AAC", "Spanish | AAC"),
+            ("gre", "", "Greek, Modern (1453-) - AAC", "Greek | AAC"),
+            ("eng", "", "English (UK) - AAC", "English (UK) | AAC"),
+            // What the server calls it when it has no name for it.
+            ("fre", "", "Fre - AAC", "French | AAC"),
+            // Without a name for it in this app, the server's is used.
+            ("ice", "", "Icelandic - AAC", "Icelandic | AAC"),
+            ("hrv", "Croatian", "Croatian - AAC", "Croatian | AAC"),
+            (
+                "bul",
+                "DD 5.1",
+                "DD 5.1 - Bulgarian - AAC",
+                "DD 5.1 | Bulgarian • AAC",
+            ),
+            // The language is what one looks for, unless the title has it.
+            (
+                "eng",
+                "DD 5.1",
+                "DD 5.1 - English - Dolby Digital",
+                "English | DD 5.1 • Dolby Digital",
+            ),
+            (
+                "spa",
+                "DD 5.1",
+                "DD 5.1 - Spanish; Castilian - Dolby Digital",
+                "Spanish | DD 5.1 • Dolby Digital",
+            ),
+            (
+                "eng",
+                "English - 5.1",
+                "English - 5.1 - AAC - Default",
+                "English - 5.1 | AAC • Default",
+            ),
+            ("", "Commentary", "Commentary - AAC", "Commentary | AAC"),
+            ("eng", "", " ", "English | AAC"),
+            ("eng", "Commentary", "", "English | Commentary • AAC"),
+            // A raw Blu-ray file says nothing about languages.
+            (
+                "",
+                "",
+                "Dolby Digital+ - 7.1",
+                "Track 3 | Dolby Digital+ • 7.1",
+            ),
+            (
+                " Und ",
+                "",
+                "Dolby Digital+ - 7.1",
+                "Track 3 | Dolby Digital+ • 7.1",
+            ),
+            ("", "", "", "Track 3 | AAC"),
+        ] {
+            assert_eq!(named("Audio", language, title, whole), expected);
+        }
+        assert_eq!(
+            named("Subtitle", "", "", "Undefined - PGSSUB"),
+            "Track 3 | PGSSUB"
+        );
+        assert_eq!(
+            named("Subtitle", "", "Forced", "Forced - Undefined - PGSSUB"),
+            "Forced | PGSSUB"
+        );
+        assert_eq!(
+            named("Subtitle", "eng", "SDH", "SDH - English - SUBRIP"),
+            "English | SDH • SUBRIP"
+        );
     }
 }

@@ -12,7 +12,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -22,34 +21,24 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,7 +54,6 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
@@ -94,7 +82,6 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
@@ -108,7 +95,6 @@ import coil3.SingletonImageLoader
 import coil3.request.ImageRequest
 import coil3.size.Size as PictureSize
 import io.github.denindavis01.crustyfin.AppCore
-import io.github.denindavis01.crustyfin.BuildConfig
 import io.github.denindavis01.crustyfin.R
 import io.github.denindavis01.crustyfin.core.PlayCue
 import io.github.denindavis01.crustyfin.core.SeekPicture
@@ -145,45 +131,39 @@ private val Steering = setOf(
 )
 
 /** What has the focus when a remote is used. */
-private enum class Place { ROOT, CONTROLS, CUE, PANEL, PROBLEM, LOCK }
-
-/** What the list at the side is for. */
-private enum class Side { TRACKS, CHAPTERS }
+private enum class Place { ROOT, CONTROLS, CUE, MENU, PROBLEM, LOCK }
 
 /** [floating]: it is a small window over other apps, with room for the picture only. */
 @Composable
 fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
     val isTv = sizes.isTv
     var controls by remember { mutableStateOf(false) }
-    var panel by remember { mutableStateOf(false) }
-    var side by remember { mutableStateOf(Side.TRACKS) }
-    fun open(which: Side) {
-        side = which
-        panel = true
+    val menu = remember { MenuState() }
+    // Before the server has answered there is nothing to choose.
+    fun showTracks() {
+        if (model.stream != null) menu.show(Menu.TRACKS)
     }
     LaunchedEffect(floating) {
         if (floating) {
             controls = false
-            panel = false
+            menu.close()
         }
     }
-    // The next episode has other chapters and tracks.
-    LaunchedEffect(model.playing) { panel = false }
     // Each key or tap keeps the controls a little longer.
     var touched by remember { mutableIntStateOf(0) }
     val problem = model.problem
+    // The next episode has other chapters and tracks.
+    LaunchedEffect(model.playing, problem) { menu.close() }
     var locked by rememberSaveable { mutableStateOf(false) }
     // Each try to use the locked screen shows how to unlock it.
     var tries by remember { mutableIntStateOf(0) }
     val shut = locked && problem == null
-    // The list at the side stands alone.
-    val shown = controls && !panel
-    val offered = model.cue?.takeIf { !shut && !floating && !panel && (it !is PlayCue.Skip || it.fresh || controls) }
+    val offered = model.cue?.takeIf { !shut && !floating && !menu.open && (it !is PlayCue.Skip || it.fresh || controls) }
 
     val place = when {
         problem != null -> Place.PROBLEM
         shut -> Place.LOCK
-        panel -> Place.PANEL
+        menu.open -> Place.MENU
         controls -> Place.CONTROLS
         offered != null -> Place.CUE
         else -> Place.ROOT
@@ -195,8 +175,8 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
     val view = LocalView.current
     SideEffect { view.keepScreenOn = !model.paused && problem == null }
     val stay = controlsStay()
-    LaunchedEffect(controls, touched, model.paused, model.aim != null, panel) {
-        if (controls && !model.paused && model.aim == null && !panel) {
+    LaunchedEffect(controls, touched, model.paused, model.aim != null, menu.open) {
+        if (controls && !model.paused && model.aim == null && !menu.open) {
             delay(stay)
             controls = false
         }
@@ -204,7 +184,7 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
     val back: () -> Unit = {
         when {
             shut -> tries++
-            panel -> panel = false
+            menu.open -> menu.close()
             controls && isTv && problem == null -> controls = false
             else -> model.close()
         }
@@ -250,7 +230,7 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
         val jumps = remember(model) { Jumps(model) }
         val seeking = swipes?.takeIf { it.active && it.kind == Swipes.Kind.SEEK }
         // Double taps say themselves how far they go.
-        val bar = shown || seeking != null || model.aim != null && !jumps.active
+        val bar = controls || seeking != null || model.aim != null && !jumps.active
         model.Picture(Modifier.fillMaxSize(), raised = bar)
         if (floating) {
             problem?.let { Label(it.text, Modifier.align(Alignment.Center).padding(12.dp), fonts.small, lines = 3, align = TextAlign.Center) }
@@ -311,12 +291,17 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
         }
         if (slow) CircularProgressIndicator(Modifier.align(Alignment.Center).size(36.dp), Color.White, strokeWidth = 2.dp)
 
-        AnimatedVisibility(shown, Modifier.fillMaxSize(), fadeIn(), fadeOut()) {
+        AnimatedVisibility(controls, Modifier.fillMaxSize(), fadeIn(), fadeOut()) {
             Box(Modifier.fillMaxSize().background(Scrim)) {
-                TopLine(model, onLock = { locked = true; controls = false })
-                if (!isTv && !slow) {
-                    val button = Modifier.align(Alignment.Center).background(Color(0x66000000), CircleShape)
-                    PauseButton(model, button.focusRequester(at(Place.CONTROLS)), 56.dp)
+                // A menu can reach up to them.
+                AnimatedVisibility(!menu.open, Modifier.fillMaxSize(), fadeIn(), fadeOut()) {
+                    Box {
+                        TopLine(model, onLock = { locked = true; controls = false })
+                        if (!isTv && !slow) {
+                            val button = Modifier.align(Alignment.Center).background(Color(0x66000000), CircleShape)
+                            PauseButton(model, button.focusRequester(at(Place.CONTROLS)), 56.dp)
+                        }
+                    }
                 }
             }
         }
@@ -327,35 +312,27 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
             offered?.let { Box(Modifier.align(Alignment.End).padding(bottom = 8.dp)) { Offer(model, it, Modifier.focusRequester(at(Place.CUE))) } }
             AnimatedVisibility(bar, enter = fadeIn(), exit = fadeOut()) {
                 Column {
-                    if (!isTv && shown && model.aim == null) {
+                    if (!isTv && controls && model.aim == null) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Label("${clock(model.position)} / ${clock(model.duration)}", Modifier.padding(end = 6.dp), fonts.small)
-                            Box(Modifier.weight(1f)) { ChapterButton(model) { open(Side.CHAPTERS) } }
+                            Box(Modifier.weight(1f)) { ChapterButton(model) { menu.show(Menu.CHAPTERS) } }
                             model.next?.let { PlainButton(R.drawable.ic_skip_forward, tr("Next episode"), model::playNext) }
-                            PlainButton(R.drawable.ic_subtitles, tr("Sound and subtitles"), { open(Side.TRACKS) })
+                            PlainButton(R.drawable.ic_subtitles, tr("Sound and subtitles"), ::showTracks)
                         }
                     }
                     SeekBar(model, seeking?.way)
-                    if (isTv && shown) {
+                    if (isTv && controls) {
                         Row(Modifier.padding(top = 4.dp), Arrangement.spacedBy(4.dp), Alignment.CenterVertically) {
                             PauseButton(model, Modifier.focusRequester(at(Place.CONTROLS)))
                             model.next?.let { PlainButton(R.drawable.ic_skip_forward, tr("Next episode"), model::playNext) }
-                            PlainButton(R.drawable.ic_subtitles, tr("Sound and subtitles"), { open(Side.TRACKS) })
-                            ChapterButton(model) { open(Side.CHAPTERS) }
+                            PlainButton(R.drawable.ic_subtitles, tr("Sound and subtitles"), ::showTracks)
+                            ChapterButton(model) { menu.show(Menu.CHAPTERS) }
                         }
                     }
                 }
             }
         }
-        // A tap beside the panel closes it.
-        if (panel && !isTv) Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { panel = false } })
-        AnimatedVisibility(panel, Modifier.align(Alignment.CenterEnd), fadeIn(), fadeOut()) {
-            val first = Modifier.focusRequester(at(Place.PANEL))
-            when (side) {
-                Side.TRACKS -> TrackPanel(model, panel, first) { panel = false }
-                Side.CHAPTERS -> ChapterPanel(model, panel, first) { panel = false }
-            }
-        }
+        PlayerMenu(model, menu, Modifier.focusRequester(at(Place.MENU)))
         swipes?.let { SwipeSays(it, Modifier.padding(top = 20.dp)) }
         JumpsSay(jumps)
         SheetsAhead(model)
@@ -671,85 +648,6 @@ private fun Offer(model: PlayerModel, cue: PlayCue, modifier: Modifier) = Row(
             PlainButton(R.drawable.ic_x, tr("Not now"), model::stay)
         }
     }
-}
-
-/** A list at the side of the video. */
-@Composable
-private fun SidePanel(open: Boolean, state: LazyListState = rememberLazyListState(), lines: LazyListScope.() -> Unit) = LazyColumn(
-    Modifier
-        .fillMaxHeight()
-        .width(if (sizes.isTv) 380.dp else 320.dp)
-        .background(Color(0xE617171A))
-        .windowInsetsPadding(WindowInsets.displayCutout)
-        // The arrows stay inside. Closing it gives the focus back while it is still fading out.
-        .focusProperties { onExit = { if (open) cancelFocusChange() } }
-        .focusGroup(),
-    state,
-    contentPadding = PaddingValues(horizontal = 14.dp, vertical = if (sizes.isTv) 28.dp else 10.dp),
-    content = lines,
-)
-
-private fun LazyListScope.heading(text: String) = item(text) {
-    Label(text, Modifier.padding(start = 12.dp, top = 14.dp, bottom = 6.dp), fonts.label, colors.textMuted)
-}
-
-@Composable
-private fun ChapterPanel(model: PlayerModel, open: Boolean, first: Modifier, onClose: () -> Unit) {
-    val chapters = model.chapters
-    val now by remember(chapters) { derivedStateOf { chapters.indexOf(model.chapterAt(model.position)) } }
-    // It opens at the chapter that is playing, which then stays the one with the focus.
-    val start = remember { now.coerceAtLeast(0) }
-    SidePanel(open, rememberLazyListState(start)) {
-        heading(tr("Chapters"))
-        itemsIndexed(chapters) { i, it ->
-            Line(it.name, i == now, if (i == start) first else Modifier, clock((it.startSecs * 1000).toLong())) {
-                onClose()
-                model.goTo(it.startSecs)
-            }
-        }
-    }
-}
-
-@Composable
-private fun TrackPanel(model: PlayerModel, open: Boolean, first: Modifier, onClose: () -> Unit) {
-    val playing = model.playing ?: return
-    val stream = model.stream ?: return
-    fun pick(audio: Int?, subtitle: Int?, drawn: Boolean = false) {
-        onClose()
-        model.pick(audio, subtitle, drawn)
-    }
-    SidePanel(open) {
-        if (playing.audio.isNotEmpty()) heading(tr("Sound"))
-        items(playing.audio, { "sound/${it.index}" }) {
-            val chosen = it.index == stream.audio
-            Line(it.name, chosen, if (chosen) first else Modifier) { pick(it.index, stream.subtitle, stream.drawn) }
-        }
-        heading(tr("Subtitles"))
-        item("off") {
-            Line(tr("Off"), stream.subtitle == null, if (stream.audio == null) first else Modifier) { pick(stream.audio, null) }
-        }
-        items(playing.subtitles, { "subtitle/${it.index}" }) {
-            Line(it.name, it.index == stream.subtitle) { pick(stream.audio, it.index) }
-        }
-        if (BuildConfig.TEST_SERVERS.isNotEmpty() && stream.subtitle != null) {
-            heading("For testing")
-            item("drawn") {
-                Line("Have the server draw them", stream.drawn) { pick(stream.audio, stream.subtitle, !stream.drawn) }
-            }
-        }
-    }
-}
-
-@Composable
-private fun Line(name: String, chosen: Boolean, modifier: Modifier = Modifier, detail: String = "", onClick: () -> Unit) = Row(
-    modifier.semantics { selected = chosen }.pressable(CardShape, onClick, grow = 1f).fillMaxWidth().heightIn(min = 44.dp)
-        .padding(horizontal = 12.dp, vertical = 6.dp),
-    Arrangement.spacedBy(12.dp),
-    Alignment.CenterVertically,
-) {
-    Box(Modifier.size(18.dp)) { if (chosen) Glyph(R.drawable.ic_check, colors.text) }
-    Label(name, Modifier.weight(1f), fonts.label, if (chosen) colors.text else colors.textSecondary, 2)
-    if (detail.isNotEmpty()) Label(detail, style = fonts.small, color = colors.textMuted)
 }
 
 internal fun clock(millis: Long): String {

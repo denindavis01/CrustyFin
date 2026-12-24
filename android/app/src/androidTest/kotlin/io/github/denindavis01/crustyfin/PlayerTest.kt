@@ -157,29 +157,54 @@ class PlayerTest {
         rule.onNode(isFocused() and hasContentDescription("Position")).assertDoesNotExist()
     }
 
-    @Test fun tracksAreChosenInThePanel() {
+    @Test fun tracksAreChosenInTheMenu() {
         press(Key.DirectionDown)
         focusIsOn("Pause")
         press(Key.DirectionRight, 2)
         press(Key.DirectionCenter)
-        focusIsOn("English")
-        press(Key.DirectionLeft)
-        press(Key.DirectionUp)
-        focusIsOn("English")
-        press(Key.DirectionDown, 3)
+        focusIsOn("Off")
+        press(Key.DirectionDown)
         focusIsOn("English text")
         press(Key.DirectionCenter)
         rule.waitUntil(5_000) { engine.told == listOf("choose 1 3") }
         focusIsOn("Pause")
+        press(Key.DirectionRight, 2)
+        press(Key.DirectionCenter)
+        focusIsOn("English text")
+        press(Key.DirectionUp, 2)
+        focusIsOn("Subtitles")
+        press(Key.DirectionRight)
+        press(Key.DirectionCenter)
+        focusIsOn("Sound")
+        press(Key.DirectionDown, 2)
+        focusIsOn("Dutch")
+        press(Key.DirectionCenter)
+        rule.waitUntil(5_000) { engine.told == listOf("choose 1 3", "choose 2 3") }
+        focusIsOn("Pause")
         assertFalse(model.paused)
     }
 
-    @Test fun backClosesThePanelOnly() {
+    @Test fun theArrowsStayInTheMenu() {
         press(Key.DirectionDown)
         focusIsOn("Pause")
         press(Key.DirectionRight, 2)
         press(Key.DirectionCenter)
-        focusIsOn("English")
+        focusIsOn("Off")
+        press(Key.DirectionLeft)
+        press(Key.DirectionRight)
+        press(Key.DirectionDown, 4)
+        focusIsOn("Dutch text")
+        press(Key.DirectionUp, 5)
+        focusIsOn("Subtitles")
+        assertEquals(emptyList<String>(), engine.told)
+    }
+
+    @Test fun backClosesTheMenuOnly() {
+        press(Key.DirectionDown)
+        focusIsOn("Pause")
+        press(Key.DirectionRight, 2)
+        press(Key.DirectionCenter)
+        focusIsOn("Off")
         back()
         focusIsOn("Pause")
         assertFalse(model.closed)
