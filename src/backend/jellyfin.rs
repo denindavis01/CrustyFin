@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::i18n::{tr, trf};
 use anyhow::{Context as _, Result};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -595,18 +596,18 @@ pub struct JellyfinService {
 fn describe_net_error(err: &anyhow::Error) -> String {
     if let Some(re) = err.chain().find_map(|e| e.downcast_ref::<reqwest::Error>()) {
         if re.is_timeout() {
-            return "timed out".into();
+            return tr("timed out").into();
         }
         if re.is_connect() {
-            return "couldn't connect".into();
+            return tr("couldn't connect").into();
         }
         if let Some(status) = re.status() {
             return format!("HTTP {}", status.as_u16());
         }
         if re.is_decode() {
-            return "unexpected response".into();
+            return tr("unexpected response").into();
         }
-        return "network error".into();
+        return tr("network error").into();
     }
     let msg = err.to_string();
     if msg.chars().count() > 80 {
@@ -627,9 +628,9 @@ pub fn user_facing_error(err: &anyhow::Error) -> String {
         .is_some();
     let top = err.to_string();
     let msg = match net {
-        Some(re) if top_is_net && re.is_decode() => "The server sent an unexpected response".to_string(),
-        Some(_) if top_is_net => format!("Can't reach the server ({})", describe_net_error(err)),
-        Some(_) if !top.contains("unexpected response") => format!("{} ({})", top, describe_net_error(err)),
+        Some(re) if top_is_net && re.is_decode() => tr("The server sent an unexpected response").to_string(),
+        Some(_) if top_is_net => trf("Can't reach the server ({})", &[&describe_net_error(err)]),
+        Some(re) if !re.is_decode() => format!("{} ({})", top, describe_net_error(err)),
         _ => top,
     };
     log::warn!("{msg}");
@@ -681,22 +682,22 @@ impl JellyfinService {
 
     async fn send_json<T: serde::de::DeserializeOwned>(
         resp: reqwest::Response,
-        op: &str,
+        op: &'static str,
     ) -> Result<T> {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             let snippet: String = body.chars().take(180).collect();
             if snippet.trim().is_empty() {
-                anyhow::bail!("{} failed (HTTP {})", op, status);
+                anyhow::bail!(trf("{} failed (HTTP {})", &[&tr(op), &status]));
             }
-            anyhow::bail!("{} failed (HTTP {}): {}", op, status, snippet);
+            anyhow::bail!(trf("{} failed (HTTP {}): {}", &[&tr(op), &status, &snippet]));
         }
         crate::http::note_server_reachable();
         // Keep serde's message in the error chain (for logs) but lead with something readable.
         resp.json()
             .await
-            .with_context(|| format!("{} failed: the server sent an unexpected response", op))
+            .with_context(|| trf("{} failed: the server sent an unexpected response", &[&tr(op)]))
     }
 
     fn auth_headers(server_url: &str, token: Option<&str>) -> HeaderMap {
@@ -731,7 +732,7 @@ impl JellyfinService {
     ) -> Result<(PublicServerInfo, u64)> {
         let clean = normalize_server_url(server_url);
         if clean.is_empty() {
-            anyhow::bail!("Empty server URL");
+            anyhow::bail!(tr("Empty server URL"));
         }
         let url = format!("{}/System/Info/Public", clean);
         let started = Instant::now();
@@ -744,7 +745,7 @@ impl JellyfinService {
             .await?;
         let ms = started.elapsed().as_millis().max(1) as u64;
         if !resp.status().is_success() {
-            anyhow::bail!("Server returned HTTP {}", resp.status());
+            anyhow::bail!(trf("Server returned HTTP {}", &[&resp.status()]));
         }
         let res: PublicServerInfo = resp.json().await?;
         crate::http::note_server_reachable();
@@ -793,11 +794,9 @@ impl JellyfinService {
             }
         }
         if mismatch {
-            anyhow::bail!(
-                "Jellyfin server identity changed. Check its addresses and sign in again."
-            );
+            anyhow::bail!(tr("Jellyfin server identity changed. Check its addresses and sign in again."));
         }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No server address configured")))
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!(tr("No server address configured"))))
     }
 
     /// Ping Jellyfin public info to verify server is reachable
@@ -848,7 +847,7 @@ impl JellyfinService {
         if !resp.status().is_success() {
             let status = resp.status();
             let err_text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Failed to end session (HTTP {}): {}", status, err_text);
+            anyhow::bail!(trf("Failed to end session (HTTP {}): {}", &[&status, &err_text]));
         }
         Ok(())
     }
@@ -874,7 +873,7 @@ impl JellyfinService {
             return Ok(None);
         }
         if !resp.status().is_success() {
-            anyhow::bail!("Session check HTTP {}", resp.status());
+            anyhow::bail!(trf("Session check HTTP {}", &[&resp.status()]));
         }
         let user: JellyfinUser = resp.json().await?;
         Ok(Some(user))
@@ -890,7 +889,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Server returned HTTP {}", resp.status());
+            anyhow::bail!(trf("Server returned HTTP {}", &[&resp.status()]));
         }
         let raw: Vec<RawJellyfinPublicUser> = resp.json().await?;
         Ok(raw
@@ -930,10 +929,10 @@ impl JellyfinService {
             .await?;
 
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            anyhow::bail!("Invalid username or password.");
+            anyhow::bail!(tr("Invalid username or password."));
         } else if !resp.status().is_success() {
             let status = resp.status();
-            anyhow::bail!("Jellyfin sign-in failed (HTTP {})", status);
+            anyhow::bail!(trf("Jellyfin sign-in failed (HTTP {})", &[&status]));
         }
 
         let res: JellyfinAuthResponse = resp.json().await?;
@@ -966,7 +965,7 @@ impl JellyfinService {
             resp.status(),
             reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
         ) {
-            anyhow::bail!("Quick Connect is turned off on this server.");
+            anyhow::bail!(tr("Quick Connect is turned off on this server."));
         }
         Self::send_json(resp, "Start Quick Connect").await
     }
@@ -987,11 +986,11 @@ impl JellyfinService {
             .await
             .map_err(reqwest::Error::without_url)?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            anyhow::bail!("The Quick Connect code expired. Start again for a new one.");
+            anyhow::bail!(tr("The Quick Connect code expired. Start again for a new one."));
         }
         // Never include the polling URL, a response body, or the secret in diagnostics.
         if !resp.status().is_success() {
-            anyhow::bail!("Quick Connect failed (HTTP {})", resp.status());
+            anyhow::bail!(trf("Quick Connect failed (HTTP {})", &[&resp.status()]));
         }
         Ok(resp.json().await.map_err(reqwest::Error::without_url)?)
     }
@@ -1014,10 +1013,10 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            anyhow::bail!("Quick Connect wasn't approved. Start again for a new code.");
+            anyhow::bail!(tr("Quick Connect wasn't approved. Start again for a new code."));
         }
         if !resp.status().is_success() {
-            anyhow::bail!("Quick Connect sign-in failed (HTTP {})", resp.status());
+            anyhow::bail!(trf("Quick Connect sign-in failed (HTTP {})", &[&resp.status()]));
         }
         Ok(resp.json().await?)
     }
@@ -1269,7 +1268,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to mark item played: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to mark item played: HTTP {}", &[&resp.status()]));
         }
         Ok(())
     }
@@ -1295,7 +1294,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to mark item unplayed: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to mark item unplayed: HTTP {}", &[&resp.status()]));
         }
         Ok(())
     }
@@ -1327,9 +1326,7 @@ impl JellyfinService {
             .await?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
-            anyhow::bail!(
-                "the server can't change resume points (it needs Jellyfin 10.9 or later)"
-            );
+            anyhow::bail!(tr("the server can't change resume points (it needs Jellyfin 10.9 or later)"));
         }
         if !status.is_success() {
             anyhow::bail!("HTTP {status}");
@@ -1357,7 +1354,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to fetch Live TV channels: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to fetch Live TV channels: HTTP {}", &[&resp.status()]));
         }
         let data: serde_json::Value = resp.json().await?;
         Ok(data["Items"]
@@ -1421,14 +1418,14 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("The server couldn't tune this channel (HTTP {})", resp.status());
+            anyhow::bail!(trf("The server couldn't tune this channel (HTTP {})", &[&resp.status()]));
         }
         let data: serde_json::Value = resp.json().await?;
         if let Some(code) = data["ErrorCode"].as_str().filter(|c| !c.is_empty()) {
-            anyhow::bail!("The server couldn't tune this channel ({code})");
+            anyhow::bail!(trf("The server couldn't tune this channel ({})", &[&code]));
         }
         live_stream_from_playback_info(&clean, channel_id, &data)
-            .context("The server didn't return a stream for this channel")
+            .context(tr("The server didn't return a stream for this channel"))
     }
 
     /// Fetch full item details including MediaStreams, People, MediaSources
@@ -1452,7 +1449,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to fetch item details: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to fetch item details: HTTP {}", &[&resp.status()]));
         }
         let data: serde_json::Value = resp.json().await?;
         Ok(data)
@@ -1479,7 +1476,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to fetch show seasons: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to fetch show seasons: HTTP {}", &[&resp.status()]));
         }
         let data: serde_json::Value = resp.json().await?;
         let items = data["Items"].as_array().cloned().unwrap_or_default();
@@ -1509,7 +1506,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to fetch season episodes: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to fetch season episodes: HTTP {}", &[&resp.status()]));
         }
         let data: serde_json::Value = resp.json().await?;
         let items = data["Items"].as_array().cloned().unwrap_or_default();
@@ -1547,7 +1544,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to fetch music artists: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to fetch music artists: HTTP {}", &[&resp.status()]));
         }
         let data: serde_json::Value = resp.json().await?;
         let items = data["Items"].as_array().cloned().unwrap_or_default();
@@ -1583,7 +1580,7 @@ impl JellyfinService {
                 .await?
         };
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to toggle favorite: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to toggle favorite: HTTP {}", &[&resp.status()]));
         }
         Ok(())
     }
@@ -1603,7 +1600,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to fetch item images: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to fetch item images: HTTP {}", &[&resp.status()]));
         }
         let data: Vec<serde_json::Value> = resp.json().await?;
         Ok(data)
@@ -1642,7 +1639,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to fetch remote images: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to fetch remote images: HTTP {}", &[&resp.status()]));
         }
         let data: serde_json::Value = resp.json().await?;
         let images = data["Images"]
@@ -1715,7 +1712,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to download remote image: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to download remote image: HTTP {}", &[&resp.status()]));
         }
         Ok(())
     }
@@ -1740,7 +1737,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to delete image: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to delete image: HTTP {}", &[&resp.status()]));
         }
         Ok(())
     }
@@ -1751,7 +1748,7 @@ impl JellyfinService {
         endpoint: &str,
         body: &serde_json::Value,
         token: &str,
-        op: &str,
+        op: &'static str,
     ) -> Result<()> {
         let clean = normalize_server_url(server_url);
         let url = format!("{}{}", clean, endpoint);
@@ -1766,7 +1763,7 @@ impl JellyfinService {
             let status = resp.status();
             let err_body = resp.text().await.unwrap_or_default();
             let snippet: String = err_body.chars().take(180).collect();
-            anyhow::bail!("{} failed (HTTP {}): {}", op, status, snippet);
+            anyhow::bail!(trf("{} failed (HTTP {}): {}", &[&tr(op), &status, &snippet]));
         }
         Ok(())
     }
@@ -1894,7 +1891,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to fetch server sessions: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to fetch server sessions: HTTP {}", &[&resp.status()]));
         }
         let data: Vec<serde_json::Value> = resp.json().await?;
         Ok(data)
@@ -1914,7 +1911,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to fetch scheduled tasks: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to fetch scheduled tasks: HTTP {}", &[&resp.status()]));
         }
         let data: Vec<serde_json::Value> = resp.json().await?;
         Ok(data)
@@ -1936,7 +1933,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to start scheduled task: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to start scheduled task: HTTP {}", &[&resp.status()]));
         }
         Ok(())
     }
@@ -1956,7 +1953,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to stop scheduled task: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to stop scheduled task: HTTP {}", &[&resp.status()]));
         }
         Ok(())
     }
@@ -1977,7 +1974,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to fetch activity logs: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to fetch activity logs: HTTP {}", &[&resp.status()]));
         }
         let data: serde_json::Value = resp.json().await?;
         let items = data["Items"].as_array().cloned().unwrap_or_default();
@@ -1998,7 +1995,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to fetch system info: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to fetch system info: HTTP {}", &[&resp.status()]));
         }
         let data: serde_json::Value = resp.json().await?;
         Ok(data)
@@ -2018,7 +2015,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to fetch virtual folders: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to fetch virtual folders: HTTP {}", &[&resp.status()]));
         }
         let data: Vec<serde_json::Value> = resp.json().await?;
         Ok(data)
@@ -2058,7 +2055,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Failed to refresh library: HTTP {}", resp.status());
+            anyhow::bail!(trf("Failed to refresh library: HTTP {}", &[&resp.status()]));
         }
         Ok(())
     }
@@ -2306,7 +2303,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Latest items HTTP {}", resp.status());
+            anyhow::bail!(trf("Latest items HTTP {}", &[&resp.status()]));
         }
         let arr: Vec<serde_json::Value> = resp.json().await?;
         Ok(arr
@@ -2766,7 +2763,7 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         if !resp.status().is_success() {
-            anyhow::bail!("Music genres HTTP {}", resp.status());
+            anyhow::bail!(trf("Music genres HTTP {}", &[&resp.status()]));
         }
         let data: serde_json::Value = resp.json().await?;
         let items = data["Items"]
@@ -2974,17 +2971,17 @@ impl JellyfinService {
             .await?;
         let status = resp.status();
         if !status.is_success() {
-            anyhow::bail!("Loading trickplay sheet {} failed (HTTP {})", index, status);
+            anyhow::bail!(trf("Loading trickplay sheet {} failed (HTTP {})", &[&index, &status]));
         }
         let declared = resp.content_length().unwrap_or(0);
         if declared > MAX_SHEET_BYTES as u64 {
-            anyhow::bail!("Trickplay sheet {} is too large", index);
+            anyhow::bail!(trf("Trickplay sheet {} is too large", &[&index]));
         }
         // Read in chunks so the limit also holds for a body sent without a length.
         let mut body = Vec::with_capacity(declared as usize);
         while let Some(chunk) = resp.chunk().await? {
             if body.len() + chunk.len() > MAX_SHEET_BYTES {
-                anyhow::bail!("Trickplay sheet {} is too large", index);
+                anyhow::bail!(trf("Trickplay sheet {} is too large", &[&index]));
             }
             body.extend_from_slice(&chunk);
         }
@@ -3250,11 +3247,7 @@ impl JellyfinService {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!(
-                "Failed to save metadata (HTTP {}): {}",
-                status.as_u16(),
-                body
-            ));
+            return Err(anyhow::anyhow!(trf("Failed to save metadata (HTTP {}): {}", &[&status.as_u16(), &body])));
         }
         Ok(())
     }
@@ -3315,11 +3308,7 @@ impl JellyfinService {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!(
-                "Failed to refresh metadata (HTTP {}): {}",
-                status.as_u16(),
-                body
-            ));
+            return Err(anyhow::anyhow!(trf("Failed to refresh metadata (HTTP {}): {}", &[&status.as_u16(), &body])));
         }
         Ok(())
     }
@@ -3382,7 +3371,7 @@ impl JellyfinService {
             .await
             .map_err(|e| {
                 if e.is_timeout() {
-                    anyhow::anyhow!("Remote metadata search timed out after 45s")
+                    anyhow::anyhow!(tr("Remote metadata search timed out after 45s"))
                 } else {
                     anyhow::Error::new(e)
                 }
@@ -3390,11 +3379,7 @@ impl JellyfinService {
         let status = resp.status();
         if !status.is_success() {
             let err_body = resp.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!(
-                "Identify search failed (HTTP {}): {}",
-                status.as_u16(),
-                err_body
-            ));
+            return Err(anyhow::anyhow!(trf("Identify search failed (HTTP {}): {}", &[&status.as_u16(), &err_body])));
         }
         let arr: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
         Ok((
@@ -3428,9 +3413,7 @@ impl JellyfinService {
             .await
             .map_err(|e| {
                 if e.is_timeout() {
-                    anyhow::anyhow!(
-                        "Timed out after 120s waiting for Jellyfin to finish applying metadata"
-                    )
+                    anyhow::anyhow!(tr("Timed out after 120s waiting for Jellyfin to finish applying metadata"))
                 } else {
                     anyhow::Error::new(e)
                 }
@@ -3438,11 +3421,7 @@ impl JellyfinService {
         let status = resp.status();
         if !status.is_success() {
             let err_body = resp.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!(
-                "Failed to apply identification (HTTP {}): {}",
-                status.as_u16(),
-                err_body
-            ));
+            return Err(anyhow::anyhow!(trf("Failed to apply identification (HTTP {}): {}", &[&status.as_u16(), &err_body])));
         }
         Ok(())
     }

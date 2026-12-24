@@ -1421,7 +1421,7 @@ pub fn format_relative_iso(iso: &str) -> String {
     } else if diff.num_days() < 30 {
         trf("{}d ago", &[&diff.num_days()])
     } else {
-        local.format("%b %d, %Y").to_string()
+        local.format(tr("%b %d, %Y")).to_string()
     }
 }
 

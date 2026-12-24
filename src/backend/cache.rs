@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::i18n::tr;
 use anyhow::Result;
 #[cfg(target_os = "windows")]
 use base64::Engine as _;
@@ -431,7 +432,7 @@ impl CacheManager {
             && let Some(expected) = Self::saved_identity(&conn, &server.id)?
             && server_id.is_some_and(|id| !id.eq_ignore_ascii_case(&expected))
         {
-            anyhow::bail!("Server identity changed");
+            anyhow::bail!(tr("Server identity changed"));
         }
         let (local_url, remote_url) = matched_server
             .map(|s| s.normalized_endpoints())
@@ -766,7 +767,7 @@ impl CacheManager {
                     && Self::saved_identity(&conn, &old.id)?
                         .is_some_and(|s| !s.eq_ignore_ascii_case(sid))
                 {
-                    anyhow::bail!("This address belongs to a different saved Jellyfin server.");
+                    anyhow::bail!(tr("This address belongs to a different saved Jellyfin server."));
                 }
             }
         }
@@ -945,7 +946,7 @@ impl CacheManager {
                         .map(|r| other.matches_url(r))
                         .unwrap_or(false))
             {
-                anyhow::bail!("This address is already assigned to another saved server.");
+                anyhow::bail!(tr("This address is already assigned to another saved server."));
             }
         }
 
