@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Brazilian Portuguese**: **Settings → Home & Interface → Interface language** now offers Português (Brasil). In **Info on hover**, a Portuguese dub reads "Dublado" and the original language with Portuguese subtitles "Legendado"; times read in 24 hours.
+
+### Changed
+- **Interface language on first start**: until a language is chosen in Settings, CrustyFin follows the system's on platforms that give it in the environment (`LC_ALL`, `LC_MESSAGES` or `LANG`), when it has that language. Otherwise it starts in English.
+- **More of the interface is translated**: server and connection errors, like and vote counts, dates, artwork types and the "Direct Play" label now follow the interface language, in French too.
+
 ## [0.9.7] - 2026-12-22
 
 ### Added

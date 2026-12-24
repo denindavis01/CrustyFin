@@ -3550,9 +3550,9 @@ impl CrustyFinState {
         };
 
         let method_label = if is_audio {
-            "DirectPlay (Audio Stream)".to_string()
+            tr("Direct Play (audio)").to_string()
         } else {
-            "DirectPlay".to_string()
+            tr("Direct Play").to_string()
         };
 
         let req = InbuiltPlaybackRequest {

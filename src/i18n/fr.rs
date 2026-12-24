@@ -938,4 +938,18 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("Failed loading media stream: {}", "Échec du chargement du flux : {}"),
     ("Inbuilt MPV library (libmpv) is not installed. Install it from Settings -> MPV Engine & Hardware.", "La bibliothèque MPV intégrée (libmpv) n'est pas installée. Installez-la dans Réglages -> Moteur MPV et matériel."),
     ("Install libmpv with your package manager: `sudo apt install libmpv2` (Debian/Ubuntu), `sudo dnf install mpv-libs` (Fedora) or `sudo pacman -S mpv` (Arch).", "Installez libmpv avec votre gestionnaire de paquets : `sudo apt install libmpv2` (Debian/Ubuntu), `sudo dnf install mpv-libs` (Fedora) ou `sudo pacman -S mpv` (Arch)."),
+    // src/ui/modals/edit_images_modal.rs, src/ui/modals/edit_metadata_modal.rs, src/ui/app_state.rs
+    ("Primary", "Affiche"),
+    ("Backdrop", "Arrière-plan"),
+    ("Logo", "Logo"),
+    ("Thumb", "Vignette"),
+    ("Banner", "Bannière"),
+    ("Art", "Illustration"),
+    ("Disc", "Disque"),
+    ("Box", "Boîtier"),
+    ("Screenshot", "Capture d'écran"),
+    ("Menu", "Menu"),
+    ("Direct Play (audio)", "Lecture directe (audio)"),
+    ("Season", "Saison"),
+    ("Episode", "Épisode"),
 ];
