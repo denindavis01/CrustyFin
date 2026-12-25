@@ -8,6 +8,19 @@ A lightweight, fast native Jellyfin client for Windows, macOS, Linux, Android an
 
 ![CrustyFin Home Spotlight (Grove Dark)](docs/screenshots/home-spotlight.png)
 
+## Download
+
+From the [latest release](https://github.com/denindavis01/CrustyFin/releases/latest):
+
+| System | File |
+| :--- | :--- |
+| **Windows** (x86_64) | `CrustyFin-windows-x86_64.zip`, with the player included. Or `CrustyFin.exe` alone; then install the player from **Settings → MPV Engine & Hardware** |
+| **macOS** 12 and later | `CrustyFin-macos-arm64.dmg` for Apple Silicon, `CrustyFin-macos-x64.dmg` for Intel |
+| **Linux** (x86_64) | `CrustyFin-x86_64.AppImage` or `CrustyFin-linux-x86_64.tar.gz`. Both need [your system's mpv](#prerequisites) and glibc 2.39 or later |
+| **Android and Android TV** 7.1 and later | `CrustyFin-<version>-android-arm64-v8a.apk` for most devices. See [which one to pick](#android-and-android-tv) |
+
+**On a Mac**, the first launch is blocked, because the app isn't notarized by Apple. On macOS 15 and later, try to open it once, then choose **Open Anyway** in **System Settings → Privacy & Security**. On macOS 12–14, use **Right-Click → Open**. Or run `xattr -cr /Applications/CrustyFin.app` first.
+
 ## Philosophy
 
 Most desktop media clients either wrap a heavy browser engine that wastes memory or lock you into an inflexible player with little control over playback. CrustyFin is built around three core principles:
@@ -19,7 +32,7 @@ Most desktop media clients either wrap a heavy browser engine that wastes memory
 ## Core Features
 
 - **Inbuilt Player & External Player Choice**
-  - **Inbuilt Player**: Stream directly inside CrustyFin with hardware decoding (up to 4K `D3D11` on Windows; software `libmpv` up to 1080p on macOS/Linux), HDR tone mapping, a subtle pause showcase overlay, buffered cache progress and **seek-bar trickplay previews** (Jellyfin 10.9+), **Skip Intro / Credits / Recap** (manual or automatic with per-show rules and Undo), **Up Next** auto-play countdown, an interactive Episodes drawer, external subtitle loading (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sup`), customizable subtitle appearance (positioned cleanly above the seek bar while controls show), a stream & file technical info inspector, display/system wake locks, and automatic Jellyfin progress and resume syncing.
+  - **Inbuilt Player**: Stream directly inside CrustyFin with hardware decoding (up to 4K `D3D11` on Windows; software `libmpv` up to 1080p on macOS/Linux), HDR tone mapping, a subtle pause showcase overlay, buffered cache progress and **seek-bar trickplay previews** (Jellyfin 10.9+), **Skip Intro / Credits / Recap** (manual or automatic with per-show rules and Undo, and by the episode's chapters when the server has no marks), **Up Next** auto-play countdown, an interactive Episodes drawer, external subtitle loading (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sup`), customizable subtitle appearance (positioned cleanly above the seek bar while controls show), a stream & file technical info inspector, display/system wake locks, and automatic Jellyfin progress and resume syncing.
   - **External Player Support**: Switch anytime between **MPV**, **VLC**, **MPC-HC**, **PotPlayer**, **IINA**, **Celluloid**, **SMPlayer**, **QuickTime**, or a **custom player executable**, with live playback progress and completion syncing (`MPV` IPC, `VLC` HTTP, `MPC-HC` web UI, `PotPlayer` `WM_USER`, and Linux `MPRIS2`) plus managed MPV installation and updates right inside Settings.
 - **Live TV**: Dedicated **Live TV** channel grid with channel numbers, logos, `LIVE` badges, current programme metadata and progress bars, automatic guide refresh, and direct/HLS channel tuning with proper Jellyfin tuner release on stop.
 - **Picture-in-Picture Mode**: Pop video out from the inbuilt player (`P` or the player HUD button) into a floating mini window while browsing the rest of your library or working across other apps. Drag it from anywhere but its buttons and scrub bar. It opens where you last left it, at the size you left it. On Windows and macOS it keeps the video's shape as you resize it, and its pin button (or **Settings → Audio & Subtitles**) chooses whether it stays on top; on top on macOS, it follows you across Spaces and sits alongside fullscreen windows. Drags and edge-resizes on Linux/GNOME, includes hover playback controls (play/pause, ±10s skip, mute, scrub bar with cache progress, elapsed/total duration), continuous Jellyfin resume tracking, and one-click return via **Expand** or **Resume Full Player** in the top navigation bar.
@@ -28,14 +41,14 @@ Most desktop media clients either wrap a heavy browser engine that wastes memory
 - **Theming Engine & Ambient Personalization**: Supports **System**, **Light**, and **Dark** appearance modes, six curated presets (**CrustyFin**, **Fjord**, **Ocean**, **Grove**, **Ember**, **Obsidian**), custom hex theme cloning and editing, tunable contrast and glass opacity sliders, selectable interface fonts (**Outfit**, **System Sans**, **JetBrains Mono**), **Font Size Scaling** (`100%`–`140%`), and optional adaptive ambient page gradients sampled from each title's backdrop or album cover.
 - **Customizable Home & Responsive Catalogs**: Full-bleed hero spotlight blending into Continue Watching and Next Up (with **Remove** + Undo directly on cards), independent **Home hero** and **Details backdrop** height sliders, a **Home card size** slider (`50%`–`130%`), optional **Info on hover** for Home's cards (synopsis, and the languages: original, dub, subtitles or multi-language), customizable Home section ordering and visibility per profile, background poster prefetching, virtualized card grids for smooth scrolling on massive libraries, and flexible display scaling (`Auto`, `90%`–`130%`).
 - **Movies, TV Shows, YouTube & Playlists**: Responsive catalog grids with instant search, sorting dropdowns, genre filtering, hover actions, Season/Episode drilldowns, and a dedicated 16:9 YouTube Archive view.
-- **English, French & Brazilian Portuguese**: Menus, buttons and messages in English, Français or Português (Brasil) (**Settings → Home & Interface**), switched without a restart.
+- **English, French & Brazilian Portuguese**: Menus, buttons and messages in English, Français or Português (Brasil) (**Settings → Home & Interface**), switched without a restart. On Linux, the first start follows the system's language.
 - **Credits & Filmographies**: Details pages name the director, writers and cinematographer, with a **Cast** row of actors below. Click any of them for their page: photo, birth date, biography, and every movie and show they are in or worked on, across every server of the Unified Library.
 - **Android & Android TV**: One app for phones, tablets and TVs (Android 7.1 and later) with your libraries, profiles and the Unified Library. It plays most films without the server converting them, Dolby and DTS sound included. See [Android and Android TV](#android-and-android-tv).
-- **Your Phone as a Remote**: **Play on** in the Android app starts a movie or episode in CrustyFin on a computer or TV, controls it from there, and moves what is playing from one device to another, or back to the phone. It goes through your Jellyfin server, with the same account on both, so they don't have to share a Wi-Fi. CrustyFin has to be open there. **Settings → Audio & Subtitles → Remote control** turns it off.
+- **Your Phone as a Remote**: **Play on** in the Android app starts a movie or episode in CrustyFin on a computer or TV, controls it from there, and moves what is playing from one device to another, or back to the phone. It goes through your Jellyfin server, with the same account on both, so they don't have to share a Wi-Fi. CrustyFin has to be open there. **Settings → Audio & Subtitles → Remote control** turns it off (on a TV, **Settings → Playback**).
 - **Dedicated Music Library**: Multi-tab Music browser supporting Albums, Suggestions, Album Artists, Artists, Playlists, Songs, Genres, and Collections with a persistent cross-app mini-player.
 - **Native Window Polish**: App-drawn title bar and resize borders on GNOME (Wayland), optional **Hide title bar while watching** setting on Windows, and full `Cmd+Q` / app menu quit handling on macOS.
 - **Metadata & Artwork Management**: Edit media metadata, run Jellyfin remote **Identify** lookups, and browse/apply high-resolution remote artwork directly inside the app.
-- **Built-in Engine & App Updates**: Check for, install, or update both the managed MPV playback engine and CrustyFin releases (including AppImage updates when running from an AppImage) straight from **Settings → MPV Engine & Hardware**.
+- **Built-in Engine & App Updates**: Check for, install, or update both the managed MPV playback engine and CrustyFin releases (including AppImage updates when running from an AppImage) straight from **Settings → MPV Engine & Hardware**. The Android app [updates itself](#android-and-android-tv) too.
 
 ## Screenshots
 
@@ -185,6 +198,8 @@ One app for phones, tablets, TVs and TV boxes, for Android 7.1 and later. Downlo
 
 - **Installing**: Android asks once whether your browser or file manager may install apps.
 - **Updating**: once a day the app asks GitHub for a new version. When there is one, it shows what's new and offers **Update**; Android then asks before installing it, and the first time also whether CrustyFin may install apps. **Settings → Look for new versions** turns the daily check off, and **Check for updates** looks right away. [Obtainium](https://github.com/ImranR98/Obtainium) works too.
+- **Watching on a phone**: swipe sideways to seek, up and down on the left for the brightness and on the right for the volume, and double-tap a side to jump 10 seconds. The lock button shuts all of that off. Leaving for the home screen keeps the video in a small window (Android 8 and later).
+- **As a remote**: open a movie or episode and choose **Play on** to start it on a computer or TV where CrustyFin is open. The phone then has its controls. Tap the device's name at the top to move the video to another device, or back to the phone.
 - **Not in it yet**: music, Live TV, external players, and editing metadata.
 - **TVs**: it was built and tested for TVs on emulators only, so [reports](https://github.com/denindavis01/CrustyFin/issues) from real ones are welcome.
 - **Servers with their own certificate authority** work once that certificate is installed on the device. Google TV has no way to install one, so use HTTP on your own network there, or a public certificate.
@@ -207,7 +222,7 @@ One app for phones, tablets, TVs and TV boxes, for Android 7.1 and later. Downlo
 ### Run Tests & Development Build
 
 ```bash
-cargo test
+cargo test --workspace
 cargo run
 ```
 
@@ -247,8 +262,6 @@ lipo -create \
 
 The native release binary is written to `target/release/crustyfin`.
 
-> **macOS Gatekeeper Note:** macOS `.app` builds from CI are ad-hoc signed, not notarized, so macOS blocks the first launch. On macOS 15 and later, try to open the app once, then choose **Open Anyway** in **System Settings → Privacy & Security**. On macOS 12–14, use **Right-Click → Open**. Or clear the quarantine flag first with `xattr -cr /Applications/CrustyFin.app`.
-
 #### Android and Android TV
 
 One app for phones and TVs. It lives in [`android/`](android) and shares its core (`crates/crustyfin-core`) with the desktop app.
@@ -285,8 +298,8 @@ Pushing a version tag (e.g. `git tag v0.10.0 && git push origin v0.10.0`) automa
 CrustyFin is under active development, with ongoing work focused on playback reliability, customizability, and controller ergonomics.
 
 Contributions, bug reports, UX feedback, and feature ideas are welcome:
-- **Found a bug or rough edge?** Open an issue on GitHub with your OS, player mode (`Inbuilt` or external), and steps to reproduce.
-- **Want to contribute?** Fork the repository, create a branch from `main`, verify with `cargo test`, and submit a pull request.
+- **Found a bug or rough edge?** Open an issue on GitHub with your OS (or your phone or TV and its Android version), player mode (`Inbuilt` or external), and steps to reproduce.
+- **Want to contribute?** Fork the repository, create a branch from `main`, verify with `cargo test --workspace`, and submit a pull request.
 
 ## License
 
