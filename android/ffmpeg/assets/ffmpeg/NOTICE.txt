@@ -1,0 +1,10 @@
+CrustyFin for Android decodes Dolby, DTS and ALAC sound with FFmpeg 6.1.7 (https://ffmpeg.org), which is
+licensed under the GNU Lesser General Public License, version 2.1 or later. See COPYING.LGPLv2.1.
+
+FFmpeg is unmodified. It is in libffmpegJNI.so, together with a small part of Android's Media3
+(https://github.com/androidx/media), which is licensed under the Apache License 2.0
+(https://www.apache.org/licenses/LICENSE-2.0).
+
+The source: https://ffmpeg.org/releases/ffmpeg-6.1.7.tar.xz
+How libffmpegJNI.so is built, to replace it with your own:
+https://github.com/denindavis01/CrustyFin/tree/main/android/ffmpeg

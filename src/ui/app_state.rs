@@ -13,29 +13,53 @@ use crate::backend::{
     cache::{CacheManager, default_cache_dir},
     inbuilt_player::{ExternalSubtitle, InbuiltMpvPlayer, InbuiltPlaybackRequest, PlayerSnapshot},
     jellyfin::{
-        JellyfinService, PlaybackReportMeta, PlaybackSessionReporter, effective_playback_stop_secs,
+        JellyfinService, PlaybackReportMeta, PlaybackSessionReporter, ReporterPolicy,
+        effective_playback_stop_secs,
     },
     models::{
         CastMember, ColorSchemeMode, CustomThemeSpec, FederationSettings, FontScaleMode, HERO_HEIGHT_PCT_MAX,
         HERO_HEIGHT_PCT_MIN, HiddenNextUp,
-        HomeSectionKind, InterfaceFontMode, JellyfinPublicUser, JellyfinServer, JellyfinSession, LibraryView, LiveStreamInfo,
+        HomeSectionKind, InterfaceFontMode, JellyfinPublicUser, JellyfinServer, JellyfinSession, LibraryView,
         LiveTvChannel, MediaItem, MpvEngineSettings, MusicArtist, MusicGenreItem,
         PipPlacement, PlaybackEngineMode, SeasonItem, SubtitleStyleSettings, ThemePreferences, UiScaleMode,
         UserHomePreferences, UserMediaPreferences,
     },
     mpv_runner,
+    track_map::TrackMap,
     normalizer::{
         is_probable_local_url, normalize_jellyfin_item, normalize_server_url,
         server_host_label, server_urls_equal, set_client_device_id,
     },
 };
-use crate::ui::components::inbuilt_player_view::{InbuiltPlaybackSession, InbuiltPlayerView};
+use crate::library::{
+    MemberSnapshot, TrackChoice, TrackOverrides, UserChange, collect_sorted_genres_uncached,
+    filter_and_sort_catalog_uncached, playback_selection,
+};
+// The UI has always taken these from here.
+pub use crate::library::{
+    CatalogFilterMode, CatalogSortBy, PoolView, ViewCategory, classify_library,
+    reorder_home_sections,
+};
+use crate::ui::components::inbuilt_player_view::{
+    AwaitedReport, InbuiltPlaybackSession, InbuiltPlayerView,
+};
+use crustyfin_core::live_channel::TunedChannel;
 use crate::ui::widgets::text_input::TextInputMenuRequest;
 
 mod federation;
-pub use federation::{FederatedEndpointState, PoolView};
+pub use federation::FederatedEndpointState;
 mod home_rows;
 pub use home_rows::HomeRow;
+pub mod remote;
+
+/// What asked for a title, where that changes how it plays.
+enum PlayedAs {
+    Chosen,
+    /// A Live TV channel the server has tuned.
+    Channel(TunedChannel),
+    /// A phone sent it, with the place to begin.
+    Remote { start_secs: f64 },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MusicRepeatMode {
@@ -90,47 +114,6 @@ pub struct NavHistoryEntry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CatalogFilterMode {
-    All,
-    Unwatched,
-    Favorites,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CatalogSortBy {
-    TitleAsc,
-    TitleDesc,
-    RatingDesc,
-    YearDesc,
-    YearAsc,
-    DurationDesc,
-}
-
-impl CatalogSortBy {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::TitleAsc => tr("Title (A–Z)"),
-            Self::TitleDesc => tr("Title (Z–A)"),
-            Self::RatingDesc => tr("Highest Rated"),
-            Self::YearDesc => tr("Release Year (New)"),
-            Self::YearAsc => tr("Release Year (Old)"),
-            Self::DurationDesc => tr("Longest Duration"),
-        }
-    }
-
-    pub fn all() -> [Self; 6] {
-        [
-            Self::TitleAsc,
-            Self::TitleDesc,
-            Self::RatingDesc,
-            Self::YearDesc,
-            Self::YearAsc,
-            Self::DurationDesc,
-        ]
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MusicSubView {
     Albums,
     Suggestions,
@@ -168,18 +151,6 @@ impl MusicSubView {
             Self::Suggestions,
         ]
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewCategory {
-    Home,
-    Movies,
-    TvShows,
-    YouTube,
-    Music,
-    Playlists,
-    LiveTv,
-    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,59 +206,17 @@ pub struct ToastMessage {
 pub enum ToastAction {
     /// Put back what a removal (by its id) took off Continue Watching or Next Up.
     UndoRemoval(u64),
+    /// See [`CrustyFinState::remote_news`].
+    CloseRemoteNews,
 }
 
 impl ToastAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::UndoRemoval(_) => tr("Undo"),
+            Self::CloseRemoteNews => tr("Close"),
         }
     }
-}
-
-pub fn classify_library(view: &LibraryView) -> ViewCategory {
-    let ct = view
-        .collection_type
-        .as_deref()
-        .unwrap_or("")
-        .to_lowercase();
-    let name_l = view.name.to_lowercase();
-    if name_l.contains("youtube") {
-        ViewCategory::YouTube
-    } else if ct == "movies" {
-        ViewCategory::Movies
-    } else if ct == "tvshows" {
-        ViewCategory::TvShows
-    } else if ct == "music" {
-        ViewCategory::Music
-    } else if ct == "playlists" {
-        ViewCategory::Playlists
-    } else if ct == "livetv" {
-        ViewCategory::LiveTv
-    } else if !ct.is_empty() {
-        ViewCategory::Other
-    } else if name_l.contains("movie") {
-        ViewCategory::Movies
-    } else if name_l.contains("tv")
-        || name_l.contains("show")
-        || name_l.contains("series")
-        || name_l.contains("anime")
-    {
-        ViewCategory::TvShows
-    } else if name_l.contains("music") && !name_l.contains("video") {
-        ViewCategory::Music
-    } else if name_l.contains("playlist") {
-        ViewCategory::Playlists
-    } else {
-        ViewCategory::Other
-    }
-}
-
-#[derive(Clone, Copy)]
-enum UserChange {
-    Watched(bool),
-    Favorite(bool),
-    Progress(i64),
 }
 
 pub struct CrustyFinState {
@@ -320,7 +249,7 @@ pub struct CrustyFinState {
     /// The servers being shown (the signed-in one first) and how each is doing.
     pub federated_sessions: Vec<FederatedEndpointState>,
     /// Each server's last Home/catalog load, kept so one server can be reloaded and re-merged.
-    federation_snapshots: HashMap<String, federation::MemberSnapshot>,
+    federation_snapshots: HashMap<String, MemberSnapshot>,
 
     // Settings
     pub media_prefs: UserMediaPreferences,
@@ -435,6 +364,7 @@ pub struct CrustyFinState {
     /// Counts changes to `pip_placement`, so only the last of a burst (a drag) is saved.
     pip_placement_gen: u64,
     pub main_window_handle: Option<gpui::AnyWindowHandle>,
+    pub remote: remote::RemoteControl,
     pub season_scroll_epoch: u64,
     pub toast: Option<ToastMessage>,
     pub next_toast_id: u64,
@@ -453,17 +383,22 @@ impl CrustyFinState {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let cache_dir = default_cache_dir();
         let mut cache_open_error: Option<String> = None;
-        let cache = Arc::new(match CacheManager::new(&cache_dir) {
-            Ok(c) => c,
-            Err(err) => {
-                // Don't brick startup on a locked/corrupt/unwritable database: run with a
-                // temporary in-memory cache and tell the user their settings won't persist.
-                log::error!("Failed to open CrustyFin cache database: {err:#}");
-                cache_open_error = Some(format!("{err}"));
-                CacheManager::new_in_memory(&cache_dir)
+        let cache = Arc::new(
+            match CacheManager::with_secrets(&cache_dir, crate::platform::secrets::store()) {
+                Ok(c) => c,
+                Err(err) => {
+                    // Don't brick startup on a locked/corrupt/unwritable database: run with a
+                    // temporary in-memory cache and tell the user their settings won't persist.
+                    log::error!("Failed to open CrustyFin cache database: {err:#}");
+                    cache_open_error = Some(format!("{err}"));
+                    CacheManager::new_in_memory_with_secrets(
+                        &cache_dir,
+                        crate::platform::secrets::store(),
+                    )
                     .expect("in-memory SQLite cache must always be constructible")
-            }
-        });
+                }
+            },
+        );
         let client_dev_id = cache.get_or_create_device_id();
         set_client_device_id(&client_dev_id);
         if let Some(lang) = cache
@@ -475,6 +410,9 @@ impl CrustyFinState {
             crate::i18n::set_language(lang);
         }
         let jellyfin = Arc::new(JellyfinService::new());
+        // Before the first request, so that a server doesn't see one name and then the other.
+        let remote = remote::RemoteControl::new(&cache);
+        crustyfin_core::use_computer_name(remote.is_on());
 
         let saved_servers = cache.get_saved_servers().unwrap_or_default();
         let saved_profiles = cache.get_saved_profiles().unwrap_or_default();
@@ -487,7 +425,7 @@ impl CrustyFinState {
         } else {
             (cache.get_media_prefs(), UserHomePreferences::default())
         };
-        let mpv_settings = cache.get_mpv_settings();
+        let mpv_settings = crate::platform::mpv_settings(&cache);
         let pip_placement = cache.get_pip_placement();
         let subtitle_settings = cache.get_subtitle_settings();
         let theme_prefs = cache.get_theme_preferences();
@@ -628,6 +566,7 @@ impl CrustyFinState {
             pip_placement,
             pip_placement_gen: 0,
             main_window_handle: None,
+            remote,
             season_scroll_epoch: 0,
             toast: None,
             next_toast_id: 1,
@@ -730,6 +669,7 @@ impl CrustyFinState {
     ) {
         self.next_toast_id += 1;
         let toast_id = self.next_toast_id;
+        let message_len = message.chars().count();
         self.toast = Some(ToastMessage {
             id: toast_id,
             message,
@@ -738,7 +678,8 @@ impl CrustyFinState {
         });
         cx.notify();
 
-        let shown_ms = if action.is_some() { 7000 } else { 3500 };
+        // Longer when there is something to press, or two sentences to read.
+        let shown_ms = if action.is_some() || message_len > 70 { 7000 } else { 3500 };
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(shown_ms))
@@ -754,6 +695,7 @@ impl CrustyFinState {
     }
 
     fn tick_connectivity_monitor(&mut self, cx: &mut Context<Self>) {
+        self.sync_remote();
         if !self.is_loading_content && !self.is_initializing && self.active_session.is_some() {
             self.tick_federation_members(crate::http::take_network_trouble(), cx);
         }
@@ -766,40 +708,11 @@ impl CrustyFinState {
         self.next_up_hidden = self.cache.get_hidden_next_up();
     }
 
-    pub fn endpoints_for_session(&self, session: &JellyfinSession) -> (Option<String>, Option<String>) {
-        if let Some(srv) = self.saved_servers.iter().find(|s| s.matches_url(&session.server_url)) {
-            let (mut l, mut r) = srv.normalized_endpoints();
-            let active = normalize_server_url(&session.server_url);
-            if !active.is_empty() && !srv.matches_url(&active) {
-                if is_probable_local_url(&active) && l.is_none() {
-                    l = Some(active);
-                } else if r.is_none() {
-                    r = Some(active);
-                }
-            }
-            return (l, r);
-        }
-        let mut temp = JellyfinServer {
-            id: session.server_id.clone().unwrap_or_default(),
-            name: session.server_name.clone().unwrap_or_default(),
-            url: session.server_url.clone(),
-            local_url: session.local_url.clone(),
-            remote_url: session.remote_url.clone(),
-            last_connected: None,
-            last_user_id: None,
-            last_username: None,
-            ping_ms: None,
-            version: None,
-        };
-        if temp.local_url.is_none() && temp.remote_url.is_none() {
-            let clean = normalize_server_url(&temp.url);
-            if is_probable_local_url(&clean) {
-                temp.local_url = Some(clean);
-            } else if !clean.is_empty() {
-                temp.remote_url = Some(clean);
-            }
-        }
-        temp.normalized_endpoints()
+    pub fn endpoints_for_session(
+        &self,
+        session: &JellyfinSession,
+    ) -> (Option<String>, Option<String>) {
+        crate::library::endpoints_for_session(&self.saved_servers, session)
     }
 
     /// Open Profiles & Servers, on signing in to `sign_in_to` (a saved server's address) if
@@ -820,26 +733,7 @@ impl CrustyFinState {
     }
 
     pub fn server_display_label(&self, server: &JellyfinServer) -> String {
-        let duplicate_name = self
-            .saved_servers
-            .iter()
-            .filter(|s| s.name.eq_ignore_ascii_case(&server.name))
-            .count()
-            > 1;
-        if duplicate_name {
-            let host = server_host_label(&server.url);
-            if self.saved_servers.iter().any(|s| {
-                s.id != server.id
-                    && s.name.eq_ignore_ascii_case(&server.name)
-                    && server_host_label(&s.url) == host
-            }) {
-                return format!("{} ({})", server.name, server.url);
-            }
-            if !host.is_empty() {
-                return format!("{} ({})", server.name, host);
-            }
-        }
-        server.name.clone()
+        crate::library::server_display_label(&self.saved_servers, server)
     }
 
     pub fn active_server_display_label(&self) -> String {
@@ -891,6 +785,8 @@ impl CrustyFinState {
     pub fn clear_server_session_content(&mut self, cx: &mut Context<Self>) {
         // Closing players report to the original server without starting new writes.
         self.federated_sessions.clear();
+        self.remote.call_off();
+        self.sync_remote();
         self.pip_release_sub = None;
         if let Some(prev_player) = self.active_inbuilt_player.take()
             && let Some((prev_sess, live_snap)) =
@@ -1096,13 +992,19 @@ impl CrustyFinState {
 
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.content_generation = self.content_generation.wrapping_add(1);
-        if let Some(sess) = self.session_for_origin(None) {
+        let leaving = self.session_for_origin(None);
+        // What plays ends first: its last report, and giving back a channel, need the sign-in.
+        self.clear_server_session_content(cx);
+        if let Some(sess) = leaving {
             let jf = self.jellyfin.clone();
             let u = sess.server_url.clone();
             let t = sess.token.clone();
             cx.spawn(async move |_: WeakEntity<Self>, _cx| {
-                let _ = crate::tokio_rt::run_tokio(async move { jf.logout_session(&u, &t).await })
-                    .await;
+                let _ = crate::tokio_rt::run_tokio(async move {
+                    crustyfin_core::reporter::wait_for_stops(&t).await;
+                    jf.logout_session(&u, &t).await
+                })
+                .await;
             })
             .detach();
         }
@@ -1125,7 +1027,6 @@ impl CrustyFinState {
         self.server_ping_ms = None;
         self.server_version = None;
         self.is_loading_content = false;
-        self.clear_server_session_content(cx);
         self.home_prefs = crate::backend::models::UserHomePreferences::default();
         self.persist_from_cache();
         if self.saved_servers.is_empty() {
@@ -1154,7 +1055,10 @@ impl CrustyFinState {
             let mut pending = targets
                 .into_iter()
                 .map(|target| {
-                    crate::tokio_rt::run_tokio(federation::load_member_snapshot(jf.clone(), target))
+                    crate::tokio_rt::run_tokio(crate::library::load_member_snapshot(
+                        jf.clone(),
+                        target,
+                    ))
                 })
                 .collect::<futures::stream::FuturesUnordered<_>>();
             while let Some(snap) = pending.next().await {
@@ -1314,12 +1218,12 @@ impl CrustyFinState {
                     m
                 };
                 state.music_suggestions = fed::merge_recent(suggestions, 32);
-                state.music_artists = federation::combine(artists, by_name);
-                state.music_album_artists = federation::combine(album_artists, by_name);
-                state.music_playlists = federation::combine(playlists, titled);
-                state.music_songs = federation::combine(songs, titled);
-                state.music_genres = federation::combine(genres, fed::merge_genres);
-                state.music_collections = federation::combine(collections, titled);
+                state.music_artists = crate::library::combine(artists, by_name);
+                state.music_album_artists = crate::library::combine(album_artists, by_name);
+                state.music_playlists = crate::library::combine(playlists, titled);
+                state.music_songs = crate::library::combine(songs, titled);
+                state.music_genres = crate::library::combine(genres, fed::merge_genres);
+                state.music_collections = crate::library::combine(collections, titled);
                 state.music_loading = false;
                 cx.notify();
             });
@@ -1431,6 +1335,7 @@ impl CrustyFinState {
             return;
         }
         self.live_tv_tuning = Some(channel.ui_key());
+        let order = self.remote.call_off();
         self.show_toast(trf("Tuning {}…", &[&channel.name]), false, cx);
         let jf = self.jellyfin.clone();
         let channel_id = channel.id.clone();
@@ -1445,8 +1350,10 @@ impl CrustyFinState {
             let _ = this.update(cx, |state, cx| {
                 if state.content_generation != generation { return; }
                 state.live_tv_tuning = None;
+                cx.notify();
+                if !state.remote.is_newest(order) { return; }
                 match res {
-                    Ok(live) => {
+                    Ok(tuned) => {
                         let mut item = normalize_jellyfin_item(
                             &serde_json::json!({
                                 "Id": channel.id,
@@ -1460,14 +1367,14 @@ impl CrustyFinState {
                         let prefs = state.media_prefs.clone();
                         let mpv_cfg = state.mpv_settings.clone();
                         state.spawn_mpv_for_item(
-                            item, None, None, None, false, prefs, mpv_cfg, Some(live), cx,
+                            item, None, None, None, false, prefs, mpv_cfg,
+                            PlayedAs::Channel(tuned), cx,
                         );
                     }
                     Err(e) => {
                         state.show_toast(crate::backend::jellyfin::user_facing_error(&e), true, cx);
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -1518,7 +1425,7 @@ impl CrustyFinState {
                 if state.content_generation != req_gen || state.view_epoch != view_epoch {
                     return;
                 }
-                state.playlists_catalog = federation::combine(lists, |l| {
+                state.playlists_catalog = crate::library::combine(lists, |l| {
                     let mut all: Vec<MediaItem> = l.into_iter().flatten().collect();
                     crate::backend::federation::sort_by_title(&mut all);
                     all
@@ -2915,7 +2822,7 @@ impl CrustyFinState {
         let generation = self.content_generation;
         let jf = self.jellyfin.clone();
         cx.spawn(async move |this:WeakEntity<Self>,cx| {
-            let results = crate::tokio_rt::run_tokio(federation::send_changes(jf,targets,change)).await;
+            let results = crate::tokio_rt::run_tokio(crate::library::send_changes(jf, targets, change, None)).await;
             let _=this.update(cx,|state,cx| {
                 if state.content_generation!=generation {return;}
                 let total=results.len();
@@ -2948,18 +2855,7 @@ impl CrustyFinState {
     }
 
     fn apply_user_change(&mut self, server: &str, id: &str, change: UserChange) {
-        let update = |m: &mut MediaItem| {
-            m.update_copy(server, id, |state| match change {
-                UserChange::Watched(played) => {
-                    state.played = Some(played);
-                    if played {
-                        state.progress = Some(0);
-                    }
-                }
-                UserChange::Favorite(favorite) => state.favorite = Some(favorite),
-                UserChange::Progress(pos) => state.progress = Some(pos),
-            });
-        };
+        let update = |m: &mut MediaItem| change.apply_to(m, server, id);
         for items in [
             &mut self.continue_watching,
             &mut self.next_up_shows,
@@ -2985,22 +2881,7 @@ impl CrustyFinState {
             items.iter_mut().for_each(update);
         }
         if let Some(s) = self.federation_snapshots.get_mut(server) {
-            for items in [
-                &mut s.continue_watching,
-                &mut s.next_up,
-                &mut s.recent,
-                &mut s.recent_movies,
-                &mut s.recent_shows,
-                &mut s.movies,
-                &mut s.shows,
-                &mut s.youtube,
-            ] {
-                items.iter_mut().for_each(update);
-            }
-            if matches!(change, UserChange::Watched(true)) {
-                s.continue_watching
-                    .retain(|m| !m.has_origin(Some(server), id));
-            }
+            s.apply_change(id, change);
         }
         self.selected_media_for_details
             .iter_mut()
@@ -3037,6 +2918,7 @@ impl CrustyFinState {
             self.show_toast(tr("Connect to a server first"), true, cx);
             return;
         }
+        let order = self.remote.call_off();
         let is_series = item
             .media_type
             .as_deref()
@@ -3046,21 +2928,8 @@ impl CrustyFinState {
         if is_series {
             let item = self.full_card(&item).unwrap_or(&item);
             let pool = self.pool_view();
-            let targets: Vec<(
-                crate::backend::federation::OriginTag,
-                JellyfinSession,
-                String,
-            )> = crate::backend::federation::item_origins(item)
-                .into_iter()
-                .filter_map(|o| {
-                    let (t, s) = pool.get(Some(&o.server_id))?;
-                    if o.user_id.as_ref().is_some_and(|uid| uid != &s.user_id) {
-                        return None;
-                    }
-                    Some((t.clone(), s.clone(), o.item_id))
-                })
-                .collect();
-            if targets.is_empty() {
+            let item = item.clone();
+            if pool.copies(&item).is_empty() {
                 self.show_toast(tr("The server this show is on isn't connected"), true, cx);
                 return;
             }
@@ -3076,49 +2945,21 @@ impl CrustyFinState {
 
             let generation = self.content_generation;
             cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                let target_ep: anyhow::Result<MediaItem> = crate::tokio_rt::run_tokio(async move {
-                    use crate::backend::federation as fed;
-                    let copies = futures::future::join_all(targets.into_iter().map(
-                        |(tag, sess, series_id)| {
-                            let jf = jf.clone();
-                            async move {
-                                let (url, uid, tok) =
-                                    (&sess.server_url, &sess.user_id, &sess.token);
-                                if let Ok(next) = jf.fetch_next_up(url, uid, tok, 1, Some(&series_id)).await
-                                    && let Some(mut ep) = next
-                                        .into_iter()
-                                        .find(|ep| ep.series_id.as_ref() == Some(&series_id))
-                                {
-                                    fed::tag_item(&mut ep, &tag);
-                                    return (true, vec![ep]);
-                                }
-                                let mut episodes: Vec<_> = jf
-                                    .get_series_episodes(url, &series_id, uid, tok)
-                                    .await
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .filter_map(|e| serde_json::to_value(e).ok())
-                                    .map(|v| normalize_jellyfin_item(&v, url))
-                                    .collect();
-                                fed::tag_items(&mut episodes, &tag);
-                                (false, episodes)
-                            }
-                        },
-                    ))
+                let target_ep: anyhow::Result<MediaItem> =
+                    crate::tokio_rt::run_tokio(
+                        async move { pool.next_in_series(&jf, &item).await },
+                    )
                     .await;
-                    fed::choose_series_episode(copies)
-                        .ok_or_else(|| anyhow::anyhow!(tr("No playable episodes found for series")))
-                })
-                .await;
 
                 let _ = this.update(cx, |state, cx| {
-                    if state.content_generation != generation {
+                    if state.content_generation != generation || !state.remote.is_newest(order) {
                         return;
                     }
                     match target_ep {
                         Ok(ep) => {
                             state.spawn_mpv_for_item(
-                                ep, None, None, None, true, prefs, mpv_cfg, None, cx,
+                                ep, None, None, None, true, prefs, mpv_cfg,
+                                PlayedAs::Chosen, cx,
                             );
                         }
                         Err(e) => {
@@ -3152,7 +2993,7 @@ impl CrustyFinState {
             resume,
             prefs,
             mpv_cfg,
-            None,
+            PlayedAs::Chosen,
             cx,
         );
     }
@@ -3226,15 +3067,18 @@ impl CrustyFinState {
             snap.eof_reached,
             sess_info.reporter.initial_position_secs(),
         );
-        self.update_local_playback_position(
-            sess_info
-                .item
-                .origin_server_id
-                .as_deref()
-                .unwrap_or_default(),
-            &sess_info.item.id,
-            pos_secs.round() as i64,
-        );
+        // A title a phone sent that never started keeps its place, here as on the server.
+        if !sess_info.reporter.is_untold() {
+            self.update_local_playback_position(
+                sess_info
+                    .item
+                    .origin_server_id
+                    .as_deref()
+                    .unwrap_or_default(),
+                &sess_info.item.id,
+                pos_secs.round() as i64,
+            );
+        }
         let completed = snap.eof_reached
             || (snap.duration_secs > 60.0 && pos_secs >= snap.duration_secs * 0.90);
         if completed && self.session_for_item(&sess_info.item).is_some() {
@@ -3421,27 +3265,20 @@ impl CrustyFinState {
         let prefs = &self.media_prefs;
         let mpv_cfg = &self.mpv_settings;
 
-        let chosen_audio_idx = audio_override.or_else(|| {
-            audio_ranker::score_and_rank_audio_tracks(item, tracks, &prefs.preferred_audio_language)
-                .first()
-                .map(|r| r.track.index)
-        });
-        let chosen_audio_lang = chosen_audio_idx.and_then(|idx| {
-            tracks
-                .iter()
-                .find(|t| t.index == idx)
-                .and_then(|t| t.language.as_deref())
-        });
-
-        let chosen_sub_idx = match subtitle_override {
-            Some(explicit) => explicit,
-            None => audio_ranker::select_preferred_subtitle_track(
-                tracks,
-                &prefs.default_subtitle_mode,
-                &prefs.preferred_subtitle_language,
-                chosen_audio_lang,
-            ),
-        };
+        let TrackChoice {
+            audio: chosen_audio_idx,
+            subtitle: chosen_sub_idx,
+            hidden_subtitle: hidden_sub_idx,
+        } = playback_selection(
+            item,
+            tracks,
+            prefs,
+            TrackOverrides {
+                audio: audio_override,
+                subtitle: subtitle_override,
+                audio_only,
+            },
+        );
 
         // mpv numbers only the tracks inside the stream. Files stored next to the video (which
         // Jellyfin lists first) are not part of it, so they are left out of the numbering.
@@ -3458,6 +3295,15 @@ impl CrustyFinState {
         let is_sub = |t: &&crate::backend::models::MediaStreamTrack| t.stream_type.eq_ignore_ascii_case("Subtitle");
         let embedded_subs: Vec<_> = tracks.iter().filter(is_sub).filter(|t| !t.is_external).collect();
         let mut external_subtitles: Vec<ExternalSubtitle> = Vec::new();
+        let mut track_map = TrackMap {
+            audio: tracks
+                .iter()
+                .filter(|t| t.stream_type.eq_ignore_ascii_case("Audio") && !t.is_external)
+                .map(|t| t.index)
+                .collect(),
+            subtitles: embedded_subs.iter().map(|t| t.index).collect(),
+            files: Vec::new(),
+        };
         if !is_audio && !audio_only {
             for t in tracks.iter().filter(is_sub).filter(|t| t.is_external) {
                 let Some(url) = crate::backend::normalizer::build_subtitle_stream_url(
@@ -3475,6 +3321,7 @@ impl CrustyFinState {
                     .or_else(|| t.title.clone())
                     .or_else(|| t.language.clone())
                     .unwrap_or_else(|| "External".to_string());
+                track_map.files.push((url.clone(), t.index));
                 external_subtitles.push(ExternalSubtitle {
                     url,
                     title,
@@ -3499,11 +3346,6 @@ impl CrustyFinState {
         };
         // With subtitles off, load a track inside the stream anyway, hidden, so `V` or the
         // subtitle menu can show it later without mpv reading the stream again (a rebuffer).
-        let hidden_sub_idx = if chosen_sub_idx.is_none() && !is_audio && !audio_only {
-            audio_ranker::select_hidden_subtitle_track(tracks, &prefs.preferred_subtitle_language)
-        } else {
-            None
-        };
         let subtitle_hidden = hidden_sub_idx.is_some();
         let sid_arg = match hidden_sub_idx {
             Some(jf_idx) => embedded_subs
@@ -3568,6 +3410,7 @@ impl CrustyFinState {
             subtitle_lang: Some(prefs.preferred_subtitle_language.clone()),
             subtitle_style: self.subtitle_settings,
             external_subtitles,
+            track_map,
             audio_only,
             initial_volume: audio_only.then_some(self.music_volume),
             initial_muted: audio_only && self.music_muted,
@@ -3587,6 +3430,7 @@ impl CrustyFinState {
             self.show_toast(tr("No playable tracks found"), true, cx);
             return;
         }
+        self.remote.call_off();
         let idx = start_index.min(queue.len() - 1);
         let shuffle_order = if shuffle {
             build_shuffle_order(queue.len(), idx)
@@ -3608,6 +3452,7 @@ impl CrustyFinState {
         if index >= mp.queue.len() {
             return;
         }
+        self.remote.call_off();
         let queue = mp.queue.clone();
         let shuffle = mp.shuffle;
         let shuffle_order = if shuffle {
@@ -3831,6 +3676,9 @@ impl CrustyFinState {
             }
             return;
         };
+        if !auto_advanced {
+            self.remote.call_off();
+        }
         let queue = mp.queue.clone();
         let shuffle = mp.shuffle;
         let shuffle_order = mp.shuffle_order.clone();
@@ -3871,6 +3719,7 @@ impl CrustyFinState {
             cx.notify();
             return;
         };
+        self.remote.call_off();
         let queue = mp.queue.clone();
         let shuffle = mp.shuffle;
         let shuffle_order = mp.shuffle_order.clone();
@@ -3947,31 +3796,44 @@ impl CrustyFinState {
         resume: bool,
         prefs: UserMediaPreferences,
         mpv_cfg: MpvEngineSettings,
-        live: Option<LiveStreamInfo>,
+        played_as: PlayedAs,
         cx: &mut Context<Self>,
     ) {
+        self.remote.call_off();
         // The copy to play: on the server holding the picked version, with that server's ids.
         let Some((item, sess)) = self.playback_target(&item, source_override.as_ref()) else {
             self.show_toast(tr("The server this title is on isn't connected"), true, cx);
             return;
         };
-        // A Live TV stream plays from where the server opened it, from "now", and its reports
-        // name the stream so the server can close the tuner afterwards.
-        let use_live = |req: &mut InbuiltPlaybackRequest| {
-            if let Some(live) = &live {
-                req.stream_url = live.url.clone();
+        let adapt = |req: &mut InbuiltPlaybackRequest| match &played_as {
+            PlayedAs::Chosen => {}
+            // A Live TV stream plays from where the server opened it, from "now".
+            PlayedAs::Channel(tuned) => {
+                req.stream_url = tuned.stream.url.clone();
                 req.start_seconds = None;
                 req.external_subtitles.clear();
+                req.track_map = TrackMap::default();
+            }
+            PlayedAs::Remote { start_secs } => {
+                req.start_seconds = Some(start_secs.round() as u64).filter(|&secs| secs > 0);
             }
         };
+        // The reporter of a channel gives it back when playback ends. If nothing gets to play,
+        // the last one to let go of it here does.
         let make_reporter =
-            |state: &Self, item: &MediaItem, source: Option<String>, start: f64| match &live {
-                Some(live) => state.reporter_for(
-                    Some(&sess),
-                    PlaybackReportMeta::for_live_stream(&item.id, live),
-                    0.0,
-                ),
-                None => state.create_playback_reporter(item, source, start),
+            |state: &Self, item: &MediaItem, source: Option<String>, start: f64| {
+                let (meta, start) = match &played_as {
+                    PlayedAs::Chosen => (PlaybackReportMeta::new(&item.id, source), start),
+                    PlayedAs::Channel(tuned) => {
+                        (PlaybackReportMeta::for_live_stream(&item.id, tuned), 0.0)
+                    }
+                    PlayedAs::Remote { .. } => {
+                        let policy = ReporterPolicy::FirstFrame;
+                        let meta = PlaybackReportMeta::new(&item.id, source);
+                        (PlaybackReportMeta { policy, ..meta }, start)
+                    }
+                };
+                state.reporter_for(Some(&sess), meta, start)
             };
 
         if mpv_cfg.playback_mode == PlaybackEngineMode::Inbuilt {
@@ -4005,7 +3867,7 @@ impl CrustyFinState {
             else {
                 return;
             };
-            use_live(&mut req);
+            adapt(&mut req);
             let stream_url = req.stream_url.clone();
             let title = req.title.clone();
             let reporter = make_reporter(
@@ -4025,6 +3887,7 @@ impl CrustyFinState {
                         server_is_local: is_local,
                         title,
                         reporter,
+                        awaited: AwaitedReport::default(),
                     };
                     self.activate_inbuilt_session(playback_sess, cx);
                 }
@@ -4053,7 +3916,7 @@ impl CrustyFinState {
         ) else {
             return;
         };
-        use_live(&mut req);
+        adapt(&mut req);
         let stream_url = req.stream_url;
         let title = req.title;
         let start_secs = req.start_seconds;
@@ -4080,7 +3943,10 @@ impl CrustyFinState {
         );
 
         let generation = self.content_generation;
+        let open = self.remote.external_player();
+        self.sync_remote();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let _open = open;
             let spawn_res = cx
                 .background_executor()
                 .spawn({
@@ -4123,6 +3989,8 @@ impl CrustyFinState {
                     }
 
                     let Some(child) = launch.child else {
+                        // It plays on, but there is no telling until when.
+                        reporter.channel().let_go();
                         return;
                     };
 
@@ -4509,65 +4377,6 @@ fn nav_pop_forward(
     Some(next)
 }
 
-pub fn build_hero_spotlight(
-    recent: &[MediaItem],
-    movies: &[MediaItem],
-    shows: &[MediaItem],
-    seed: u64,
-) -> Vec<MediaItem> {
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    let mut pool = Vec::new();
-    for item in recent.iter().chain(movies.iter()).chain(shows.iter()) {
-        if item.is_played.unwrap_or(false) {
-            continue;
-        }
-        if item.backdrop_url.is_empty() {
-            continue;
-        }
-        let origins: Vec<(String, String)> = crate::backend::federation::item_origins(item)
-            .into_iter()
-            .map(|o| (o.server_id, o.item_id))
-            .collect();
-        if origins.iter().any(|k| seen.contains(k)) {
-            continue;
-        }
-        seen.extend(origins);
-        pool.push(item.clone());
-    }
-
-    // Prefer items whose backdrop differs from poster (genuine wide art)
-    pool.sort_by_key(|m| {
-        if m.backdrop_url != m.poster_url {
-            0
-        } else {
-            1
-        }
-    });
-
-    // Deterministic XorShift64 shuffle within tiers so each launch looks fresh but doesn't thrash
-    let split_idx = pool
-        .partition_point(|m| m.backdrop_url != m.poster_url);
-    shuffle_slice_deterministic(&mut pool[..split_idx], seed);
-    shuffle_slice_deterministic(&mut pool[split_idx..], seed ^ 0x9E3779B97F4A7C15);
-
-    pool.into_iter().take(10).collect()
-}
-
-fn shuffle_slice_deterministic<T>(slice: &mut [T], seed: u64) {
-    let n = slice.len();
-    if n <= 1 {
-        return;
-    }
-    let mut state = seed | 1;
-    for i in (1..n).rev() {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let j = (state as usize) % (i + 1);
-        slice.swap(i, j);
-    }
-}
-
 // Rendering the grid only needs references. Cloning a whole library on every
 // trackpad tick also copies each title's source, stream and cast metadata.
 /// A cheap fingerprint of everything the catalog filters and sorts read, so their results can be
@@ -4644,123 +4453,11 @@ pub fn filter_and_sort_catalog<'a>(
     order.iter().filter_map(|&i| items.get(i)).collect()
 }
 
-fn filter_and_sort_catalog_uncached<'a>(
-    items: &'a [MediaItem],
-    filter: CatalogFilterMode,
-    sort: CatalogSortBy,
-    genre: Option<&str>,
-    query: &str,
-) -> Vec<&'a MediaItem> {
-    let q = query.trim().to_lowercase();
-    let mut out: Vec<_> = items
-        .iter()
-        .filter(|m| match filter {
-            CatalogFilterMode::All => true,
-            CatalogFilterMode::Unwatched => !m.is_played.unwrap_or(false),
-            CatalogFilterMode::Favorites => m.is_favorite.unwrap_or(false),
-        })
-        .filter(|m| {
-            if let Some(g) = genre {
-                m.genres.iter().any(|mg| mg.eq_ignore_ascii_case(g))
-            } else {
-                true
-            }
-        })
-        .filter(|m| {
-            if q.is_empty() {
-                true
-            } else {
-                m.title.to_lowercase().contains(&q)
-                    || m.genres.iter().any(|g| g.to_lowercase().contains(&q))
-                    || m.series_title
-                        .as_deref()
-                        .map(|s| s.to_lowercase().contains(&q))
-                        .unwrap_or(false)
-            }
-        })
-        .collect();
-
-    match sort {
-        CatalogSortBy::TitleAsc => {
-            out.sort_by_cached_key(|a| a.title.to_lowercase());
-        }
-        CatalogSortBy::TitleDesc => {
-            out.sort_by_cached_key(|a| std::cmp::Reverse(a.title.to_lowercase()));
-        }
-        CatalogSortBy::RatingDesc => {
-            out.sort_by(|a, b| {
-                b.community_rating
-                    .unwrap_or(0.0)
-                    .partial_cmp(&a.community_rating.unwrap_or(0.0))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
-        CatalogSortBy::YearDesc => {
-            out.sort_by_key(|a| std::cmp::Reverse(a.year));
-        }
-        CatalogSortBy::YearAsc => {
-            out.sort_by_key(|a| a.year);
-        }
-        CatalogSortBy::DurationDesc => {
-            out.sort_by_key(|a| std::cmp::Reverse(a.duration_minutes));
-        }
-    }
-
-    out
-}
-
 pub fn collect_sorted_genres(items: &[MediaItem]) -> Vec<String> {
     memoized(&CATALOG_GENRES, catalog_fingerprint(items), || {
         collect_sorted_genres_uncached(items).into()
     })
     .to_vec()
-}
-
-fn collect_sorted_genres_uncached(items: &[MediaItem]) -> Vec<String> {
-    let has_capitalized = items.iter().any(|m| {
-        m.genres
-            .iter()
-            .any(|g| g.trim().chars().any(|c| c.is_uppercase()))
-    });
-    let mut by_lower: HashMap<String, String> = HashMap::new();
-    for m in items {
-        for raw in &m.genres {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let has_upper = trimmed.chars().any(|c| c.is_uppercase());
-            // Some metadata plugins (e.g. AniDB) inject all-lowercase plot/setting micro-tags
-            // like "detective", "dystopia", "gunfights", or lowercase duplicates into Genres.
-            // When proper capitalized genres are present, omit raw all-lowercase tag entries.
-            if has_capitalized && !has_upper {
-                continue;
-            }
-            let key = trimmed.to_lowercase();
-            by_lower
-                .entry(key)
-                .and_modify(|existing| {
-                    if !existing.chars().any(|c| c.is_uppercase()) && has_upper {
-                        *existing = trimmed.to_string();
-                    }
-                })
-                .or_insert_with(|| trimmed.to_string());
-        }
-    }
-    let mut list: Vec<String> = by_lower.into_values().collect();
-    list.sort_by_key(|a| a.to_lowercase());
-    list
-}
-
-/// Moves a home section from `from` index to `to` index, shifting intermediate items.
-pub fn reorder_home_sections<T>(sections: &mut Vec<T>, from: usize, to: usize) -> bool {
-    let len = sections.len();
-    if from >= len || to >= len || from == to {
-        return false;
-    }
-    let item = sections.remove(from);
-    sections.insert(to, item);
-    true
 }
 
 pub fn build_shuffle_order(len: usize, anchor_idx: usize) -> Vec<usize> {
@@ -4856,7 +4553,6 @@ pub fn compute_prev_music_index(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::models::HomeSectionConfig;
 
     fn sample_item(id: &str, title: &str, year: i32, played: bool, fav: bool, rating: Option<f32>) -> MediaItem {
         MediaItem {
@@ -4926,40 +4622,6 @@ mod tests {
         let favs = filter_and_sort_catalog(&items, CatalogFilterMode::Favorites, CatalogSortBy::TitleAsc, Some("Action"), "alp");
         assert_eq!(favs.len(), 1);
         assert_eq!(favs[0].id, "2");
-    }
-
-    #[test]
-    fn hero_spotlight_excludes_watched_and_caps_at_ten() {
-        let mut list = Vec::new();
-        for i in 0..15 {
-            list.push(sample_item(&i.to_string(), &format!("M{}", i), 2024, i % 5 == 0, false, None));
-        }
-        let hero = build_hero_spotlight(&list, &[], &[], 42);
-        assert_eq!(hero.len(), 10);
-        assert!(hero.iter().all(|m| !m.is_played.unwrap_or(false)));
-    }
-
-    #[test]
-    fn reorder_home_sections_moves_target_cleanly() {
-        let mut sections = vec![
-            HomeSectionConfig { kind: HomeSectionKind::HeroSpotlight, enabled: true },
-            HomeSectionConfig { kind: HomeSectionKind::ContinueWatching, enabled: true },
-            HomeSectionConfig { kind: HomeSectionKind::RecentlyAddedMovies, enabled: true },
-            HomeSectionConfig { kind: HomeSectionKind::RecentlyAddedShows, enabled: true },
-        ];
-        assert!(!reorder_home_sections(&mut sections, 1, 1));
-        assert!(!reorder_home_sections(&mut sections, 0, 10));
-
-        assert!(reorder_home_sections(&mut sections, 3, 1));
-        assert_eq!(
-            sections.iter().map(|s| s.kind).collect::<Vec<_>>(),
-            vec![
-                HomeSectionKind::HeroSpotlight,
-                HomeSectionKind::RecentlyAddedShows,
-                HomeSectionKind::ContinueWatching,
-                HomeSectionKind::RecentlyAddedMovies,
-            ]
-        );
     }
 
     fn test_media_item(id: &str, genres: &[&str]) -> MediaItem {
@@ -5041,55 +4703,6 @@ mod tests {
 
         let all_lower = vec![test_media_item("3", &["action", "drama", "action"])];
         assert_eq!(collect_sorted_genres(&all_lower), vec!["action", "drama"]);
-    }
-
-    #[test]
-    fn classify_library_handles_custom_and_missing_collections() {
-        let view = |name: &str, collection_type: Option<&str>| LibraryView {
-            id: name.to_lowercase(),
-            name: name.to_string(),
-            collection_type: collection_type.map(|s| s.to_string()),
-            origin_server_id: None,
-            origin_server_name: None,
-            federated_sources: Vec::new(),
-        };
-
-        assert_eq!(
-            classify_library(&view("Movies", Some("movies"))),
-            ViewCategory::Movies
-        );
-        assert_eq!(
-            classify_library(&view("4K Movies", Some("movies"))),
-            ViewCategory::Movies
-        );
-        assert_eq!(
-            classify_library(&view("Anime", Some("tvshows"))),
-            ViewCategory::TvShows
-        );
-        assert_eq!(
-            classify_library(&view("YouTube", None)),
-            ViewCategory::YouTube
-        );
-        assert_eq!(
-            classify_library(&view("Music Videos", Some("musicvideos"))),
-            ViewCategory::Other
-        );
-        assert_eq!(
-            classify_library(&view("Home Videos", Some("homevideos"))),
-            ViewCategory::Other
-        );
-        assert_eq!(
-            classify_library(&view("Collections", Some("boxsets"))),
-            ViewCategory::Other
-        );
-        assert_eq!(
-            classify_library(&view("Live TV", Some("livetv"))),
-            ViewCategory::LiveTv
-        );
-        assert_eq!(
-            classify_library(&view("Documentaries", None)),
-            ViewCategory::Other
-        );
     }
 
     #[test]

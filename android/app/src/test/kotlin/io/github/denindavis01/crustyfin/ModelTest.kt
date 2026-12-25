@@ -1,0 +1,405 @@
+package io.github.denindavis01.crustyfin
+
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import io.github.denindavis01.crustyfin.core.Accounts
+import io.github.denindavis01.crustyfin.core.CoreEvent
+import io.github.denindavis01.crustyfin.core.Details
+import io.github.denindavis01.crustyfin.core.ItemKey
+import io.github.denindavis01.crustyfin.core.LibraryPart
+import io.github.denindavis01.crustyfin.core.LibraryQuery
+import io.github.denindavis01.crustyfin.core.NoHandle
+import io.github.denindavis01.crustyfin.core.PersonKey
+import io.github.denindavis01.crustyfin.core.PublicUser
+import io.github.denindavis01.crustyfin.core.QuickConnect
+import io.github.denindavis01.crustyfin.core.SearchResults
+import io.github.denindavis01.crustyfin.core.SortBy
+import io.github.denindavis01.crustyfin.core.WatchFilter
+import io.github.denindavis01.crustyfin.ui.AppModel
+import io.github.denindavis01.crustyfin.ui.DetailsModel
+import io.github.denindavis01.crustyfin.ui.LibraryModel
+import io.github.denindavis01.crustyfin.ui.PersonModel
+import io.github.denindavis01.crustyfin.ui.SearchModel
+import io.github.denindavis01.crustyfin.ui.SignInModel
+import io.github.denindavis01.crustyfin.ui.SignInStep
+import java.util.Locale
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ModelTest {
+    private val main = StandardTestDispatcher()
+    private val made = mutableListOf<ViewModel>()
+
+    @Before fun before() = Dispatchers.setMain(main)
+
+    @After fun after() = Dispatchers.resetMain()
+
+    /** Runs a test and ends its models, which otherwise listen for changes forever. */
+    private fun check(what: suspend TestScope.() -> Unit) = runTest(main) {
+        try {
+            what()
+        } finally {
+            made.forEach { it.viewModelScope.cancel() }
+        }
+    }
+
+    private fun TestScope.app(core: FakeCore) = AppCore(core, core.events, backgroundScope, main)
+
+    private fun <T : ViewModel> T.used() = also { made += it }
+
+    private fun AppEvents.message() = messages.tryReceive().getOrNull()
+
+    // Events
+
+    @Test fun `many changes during a load lead to one more`() = check {
+        val events = AppEvents()
+        var loads = 0
+        backgroundScope.launch {
+            events.keepLoaded({ it == CoreEvent.LibraryChanged }) {
+                loads++
+                delay(100)
+            }
+        }
+        runCurrent()
+        assertEquals(1, loads)
+        repeat(20) { events.onEvent(CoreEvent.LibraryChanged) }
+        events.onEvent(CoreEvent.ServersChanged)
+        advanceTimeBy(1_000)
+        assertEquals(2, loads)
+        events.onEvent(CoreEvent.ServersChanged)
+        advanceTimeBy(1_000)
+        assertEquals(2, loads)
+    }
+
+    @Test fun `a change outlives its screen and its failure is shown`() = check {
+        val gate = CompletableDeferred<Unit>()
+        val core = object : FakeCore() {
+            override suspend fun setFavorite(item: ItemKey, favorite: Boolean) {
+                gate.await()
+                throw failure("The server said no")
+            }
+        }
+        val model = DetailsModel(app(core), key("m1"), SavedStateHandle()).used()
+        runCurrent()
+        model.setFavorite(true)
+        runCurrent()
+        model.viewModelScope.cancel()
+        gate.complete(Unit)
+        runCurrent()
+        val said = core.events.message()
+        assertEquals("The server said no", said?.text)
+        assertTrue(said!!.isError)
+    }
+
+    // Library
+
+    @Test fun `a library loads only the parts that are shown`() = check {
+        val asked = mutableListOf<UInt>()
+        val core = object : FakeCore(movies = 500) {
+            override suspend fun library(query: LibraryQuery, offset: UInt, limit: UInt): LibraryPart? {
+                asked += offset
+                return super.library(query, offset, limit)
+            }
+        }
+        val model = LibraryModel(app(core), "movies").used()
+        runCurrent()
+        assertEquals(500, model.listing?.total)
+        assertEquals("m1", model.cards[0]?.id)
+        assertNull(model.cards[300])
+        model.show(300)
+        model.show(310)
+        runCurrent()
+        assertEquals("m301", model.cards[300]?.id)
+        assertEquals(listOf(0u, 300u), asked)
+    }
+
+    @Test fun `a part of an older list is dropped`() = check {
+        val gate = CompletableDeferred<Unit>()
+        val core = object : FakeCore(movies = 200) {
+            override suspend fun library(query: LibraryQuery, offset: UInt, limit: UInt): LibraryPart? {
+                val part = super.library(query, offset, limit)
+                if (offset > 0u) gate.await()
+                return part
+            }
+        }
+        val model = LibraryModel(app(core), "movies").used()
+        runCurrent()
+        model.show(100)
+        runCurrent()
+        core.movies.removeAt(0)
+        core.change()
+        runCurrent()
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(199, model.listing?.total)
+        assertNull(model.cards[100])
+        model.show(100)
+        runCurrent()
+        assertEquals("m102", model.cards[100]?.id)
+    }
+
+    @Test fun `a slow answer to the filter before is dropped`() = check {
+        val gate = CompletableDeferred<Unit>()
+        val core = object : FakeCore(movies = 10) {
+            override suspend fun library(query: LibraryQuery, offset: UInt, limit: UInt): LibraryPart? {
+                val part = super.library(query, offset, limit)
+                if (query.filter == WatchFilter.ALL) gate.await()
+                return part
+            }
+        }
+        core.watched += "m1"
+        val model = LibraryModel(app(core), "movies").used()
+        runCurrent()
+        model.change(LibraryQuery("movies", SortBy.TITLE, WatchFilter.UNWATCHED, null))
+        runCurrent()
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(9, model.listing?.total)
+        assertEquals("m2", model.cards[0]?.id)
+    }
+
+    @Test fun `titles past the end of a shorter list go away`() = check {
+        val core = FakeCore(movies = 10)
+        val model = LibraryModel(app(core), "movies").used()
+        runCurrent()
+        repeat(4) { core.movies.removeAt(core.movies.lastIndex) }
+        core.change()
+        runCurrent()
+        assertEquals((0..5).toSet(), model.cards.keys.toSet())
+    }
+
+    // Details
+
+    @Test fun `details show the first server before the others`() = check {
+        val others = CompletableDeferred<Unit>()
+        val core = object : FakeCore() {
+            override suspend fun knownDetails(item: ItemKey): Details? = null
+            override suspend fun details(item: ItemKey, season: String?, merged: Boolean): Details {
+                if (merged) others.await()
+                return details(item.itemId, "s1", more = !merged)
+            }
+        }
+        val model = DetailsModel(app(core), key("m1"), SavedStateHandle()).used()
+        runCurrent()
+        assertEquals(true, model.page?.moreCopies)
+        others.complete(Unit)
+        runCurrent()
+        assertEquals(false, model.page?.moreCopies)
+        assertNull(model.problem)
+    }
+
+    @Test fun `details that never loaded say why`() = check {
+        val core = object : FakeCore() {
+            override suspend fun knownDetails(item: ItemKey): Details? = null
+            override suspend fun details(item: ItemKey, season: String?, merged: Boolean): Details = throw failure("Offline")
+        }
+        val model = DetailsModel(app(core), key("m1"), SavedStateHandle()).used()
+        runCurrent()
+        assertNull(model.page)
+        assertEquals("Offline", model.problem)
+    }
+
+    @Test fun `a season that fails to load goes back, one that loads is kept`() = check {
+        val asked = mutableListOf<String?>()
+        val core = object : FakeCore() {
+            override suspend fun details(item: ItemKey, season: String?, merged: Boolean): Details {
+                asked += season
+                return details(item.itemId, season ?: "s1")
+            }
+
+            override suspend fun selectSeason(item: ItemKey, season: String) =
+                if (season == "s2") throw failure("No") else details(item.itemId, season)
+        }
+        val saved = SavedStateHandle()
+        val model = DetailsModel(app(core), key("m1"), saved).used()
+        runCurrent()
+        model.select("s2")
+        assertEquals("s2", model.page?.season)
+        runCurrent()
+        assertEquals("s1", model.page?.season)
+        assertEquals("No", core.events.message()?.text)
+        model.select("s3")
+        runCurrent()
+        assertEquals("s3", model.page?.season)
+        // As after the system closed the app.
+        DetailsModel(app(core), key("m1"), saved).used()
+        runCurrent()
+        assertEquals(listOf(null, "s3"), asked)
+    }
+
+    // People
+
+    @Test fun `a person that failed to load can be tried again and shows new marks`() = check {
+        var fails = true
+        val core = object : FakeCore() {
+            override suspend fun person(person: PersonKey) = if (fails) throw failure("Offline") else super.person(person)
+            override suspend fun knownPerson(person: PersonKey) =
+                super.knownPerson(person)?.let { page -> page.copy(titles = page.titles.map { it.copy(played = it.id in watched) }) }
+        }
+        val model = PersonModel(app(core), Someone.key, null).used()
+        runCurrent()
+        assertNull(model.page)
+        assertEquals("Offline", model.problem)
+        fails = false
+        model.load()
+        runCurrent()
+        assertNull(model.problem)
+        assertEquals(8, model.page?.titles?.size)
+        core.watched += "m2"
+        core.change(CoreEvent.ItemChanged("server", "m2"))
+        runCurrent()
+        assertEquals(listOf("m2"), model.page?.titles?.filter { it.played }?.map { it.id })
+    }
+
+    // Language
+
+    @Test fun `texts follow the chosen language or else the device's`() = check {
+        val before = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.CANADA_FRENCH)
+            val model = AppModel(app(FakeCore())).used()
+            model.loadLanguage()
+            runCurrent()
+            assertEquals("Accueil", tr("Home"))
+            assertEquals("a text without French", tr("a text without French"))
+            model.setLanguage("en")
+            runCurrent()
+            assertEquals("Home", tr("Home"))
+            assertEquals("en", model.language.value?.chosen)
+            model.setLanguage(null)
+            runCurrent()
+            assertEquals("Accueil", tr("Home"))
+        } finally {
+            Locale.setDefault(before)
+            Texts.inUse = emptyMap()
+        }
+    }
+
+    @Test fun `values go into a text in order`() {
+        assertEquals("3 of 10", trf("{} of {}", 3, 10))
+        assertEquals("a {} b", trf("a {} {}", "{}", "b"))
+        assertEquals("a and ", trf("{} and {}", "a"))
+    }
+
+    // Search
+
+    @Test fun `search waits for a pause and only answers the last words`() = check {
+        val asked = mutableListOf<String>()
+        val core = object : FakeCore() {
+            override suspend fun search(query: String, limit: UInt): SearchResults {
+                asked += query
+                return super.search(query, limit)
+            }
+        }
+        val model = SearchModel(app(core)).used()
+        runCurrent()
+        for (words in listOf("t", "ti", "title m2")) {
+            model.query = words
+            Snapshot.sendApplyNotifications()
+            advanceTimeBy(50)
+        }
+        advanceTimeBy(500)
+        assertEquals(listOf("title m2"), asked)
+        assertEquals(listOf("m2", "m20"), model.results?.cards?.map { it.id })
+        core.movies.removeAt(1)
+        core.change()
+        advanceTimeBy(500)
+        assertEquals(listOf("m20"), model.results?.cards?.map { it.id })
+        model.query = " "
+        Snapshot.sendApplyNotifications()
+        advanceTimeBy(500)
+        assertNull(model.results)
+    }
+
+    // Sign-in
+
+    private open class SignInCore : FakeCore() {
+        var unified = false
+        var cancelled = false
+        val approved = CompletableDeferred<Unit>()
+
+        override suspend fun publicUsers(serverId: String) = listOf(PublicUser("user", "tester", null, true))
+        override suspend fun addServer(address: String, otherAddress: String, name: String) =
+            if (address == "http://ok") "server" else throw failure("No server there")
+
+        override suspend fun signIn(serverId: String, username: String, password: String, link: Boolean) {
+            if (password != "right") throw failure("Wrong password")
+        }
+
+        override suspend fun accounts(): Accounts = super.accounts().copy(unified = unified)
+        override suspend fun setUnifiedLibrary(enabled: Boolean) {
+            unified = enabled
+        }
+
+        override suspend fun quickConnect(serverId: String): QuickConnect = object : QuickConnect(NoHandle) {
+            override fun code() = "123456"
+            override suspend fun finish(link: Boolean) = try {
+                approved.await()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                cancelled = true
+                throw e
+            }
+        }
+    }
+
+    @Test fun `signing in with a password`() = check {
+        val model = SignInModel(app(SignInCore()), SignInStep.Address, link = false).used()
+        model.connect("http://wrong", "")
+        runCurrent()
+        assertEquals("No server there", model.problem)
+        assertEquals(SignInStep.Address, model.step)
+        model.connect(" http://ok ", "")
+        runCurrent()
+        assertEquals(SignInStep.User("server"), model.step)
+        assertNull(model.problem)
+        assertEquals(listOf("tester"), model.people.map { it.name })
+        model.signIn("server", "tester", "wrong")
+        runCurrent()
+        assertEquals("Wrong password", model.problem)
+        assertFalse(model.done || model.busy)
+        model.signIn("server", "tester", "right")
+        runCurrent()
+        assertTrue(model.done)
+    }
+
+    @Test fun `leaving Quick Connect stops waiting for it`() = check {
+        val core = SignInCore()
+        val model = SignInModel(app(core), SignInStep.User("server"), link = true).used()
+        model.quickConnect("server")
+        runCurrent()
+        assertEquals(SignInStep.Code("server", "123456"), model.step)
+        assertTrue(model.back())
+        runCurrent()
+        assertTrue(core.cancelled)
+        assertEquals(SignInStep.User("server"), model.step)
+        assertFalse(model.done || model.busy)
+        assertFalse(model.back())
+        model.quickConnect("server")
+        runCurrent()
+        core.approved.complete(Unit)
+        runCurrent()
+        assertTrue(model.done)
+        assertTrue(core.unified)
+    }
+}

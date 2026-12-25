@@ -4,7 +4,6 @@ use gpui::{
 };
 use crate::i18n::tr;
 use crate::ui::widgets::ellipsis_text::ellipsis;
-use std::collections::HashSet;
 
 use crate::backend::models::MediaItem;
 use crate::ui::app_state::CrustyFinState;
@@ -48,45 +47,16 @@ impl QuickSearchModal {
     }
 
     fn compute_results(&self, cx: &gpui::App) -> Vec<MediaItem> {
-        let q = self.input.read(cx).text().trim().to_lowercase();
         let st = self.app_state.read(cx);
-        let mut seen = HashSet::new();
-        let mut results = Vec::new();
-        for item in st
+        let sources = st
             .movies_catalog
             .iter()
             .chain(st.shows_catalog.iter())
             .chain(st.youtube_catalog.iter())
             .chain(st.library_items.values().flatten())
             .chain(st.music_albums.iter())
-            .chain(st.music_songs.iter())
-        {
-            // A title shows once: the same item in several lists, or another server's copy of
-            // a title already listed.
-            let copies: Vec<(String, String)> = crate::backend::federation::item_origins(item)
-                .into_iter()
-                .map(|o| (o.server_id, o.item_id))
-                .collect();
-            if copies.iter().any(|c| seen.contains(c)) {
-                continue;
-            }
-            seen.extend(copies);
-            if q.is_empty()
-                || item.title.to_lowercase().contains(&q)
-                || item.genres.iter().any(|g| g.to_lowercase().contains(&q))
-                || item
-                    .album_artist
-                    .as_deref()
-                    .map(|a| a.to_lowercase().contains(&q))
-                    .unwrap_or(false)
-            {
-                results.push(item.clone());
-                if results.len() >= 18 {
-                    break;
-                }
-            }
-        }
-        results
+            .chain(st.music_songs.iter());
+        crate::library::search_items(sources, self.input.read(cx).text(), 18)
     }
 
     fn activate_selected(&mut self, cx: &mut Context<Self>) {

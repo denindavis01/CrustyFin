@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.8] - 2026-12-25
+
+### Added
+- **CrustyFin for Android and Android TV**: one app for phones, tablets, TVs and TV boxes, for Android 7.1 and later. It has Home, your libraries, search, details and people's pages, profiles, Quick Connect and the Unified Library, in English and French, in a layout for touch and one for a TV's remote. Most films play as they are, without the server converting them: Dolby and DTS sound is decoded in the app when the device can't, and raw Blu-ray files (`.m2ts`) open too. The player skips intros, offers the next episode, shows chapters and seek previews, and lets you pick the sound and subtitles. On a phone, swipe sideways to seek, up and down for the brightness (left) or the volume (right), and leave for the home screen to keep watching in a small window. Music, Live TV and external players are only in the desktop app for now. The app hasn't been tried on a real TV yet, only on emulators, so reports are welcome. There is a download for phones, one for older TV boxes, and one that fits every device.
+- **Your phone as a remote**: **Play on**, on a movie's or episode's page and in the phone's player, lists the computers and TVs where CrustyFin is open. Pick one and the video starts there. The phone then has its buttons: pause, seek, skip 10 seconds, next episode, volume, sound and subtitles. To switch devices, pick another one, or the phone itself, and the video goes on there from the same place. It works through your Jellyfin server, so both devices need the same account on the same server, but not the same Wi-Fi.
+  - **What it needs**: CrustyFin has to be open on the computer or TV already. It works with videos in the built-in player, not with music, Live TV or external players.
+  - **It is on by default** on computers and TVs, and a message says so the first time. **Settings → Audio & Subtitles → Remote control** turns it off (on a TV, **Settings → Playback**). Only your own account can control a device, not the server's administrators. While it is on, the server lists your computer under its own name instead of, for example, "Windows Desktop".
+- **Show password**: an eye button in the password box shows what you are typing, when signing in to a profile and during first-time setup. Click it again to hide the password. It is hidden again once you sign in or leave the page.
+
+### Changed
+- **Intros and credits are skipped by chapters too**: when the server has no marks for an episode, chapters named like "Intro" or "Credits" stand in for them. Films are left alone.
+- **Jellyfin knows the sound and subtitles you picked**: the built-in player now reports the tracks and the volume, as Jellyfin's own apps do. If your account is set to remember track choices, Jellyfin keeps them for that title.
+
+### Fixed
+- **Live TV gives the tuner back** when a channel can't be played or you sign out while watching. Before, it could stay in use on the server.
+- **The skip button in French**: "Skip Intro", its message and a few others were still in English.
+
 ## [0.9.7] - 2026-12-22
 
 ### Added
@@ -251,7 +268,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Inbuilt `libmpv` player, redesigned series layout, Picture-in-Picture mode, and UI polish.
 
-[Unreleased]: https://github.com/denindavis01/CrustyFin/compare/v0.9.7...HEAD
+[Unreleased]: https://github.com/denindavis01/CrustyFin/compare/v0.9.8...HEAD
+[0.9.8]: https://github.com/denindavis01/CrustyFin/compare/v0.9.7...v0.9.8
 [0.9.7]: https://github.com/denindavis01/CrustyFin/compare/v0.9.6...v0.9.7
 [0.9.6]: https://github.com/denindavis01/CrustyFin/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/denindavis01/CrustyFin/compare/v0.9.4...v0.9.5

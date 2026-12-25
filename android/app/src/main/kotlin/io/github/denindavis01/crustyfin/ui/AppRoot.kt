@@ -1,0 +1,162 @@
+package io.github.denindavis01.crustyfin.ui
+
+import android.graphics.Color.TRANSPARENT
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.LocalActivity
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import io.github.denindavis01.crustyfin.AppCore
+import io.github.denindavis01.crustyfin.core.Language
+import io.github.denindavis01.crustyfin.Graph
+import io.github.denindavis01.crustyfin.core.Accounts
+import io.github.denindavis01.crustyfin.core.ColorScheme
+import io.github.denindavis01.crustyfin.core.CoreEvent
+import io.github.denindavis01.crustyfin.core.MediaLibrary
+import io.github.denindavis01.crustyfin.core.Theme
+import io.github.denindavis01.crustyfin.core.ThemeColors
+import io.github.denindavis01.crustyfin.forPeople
+import io.github.denindavis01.crustyfin.player.PlayerActivity
+import io.github.denindavis01.crustyfin.Texts
+import io.github.denindavis01.crustyfin.tr
+import java.util.Locale
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+/** The default theme, until the saved one is read. */
+internal val StartColors = ThemeColors(
+    isLight = false, canvas = 0xFF0D0D0Fu, surface = 0xFF17171Au, recessed = 0xFF121215u, raised = 0xFF1E1E21u,
+    placeholder = 0xFF1D1D20u, accent = 0xFFFFFFFFu, onAccent = 0xFF000000u, text = 0xFFFFFFFFu,
+    textSecondary = 0xBDFFFFFFu, textMuted = 0x85FFFFFFu, textFaint = 0x38FFFFFFu, border = 0x1AFFFFFFu,
+    borderStrong = 0x40FFFFFFu, pill = 0x0DFFFFFFu, error = 0xFFF87171u, success = 0xFF34D399u,
+)
+
+/** Who is signed in, which libraries there are, and how the app looks. */
+class AppModel(val core: AppCore) : ViewModel() {
+    private val accountsNow = MutableStateFlow<Accounts?>(null)
+    val accounts = accountsNow.asStateFlow()
+    private val librariesNow = MutableStateFlow(emptyList<MediaLibrary>())
+    val libraries = librariesNow.asStateFlow()
+    private val themeNow = MutableStateFlow<Theme?>(null)
+    val theme = themeNow.asStateFlow()
+    val messagePlace = MessagePlace()
+    private var systemIsLight = false
+    private val languageNow = MutableStateFlow<Language?>(null)
+    val language = languageNow.asStateFlow()
+    private val cardsNow = MutableStateFlow<Float?>(null)
+
+    /** How big the signed-in profile wants cards; 1 is the usual size. */
+    val cards = cardsNow.asStateFlow()
+
+    init {
+        val events = core.events
+        viewModelScope.launch {
+            events.keepLoaded({ it != CoreEvent.LibraryChanged && it !is CoreEvent.ItemChanged }) {
+                events.attempt { accountsNow.value = core.ask { accounts() } }
+            }
+        }
+        viewModelScope.launch {
+            events.keepLoaded({ it == CoreEvent.LibraryChanged || it == CoreEvent.AccountChanged }) {
+                events.attempt { cardsNow.value = core.ask { homeSettings() }.cardPercent.toFloat() / 100 }
+                events.attempt { librariesNow.value = core.ask { libraries() } }
+            }
+        }
+    }
+
+    fun loadTheme(systemIsLight: Boolean) {
+        this.systemIsLight = systemIsLight
+        viewModelScope.launch { core.events.attempt { themeNow.value = core.ask { theme(systemIsLight) } } }
+    }
+
+    /** Takes the language chosen here, or the device's. */
+    fun loadLanguage() {
+        viewModelScope.launch { core.events.attempt { showLanguage() } }
+    }
+
+    private suspend fun showLanguage() {
+        val language = core.ask { language(Locale.getDefault().language) }
+        Texts.inUse = language.texts
+        languageNow.value = language
+    }
+
+    fun setLanguage(code: String?) {
+        viewModelScope.launch {
+            core.events.attempt {
+                core.ask { setLanguage(code) }
+                showLanguage()
+            }
+        }
+    }
+
+    fun setTheme(scheme: ColorScheme, id: String) {
+        viewModelScope.launch {
+            core.events.attempt {
+                themeNow.value = core.ask {
+                    setTheme(scheme, id)
+                    theme(systemIsLight)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AppRoot(graph: Graph) {
+    val opened by produceState<Result<AppCore>?>(null) {
+        value = runCatching { graph.app.await() }
+    }
+    val core = opened?.getOrNull()
+    if (core == null) {
+        Look(remember { Palette(StartColors) }, graph.isTv) {
+            Box(Modifier.fillMaxSize().background(colors.canvas)) {
+                opened?.exceptionOrNull()?.let { Notice(tr("CrustyFin couldn't start"), it.forPeople()) }
+            }
+        }
+        return
+    }
+    val app = viewModel { AppModel(core) }
+    val systemIsLight = !isSystemInDarkTheme()
+    LaunchedEffect(systemIsLight) { app.loadTheme(systemIsLight) }
+    // The device's language can only change with a new activity.
+    LaunchedEffect(Unit) { app.loadLanguage() }
+    val language by app.language.collectAsStateWithLifecycle()
+    val theme by app.theme.collectAsStateWithLifecycle()
+    val palette = remember(theme) { Palette(theme?.colors ?: StartColors) }
+    val activity = LocalActivity.current as? ComponentActivity
+    LaunchedEffect(palette.isLight) {
+        val bars = if (palette.isLight) SystemBarStyle.light(TRANSPARENT, TRANSPARENT) else SystemBarStyle.dark(TRANSPARENT)
+        activity?.enableEdgeToEdge(bars, bars)
+    }
+    val accounts by app.accounts.collectAsStateWithLifecycle()
+    val cards by app.cards.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    Look(palette, graph.isTv, cards ?: 1f) {
+        Box(Modifier.fillMaxSize().background(colors.canvas)) {
+            val now = accounts
+            val active = now?.active
+            when {
+                now == null || language == null || cards == null -> {}
+                active == null || now.expired -> SignInScreen(core, now, expired = active.takeIf { now.expired })
+                // Another profile starts over at its own Home.
+                else -> key(active.serverId, active.userId) { Main(app, now) { PlayerActivity.start(context, it) } }
+            }
+            Messages(core, app.messagePlace)
+        }
+    }
+}

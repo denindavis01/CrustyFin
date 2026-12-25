@@ -1,0 +1,482 @@
+{
+  "a ac3_audio.old_tv.default": {
+    "method": "Transcode",
+    "path": "/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "a ac3_audio.phone.default": {
+    "method": "Transcode",
+    "path": "/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "a ac3_audio.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a ass_subtitles.old_tv.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "a ass_subtitles.phone.burn_in": {
+    "method": "Transcode",
+    "path": "/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": [
+      "2 burned in"
+    ]
+  },
+  "a ass_subtitles.phone.convert": {
+    "method": "Transcode",
+    "path": "/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": [
+      "2 text/x-ssa"
+    ]
+  },
+  "a ass_subtitles.phone.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "a ass_subtitles.phone.subtitle_embedded": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "a ass_subtitles.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "a direct_play.old_tv.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": [
+      "0 application/x-subrip"
+    ]
+  },
+  "a direct_play.phone.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": [
+      "0 application/x-subrip"
+    ]
+  },
+  "a direct_play.phone.subtitle_external": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": [
+      "0 application/x-subrip"
+    ]
+  },
+  "a direct_play.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": [
+      "0 application/x-subrip"
+    ]
+  },
+  "a dts_audio.old_tv.default": {
+    "method": "Transcode",
+    "path": "/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "a dts_audio.phone.default": {
+    "method": "Transcode",
+    "path": "/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "a dts_audio.phone.no_audio_index": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a dts_audio.tv_dolby.default": {
+    "method": "Transcode",
+    "path": "/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "a hevc_dts.old_tv.default": {
+    "method": "Transcode",
+    "path": "/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "a hevc_dts.phone.default": {
+    "method": "Transcode",
+    "path": "/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "a hevc_dts.tv_dolby.default": {
+    "method": "Transcode",
+    "path": "/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "a hevc_main10.old_tv.default": {
+    "method": "Transcode",
+    "path": "/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "a hevc_main10.old_tv.resume": {
+    "method": "Transcode",
+    "path": "/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "a hevc_main10.phone.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a hevc_main10.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a long_resume.old_tv.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a long_resume.phone.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a long_resume.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a multi_audio.old_tv.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a multi_audio.phone.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a multi_audio.phone.second_audio": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a multi_audio.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a pgs_subtitles.old_tv.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "a pgs_subtitles.phone.convert": {
+    "method": "Transcode",
+    "path": "/videos/00000000-0000-0000-0000-00000000000b/master.m0u0",
+    "subtitles": [
+      "2 burned in"
+    ]
+  },
+  "a pgs_subtitles.phone.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "a pgs_subtitles.phone.subtitle_embedded": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "a pgs_subtitles.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "a test_show_e1.old_tv.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a test_show_e1.phone.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a test_show_e1.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a test_show_e2.old_tv.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a test_show_e2.phone.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "a test_show_e2.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/Videos/item/stream",
+    "subtitles": []
+  },
+  "b ac3_audio.old_tv.default": {
+    "method": "Transcode",
+    "path": "/jf/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "b ac3_audio.phone.default": {
+    "method": "Transcode",
+    "path": "/jf/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "b ac3_audio.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b ass_subtitles.old_tv.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "b ass_subtitles.phone.burn_in": {
+    "method": "Transcode",
+    "path": "/jf/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": [
+      "2 burned in"
+    ]
+  },
+  "b ass_subtitles.phone.convert": {
+    "method": "Transcode",
+    "path": "/jf/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": [
+      "2 text/x-ssa"
+    ]
+  },
+  "b ass_subtitles.phone.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "b ass_subtitles.phone.subtitle_embedded": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "b ass_subtitles.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "b direct_play.old_tv.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": [
+      "0 application/x-subrip"
+    ]
+  },
+  "b direct_play.phone.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": [
+      "0 application/x-subrip"
+    ]
+  },
+  "b direct_play.phone.subtitle_external": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": [
+      "0 application/x-subrip"
+    ]
+  },
+  "b direct_play.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": [
+      "0 application/x-subrip"
+    ]
+  },
+  "b dts_audio.old_tv.default": {
+    "method": "Transcode",
+    "path": "/jf/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "b dts_audio.phone.default": {
+    "method": "Transcode",
+    "path": "/jf/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "b dts_audio.phone.no_audio_index": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b dts_audio.tv_dolby.default": {
+    "method": "Transcode",
+    "path": "/jf/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "b hevc_dts.old_tv.default": {
+    "method": "Transcode",
+    "path": "/jf/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "b hevc_dts.phone.default": {
+    "method": "Transcode",
+    "path": "/jf/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "b hevc_dts.tv_dolby.default": {
+    "method": "Transcode",
+    "path": "/jf/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "b hevc_main10.old_tv.default": {
+    "method": "Transcode",
+    "path": "/jf/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "b hevc_main10.old_tv.resume": {
+    "method": "Transcode",
+    "path": "/jf/videos/00000000-0000-0000-0000-000000000000/master.m0u0",
+    "subtitles": []
+  },
+  "b hevc_main10.phone.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b hevc_main10.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b long_resume.old_tv.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b long_resume.phone.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b long_resume.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b multi_audio.old_tv.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b multi_audio.phone.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b multi_audio.phone.second_audio": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b multi_audio.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b pgs_subtitles.old_tv.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "b pgs_subtitles.phone.convert": {
+    "method": "Transcode",
+    "path": "/jf/videos/00000000-0000-0000-0000-00000000000b/master.m0u0",
+    "subtitles": [
+      "2 burned in"
+    ]
+  },
+  "b pgs_subtitles.phone.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "b pgs_subtitles.phone.subtitle_embedded": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "b pgs_subtitles.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": [
+      "2 embedded"
+    ]
+  },
+  "b test_show_e1.old_tv.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b test_show_e1.phone.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b test_show_e1.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b test_show_e2.old_tv.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b test_show_e2.phone.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  },
+  "b test_show_e2.tv_dolby.default": {
+    "method": "DirectPlay",
+    "path": "/jf/Videos/item/stream",
+    "subtitles": []
+  }
+}

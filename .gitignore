@@ -25,6 +25,19 @@ audit*.html
 preview.html
 top_crop.png
 
+# Android app and test tools
+/spike/
+/android/**/build/
+/android/build/
+.gradle/
+.kotlin/
+local.properties
+*.jks
+*.keystore
+*.apk
+*.aab
+__pycache__/
+
 # Marketing and launch-video work (kept local)
 /assets/Marketing/
 /brag-output*/

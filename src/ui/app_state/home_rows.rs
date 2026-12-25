@@ -6,34 +6,16 @@
 //! for the account (`HiddenNextUp`) until Next Up offers another episode of the show.
 
 use crate::i18n::{tr, trf};
-use std::sync::Arc;
-
-use futures::future::join_all;
 use gpui::{Context, WeakEntity};
 
-use super::{CrustyFinState, ToastAction, UserChange};
+use super::{CrustyFinState, ToastAction};
 use crate::backend::federation;
-use crate::backend::jellyfin::{JellyfinService, user_facing_error};
-use crate::backend::models::{HiddenNextUp, JellyfinSession, MediaItem};
-
-/// Jellyfin keeps positions in ticks of 100 ns.
-const TICKS_PER_SECOND: i64 = 10_000_000;
-
-/// A Home row a title can be taken off.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HomeRow {
-    ContinueWatching,
-    NextUp,
-}
-
-impl HomeRow {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::ContinueWatching => tr("Continue Watching"),
-            Self::NextUp => tr("Next Up"),
-        }
-    }
-}
+use crate::backend::models::{HiddenNextUp, MediaItem};
+pub use crate::library::HomeRow;
+use crate::library::{
+    PositionWrite, TICKS_PER_SECOND, UserChange, restore, row_title, send_positions, show_title,
+    shows_of, take_where,
+};
 
 /// Cards taken off a row and where they were, so Undo can put them back: the row as shown, and
 /// each server's own list that it is built from.
@@ -69,16 +51,6 @@ struct CopyPosition {
     user_id: Option<String>,
     item_id: String,
     secs: i64,
-}
-
-/// A resume point to set on one copy, with the account to set it as (none when that server
-/// isn't connected).
-#[derive(Debug, Clone)]
-struct PositionWrite {
-    server_id: String,
-    item_id: String,
-    ticks: i64,
-    session: Option<JellyfinSession>,
 }
 
 impl CrustyFinState {
@@ -135,7 +107,7 @@ impl CrustyFinState {
 
         let jf = self.jellyfin.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let results = crate::tokio_rt::run_tokio(send_positions(jf, writes)).await;
+            let results = crate::tokio_rt::run_tokio(send_positions(jf, writes, None)).await;
             let _ = this.update(cx, |state, cx| state.finish_clearing(removal, results, cx));
         })
         .detach();
@@ -209,7 +181,8 @@ impl CrustyFinState {
                 let writes = self.position_writes(&copies, |c| c.secs);
                 let jf = self.jellyfin.clone();
                 cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                    let results = crate::tokio_rt::run_tokio(send_positions(jf, writes)).await;
+                    let results =
+                        crate::tokio_rt::run_tokio(send_positions(jf, writes, None)).await;
                     let _ = this.update(cx, |state, cx| {
                         if state.content_generation != generation {
                             return;
@@ -391,157 +364,10 @@ impl CrustyFinState {
     }
 }
 
-/// Set each resume point, every server at once. A server that isn't connected fails.
-async fn send_positions(
-    jf: Arc<JellyfinService>,
-    writes: Vec<PositionWrite>,
-) -> Vec<(PositionWrite, Result<(), String>)> {
-    join_all(writes.into_iter().map(|w| {
-        let jf = jf.clone();
-        async move {
-            let outcome = match &w.session {
-                Some(s) => jf
-                    .set_resume_position(&s.server_url, &s.user_id, &w.item_id, w.ticks, &s.token)
-                    .await
-                    .map_err(|e| user_facing_error(&e)),
-                None => Err(tr("the server isn't connected").to_string()),
-            };
-            (w, outcome)
-        }
-    }))
-    .await
-}
-
 fn first_failure(
     results: &[(PositionWrite, Result<(), String>)],
 ) -> Option<(&PositionWrite, &String)> {
     results
         .iter()
         .find_map(|(w, r)| r.as_ref().err().map(|e| (w, e)))
-}
-
-/// The shows `item` belongs to, as (server, show id): a show's own copies, or an episode's shows.
-fn shows_of(item: &MediaItem) -> Vec<(String, String)> {
-    let is_show = item
-        .media_type
-        .as_deref()
-        .is_some_and(|t| t.eq_ignore_ascii_case("Series"));
-    federation::item_origins(item)
-        .into_iter()
-        .filter_map(|o| {
-            let show = if is_show {
-                Some(o.item_id)
-            } else {
-                o.series_id
-            }?;
-            Some((o.server_id, show)).filter(|(_, s)| !s.is_empty())
-        })
-        .collect()
-}
-
-/// How a toast names a Continue Watching title: an episode by its show and number.
-fn row_title(item: &MediaItem) -> String {
-    match (
-        item.series_title.as_deref(),
-        item.season_number,
-        item.episode_number,
-    ) {
-        (Some(show), Some(s), Some(e)) if !show.trim().is_empty() => {
-            format!("{show} S{s:02}E{e:02}")
-        }
-        _ => item.title.clone(),
-    }
-}
-
-fn show_title(card: &MediaItem) -> String {
-    card.series_title
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| card.title.clone())
-}
-
-/// Remove the cards `pick` chooses, noting where each was.
-fn take_where(
-    list: &mut Vec<MediaItem>,
-    pick: impl Fn(&MediaItem) -> bool,
-) -> Vec<(usize, MediaItem)> {
-    let mut taken = Vec::new();
-    let mut i = 0;
-    list.retain(|m| {
-        let keep = !pick(m);
-        if !keep {
-            taken.push((i, m.clone()));
-        }
-        i += 1;
-        keep
-    });
-    taken
-}
-
-/// Put cards back where they were, first to last, skipping any the list has again by now.
-fn restore(list: &mut Vec<MediaItem>, cards: Vec<(usize, MediaItem)>) {
-    for (i, card) in cards {
-        if !list.iter().any(|m| m.same_card(&card)) {
-            list.insert(i.min(list.len()), card);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::backend::normalizer::normalize_jellyfin_item;
-
-    fn item(server: &str, id: &str, kind: &str, series: Option<&str>) -> MediaItem {
-        let mut m = normalize_jellyfin_item(
-            &serde_json::json!({ "Id": id, "Name": id, "Type": kind, "SeriesId": series }),
-            "http://jf",
-        );
-        m.origin_server_id = Some(server.into());
-        m.origin_user_id = Some("me".into());
-        m
-    }
-
-    fn ids(list: &[MediaItem]) -> Vec<&str> {
-        list.iter().map(|m| m.id.as_str()).collect()
-    }
-
-    #[test]
-    fn taken_cards_go_back_where_they_were_once() {
-        let mut row: Vec<_> = ["a", "b", "c", "d"]
-            .iter()
-            .map(|id| item("home", id, "Movie", None))
-            .collect();
-        let taken = take_where(&mut row, |m| m.id == "b" || m.id == "d");
-        assert_eq!(ids(&row), ["a", "c"]);
-        // A reload brought "d" back meanwhile: it isn't doubled.
-        row.push(item("home", "d", "Movie", None));
-        restore(&mut row, taken);
-        assert_eq!(ids(&row), ["a", "b", "c", "d"]);
-    }
-
-    #[test]
-    fn a_show_and_its_episodes_share_a_next_up_card_on_their_own_server_only() {
-        let show = item("home", "bob", "Series", None);
-        let episode = item("home", "bob-e3", "Episode", Some("bob"));
-        let elsewhere = item("away", "bob-e3", "Episode", Some("bob"));
-        let movie = item("home", "heat", "Movie", None);
-        assert_eq!(shows_of(&show), [("home".to_string(), "bob".to_string())]);
-        assert_eq!(shows_of(&episode), shows_of(&show));
-        assert_ne!(shows_of(&elsewhere), shows_of(&show));
-        assert!(shows_of(&movie).is_empty());
-    }
-
-    #[test]
-    fn toasts_name_an_episode_by_its_show() {
-        let mut ep = item("home", "e1", "Episode", Some("bob"));
-        ep.title = "Currahee".into();
-        ep.series_title = Some("Band of Brothers".into());
-        ep.season_number = Some(1);
-        ep.episode_number = Some(1);
-        assert_eq!(row_title(&ep), "Band of Brothers S01E01");
-        assert_eq!(show_title(&ep), "Band of Brothers");
-        let film = item("home", "heat", "Movie", None);
-        assert_eq!(row_title(&film), film.title);
-    }
 }

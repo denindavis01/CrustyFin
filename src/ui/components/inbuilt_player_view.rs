@@ -5,7 +5,7 @@ use std::cell::Cell;
 use crate::ui::widgets::ellipsis_text::ellipsis;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -26,10 +26,10 @@ use crate::backend::metadata::{format_date_ymd, truncate_text_at_word};
 use crate::backend::models::{
     JellyfinSession, MediaItem, MediaSegment, MediaSegmentKind, SeasonItem, SubtitleBgStyle,
     SubtitleColorPreset, SubtitleSizePreset, SubtitleStyleSettings, TrickplayCell, TrickplayInfo,
-    UpNextWindow, active_skip_segment, entered_by_playback, matching_source, next_episode_after,
-    up_next_window,
+    CHOSEN_LEAD_SECS, UpNextWindow, active_skip_segment, entered_by_playback, matching_source,
+    next_episode_after, up_next_window,
 };
-use crate::backend::federation;
+use crate::backend::{chapters, federation};
 use crate::backend::models::FederatedItemRef;
 use crate::backend::normalizer::build_image_url;
 use crate::ui::app_state::CrustyFinState;
@@ -109,6 +109,88 @@ pub struct InbuiltPlaybackSession {
     pub server_is_local: bool,
     pub title: String,
     pub reporter: crate::backend::jellyfin::PlaybackSessionReporter,
+    /// A report a remote waits for.
+    pub awaited: AwaitedReport,
+}
+
+/// What reports say about the sound and the tracks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Heard {
+    volume: i64,
+    muted: bool,
+    audio: Option<i32>,
+    subtitle: Option<i32>,
+}
+
+impl Heard {
+    fn from(player: &InbuiltMpvPlayer, snap: &PlayerSnapshot) -> Self {
+        let (audio, subtitle) = player.track_map().playing(snap);
+        Self {
+            volume: snap.volume.round() as i64,
+            muted: snap.muted,
+            audio,
+            subtitle,
+        }
+    }
+}
+
+/// How the player shows that it did what a remote asked.
+pub enum Sign {
+    /// It is paused, sounds or shows subtitles differently from before.
+    NoLonger(bool, Heard),
+    /// It plays from about here.
+    At(f64),
+    /// There is nothing to wait for.
+    None,
+}
+
+impl Sign {
+    /// That something changes from how it is now.
+    pub fn change(player: &InbuiltMpvPlayer) -> Self {
+        let snap = player.snapshot();
+        Self::NoLonger(snap.paused, Heard::from(player, &snap))
+    }
+
+    fn shows(&self, player: &InbuiltMpvPlayer, snap: &PlayerSnapshot) -> bool {
+        match self {
+            Self::NoLonger(paused, heard) => {
+                *paused != snap.paused || *heard != Heard::from(player, snap)
+            }
+            Self::At(secs) => (snap.position_secs - secs).abs() < 2.0,
+            Self::None => true,
+        }
+    }
+}
+
+/// How long a report waits for its sign. A command may have changed nothing.
+const SIGN_PATIENCE: Duration = Duration::from_millis(300);
+/// Changes in sound and tracks are reported at most this often.
+const HEARD_EVERY: Duration = Duration::from_millis(250);
+
+/// A remote knows from the next report that its command arrived. mpv takes a moment to do what
+/// it is told, so the report waits for the player to show it.
+#[derive(Clone, Default)]
+pub struct AwaitedReport(Arc<Mutex<Option<(Instant, Sign)>>>);
+
+impl AwaitedReport {
+    pub fn ask(&self, sign: Sign) {
+        let mut awaited = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let by = Instant::now() + SIGN_PATIENCE;
+        // One command after the other can't put it off for good.
+        let by = awaited.as_ref().map_or(by, |(earlier, _)| by.min(*earlier));
+        *awaited = Some((by, sign));
+    }
+
+    fn take_due(&self, player: &InbuiltMpvPlayer, snap: &PlayerSnapshot) -> bool {
+        let mut awaited = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let due = awaited
+            .as_ref()
+            .is_some_and(|(by, sign)| Instant::now() >= *by || sign.shows(player, snap));
+        if due {
+            *awaited = None;
+        }
+        due
+    }
 }
 
 struct LiveReportThrottle {
@@ -116,6 +198,9 @@ struct LiveReportThrottle {
     last_sent_at: Instant,
     last_paused: Option<bool>,
     last_pos_secs: f64,
+    /// What the reporter was last told, and whether a report has said so yet.
+    heard: Option<Heard>,
+    heard_sent: bool,
 }
 
 impl LiveReportThrottle {
@@ -125,6 +210,19 @@ impl LiveReportThrottle {
             last_sent_at: Instant::now(),
             last_paused: None,
             last_pos_secs: initial_pos,
+            heard: None,
+            heard_sent: true,
+        }
+    }
+
+    /// Have the next report name the sound and tracks as they are now.
+    fn note_heard(&mut self, sess: &InbuiltPlaybackSession, snap: &PlayerSnapshot) {
+        let heard = Heard::from(&sess.player, snap);
+        if self.heard.as_ref() != Some(&heard) {
+            sess.reporter.sound_changed(Some(snap.volume), heard.muted);
+            sess.reporter.tracks_changed(heard.audio, heard.subtitle);
+            self.heard = Some(heard);
+            self.heard_sent = false;
         }
     }
 
@@ -135,11 +233,17 @@ impl LiveReportThrottle {
         app_state: &Entity<CrustyFinState>,
         cx: &mut App,
     ) {
+        if snap.error.is_some() {
+            // The message stays on screen, but nobody watches the channel any more.
+            sess.reporter.channel().close_soon();
+        }
         if !snap.file_loaded {
             return;
         }
+        self.note_heard(sess, snap);
         if !self.started_sent {
             self.started_sent = true;
+            self.heard_sent = true;
             let start_pos = if snap.position_secs > 0.1 {
                 snap.position_secs
             } else {
@@ -158,8 +262,15 @@ impl LiveReportThrottle {
         let pause_changed = self.last_paused.map(|p| p != snap.paused).unwrap_or(false);
         let seek_jumped = (snap.position_secs - self.last_pos_secs).abs() >= 8.0
             && elapsed >= Duration::from_secs(1);
+        let heard_changed = !self.heard_sent && elapsed >= HEARD_EVERY;
+        let awaited = sess.awaited.take_due(&sess.player, snap);
 
-        if pause_changed || seek_jumped || elapsed >= Duration::from_secs(5) {
+        if pause_changed
+            || seek_jumped
+            || heard_changed
+            || awaited
+            || elapsed >= Duration::from_secs(5)
+        {
             let event_name = if pause_changed {
                 if snap.paused { "pause" } else { "unpause" }
             } else {
@@ -168,6 +279,7 @@ impl LiveReportThrottle {
             self.last_sent_at = Instant::now();
             self.last_paused = Some(snap.paused);
             self.last_pos_secs = snap.position_secs;
+            self.heard_sent = true;
             let item_id = sess.item.id.clone();
             let server = sess.item.origin_server_id.as_deref().unwrap_or_default();
             let pos_round = snap.position_secs.round() as i64;
@@ -239,6 +351,9 @@ pub struct InbuiltPlayerView {
     skip_confirm: Option<(String, Instant)>,
     /// "Up next" was cancelled for this item: no card, and no auto-play when it ends.
     up_next_dismissed: bool,
+    /// The viewer went to the ending themselves, such as to the preview after the credits: they see
+    /// all of it before the next episode starts.
+    chose_ending: bool,
     /// Seasons being fetched in the background so the next episode is known before it's needed.
     prefetching_seasons: HashSet<String>,
     last_activity: Instant,
@@ -309,6 +424,7 @@ impl InbuiltPlayerView {
             show_skip_question_asked: false,
             skip_confirm: None,
             up_next_dismissed: false,
+            chose_ending: false,
             prefetching_seasons: HashSet::new(),
             last_activity: Instant::now(),
             quiet_pause: false,
@@ -640,6 +756,7 @@ impl InbuiltPlayerView {
                     server_is_local: is_local,
                     title,
                     reporter,
+                    awaited: AwaitedReport::default(),
                 };
                 self.snapshot = next_sess.player.snapshot();
                 self.session = Some(next_sess);
@@ -684,10 +801,13 @@ impl InbuiltPlayerView {
         self.show_skip_question_asked = false;
         self.skip_confirm = None;
         self.up_next_dismissed = false;
+        self.chose_ending = false;
     }
 
     fn fetch_media_segments(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = self.session.as_ref().map(|s| s.item.clone()) else {
+        let Some((item, source_id)) =
+            self.session.as_ref().map(|s| (s.item.clone(), s.source_id.clone()))
+        else {
             return;
         };
         // Songs and Live TV channels have no intro or credits markers.
@@ -702,14 +822,35 @@ impl InbuiltPlayerView {
             return;
         };
         let jf = self.app_state.read(cx).jellyfin.clone();
+        let is_episode = item.series_id.is_some();
+        let duration = item.total_duration_seconds.unwrap_or(0) as f64;
         let server = item.origin_server_id;
         let item_id = item.id;
 
         cx.spawn(async move |this, cx| {
             let req_id = item_id.clone();
             let res = crate::tokio_rt::run_tokio(async move {
-                jf.fetch_media_segments(&jelly_sess.server_url, &req_id, &jelly_sess.token)
-                    .await
+                let (url, token) = (&jelly_sess.server_url, &jelly_sess.token);
+                let known = jf.fetch_media_segments(url, &req_id, token);
+                if !is_episode {
+                    return known.await;
+                }
+                // An episode's chapters may name what the server doesn't know.
+                let source = source_id.as_deref().unwrap_or(&req_id);
+                let (known, chapters) = tokio::join!(
+                    known,
+                    jf.fetch_chapters(url, &jelly_sess.user_id, source, token)
+                );
+                let (chapters, length) = chapters.unwrap_or_else(|e| {
+                    log::warn!("No chapters for {}: {:#}", req_id, e);
+                    Default::default()
+                });
+                let mut segments = known.unwrap_or_else(|e| {
+                    log::warn!("No media segments for {}: {:#}", req_id, e);
+                    Vec::new()
+                });
+                chapters::add_skips(&mut segments, &chapters, length.unwrap_or(duration));
+                Ok(segments)
             })
             .await;
 
@@ -935,6 +1076,13 @@ impl InbuiltPlayerView {
             self.prev_skip_pos = None;
             (None, None)
         };
+        if let Some(prev) = prev_pos
+            && self.skip_suppressed.is_none()
+            && (self.dragging_seek || !(-0.5..3.0).contains(&(pos - prev)))
+        {
+            self.chose_ending = up_next_window(&self.segments, self.snapshot.duration_secs)
+                .is_some_and(|w| pos >= w.show_at_secs - CHOSEN_LEAD_SECS);
+        }
         if let Some((idx, at)) = self.skip_suppressed
             && active != Some(idx)
             && at.elapsed() >= Duration::from_millis(SKIP_SUPPRESS_MS)
@@ -947,6 +1095,8 @@ impl InbuiltPlayerView {
         }
         if let Some(idx) = next
             && auto_skip_intros
+            && !self.snapshot.paused
+            && !self.dragging_seek
             && let Some(seg) = self.segments.get(idx).copied()
             && seg.kind == MediaSegmentKind::Intro
             && !self.auto_skipped.contains(&idx)
@@ -1095,7 +1245,10 @@ impl InbuiltPlayerView {
         if self.up_next_dismissed {
             return None;
         }
-        let window = up_next_window(&self.segments, self.snapshot.duration_secs)?;
+        let mut window = up_next_window(&self.segments, self.snapshot.duration_secs)?;
+        if self.chose_ending {
+            window.autoplay_at_secs = self.snapshot.duration_secs;
+        }
         Some((window, self.next_episode()?))
     }
 
@@ -1121,6 +1274,8 @@ impl InbuiltPlayerView {
         // When the countdown ends with the file, the end-of-file handler starts the next one.
         let credits_countdown = window.autoplay_at_secs < duration - 0.5;
         if credits_countdown
+            && !self.snapshot.paused
+            && !self.dragging_seek
             && pos >= window.autoplay_at_secs - 0.25
             && self.auto_play_next_enabled(cx)
         {
@@ -1167,6 +1322,18 @@ impl InbuiltPlayerView {
         }
     }
 
+    /// Someone picked this episode, so a title that is still being looked up doesn't start.
+    fn choose_episode(
+        &mut self,
+        ep: Option<MediaItem>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ep) = ep else { return };
+        self.app_state.update(cx, |state, _| state.remote.call_off());
+        self.switch_to_episode(ep, window, cx);
+    }
+
     /// The video playing here, for the system's media controls.
     pub fn media_session(&self) -> Option<&InbuiltPlaybackSession> {
         self.session.as_ref()
@@ -1190,19 +1357,17 @@ impl InbuiltPlayerView {
         };
         self.quiet_pause = true;
         match command {
-            MediaCommand::Play => sess.player.set_paused(false),
-            MediaCommand::Pause => sess.player.set_paused(true),
-            MediaCommand::PlayPause => crate::ui::media_controls::toggle_pause(&sess.player),
-            MediaCommand::Previous => sess.player.seek_absolute(0.0),
-            MediaCommand::SeekTo(secs) => sess.player.seek_absolute(secs),
-            MediaCommand::SetVolume(percent) => {
-                crate::ui::media_controls::set_video_volume(&sess.player, percent)
-            }
-            MediaCommand::Next => self.play_next_episode(None, cx),
+            MediaCommand::Next => self.choose_episode(self.next_episode(), None, cx),
             // As the back button does: report the stop and go back to the library.
             MediaCommand::Stop => self.close_player(None, cx),
-            // The media controls bring the window up themselves.
-            MediaCommand::Raise => {}
+            MediaCommand::ToggleFullscreen => {
+                if let Some(window) = self.app_state.read(cx).main_window_handle {
+                    cx.defer(move |app| {
+                        let _ = window.update(app, |_, window, _| window.toggle_fullscreen());
+                    });
+                }
+            }
+            command => crate::ui::media_controls::command_player(&sess.player, command),
         }
         cx.notify();
     }
@@ -1550,8 +1715,8 @@ impl InbuiltPlayerView {
                 }
             }
             "n" => {
-                if self.next_episode().is_some() {
-                    self.play_next_episode(Some(window), cx);
+                if let Some(next) = self.next_episode() {
+                    self.choose_episode(Some(next), Some(window), cx);
                     cx.stop_propagation();
                 }
             }
@@ -2449,7 +2614,7 @@ impl Render for InbuiltPlayerView {
                                                 cx.listener(|this, _, window, cx| {
                                                     this.touch_activity();
                                                     transitions::set_target("ip-next-ep", 0.0, 0, window, cx);
-                                                    this.play_next_episode(Some(window), cx);
+                                                    this.choose_episode(this.next_episode(), Some(window), cx);
                                                 }),
                                             ))
                                         })
@@ -2831,7 +2996,7 @@ impl InbuiltPlayerView {
                                 cx.listener(|this, _, window, cx| {
                                     this.touch_activity();
                                     transitions::set_target("ip-up-next-play", 0.0, 0, window, cx);
-                                    this.play_next_episode(Some(window), cx);
+                                    this.choose_episode(this.next_episode(), Some(window), cx);
                                 }),
                             ))
                             .child(question_button(
@@ -3901,7 +4066,7 @@ impl InbuiltPlayerView {
                                     .flex_col()
                                     .gap(px(metrics.s(7.)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.switch_to_episode(ep_switch.clone(), Some(window), cx);
+                                        this.choose_episode(Some(ep_switch.clone()), Some(window), cx);
                                     }))
                                     .child(
                                         div()
@@ -4895,7 +5060,7 @@ impl InbuiltPipView {
         }
     }
 
-    fn expand_to_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn expand_to_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.transferred_back || self.is_closed {
             return;
         }

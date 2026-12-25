@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Only what shows before Compose draws. -->
+    <style name="Theme.CrustyFin" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/canvas</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+    <style name="Theme.CrustyFin.Player">
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+    <color name="canvas">#0D0D0F</color>
+    <color name="launcher_background">#111214</color>
+</resources>

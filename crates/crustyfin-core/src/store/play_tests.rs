@@ -1,0 +1,407 @@
+//! Playing titles: which copy, what the servers are told, and what the store shows afterwards.
+
+use super::*;
+use crate::cues::Cue;
+use crate::playback::VideoDecoder;
+use crate::reporter::PlayMethod;
+use crate::store::{PlayRequest, Playback, TrackPick};
+
+pub(super) fn caps() -> DeviceCaps {
+    DeviceCaps {
+        video: vec![VideoDecoder {
+            codec: "h264".into(),
+            bit_depth: 8,
+            max_level: None,
+            max_side: None,
+        }],
+        audio: vec!["aac".into()],
+        dolby_vision: false,
+    }
+}
+
+fn request(store: &LibraryStore, item: ItemRef, source: Option<SourceKey>) -> PlayRequest {
+    PlayRequest {
+        item,
+        source,
+        generation: store.generation(),
+        from_start: false,
+    }
+}
+
+async fn play(store: &LibraryStore, item: ItemRef) -> Playback {
+    store
+        .play(&request(store, item, None), caps())
+        .await
+        .unwrap()
+}
+
+impl Fake {
+    /// What was sent to paths containing `text`.
+    pub(super) fn sent(&self, text: &str) -> Vec<Value> {
+        let bodies = self.bodies.lock().unwrap();
+        let wanted = bodies.iter().filter(|(line, _)| line.contains(text));
+        wanted.map(|(_, body)| body.clone()).collect()
+    }
+
+    /// The playback reports so far, in order.
+    fn reports(&self) -> Vec<String> {
+        let seen = self.seen.lock().unwrap();
+        let reports = seen
+            .iter()
+            .filter_map(|l| l.strip_prefix("POST /Sessions/"));
+        reports.map(str::to_owned).collect()
+    }
+}
+
+fn progress(store: &LibraryStore, id: &str) -> Option<i64> {
+    let film = shared(store);
+    let copies = crate::federation::item_origins(&film);
+    copies
+        .into_iter()
+        .find(|o| o.item_id == id)
+        .unwrap()
+        .state
+        .progress
+}
+
+#[tokio::test]
+async fn a_film_resumes_and_its_server_hears_of_it() {
+    let (a, b) = (
+        Fake::start("a", "", 1).await,
+        Fake::start("b", "/jf", 1).await,
+    );
+    let (store, _events, [first, _]) = unified(&a, &b).await;
+    let film = shared(&store);
+    store.reload_until_resumable(&first).await;
+
+    let playing = play(&store, copy_on(&film, &first)).await;
+    let stream = playing.stream();
+    assert_eq!(stream.method, PlayMethod::DirectPlay);
+    assert_eq!(
+        stream.url,
+        format!(
+            "{}/Videos/a-arrival/stream?Static=true&MediaSourceId=src-a-arrival",
+            a.url
+        )
+    );
+    assert_eq!(playing.start_secs(), 600.0);
+    let asked = &a.sent("/PlaybackInfo")[0];
+    assert_eq!(asked["AudioStreamIndex"], 1);
+    assert_eq!(asked["SubtitleStreamIndex"], -1);
+    assert_eq!(asked["StartTimeTicks"], 6_000_000_000_i64);
+
+    playing.started(600.0, false);
+    playing.progress(700.0, true, "pause");
+    let resumes = a.saw("/Items/Resume");
+    playing.stop(720.0, 7200.0, false, false).await;
+    assert_eq!(
+        a.reports(),
+        ["Playing", "Playing/Progress", "Playing/Stopped"]
+    );
+    assert_eq!(a.sent("/Stopped")[0]["PositionTicks"], 7_200_000_000_i64);
+    assert_eq!(a.sent("/Stopped")[0]["PlaySessionId"], "session-1");
+    assert!(b.reports().is_empty());
+    assert_eq!(
+        a.saw("/Items/Resume"),
+        resumes + 1,
+        "Continue Watching is asked for again"
+    );
+    assert_eq!(progress(&store, "a-arrival"), Some(720));
+    playing.stop(800.0, 7200.0, false, false).await;
+    assert_eq!(a.reports().len(), 3, "it stops once");
+
+    let mut from_start = request(&store, copy_on(&film, &first), None);
+    from_start.from_start = true;
+    assert_eq!(
+        store.play(&from_start, caps()).await.unwrap().start_secs(),
+        0.0
+    );
+}
+
+#[tokio::test]
+async fn the_opened_copy_plays_unless_its_server_is_down() {
+    let (a, b) = (Fake::start("a", "", 1).await, Fake::start("b", "", 1).await);
+    let (store, mut events, [first, second]) = unified(&a, &b).await;
+    let film = shared(&store);
+    let (on_a, on_b) = (copy_on(&film, &first), copy_on(&film, &second));
+    let id = |p: Playback| p.item().id.clone();
+    assert_eq!(id(play(&store, on_a.clone()).await), "a-arrival");
+    assert_eq!(id(play(&store, on_b).await), "b-arrival");
+
+    a.set(&[("", Rule::Drop)]);
+    store.check_servers(true);
+    toast(&mut events).await;
+    assert_eq!(id(play(&store, on_a.clone()).await), "b-arrival");
+    // Another server's file isn't played instead of the one that was picked.
+    let sources = film.media_sources.unwrap();
+    let picked = request(&store, on_a, Some(sources[0].key()));
+    assert!(store.play(&picked, caps()).await.is_err());
+}
+
+#[tokio::test]
+async fn watching_to_the_end_marks_the_other_copies_when_they_are_kept_in_step() {
+    for (sync, ended, position) in [
+        (true, false, 6600.0),
+        (true, true, 7190.0),
+        (false, true, 7190.0),
+    ] {
+        let (a, b) = (
+            Fake::start("a", "", 1).await,
+            Fake::start("b", "/jf", 1).await,
+        );
+        let (store, _events, [first, _]) = unified(&a, &b).await;
+        store.set_sync(sync, false).unwrap();
+        let playing = play(&store, copy_on(&shared(&store), &first)).await;
+        playing.started(0.0, false);
+        playing.stop(position, 7200.0, ended, false).await;
+        let marked = b.saw("POST /Users/u-b/PlayedItems/b-arrival");
+        assert_eq!(marked, usize::from(sync), "sync: {sync}");
+        assert_eq!(
+            a.saw("PlayedItems"),
+            0,
+            "its own server knows from the report"
+        );
+        let expected = if ended { 7200 } else { 6600 };
+        assert_eq!(
+            a.sent("/Stopped")[0]["PositionTicks"],
+            expected * 10_000_000_i64
+        );
+        assert_eq!(shared(&store).is_played, Some(true));
+    }
+}
+
+#[tokio::test]
+async fn leaving_before_the_first_picture_leaves_no_trace() {
+    let (a, b) = (Fake::start("a", "", 1).await, Fake::start("b", "", 1).await);
+    let (store, _events, [first, _]) = unified(&a, &b).await;
+    store.reload_until_resumable(&first).await;
+    let playing = play(&store, copy_on(&shared(&store), &first)).await;
+    playing.progress(0.0, true, "pause");
+    playing.stop(0.0, 0.0, false, false).await;
+    assert!(a.reports().is_empty());
+    assert_eq!(progress(&store, "a-arrival"), Some(600));
+
+    // A stream the server was making is ended.
+    a.convert.store(true, Ordering::Relaxed);
+    let playing = play(&store, copy_on(&shared(&store), &first)).await;
+    assert_eq!(playing.stream().method, PlayMethod::Transcode);
+    playing.stop(0.0, 0.0, false, false).await;
+    assert!(a.reports().is_empty());
+    assert_eq!(a.saw("DELETE /Videos/ActiveEncodings"), 1);
+}
+
+#[tokio::test]
+async fn tracks_change_in_the_player_when_it_can_and_on_the_server_otherwise() {
+    let a = Fake::start("a", "/jf", 1).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let playing = play(&store, ItemRef::of(&shared(&store))).await;
+    playing.started(0.0, false);
+    let first = playing.stream();
+    let pick = |audio, subtitle, burn_in| TrackPick {
+        audio: Some(audio),
+        subtitle,
+        burn_in,
+    };
+    let asked = || a.saw("/PlaybackInfo");
+
+    // The subtitle inside the file, one next to it, and none.
+    for subtitle in [Some(3), Some(0), None] {
+        let stream = playing.pick(pick(1, subtitle, false), 50.0).await.unwrap();
+        assert_eq!(
+            (stream.url.as_str(), stream.subtitle),
+            (first.url.as_str(), subtitle)
+        );
+    }
+    assert_eq!(asked(), 1);
+
+    // Another sound: the server decides, and says the file will do.
+    let stream = playing.pick(pick(2, Some(3), false), 60.0).await.unwrap();
+    assert_eq!(
+        (stream.url.as_str(), stream.audio, asked()),
+        (first.url.as_str(), Some(2), 2)
+    );
+    assert_eq!(a.saw("ActiveEncodings"), 0);
+
+    // Subtitles drawn into the picture, then back to the player's own.
+    let burned = playing.pick(pick(2, Some(3), true), 70.0).await.unwrap();
+    assert_eq!((burned.method, asked()), (PlayMethod::Transcode, 3));
+    assert!(
+        burned.url.starts_with(&format!("{}/videos/", a.url)),
+        "{}",
+        burned.url
+    );
+    assert!(!burned.url.contains("ApiKey"));
+    let body = a.sent("/PlaybackInfo").pop().unwrap();
+    assert_eq!(body["DeviceProfile"]["SubtitleProfiles"], json!([]));
+    assert_eq!(body["StartTimeTicks"], 700_000_000);
+    let stream = playing.pick(pick(2, Some(3), false), 80.0).await.unwrap();
+    assert_eq!((stream.method, asked()), (PlayMethod::DirectPlay, 4));
+
+    // The file doesn't play after all. From then on it is always converted.
+    let stream = playing.convert(90.0).await.unwrap().unwrap();
+    assert_eq!(stream.method, PlayMethod::Transcode);
+    assert!(
+        playing.convert(90.0).await.unwrap().is_none(),
+        "there is nothing left to try"
+    );
+    playing.pick(pick(1, None, false), 95.0).await.unwrap();
+    assert_eq!(
+        a.sent("/PlaybackInfo").pop().unwrap()["EnableDirectPlay"],
+        false
+    );
+
+    playing.progress(96.0, false, "timeupdate");
+    playing.stop(97.0, 7200.0, false, false).await;
+    let said = a.sent("/Progress").pop().unwrap();
+    assert_eq!(said["PlaySessionId"], format!("session-{}", asked()));
+    assert_eq!(
+        (
+            &said["PlayMethod"],
+            &said["AudioStreamIndex"],
+            &said["SubtitleStreamIndex"]
+        ),
+        (&json!("Transcode"), &json!(1), &json!(-1))
+    );
+    assert_eq!(a.saw("ActiveEncodings"), 2, "each stream that was replaced");
+}
+
+#[tokio::test]
+async fn a_film_plays_without_subtitles_that_nobody_can_draw() {
+    let a = Fake::start("a", "", 1).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let mut prefs = store.media_prefs();
+    prefs.default_subtitle_mode = "always".into();
+    prefs.preferred_subtitle_language = "eng".into();
+    store.set_media_prefs(&prefs).unwrap();
+    let film = ItemRef::of(&shared(&store));
+
+    let playing = play(&store, film.clone()).await;
+    assert_eq!(playing.stream().subtitle, Some(0));
+    assert!(!playing.without_subtitle());
+
+    a.no_drawing.store(true, Ordering::Relaxed);
+    let playing = play(&store, film.clone()).await;
+    assert_eq!(playing.stream().method, PlayMethod::DirectPlay);
+    assert_eq!(playing.stream().subtitle, None);
+    assert!(playing.without_subtitle());
+
+    // Other trouble isn't the subtitles' fault.
+    a.set(&[("/PlaybackInfo", Rule::Status("500 Internal Server Error"))]);
+    let asked = a.saw("/PlaybackInfo");
+    assert!(
+        store
+            .play(&request(&store, film, None), caps())
+            .await
+            .is_err()
+    );
+    assert_eq!(a.saw("/PlaybackInfo"), asked + 1);
+}
+
+#[tokio::test]
+async fn an_episode_leads_to_the_next_one_across_seasons() {
+    let a = Fake::start("a", "", 0).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let show = store.with_library(|lib| ItemRef::of(&lib.shows[0]));
+
+    // A show plays the episode its server recommends.
+    let playing = play(&store, show).await;
+    assert_eq!(playing.item().id, "a-s1e2");
+    assert!(playing.next().is_none());
+    playing.load_chapters().await;
+    let pictures = playing.load_extras().await.unwrap();
+    let sheet = format!(
+        "{}/Videos/a-s1e2/Trickplay/320/2.jpg?MediaSourceId=src-a-s1e2",
+        a.url
+    );
+    assert_eq!(playing.picture_sheet_url(&pictures, 2), sheet);
+    // The server's own mark counts, not the chapter from 0:00.
+    assert_eq!(playing.moment(5.0, 1400.0, true).cue, None);
+    let skip = playing.moment(20.0, 1400.0, true).cue;
+    assert!(
+        matches!(
+            skip,
+            Some(Cue::Skip {
+                to_secs: 90.0,
+                fresh: true,
+                ..
+            })
+        ),
+        "{skip:?}"
+    );
+    assert_eq!(playing.chapters()[2].name, "Ending Credits");
+    assert_eq!(playing.next().unwrap().id, "a-s2e1");
+    // The server knows only of the intro. The credits come from the chapters.
+    assert_eq!(playing.moment(6499.0, 7200.0, true).cue, None);
+    let end = playing.moment(6501.0, 7200.0, true).cue;
+    assert!(
+        matches!(end, Some(Cue::UpNext { starts_in: Some(_) })),
+        "{end:?}"
+    );
+    assert!(playing.goes_on());
+
+    let after = playing.play_next().await.unwrap();
+    assert_eq!(after.item().id, "a-s2e1");
+    after.load_extras().await;
+    assert!(after.next().is_none(), "the last one");
+    assert!(!after.goes_on());
+    playing.stay();
+    assert!(!playing.goes_on());
+}
+
+#[tokio::test]
+async fn the_rows_can_still_be_played_from_after_a_film() {
+    let a = Fake::start("a", "", 0).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let (film, episode) = store.with_library(|l| {
+        let first = |row: &[MediaItem]| ItemRef::of(&row[0]);
+        (first(&l.continue_watching), first(&l.next_up))
+    });
+
+    let playing = play(&store, film.clone()).await;
+    playing.started(600.0, false);
+    let asked = a.saw("/Shows/NextUp");
+    playing.stop(700.0, 7200.0, false, false).await;
+    until_store(&store, &mut events, |_| a.saw("/Shows/NextUp") > asked).await;
+
+    // Only this row has the episode, and it was loaded again.
+    assert_eq!(
+        store.with_library(|l| ItemRef::of(&l.next_up[0])).server_id,
+        episode.server_id
+    );
+    play(&store, episode).await;
+    play(&store, film).await;
+}
+
+#[tokio::test]
+async fn a_sign_in_that_expires_when_playing_is_noticed() {
+    let a = Fake::start("a", "", 1).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    a.set(&[("/PlaybackInfo", REFUSED), ("/Users/Me", REFUSED)]);
+    let request = request(&store, ItemRef::of(&shared(&store)), None);
+    assert!(store.play(&request, caps()).await.is_err());
+    until(&mut events, |e| {
+        (*e == StoreEvent::SessionExpired).then_some(())
+    })
+    .await;
+}
+
+impl LibraryStore {
+    /// The fake lists the film on Continue Watching at ten minutes, but its library entry doesn't
+    /// say so. Real servers agree with themselves.
+    async fn reload_until_resumable(&self, server_id: &str) {
+        self.update(|st, events| {
+            let resume = UserChange::Progress(600);
+            st.apply(server_id, "a-arrival", resume, events);
+        });
+    }
+}

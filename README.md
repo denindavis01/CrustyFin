@@ -4,7 +4,7 @@
 
 # CrustyFin
 
-A lightweight, fast native Jellyfin desktop client built in Rust—designed to give you control over how your media plays without losing progression tracking.
+A lightweight, fast native Jellyfin client for Windows, macOS, Linux, Android and Android TV, built in Rust—designed to give you control over how your media plays without losing progression tracking.
 
 ![CrustyFin Home Spotlight (Grove Dark)](docs/screenshots/home-spotlight.png)
 
@@ -30,6 +30,8 @@ Most desktop media clients either wrap a heavy browser engine that wastes memory
 - **Movies, TV Shows, YouTube & Playlists**: Responsive catalog grids with instant search, sorting dropdowns, genre filtering, hover actions, Season/Episode drilldowns, and a dedicated 16:9 YouTube Archive view.
 - **English & French**: Menus, buttons and messages in English or Français (**Settings → Home & Interface**), switched without a restart.
 - **Credits & Filmographies**: Details pages name the director, writers and cinematographer, with a **Cast** row of actors below. Click any of them for their page: photo, birth date, biography, and every movie and show they are in or worked on, across every server of the Unified Library.
+- **Android & Android TV**: One app for phones, tablets and TVs (Android 7.1 and later) with your libraries, profiles and the Unified Library. It plays most films without the server converting them, Dolby and DTS sound included. See [Android and Android TV](#android-and-android-tv).
+- **Your Phone as a Remote**: **Play on** in the Android app starts a movie or episode in CrustyFin on a computer or TV, controls it from there, and moves what is playing from one device to another, or back to the phone. It goes through your Jellyfin server, with the same account on both, so they don't have to share a Wi-Fi. CrustyFin has to be open there. **Settings → Audio & Subtitles → Remote control** turns it off.
 - **Dedicated Music Library**: Multi-tab Music browser supporting Albums, Suggestions, Album Artists, Artists, Playlists, Songs, Genres, and Collections with a persistent cross-app mini-player.
 - **Native Window Polish**: App-drawn title bar and resize borders on GNOME (Wayland), optional **Hide title bar while watching** setting on Windows, and full `Cmd+Q` / app menu quit handling on macOS.
 - **Metadata & Artwork Management**: Edit media metadata, run Jellyfin remote **Identify** lookups, and browse/apply high-resolution remote artwork directly inside the app.
@@ -171,6 +173,22 @@ CrustyFin shows what is playing in the player, picture-in-picture or the music p
 
 The play/pause, next and previous keys on keyboards and headsets control it, as do remotes such as KDE Connect on a phone. Next plays the next episode or track; Previous goes back to the start (for music, to the track before when near the start already); Stop closes the player or picture-in-picture, or stops the music. Dragging the position seeks. On Linux, the volume can be set from the media controls too, and clicking CrustyFin there brings its window to the front.
 
+## Android and Android TV
+
+One app for phones, tablets, TVs and TV boxes, for Android 7.1 and later. Download it from the [latest release](https://github.com/denindavis01/CrustyFin/releases/latest):
+
+| File | For |
+| :--- | :--- |
+| `CrustyFin-<version>-android-arm64-v8a.apk` | Most phones and newer TVs |
+| `CrustyFin-<version>-android-armeabi-v7a.apk` | Many TV boxes and sticks |
+| `CrustyFin-<version>-android-universal.apk` | Everything, if unsure (the largest) |
+
+- **Installing**: Android asks once whether your browser or file manager may install apps.
+- **Updating**: the app doesn't update itself. Install a newer APK over it, or let [Obtainium](https://github.com/ImranR98/Obtainium) do it.
+- **Not in it yet**: music, Live TV, external players, and editing metadata.
+- **TVs**: it was built and tested for TVs on emulators only, so [reports](https://github.com/denindavis01/CrustyFin/issues) from real ones are welcome.
+- **Servers with their own certificate authority** work once that certificate is installed on the device. Google TV has no way to install one, so use HTTP on your own network there, or a public certificate.
+
 ## Development Setup
 
 ### Prerequisites
@@ -231,20 +249,36 @@ The native release binary is written to `target/release/crustyfin`.
 
 > **macOS Gatekeeper Note:** macOS `.app` builds from CI are ad-hoc signed, not notarized, so macOS blocks the first launch. On macOS 15 and later, try to open the app once, then choose **Open Anyway** in **System Settings → Privacy & Security**. On macOS 12–14, use **Right-Click → Open**. Or clear the quarantine flag first with `xattr -cr /Applications/CrustyFin.app`.
 
+#### Android and Android TV
+
+One app for phones and TVs. It lives in [`android/`](android) and shares its core (`crates/crustyfin-core`) with the desktop app.
+
+It needs JDK 21, the Android SDK (platform 37.2, build-tools 36.0.0, NDK 28.2.13676358), `cargo install cargo-ndk --version 4.1.2`, and `rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`.
+
+```bash
+bash android/ffmpeg/build.sh     # once: the decoders for Dolby and DTS sound
+cd android
+./gradlew :app:assembleDebug     # -Pabis=x86_64 is enough for an emulator
+```
+
+- **Debug builds only reach the test servers** in [`tools/test-servers`](tools/test-servers/README.md), so that testing can't change a real library. See [`docs/android/RELEASING.md`](docs/android/RELEASING.md) for real builds.
+
 ### Automated CI & Releases
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs tests and builds release artifacts on pushes to `main` or manual **workflow_dispatch**:
 - **Windows (`x86_64`)**: `CrustyFin-windows-x86_64.zip` *(with bundled MPV and `libmpv`)* and standalone `CrustyFin.exe`
 - **macOS (`arm64` & `x86_64`)**: `CrustyFin-macos-arm64.dmg` / `.app.zip` and `CrustyFin-macos-x64.dmg` / `.app.zip` *(each with bundled `mpv.app` and `libmpv`)*
 - **Linux (`x86_64`)**: `CrustyFin-x86_64.AppImage` and `CrustyFin-linux-x86_64.tar.gz` *(both require system `mpv` / `libmpv2` and `glibc 2.39+`; the tarball includes `install.sh` for `.desktop` and dock integration)*
+- **Android & Android TV**: `CrustyFin-<version>-android-arm64-v8a.apk`, `-armeabi-v7a.apk` and `-universal.apk`, signed. Only version tags build these; other runs check that the app compiles and passes its tests. See [`docs/android/RELEASING.md`](docs/android/RELEASING.md).
 
-Pushing a version tag (e.g. `git tag v0.10.0 && git push origin v0.10.0`) automatically publishes a GitHub Release with all Windows, macOS, and Linux downloads attached.
+Pushing a version tag (e.g. `git tag v0.10.0 && git push origin v0.10.0`) automatically publishes a GitHub Release with all Windows, macOS, Linux, and Android downloads attached.
 
 ## App Data Location
 
 - **Windows**: `%LOCALAPPDATA%\CrustyFin`
 - **macOS**: `~/Library/Application Support/CrustyFin`
 - **Linux / Unix**: `$XDG_DATA_HOME/CrustyFin` (or `~/.local/share/CrustyFin`)
+- **Android**: inside the app's own storage. It isn't part of the device's backups, and uninstalling the app removes it.
 
 ## Contributing & Bug Reports
 
@@ -256,4 +290,4 @@ Contributions, bug reports, UX feedback, and feature ideas are welcome:
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). The Android app also contains [FFmpeg](https://ffmpeg.org) (LGPL 2.1 or later) for Dolby and DTS sound, see [`android/ffmpeg`](android/ffmpeg/README.md).

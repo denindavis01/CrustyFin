@@ -12,6 +12,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::super::icons::{IconName, icon};
 use super::super::theme;
 
 actions!(
@@ -45,6 +46,8 @@ actions!(
 );
 
 pub const KEY_CONTEXT: &str = "CrustyTextInput";
+
+const REVEAL_BUTTON_SIZE: Pixels = px(28.);
 
 #[derive(Clone, Debug)]
 pub struct TextInputMenuRequest {
@@ -147,6 +150,8 @@ pub struct TextInput {
     scroll_offset_x: Pixels,
     is_selecting: bool,
     is_password: bool,
+    /// The person chose to see the password they are typing.
+    revealed: bool,
     monospace: bool,
     centered: bool,
     text_size: Pixels,
@@ -172,6 +177,7 @@ impl TextInput {
             scroll_offset_x: px(0.),
             is_selecting: false,
             is_password: false,
+            revealed: false,
             monospace: false,
             centered: false,
             text_size: px(14.),
@@ -250,6 +256,8 @@ impl TextInput {
         self.marked_range = None;
         self.selection_reversed = false;
         self.scroll_offset_x = px(0.);
+        // Dialogs clear the field when they submit or close, so the next password starts hidden.
+        self.revealed = false;
         cx.notify();
     }
 
@@ -269,13 +277,20 @@ impl TextInput {
         self.content.is_empty()
     }
 
-    pub fn is_password_field(&self) -> bool {
-        self.is_password
+    /// A password shown as dots. Its text can't be copied, and nothing gives away its words.
+    pub fn is_masked(&self) -> bool {
+        self.is_password && !self.revealed
+    }
+
+    fn toggle_revealed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.revealed = !self.revealed;
+        self.focus(window);
+        cx.notify();
     }
 
     pub fn perform_cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            if !self.is_password {
+            if !self.is_masked() {
                 cx.write_to_clipboard(ClipboardItem::new_string(
                     self.content[self.selected_range.clone()].to_string(),
                 ));
@@ -285,7 +300,7 @@ impl TextInput {
     }
 
     pub fn perform_copy(&mut self, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() && !self.is_password {
+        if !self.selected_range.is_empty() && !self.is_masked() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -408,7 +423,7 @@ impl TextInput {
     }
 
     fn move_word_left(&mut self, _: &MoveWordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        let target = if self.is_password {
+        let target = if self.is_masked() {
             0
         } else {
             previous_word_boundary(&self.content, self.cursor_offset())
@@ -417,7 +432,7 @@ impl TextInput {
     }
 
     fn move_word_right(&mut self, _: &MoveWordRight, _: &mut Window, cx: &mut Context<Self>) {
-        let target = if self.is_password {
+        let target = if self.is_masked() {
             self.content.len()
         } else {
             next_word_boundary(&self.content, self.cursor_offset())
@@ -426,7 +441,7 @@ impl TextInput {
     }
 
     fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        let target = if self.is_password {
+        let target = if self.is_masked() {
             0
         } else {
             previous_word_boundary(&self.content, self.cursor_offset())
@@ -435,7 +450,7 @@ impl TextInput {
     }
 
     fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
-        let target = if self.is_password {
+        let target = if self.is_masked() {
             self.content.len()
         } else {
             next_word_boundary(&self.content, self.cursor_offset())
@@ -463,7 +478,7 @@ impl TextInput {
 
     fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            let target = if self.is_password {
+            let target = if self.is_masked() {
                 0
             } else {
                 previous_word_boundary(&self.content, self.cursor_offset())
@@ -475,7 +490,7 @@ impl TextInput {
 
     fn delete_word_right(&mut self, _: &DeleteWordRight, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            let target = if self.is_password {
+            let target = if self.is_masked() {
                 self.content.len()
             } else {
                 next_word_boundary(&self.content, self.cursor_offset())
@@ -530,7 +545,7 @@ impl TextInput {
             return;
         }
         let pos = self.index_for_mouse_position(event.position);
-        if event.click_count == 2 && !self.is_password {
+        if event.click_count == 2 && !self.is_masked() {
             self.selected_range = word_range_at(&self.content, pos);
             self.selection_reversed = false;
             cx.notify();
@@ -602,7 +617,7 @@ impl TextInput {
         let text_left = self.text_origin_x(bounds, line);
         let rel_x = position.x - text_left;
         let display_idx = line.closest_index_for_x(rel_x);
-        display_offset_to_content_offset(&self.content, display_idx, self.is_password)
+        display_offset_to_content_offset(&self.content, display_idx, self.is_masked())
     }
 
     fn text_origin_x(&self, bounds: &Bounds<Pixels>, line: &ShapedLine) -> Pixels {
@@ -646,7 +661,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
-        if self.is_password {
+        if self.is_masked() {
             let masked_count = self.content[range].chars().count();
             Some("•".repeat(masked_count))
         } else {
@@ -770,8 +785,8 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let line = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
-        let d_start = content_offset_to_display_offset(&self.content, range.start, self.is_password);
-        let d_end = content_offset_to_display_offset(&self.content, range.end, self.is_password);
+        let d_start = content_offset_to_display_offset(&self.content, range.start, self.is_masked());
+        let d_end = content_offset_to_display_offset(&self.content, range.end, self.is_masked());
         let origin_x = self.text_origin_x(&bounds, line);
         let start_x = line.x_for_index(d_start);
         let end_x = line.x_for_index(d_end);
@@ -793,7 +808,7 @@ impl EntityInputHandler for TextInput {
         let rel_x = point.x - origin_x;
         let display_idx = line.closest_index_for_x(rel_x);
         let content_idx =
-            display_offset_to_content_offset(&self.content, display_idx, self.is_password);
+            display_offset_to_content_offset(&self.content, display_idx, self.is_masked());
         Some(self.offset_to_utf16(content_idx))
     }
 }
@@ -846,8 +861,41 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .child(TextInputCanvas {
-                entity: cx.entity().clone(),
+            // Balances the eye button, so a centred password stays in the middle.
+            .when(self.is_password && self.centered, |d| {
+                d.child(div().flex_shrink_0().w(REVEAL_BUTTON_SIZE))
+            })
+            // Clipped here, so a long password doesn't run under the eye button.
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(TextInputCanvas {
+                        entity: cx.entity().clone(),
+                    }),
+            )
+            .when(self.is_password, |d| {
+                let name = if self.revealed { IconName::EyeOff } else { IconName::Eye };
+                d.child(
+                    div()
+                        .id("reveal-password")
+                        .flex_shrink_0()
+                        .size(REVEAL_BUTTON_SIZE)
+                        .rounded(theme::radii::pill())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|s| s.bg(theme::colors::pill_hover()))
+                        // Keeps the press from moving the text cursor or dropping the selection.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_revealed(window, cx)))
+                        .child(icon(name, 15., theme::colors::text_muted())),
+                )
             })
     }
 }
@@ -910,7 +958,7 @@ impl Element for TextInputCanvas {
         let is_focused = input.focus_handle.is_focused(window);
         let display_text: SharedString = if is_empty {
             input.placeholder.clone()
-        } else if input.is_password {
+        } else if input.is_masked() {
             build_masked_text(&input.content).into()
         } else {
             input.content.clone().into()
@@ -948,7 +996,7 @@ impl Element for TextInputCanvas {
         let d_cursor = if is_empty {
             0
         } else {
-            content_offset_to_display_offset(&input.content, content_cursor, input.is_password)
+            content_offset_to_display_offset(&input.content, content_cursor, input.is_masked())
         };
         let d_sel_start = if is_empty {
             0
@@ -956,7 +1004,7 @@ impl Element for TextInputCanvas {
             content_offset_to_display_offset(
                 &input.content,
                 input.selected_range.start,
-                input.is_password,
+                input.is_masked(),
             )
         };
         let d_sel_end = if is_empty {
@@ -965,7 +1013,7 @@ impl Element for TextInputCanvas {
             content_offset_to_display_offset(
                 &input.content,
                 input.selected_range.end,
-                input.is_password,
+                input.is_masked(),
             )
         };
 

@@ -5,6 +5,11 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      signed_dry_run:
+        description: Also build signed Android APKs (only on main). Nothing is published.
+        type: boolean
+        default: false
 
 # Build jobs only read the repo and public mpv / libmpv releases; only publish-release may write.
 permissions:
@@ -54,7 +59,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run unit tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Build Windows release binary
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
@@ -159,7 +164,7 @@ jobs:
 
       - name: Run unit tests (Apple Silicon host)
         if: matrix.arch_label == 'arm64'
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.rust_target }}
@@ -322,7 +327,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run unit tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       # Linux users install libmpv from their distribution, so check the player against Ubuntu's.
       - name: Play through the distribution's libmpv
@@ -420,10 +425,26 @@ jobs:
             dist/CrustyFin-linux-x86_64.tar.gz
             dist/CrustyFin-x86_64.AppImage
 
+  # Signed only for a release, once the repository variable ANDROID_RELEASES is "true", and for a dry run
+  # on main. See docs/android/RELEASING.md.
+  build-android:
+    name: Android
+    uses: ./.github/workflows/android.yml
+    with:
+      signed: >-
+        ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.ANDROID_RELEASES == 'true')
+        || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.signed_dry_run) }}
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
   publish-release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [preflight, build-windows, build-macos, build-linux]
+    # Only a pushed tag publishes; starting the workflow by hand on a tag just builds it.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [preflight, build-windows, build-macos, build-linux, build-android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -444,7 +465,10 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Build Release Notes from CHANGELOG.md
-        run: python3 .github/scripts/release_notes.py "$GITHUB_REF_NAME" > release-body.md
+        env:
+          ANDROID: ${{ vars.ANDROID_RELEASES == 'true' && '--android' || '' }}
+        # Unquoted, so that nothing is passed when it is empty.
+        run: python3 .github/scripts/release_notes.py "$GITHUB_REF_NAME" $ANDROID > release-body.md
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
@@ -460,4 +484,5 @@ jobs:
             release-assets/CrustyFin-macos-x64.app.zip
             release-assets/CrustyFin-linux-x86_64.tar.gz
             release-assets/CrustyFin-x86_64.AppImage
+            release-assets/CrustyFin-*-android-*.apk
             release-assets/SHA256SUMS.txt
