@@ -182,5 +182,11 @@ class FakeEngine : VideoEngine {
     }
 
     @Composable
-    override fun Picture(modifier: Modifier, raised: Boolean) = Box(modifier)
+    override fun Picture(modifier: Modifier, raised: Boolean, zoom: () -> Float) {
+        larger = zoom()
+        Box(modifier)
+    }
+
+    /** How many times as large as it fits the picture was last. */
+    var larger = 0f
 }

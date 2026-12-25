@@ -10,6 +10,7 @@ use crustyfin_core::models::{
     SubtitleSizePreset, SubtitleStyleSettings, TrickplayInfo,
 };
 use crustyfin_core::playback;
+use crustyfin_core::player_prefs::{self, PlayerPreferences};
 use crustyfin_core::reporter::PlayMethod;
 use crustyfin_core::store::{self, LibraryStore, PlayRequest, TrackPick};
 
@@ -571,6 +572,137 @@ pub struct PlaybackSettings {
     pub subtitle_size: Choice,
     pub subtitle_background: Choice,
     pub subtitle_color: Choice,
+}
+
+/// The parts of a video that get a skip button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SkipOffer {
+    /// Also recaps, previews and ads.
+    All,
+    IntrosAndCredits,
+    Intros,
+    Nothing,
+}
+
+impl From<player_prefs::SkipOffer> for SkipOffer {
+    fn from(offer: player_prefs::SkipOffer) -> Self {
+        match offer {
+            player_prefs::SkipOffer::All => Self::All,
+            player_prefs::SkipOffer::IntrosAndCredits => Self::IntrosAndCredits,
+            player_prefs::SkipOffer::Intros => Self::Intros,
+            player_prefs::SkipOffer::Nothing => Self::Nothing,
+        }
+    }
+}
+
+impl From<SkipOffer> for player_prefs::SkipOffer {
+    fn from(offer: SkipOffer) -> Self {
+        match offer {
+            SkipOffer::All => Self::All,
+            SkipOffer::IntrosAndCredits => Self::IntrosAndCredits,
+            SkipOffer::Intros => Self::Intros,
+            SkipOffer::Nothing => Self::Nothing,
+        }
+    }
+}
+
+/// How the player behaves on this device.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct PlayerSettings {
+    /// Swiping up and down changes the brightness on the left and the volume on the right.
+    pub swipe_levels: bool,
+    pub swipe_seek: bool,
+    pub pinch_zoom: bool,
+    /// Holding a finger on one side goes to the chapter before or after.
+    pub hold_chapters: bool,
+    pub remember_brightness: bool,
+    /// The one remembered, from 0 to 1. [`CrustyCore::keep_brightness`] sets it.
+    pub brightness: Option<f32>,
+    /// Videos begin without black bars.
+    pub start_filled: bool,
+    /// How far one step goes: 5, 10, 15, 20, 30 or 60 seconds.
+    pub back_secs: u32,
+    pub forward_secs: u32,
+    pub chapter_marks: bool,
+    pub skip_offer: SkipOffer,
+    /// How long a skip button shows by itself: 3, 5, 10, 15 or 30 seconds.
+    pub skip_offer_secs: u32,
+    pub skip_credits: bool,
+    /// Small pictures of where a seek goes, and whether swipes show them too.
+    pub seek_pictures: bool,
+    pub swipe_pictures: bool,
+}
+
+impl From<PlayerPreferences> for PlayerSettings {
+    fn from(p: PlayerPreferences) -> Self {
+        Self {
+            swipe_levels: p.swipe_levels,
+            swipe_seek: p.swipe_seek,
+            pinch_zoom: p.pinch_zoom,
+            hold_chapters: p.hold_chapters,
+            remember_brightness: p.remember_brightness,
+            brightness: p.brightness,
+            start_filled: p.start_filled,
+            back_secs: p.back_secs,
+            forward_secs: p.forward_secs,
+            chapter_marks: p.chapter_marks,
+            skip_offer: p.skip_offer.into(),
+            skip_offer_secs: p.skip_offer_secs,
+            skip_credits: p.skip_credits,
+            seek_pictures: p.seek_pictures,
+            swipe_pictures: p.swipe_pictures,
+        }
+    }
+}
+
+impl From<PlayerSettings> for PlayerPreferences {
+    fn from(s: PlayerSettings) -> Self {
+        Self {
+            swipe_levels: s.swipe_levels,
+            swipe_seek: s.swipe_seek,
+            pinch_zoom: s.pinch_zoom,
+            hold_chapters: s.hold_chapters,
+            remember_brightness: s.remember_brightness,
+            brightness: s.brightness,
+            start_filled: s.start_filled,
+            back_secs: s.back_secs,
+            forward_secs: s.forward_secs,
+            chapter_marks: s.chapter_marks,
+            skip_offer: s.skip_offer.into(),
+            skip_offer_secs: s.skip_offer_secs,
+            skip_credits: s.skip_credits,
+            seek_pictures: s.seek_pictures,
+            swipe_pictures: s.swipe_pictures,
+        }
+    }
+}
+
+#[uniffi::export]
+impl CrustyCore {
+    pub async fn player_settings(&self) -> Result<PlayerSettings> {
+        let cache = self.store.cache().clone();
+        blocking(move || Ok(PlayerPreferences::load(&cache).into())).await
+    }
+
+    /// A length that isn't one of those to choose from becomes the usual one.
+    pub async fn set_player_settings(&self, settings: PlayerSettings) -> Result<()> {
+        let cache = self.store.cache().clone();
+        blocking(move || PlayerPreferences::from(settings).save(&cache)).await
+    }
+
+    /// Remember how bright the picture was left, if that is wanted. `None`: as the device has it.
+    pub async fn keep_brightness(&self, brightness: Option<f32>) -> Result<()> {
+        let cache = self.store.cache().clone();
+        blocking(move || {
+            let mut prefs = PlayerPreferences::load(&cache);
+            if !prefs.remember_brightness || prefs.brightness == brightness {
+                return Ok(());
+            }
+            prefs.brightness = brightness;
+            prefs.save(&cache)
+        })
+        .await
+    }
 }
 
 fn subtitle_modes() -> [(&'static str, &'static str); 3] {

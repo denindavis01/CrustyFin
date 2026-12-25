@@ -1,5 +1,7 @@
 package io.github.denindavis01.crustyfin.player
 
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.unit.IntSize
 import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.FakeCore
 import io.github.denindavis01.crustyfin.FakeEngine
@@ -8,6 +10,7 @@ import io.github.denindavis01.crustyfin.FakeOrder
 import io.github.denindavis01.crustyfin.FakePlayback
 import io.github.denindavis01.crustyfin.core.DeviceCaps
 import io.github.denindavis01.crustyfin.core.ItemKey
+import io.github.denindavis01.crustyfin.core.PlayChapter
 import io.github.denindavis01.crustyfin.core.PlayCue
 import io.github.denindavis01.crustyfin.core.PlayMoment
 import io.github.denindavis01.crustyfin.core.PlayStream
@@ -413,6 +416,76 @@ class PlayerModelTest {
     }
 
     // Seeking
+
+    @Test fun `a step goes as far as the viewer wants`() {
+        core.player = core.player.copy(backSecs = 5u, forwardSecs = 30u)
+        check {
+            shows()
+            engine.position = 20_000
+            assertEquals(30_000, model.aimBy(model.stepTo(1)))
+            assertEquals(-5_000, model.aimBy(model.stepTo(-1)))
+            model.land()
+            assertEquals(listOf("seek 45000"), engine.told)
+        }
+    }
+
+    @Test fun `a chapter before is this one's start, or the one before that near it`() {
+        playback.parts = listOf(PlayChapter("One", 0.0), PlayChapter("Two", 30.0), PlayChapter("Three", 60.0))
+        check {
+            shows()
+            engine.position = 40_000
+            assertEquals("Three", model.toChapter(1)?.name)
+            engine.position = 61_000
+            assertEquals("Two", model.toChapter(-1)?.name)
+            engine.position = 45_000
+            assertEquals("Two", model.toChapter(-1)?.name)
+            engine.position = 70_000
+            assertNull(model.toChapter(1))
+            assertEquals(listOf("seek 60000", "seek 30000", "seek 30000"), engine.told)
+        }
+    }
+
+    @Test fun `the brightness is only kept when that is wanted`() = check {
+        shows()
+        model.keepBrightness(0.4f)
+        runCurrent()
+        assertNull(core.player.brightness)
+        core.player = core.player.copy(rememberBrightness = true)
+        val remembers = PlayerModel(
+            app, engine, PlayOrder(key("a")), { DeviceCaps(emptyList(), emptyList(), false) }, CoroutineScope(main + Job()), loudness,
+        )
+        runCurrent()
+        remembers.keepBrightness(0.4f)
+        runCurrent()
+        assertEquals(0.4f, core.player.brightness)
+        remembers.close()
+    }
+
+    @Test fun `a pinch sticks to the size without black bars`() = check {
+        shows()
+        // Wider than the video, so that filling it cuts off the top and the bottom.
+        val zoom = Zoom(model, mutableStateOf(null)).apply { room = IntSize(2_400, 1_080) }
+        assertEquals(1f, zoom.times)
+        zoom.begin()
+        zoom.by(1.03f)
+        assertEquals("a tremble is no pinch", 1f, zoom.times)
+        zoom.by(1.1f)
+        assertEquals(1.133f, zoom.times, 0.001f)
+        zoom.by(1.08f)
+        assertTrue(zoom.fills)
+        assertEquals(1.25f, zoom.times, 0.001f)
+        zoom.by(1.2f)
+        assertEquals(1.468f, zoom.times, 0.001f)
+        zoom.by(9f)
+        assertEquals(2f, zoom.times)
+        zoom.by(0.1f)
+        assertEquals(1f, zoom.times)
+        zoom.end()
+        // Filled, it stays so when the phone is turned.
+        zoom.fill(true)
+        zoom.room = IntSize(1_080, 2_400)
+        assertEquals(3.95f, zoom.times, 0.01f)
+    }
 
     @Test fun `steps add up to one seek`() = check {
         shows()

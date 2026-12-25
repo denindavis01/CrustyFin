@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 use reqwest::Url;
 
 use super::{Epoch, Events, Health, LibraryStore, Member, State, StoreEvent};
-use crate::federation::OriginTag;
+use crate::federation::{self, OriginTag};
 use crate::i18n::trf;
 use crate::jellyfin::{JellyfinService, is_unauthorized, user_facing_error};
 use crate::library::{
     CatalogLists, HomeLists, MemberErrorSink, MemberSnapshot, MemberTarget, MemberUnavailable,
     MergeInputs, RESUME_LIMIT, ValidatedMember, endpoints_for_session, linked_profile,
-    load_catalogs, load_home_snapshot, merge_library, origin_tag_for_session, server_display_label,
-    validate_member,
+    build_hero_spotlight, load_catalogs, load_home_snapshot, load_spotlight, merge_library,
+    origin_tag_for_session, server_display_label, validate_member,
 };
 use crate::models::{LibraryView, MediaItem, release_watched_on};
 
@@ -24,6 +24,8 @@ const TICK: Duration = Duration::from_secs(2);
 const OFFLINE_GAP: Duration = Duration::from_secs(10);
 const TROUBLE_GAP: Duration = Duration::from_secs(5);
 const INCOMPLETE_GAP: Duration = Duration::from_secs(30);
+/// How much longer than its other lists Home waits for the titles of the spotlight.
+const PICKS_GRACE: Duration = Duration::from_secs(2);
 
 impl LibraryStore {
     /// Load everything again, from every server being shown.
@@ -44,6 +46,10 @@ impl LibraryStore {
         // A refresh picks a new spotlight; a stage of one doesn't.
         st.lib.hero.clear();
         st.tabs.clear();
+        st.seasons.clear();
+        for page in &mut st.pages {
+            page.loaded = None;
+        }
         let at = st.epoch();
         let targets = st.members.iter().map(|m| (st.target(m), at)).collect();
         for m in &mut st.members {
@@ -77,9 +83,21 @@ impl LibraryStore {
                 return;
             }
         };
+        // First, so that Continue Watching already lists it.
+        self.catch_up(&member).await;
+        let picking = tokio::spawn({
+            let (jf, member) = (jf.clone(), member.clone());
+            async move { load_spotlight(&jf, &member).await }
+        });
         let home = load_home_snapshot(jf, &member).await;
+        let picks = tokio::time::timeout(PICKS_GRACE, picking).await;
         self.note_errors(&id, at.generation, home_errors(&home));
         let youtube = self.update_at(at, |st, events| {
+            if let Ok(Ok(Ok(mut picks))) = picks {
+                let videos: Vec<&str> = home.youtube.iter().flatten().map(|m| &*m.id).collect();
+                picks.retain(|m| !videos.contains(&m.id.as_str()));
+                st.picks.insert(id.clone(), picks);
+            }
             self.home_arrived(st, &member, home, events)
         });
         let Some(Some(youtube)) = youtube else {
@@ -268,6 +286,14 @@ impl LibraryStore {
         // The spotlight doesn't reshuffle while someone is looking at it.
         if !hero.is_empty() {
             st.lib.hero = hero;
+        } else {
+            let picks = order.iter().filter_map(|id| st.picks.get(id).cloned());
+            let picks = federation::merge_catalog(picks.collect());
+            let seed = self.0.launch_seed ^ st.load_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let picked = build_hero_spotlight(&picks, &[], &[], seed);
+            if !picked.is_empty() {
+                st.lib.hero = picked;
+            }
         }
         st.revision += 1;
         events.push(StoreEvent::LibraryUpdated {
@@ -281,6 +307,7 @@ impl LibraryStore {
         let mut known = std::mem::take(&mut st.members);
         let Some(primary) = st.active.clone().filter(|_| !st.expired) else {
             st.snapshots.clear();
+            st.picks.clear();
             self.addresses_changed(st);
             return;
         };
@@ -321,8 +348,9 @@ impl LibraryStore {
                 m.session.server_id = self.0.cache.jellyfin_id(server).ok().flatten();
             }
         }
-        st.snapshots
-            .retain(|id, _| members.iter().any(|m| &m.tag.server_id == id));
+        let stays = |id: &String| members.iter().any(|m| &m.tag.server_id == id);
+        st.snapshots.retain(|id, _| stays(id));
+        st.picks.retain(|id, _| stays(id));
         st.members = members;
         self.addresses_changed(st);
     }
@@ -374,9 +402,11 @@ impl LibraryStore {
         st.load_epoch += 1;
         st.members.clear();
         st.snapshots.clear();
+        st.picks.clear();
         st.lib = Default::default();
         st.tabs.clear();
         st.pages.clear();
+        st.seasons.clear();
         st.people.clear();
         st.removal = None;
         st.confirming.clear();
@@ -418,7 +448,9 @@ impl LibraryStore {
                 .map(|i| {
                     let target = st.target(&st.members[i]);
                     let m = &mut st.members[i];
-                    let just_ask = m.health == Health::Online && !m.incomplete;
+                    let just_ask = m.health == Health::Online
+                        && !m.incomplete
+                        && !self.0.unfinished.waits_for(&m.tag.server_id);
                     m.busy = true;
                     m.last_probe = Some(Instant::now());
                     (target, at, just_ask)
@@ -528,11 +560,15 @@ impl State {
             .iter()
             .filter(|h| h.server_id == m.tag.server_id && h.user_id == m.session.user_id)
             .count();
+        let (local_url, remote_url) = self.addresses_to_try(
+            &m.tag.server_id,
+            (m.local_url.clone(), m.remote_url.clone()),
+        );
         MemberTarget {
             tag: m.tag.clone(),
             session: m.session.clone(),
-            local_url: m.local_url.clone(),
-            remote_url: m.remote_url.clone(),
+            local_url,
+            remote_url,
             next_up_limit: RESUME_LIMIT + hidden.min(RESUME_LIMIT * 2),
         }
     }
@@ -540,8 +576,10 @@ impl State {
     /// Drop what a server returned.
     fn forget_server(&mut self, id: &str) {
         self.snapshots.remove(id);
+        self.picks.remove(id);
         self.tabs.clear();
         self.pages.clear();
+        self.seasons.clear();
         // Its titles may be in the spotlight.
         self.lib.hero.clear();
     }

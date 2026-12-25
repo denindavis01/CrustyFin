@@ -5,6 +5,7 @@ import android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED
 import android.media.AudioManager
 import android.provider.Settings
 import android.view.Window
+import android.view.WindowManager.LayoutParams
 import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -12,13 +13,14 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
-import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.gestures.awaitDragOrCancellation
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -42,14 +44,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import io.github.denindavis01.crustyfin.R
+import io.github.denindavis01.crustyfin.core.PlayerSettings
 import io.github.denindavis01.crustyfin.tr
 import io.github.denindavis01.crustyfin.ui.Glyph
 import io.github.denindavis01.crustyfin.ui.Label
@@ -135,6 +143,7 @@ class Swipes(private val model: PlayerModel, private val context: Context, priva
     enum class Kind { SEEK, BRIGHTNESS, VOLUME }
 
     private val sound = context.getSystemService(AudioManager::class.java)
+    internal val hasChapters get() = model.chapters.size > 1
 
     /** Stays what it was after the finger is gone, while it fades. */
     var kind by mutableStateOf(Kind.SEEK)
@@ -150,6 +159,10 @@ class Swipes(private val model: PlayerModel, private val context: Context, priva
     var way by mutableLongStateOf(0L)
         private set
     private var from = 0L
+
+    /** What a swipe that is called off goes back to. */
+    private var before = 0f
+    private var chosenBefore: Float? = null
     private var seeking = SeekWay(0, 0)
 
     fun begin(kind: Kind) {
@@ -164,6 +177,8 @@ class Swipes(private val model: PlayerModel, private val context: Context, priva
             Kind.BRIGHTNESS -> level = chosen.value ?: systemBrightness()
             Kind.VOLUME -> level = sound.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / most()
         }
+        before = level
+        chosenBefore = chosen.value
         this.kind = kind
         active = true
     }
@@ -192,16 +207,43 @@ class Swipes(private val model: PlayerModel, private val context: Context, priva
     }
 
     fun end(finished: Boolean) {
-        // Back where it began, it is as if nothing happened.
-        if (kind == Kind.SEEK) if (finished && abs(way) >= 1_000) model.land() else model.forgetAim()
+        when (kind) {
+            // Back where it began, it is as if nothing happened.
+            Kind.SEEK -> if (finished && abs(way) >= 1_000) model.land() else model.forgetAim()
+            Kind.BRIGHTNESS -> model.keepBrightness(level)
+            Kind.VOLUME -> {}
+        }
         active = false
+    }
+
+    /** A second finger joined the first, so it wasn't a swipe. */
+    fun callOff() {
+        when (kind) {
+            Kind.SEEK -> model.forgetAim()
+            Kind.VOLUME -> change(before - level)
+            Kind.BRIGHTNESS -> {
+                chosen.value = chosenBefore
+                if (chosenBefore == null) light(LayoutParams.BRIGHTNESS_OVERRIDE_NONE) else apply()
+            }
+        }
+        active = false
+    }
+
+    /** Takes the brightness of last time, if it is to be remembered. */
+    fun recall() {
+        if (chosen.value == null) chosen.value = model.settings.brightness
+        apply()
     }
 
     /** The brightness is this window's only. The device goes back to its own when the player closes. */
     fun apply() {
         val level = chosen.value ?: return
         // Squared, as the eye tells dark steps apart better than bright ones.
-        window?.run { attributes = attributes.apply { screenBrightness = (level * level).coerceAtLeast(DARKEST) } }
+        light((level * level).coerceAtLeast(DARKEST))
+    }
+
+    private fun light(brightness: Float) {
+        window?.run { attributes = attributes.apply { screenBrightness = brightness } }
     }
 
     private fun most() = sound.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
@@ -231,76 +273,281 @@ fun rememberSwipes(model: PlayerModel, locked: Boolean): Swipes {
     val chosen = rememberSaveable { mutableStateOf<Float?>(null) }
     val swipes = remember(model, window) { Swipes(model, context, window, chosen) }
     // After a change of a system setting the window is a new one.
-    LaunchedEffect(swipes) { swipes.apply() }
+    LaunchedEffect(swipes, model.settings) { swipes.recall() }
     return swipes
 }
 
-fun Modifier.swipes(swipes: Swipes) = pointerInput(swipes) {
+/** What became of a touch: the finger left its place, a second one came, it stays where it is, or it is gone. */
+private sealed interface Touch {
+    class Leaves(val change: PointerInputChange) : Touch
+    object Joined : Touch
+    object Stays : Touch
+    object Gone : Touch
+}
+
+/** A finger that stays this long in its place is held there. Longer than usual, as a slow swipe begins slowly. */
+private const val HELD = 650L
+
+/** What a finger moves that is held in its place. */
+private val Trembling = 3.dp
+
+/** A second finger that comes later than this doesn't belong to a pinch. */
+private const val JOINS = 300L
+
+private fun PointerEvent.fingers() = changes.count { it.pressed }
+
+/** [pinches]: a second finger counts. [holds]: and so does staying in one place. */
+private suspend fun AwaitPointerEventScope.follow(down: PointerInputChange, moves: Boolean, pinches: Boolean, holds: Boolean): Touch {
+    var furthest = 0f
+    suspend fun AwaitPointerEventScope.next(): Touch {
+        while (true) {
+            val event = awaitPointerEvent()
+            if (pinches && event.fingers() > 1) return Touch.Joined
+            val finger = event.changes.find { it.id == down.id }
+            if (finger == null || !finger.pressed || finger.isConsumed) return Touch.Gone
+            furthest = maxOf(furthest, (finger.position - down.position).getDistance())
+            if (moves && furthest >= viewConfiguration.touchSlop) return Touch.Leaves(finger)
+        }
+    }
+    if (holds) {
+        withTimeoutOrNull(HELD) { next() }?.let { return it }
+        if (furthest < Trembling.toPx()) return Touch.Stays
+    }
+    return next()
+}
+
+/** So that nothing else takes what is left of this touch for a tap or a swipe. */
+private suspend fun AwaitPointerEventScope.useUp() {
+    while (currentEvent.fingers() > 0) awaitPointerEvent().changes.forEach { it.consume() }
+}
+
+/** [onHold] is told on which side of the video a finger is held. */
+fun Modifier.swipes(swipes: Swipes, zoom: Zoom, wanted: PlayerSettings, onHold: (Int) -> Unit) = pointerInput(swipes, zoom, wanted) {
+    suspend fun AwaitPointerEventScope.pinch() {
+        zoom.begin()
+        try {
+            while (true) {
+                val event = awaitPointerEvent()
+                if (event.fingers() > 1) zoom.by(event.calculateZoom())
+                event.changes.forEach { it.consume() }
+                if (event.fingers() < 2) break
+            }
+        } finally {
+            zoom.end()
+        }
+        useUp()
+    }
     awaitEachGesture {
         val down = awaitFirstDown()
         val (x, y) = down.position
         val still = viewConfiguration.touchSlop
         val edge = Edge.toPx()
-        if (x < edge || y < edge || x > size.width - edge || y > size.height - edge) return@awaitEachGesture
-        val start = awaitTouchSlopOrCancellation(down.id) { change, _ -> change.consume() } ?: return@awaitEachGesture
+        val atEdge = x < edge || y < edge || x > size.width - edge || y > size.height - edge
+        val side = sideOf(x, size.width)
+        val holds = wanted.holdChapters && !atEdge && side != 0 && swipes.hasChapters
+        val start = when (val touch = follow(down, moves = !atEdge, wanted.pinchZoom, holds)) {
+            is Touch.Leaves -> touch.change
+            Touch.Joined -> return@awaitEachGesture pinch()
+            Touch.Stays -> {
+                onHold(side)
+                return@awaitEachGesture useUp()
+            }
+            Touch.Gone -> return@awaitEachGesture
+        }
+        start.consume()
         val gone = start.position - down.position
         // The first bit of the way only tells a swipe from a tap. It counts for nothing in both directions.
         fun counted(way: Float) = way.sign * (abs(way) - still).coerceAtLeast(0f)
-        swipes.begin(
-            when {
-                abs(gone.x) > abs(gone.y) -> Swipes.Kind.SEEK
-                x < size.width / 2f -> Swipes.Kind.BRIGHTNESS
-                else -> Swipes.Kind.VOLUME
-            },
-        )
+        val kind = when {
+            abs(gone.x) > abs(gone.y) -> Swipes.Kind.SEEK
+            x < size.width / 2f -> Swipes.Kind.BRIGHTNESS
+            else -> Swipes.Kind.VOLUME
+        }
+        if (if (kind == Swipes.Kind.SEEK) !wanted.swipeSeek else !wanted.swipeLevels) {
+            // Two fingers that don't come down together still pinch.
+            while (currentEvent.fingers() == 1) awaitPointerEvent().changes.forEach { it.consume() }
+            if (currentEvent.fingers() > 1) if (wanted.pinchZoom) pinch() else useUp()
+            return@awaitEachGesture
+        }
+        swipes.begin(kind)
         var finished = false
+        var joined = false
         fun seek(to: Float, moved: Float, millis: Long) = swipes.seek(counted(to - x) / size.width, moved.toDp().value, millis)
         fun change(by: Float) = swipes.change(-by / (size.height * WHOLE_SWIPE))
         try {
-            if (swipes.kind == Swipes.Kind.SEEK) seek(start.position.x, gone.x, start.uptimeMillis - down.uptimeMillis) else change(counted(gone.y))
-            finished = drag(start.id) { now ->
+            if (kind == Swipes.Kind.SEEK) seek(start.position.x, gone.x, start.uptimeMillis - down.uptimeMillis) else change(counted(gone.y))
+            var finger = start.id
+            while (true) {
+                val now = awaitDragOrCancellation(finger) ?: break
+                if (now.changedToUpIgnoreConsumed()) {
+                    finished = true
+                    break
+                }
+                if (wanted.pinchZoom && currentEvent.fingers() > 1 && now.uptimeMillis - down.uptimeMillis < JOINS) {
+                    joined = true
+                    break
+                }
                 val moved = now.positionChange()
-                if (swipes.kind == Swipes.Kind.SEEK) seek(now.position.x, moved.x, now.uptimeMillis - now.previousUptimeMillis) else change(moved.y)
+                if (kind == Swipes.Kind.SEEK) seek(now.position.x, moved.x, now.uptimeMillis - now.previousUptimeMillis) else change(moved.y)
                 now.consume()
+                finger = now.id
             }
         } finally {
-            swipes.end(finished)
+            if (joined) swipes.callOff() else swipes.end(finished)
         }
+        if (joined) pinch()
+    }
+}
+
+/** The third of the video a finger is on: -1 for the left, 1 for the right. */
+internal fun sideOf(x: Float, width: Int) = when {
+    x < width / 3f -> -1
+    x > width * 2 / 3f -> 1
+    else -> 0
+}
+
+/** Within this much of a size that fits, it is that size. */
+private const val STICKS = 0.06f
+
+/** How large the picture is: all of it on screen, without black bars, or anything a pinch makes it. */
+@Stable
+class Zoom(private val model: PlayerModel, private val chosen: MutableState<Float?>) {
+    var room by mutableStateOf(IntSize.Zero)
+    var active by mutableStateOf(false)
+        private set
+
+    /** What the fingers ask for, before it sticks to a size that fits. */
+    private var asked = 1f
+
+    /** So many times as large the picture leaves no black bars. */
+    private val fill: Float
+        get() {
+            if (room.width == 0 || room.height == 0) return 1f
+            val wider = model.shape * room.height / room.width
+            return maxOf(wider, 1 / wider)
+        }
+    private val now get() = chosen.value ?: if (model.settings.startFilled) FILLS else 1f
+    val fills get() = now == FILLS
+
+    /** How many times as large as when all of it is on screen. */
+    val times get() = if (fills) fill else now.coerceAtMost(most())
+
+    private fun most() = maxOf(2f, fill * 1.25f)
+
+    fun begin() {
+        asked = times
+        active = true
+    }
+
+    fun by(factor: Float) {
+        asked = (asked * factor).coerceIn(1f, most())
+        chosen.value = when {
+            asked < 1 + STICKS -> 1f
+            abs(asked / fill - 1) < STICKS -> FILLS
+            else -> asked
+        }
+    }
+
+    fun end() {
+        active = false
+    }
+
+    fun fill(on: Boolean) {
+        chosen.value = if (on) FILLS else 1f
+    }
+
+    private companion object {
+        /** Stands for whatever fills the screen, which differs from video to video and when the phone is turned. */
+        const val FILLS = 0f
+    }
+}
+
+@Composable
+fun rememberZoom(model: PlayerModel): Zoom {
+    val chosen = rememberSaveable { mutableStateOf<Float?>(null) }
+    return remember(model) { Zoom(model, chosen) }
+}
+
+/** Something a gesture does or did, at the top of the video. It stays a moment after [active]. */
+@Composable
+private fun BoxScope.Says(active: Boolean, modifier: Modifier, content: @Composable RowScope.() -> Unit) {
+    var visible by remember { mutableStateOf(false) }
+    LaunchedEffect(active) {
+        if (!active) delay(500)
+        visible = active
+    }
+    AnimatedVisibility(visible, modifier.align(Alignment.TopCenter), fadeIn(), fadeOut()) {
+        Row(
+            Modifier.background(OnVideo, CircleShape).height(32.dp).padding(horizontal = 14.dp),
+            Arrangement.spacedBy(10.dp), Alignment.CenterVertically, content,
+        )
+    }
+}
+
+/** Says how large a pinch makes the picture. */
+@Composable
+fun BoxScope.ZoomSays(zoom: Zoom, modifier: Modifier) = Says(zoom.active, modifier) {
+    val times = zoom.times
+    Label(if (zoom.fills) tr("Fill") else if (times == 1f) tr("Fit") else "${(times * 100).roundToInt()}%", style = fonts.label)
+}
+
+/** Holds one side of the video to go to the chapter that way. */
+@Stable
+class ChapterHolds(private val model: PlayerModel) {
+    var side by mutableIntStateOf(0)
+        private set
+    var name by mutableStateOf("")
+        private set
+    var times by mutableIntStateOf(0)
+        private set
+    var active by mutableStateOf(false)
+        private set
+
+    /** Returns whether there was one. */
+    fun go(side: Int): Boolean {
+        val chapter = model.toChapter(side) ?: return false
+        this.side = side
+        name = chapter.name
+        active = true
+        times++
+        return true
+    }
+
+    suspend fun fade() {
+        delay(1_000)
+        active = false
+    }
+}
+
+@Composable
+fun BoxScope.ChapterHoldsSay(holds: ChapterHolds, modifier: Modifier) {
+    LaunchedEffect(holds.times) { if (holds.active) holds.fade() }
+    Says(holds.active, modifier.padding(horizontal = 24.dp)) {
+        if (holds.side < 0) Glyph(R.drawable.ic_skip_back, Color.White, 16.dp)
+        Label(holds.name, Modifier.weight(1f, fill = false), fonts.label)
+        if (holds.side > 0) Glyph(R.drawable.ic_skip_forward, Color.White, 16.dp)
     }
 }
 
 /** Shows the brightness or the volume while a swipe changes it. */
 @Composable
-fun BoxScope.SwipeSays(swipes: Swipes, modifier: Modifier) {
-    var visible by remember { mutableStateOf(false) }
-    val changing = swipes.active && swipes.kind != Swipes.Kind.SEEK
-    LaunchedEffect(changing) {
-        if (!changing) delay(500)
-        visible = changing
+fun BoxScope.SwipeSays(swipes: Swipes, modifier: Modifier) = Says(swipes.active && swipes.kind != Swipes.Kind.SEEK, modifier) {
+    val level = swipes.level
+    val (icon, name) = when {
+        swipes.kind == Swipes.Kind.BRIGHTNESS -> R.drawable.ic_sun to tr("Brightness")
+        else -> (if (level == 0f) R.drawable.ic_volume_x else R.drawable.ic_volume) to tr("Volume")
     }
-    AnimatedVisibility(visible, modifier.align(Alignment.TopCenter), fadeIn(), fadeOut()) {
-        val level = swipes.level
-        val (icon, name) = when {
-            swipes.kind == Swipes.Kind.BRIGHTNESS -> R.drawable.ic_sun to tr("Brightness")
-            else -> (if (level == 0f) R.drawable.ic_volume_x else R.drawable.ic_volume) to tr("Volume")
-        }
-        Row(
-            Modifier.background(OnVideo, CircleShape).height(32.dp).padding(horizontal = 14.dp).semantics(mergeDescendants = true) {
-                contentDescription = name
-                stateDescription = "${(level * 100).roundToInt()}%"
-            },
-            Arrangement.spacedBy(10.dp),
-            Alignment.CenterVertically,
-        ) {
-            Glyph(icon, Color.White, 16.dp)
-            Box(Modifier.width(120.dp).height(3.dp).clip(CircleShape).background(Color(0x4DFFFFFF))) {
-                Box(Modifier.fillMaxHeight().fillMaxWidth(level).background(Color.White))
-            }
-        }
+    Glyph(icon, Color.White, 16.dp)
+    val says = Modifier.semantics {
+        contentDescription = name
+        stateDescription = "${(level * 100).roundToInt()}%"
+    }
+    Box(says.width(120.dp).height(3.dp).clip(CircleShape).background(Color(0x4DFFFFFF))) {
+        Box(Modifier.fillMaxHeight().fillMaxWidth(level).background(Color.White))
     }
 }
 
-/** Taps twice on one side of the video to go ten seconds that way, and each further tap goes on. */
+/** Taps twice on one side of the video to go one step that way, and each further tap goes on. */
 @Stable
 class Jumps(private val model: PlayerModel) {
     /** -1 for back, 1 for ahead. It stays while the text fades. */
@@ -322,7 +569,7 @@ class Jumps(private val model: PlayerModel) {
 
     fun tap(side: Int) {
         val before = if (goOn(side)) way else 0L
-        val went = model.aimBy(side * STEP)
+        val went = model.aimBy(model.stepTo(side))
         if (model.aim == null) return
         this.side = side
         way = before + went

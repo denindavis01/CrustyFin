@@ -48,13 +48,15 @@ struct Fake {
     sessions: Mutex<Value>,
     /// What those do when they are sent something. It is given the path.
     reacts: Mutex<Option<Reaction>>,
+    /// Where titles were left, in seconds, by id.
+    left_at: Mutex<HashMap<String, i64>>,
     movies: Vec<Value>,
 }
 
 fn movie(id: &str, name: &str, tmdb: &str) -> Value {
     json!({
         "Id": id, "Name": name, "Type": "Movie", "ProviderIds": { "Tmdb": tmdb },
-        "BackdropImageTags": ["b"], "ProductionYear": 2016,
+        "BackdropImageTags": ["b"], "ProductionYear": 2016, "RunTimeTicks": 72_000_000_000_i64,
         "UserData": { "PlaybackPositionTicks": 0, "Played": false, "IsFavorite": false },
         "MediaSources": [{ "Id": format!("src-{id}"), "Name": "1080p", "Container": "mkv", "MediaStreams": [
             { "Type": "Subtitle", "Index": 0, "Codec": "subrip", "Language": "eng", "IsExternal": true },
@@ -116,6 +118,7 @@ impl Fake {
             rules: Mutex::default(),
             sessions: Mutex::new(json!([])),
             reacts: Mutex::default(),
+            left_at: Mutex::default(),
             movies,
         });
         let (server, base) = (fake.clone(), base.to_owned());
@@ -181,6 +184,14 @@ impl Fake {
             .collect();
     }
 
+    /// What Jellyfin does with a stop: in the first 5 % of a film of two hours it forgets it.
+    fn note_stop(&self, stop: &Value) {
+        let secs = stop["PositionTicks"].as_i64().unwrap() / 10_000_000;
+        let kept = if secs < 360 { 0 } else { secs };
+        let id = stop["ItemId"].as_str().unwrap().to_owned();
+        self.left_at.lock().unwrap().insert(id, kept);
+    }
+
     fn saw(&self, text: &str) -> usize {
         let seen = self.seen.lock().unwrap();
         seen.iter().filter(|line| line.contains(text)).count()
@@ -210,7 +221,23 @@ impl Fake {
             }
             "/Shows/NextUp" => json!({ "Items": [episode(key, 1, 4)] }),
             _ if route.ends_with("/PlaybackInfo") => self.playback_info(request, route),
+            _ if route.starts_with("/UserItems/") => {
+                let id = route.split('/').nth(2).unwrap().to_owned();
+                let mut left = self.left_at.lock().unwrap();
+                if let Some((_, sent)) = request.split_once("\r\n\r\n")
+                    && let Ok(sent) = serde_json::from_str::<Value>(sent)
+                {
+                    let ticks = sent["PlaybackPositionTicks"].as_i64().unwrap();
+                    left.insert(id.clone(), ticks / 10_000_000);
+                }
+                let secs = left.get(&id).copied().unwrap_or(0);
+                json!({ "PlaybackPositionTicks": secs * 10_000_000, "Played": false })
+            }
             _ if route.starts_with("/Sessions/") || route == "/Videos/ActiveEncodings" => {
+                if route == "/Sessions/Playing/Stopped" {
+                    let sent = request.split_once("\r\n\r\n").unwrap().1;
+                    self.note_stop(&serde_json::from_str(sent).unwrap());
+                }
                 if let Some(react) = &mut *self.reacts.lock().unwrap() {
                     react(path, &mut self.sessions.lock().unwrap());
                 }
@@ -272,6 +299,14 @@ impl Fake {
                         json!({ "Items": [
                         { "Id": format!("{key}-show"), "Name": "The Show", "Type": "Series", "ProviderIds": { "Tvdb": "9" } },
                     ], "TotalRecordCount": 1 })
+                    }
+                    // Each time another one.
+                    "/Items" if query.contains("SortBy=Random") => {
+                        let nth = self.saw("SortBy=Random") - 1;
+                        json!({ "Items": [self.movies[nth % self.movies.len()]] })
+                    }
+                    _ if path == format!("/Items/{key}-show") => {
+                        json!({ "Id": format!("{key}-show"), "Name": "The Show", "Type": "Series", "ProviderIds": { "Tvdb": "9" } })
                     }
                     // The short is in no library that is loaded with the others.
                     "/Items"
@@ -909,4 +944,83 @@ async fn a_choice_for_home_is_kept_and_home_is_drawn_again() {
     assert_eq!(store.home_prefs().home_card_size_pct, 70);
     let event = events.try_recv().unwrap();
     assert!(matches!(event, StoreEvent::LibraryUpdated { .. }));
+}
+
+#[tokio::test]
+async fn the_spotlight_is_another_one_after_a_refresh() {
+    let a = Fake::start("a", "", 3).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let hero = || store.with_library(|l| l.hero.iter().map(|m| m.id.clone()).collect::<Vec<_>>());
+    let before = hero();
+    assert_eq!(before.len(), 1, "{before:?}");
+    store.refresh();
+    until_store(&store, &mut events, |s| loaded(s) && hero() != before).await;
+    assert_eq!(hero().len(), 1);
+}
+
+#[tokio::test]
+async fn a_server_is_reached_at_the_address_that_was_chosen() {
+    // One server at two addresses.
+    let (home, away) = (Fake::start("a", "", 0).await, Fake::start("a", "", 0).await);
+    let (store, mut events) = new_store();
+    let server = store.add_server(&home.url, &away.url, "").await.unwrap();
+    store
+        .sign_in(&server.id, "viewer", "pw", false)
+        .await
+        .unwrap();
+    until_store(&store, &mut events, loaded).await;
+    let row = || store.servers().remove(0);
+    assert_eq!(row().chosen_address, None);
+    for chosen in [&away, &home] {
+        store.choose_address(&server.id, Some(&chosen.url)).unwrap();
+        assert_eq!(row().chosen_address.as_ref(), Some(&chosen.url));
+        until_store(&store, &mut events, |s| {
+            loaded(s) && s.servers()[0].address.as_ref() == Some(&chosen.url)
+        })
+        .await;
+    }
+    assert!(
+        store
+            .choose_address(&server.id, Some("http://127.0.0.1:1"))
+            .is_err()
+    );
+    store.choose_address(&server.id, None).unwrap();
+    assert_eq!(row().chosen_address, None);
+}
+
+#[tokio::test]
+async fn a_shows_episodes_come_before_the_rest_and_other_seasons_are_loaded_ahead() {
+    let a = Fake::start("a", "", 0).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let show = store.with_library(|l| ItemRef::of(&l.shows[0]));
+    let gate = Arc::new(Notify::new());
+    a.set(&[("/Items/a-show", Rule::Hold(gate.clone()))]);
+    let opening = tokio::spawn({
+        let (store, show) = (store.clone(), show.clone());
+        async move { store.details(&show, None, false).await }
+    });
+    let known = || store.known_details(&show).unwrap();
+    until(&mut events, |e| {
+        let here = matches!(e, StoreEvent::PageArrived { item_id, .. } if *item_id == show.item_id);
+        (here && !known().episodes.is_empty()).then_some(())
+    })
+    .await;
+    assert_eq!((known().seasons.len(), known().episodes.len()), (2, 2));
+    assert!(!opening.is_finished());
+    gate.notify_one();
+    let page = opening.await.unwrap().unwrap();
+    assert_eq!((page.seasons.len(), page.episodes.len()), (2, 2));
+
+    let asked = a.saw("/Episodes");
+    store.load_seasons_ahead(&show).await;
+    assert_eq!(a.saw("/Episodes"), asked + 1);
+    let page = store.select_season(&show, &page.seasons[1].key()).await;
+    assert_eq!(page.unwrap().episodes.len(), 1);
+    // What was just loaded isn't loaded ahead again.
+    store.load_ahead(&[show]).await;
+    assert_eq!(a.saw("/Episodes"), asked + 1);
 }

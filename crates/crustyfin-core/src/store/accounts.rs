@@ -3,12 +3,13 @@
 //! Functions that only touch what is saved are plain; they read and write the database, so call
 //! them off the UI thread.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
 
 use super::{Health, LibraryStore, State, StoreEvent};
-use crate::cache::server_endpoint_id;
+use crate::cache::{CacheManager, server_endpoint_id};
 use crate::i18n::{tr, trf};
 use crate::jellyfin::{JellyfinAuthResponse, QuickConnectState};
 use crate::library::{linked_profile, server_display_label};
@@ -43,6 +44,28 @@ pub struct ServerRow {
     pub linked_user: Option<String>,
     /// How it is doing, when it takes part.
     pub health: Option<Health>,
+    /// The address in use, once it answered there.
+    pub address: Option<String>,
+    /// The address it was told to use; otherwise it is the first that answers.
+    pub chosen_address: Option<String>,
+}
+
+fn address_key(server_id: &str) -> String {
+    format!("server_address::{server_id}")
+}
+
+/// The addresses that were chosen for `servers`, by server id.
+pub(super) fn chosen_addresses(
+    cache: &CacheManager,
+    servers: &[JellyfinServer],
+) -> HashMap<String, String> {
+    servers
+        .iter()
+        .filter_map(|s| {
+            let chosen = cache.get_setting(&address_key(&s.id)).ok().flatten()?;
+            Some((s.id.clone(), chosen))
+        })
+        .collect()
 }
 
 impl LibraryStore {
@@ -60,6 +83,13 @@ impl LibraryStore {
                     .find(|m| m.server_id == server.id)
                     .map(|m| m.user_id.clone()),
                 health: st.member(&server.id).map(|m| m.health),
+                address: st
+                    .member(&server.id)
+                    .filter(|m| m.health == Health::Online)
+                    .map(|m| m.session.server_url.clone()),
+                chosen_address: st
+                    .chosen_address(&server.id, &server.normalized_endpoints())
+                    .map(str::to_owned),
                 server: server.clone(),
             })
             .collect()
@@ -156,6 +186,34 @@ impl LibraryStore {
         Ok(saved)
     }
 
+    /// Use only this address of a server from now on, or with `None` the first that answers.
+    pub fn choose_address(&self, server_id: &str, address: Option<&str>) -> anyhow::Result<()> {
+        let server = self.server(server_id)?;
+        let key = address_key(&server.id);
+        match address {
+            Some(address) => {
+                ensure!(
+                    server.matches_url(address),
+                    tr("This server isn't saved any more")
+                );
+                self.0
+                    .cache
+                    .set_setting(&key, &normalize_server_url(address))
+            }
+            None => self.0.cache.delete_setting(&key),
+        }
+        .context(tr("Could not save this setting"))?;
+        let takes_part = self.update(|st, events| {
+            st.addresses = chosen_addresses(&self.0.cache, &st.servers);
+            events.push(StoreEvent::MemberStatus);
+            st.member(&server.id).is_some()
+        });
+        if takes_part {
+            self.refresh();
+        }
+        Ok(())
+    }
+
     /// Two addresses that differ only in the case of their path look like one server to the
     /// saved list but not to the server, so the header lookup couldn't tell them apart.
     fn refuse_lookalike(
@@ -194,6 +252,8 @@ impl LibraryStore {
             .cache
             .remove_server(&server.id)
             .context(tr("Could not remove this server"))?;
+        let _ = self.0.cache.delete_setting(&address_key(&server.id));
+        self.drop_left(|l| l.server_id == server.id);
         let loads = self.update(|st, events| {
             if st.is_signed_in_to(&server) {
                 self.forget_active(st, events);
@@ -400,6 +460,7 @@ impl LibraryStore {
             .cache
             .delete_profile(Some(&profile.server_url), user_id)
             .context(tr("Could not remove this profile"))?;
+        self.drop_left(|l| l.user_id == user_id);
         let loads = self.update(|st, events| self.accounts_changed(st, false, events));
         self.run_loads(loads);
         Ok(())
@@ -427,6 +488,7 @@ impl LibraryStore {
             .0
             .cache
             .delete_profile(Some(&session.server_url), &session.user_id);
+        self.drop_left(|l| l.user_id == session.user_id);
         self.update(|st, events| self.forget_active(st, events));
         deleted.context(tr("Could not remove the saved sign-in from this device"))
     }
@@ -565,7 +627,9 @@ impl LibraryStore {
     /// The address where `server` answers as itself, and its identity. A password is only sent
     /// after this.
     async fn reach(&self, server: &JellyfinServer) -> anyhow::Result<(String, String)> {
-        let (local, remote) = server.normalized_endpoints();
+        let (local, remote) = self
+            .lock()
+            .addresses_to_try(&server.id, server.normalized_endpoints());
         let expected = self
             .0
             .cache
@@ -581,6 +645,31 @@ impl LibraryStore {
 }
 
 impl State {
+    /// The address to use for a server, when one of the two it has was chosen.
+    fn chosen_address(
+        &self,
+        server_id: &str,
+        (local, remote): &(Option<String>, Option<String>),
+    ) -> Option<&str> {
+        let chosen = self.addresses.get(server_id)?;
+        let mut both = [local, remote].into_iter().flatten();
+        both.any(|a| server_urls_equal(a, chosen))
+            .then_some(chosen.as_str())
+    }
+
+    /// A server's local and remote address, or just the chosen one. That goes second, where it is
+    /// given more time to answer.
+    pub(super) fn addresses_to_try(
+        &self,
+        server_id: &str,
+        both: (Option<String>, Option<String>),
+    ) -> (Option<String>, Option<String>) {
+        match self.chosen_address(server_id, &both) {
+            Some(chosen) => (None, Some(chosen.to_owned())),
+            None => both,
+        }
+    }
+
     fn is_signed_in_to(&self, server: &JellyfinServer) -> bool {
         self.active
             .as_ref()

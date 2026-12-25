@@ -13,13 +13,14 @@ mod people;
 mod play;
 mod remote;
 mod rows;
+mod unfinished;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context as _;
 use reqwest::Url;
@@ -70,6 +71,8 @@ pub enum StoreEvent {
     LibraryUpdated { revision: u64 },
     /// One copy's watched mark, favourite or position changed.
     ItemUpdated { server_id: String, item_id: String },
+    /// Part of a page being loaded is there: ask [`LibraryStore::known_details`].
+    PageArrived { server_id: String, item_id: String },
     /// A server came, went, or finished loading.
     MemberStatus,
     /// Another profile is signed in, or none.
@@ -153,11 +156,17 @@ struct State {
     hidden: Vec<HiddenNextUp>,
     members: Vec<Member>,
     snapshots: HashMap<String, MemberSnapshot>,
+    /// What each server picked at random for the spotlight.
+    picks: HashMap<String, Vec<MediaItem>>,
+    /// The address chosen for a server, by its id. Without one the first that answers is used.
+    addresses: HashMap<String, String>,
     lib: MergedLibrary,
     /// Items of the tabs that need their own request, by library id.
     tabs: HashMap<String, Vec<MediaItem>>,
     /// Details pages opened lately, the newest last.
     pages: Vec<DetailsPage>,
+    /// Episodes of seasons loaded lately, the newest last.
+    seasons: Vec<items::SeasonKept>,
     /// People's pages opened lately, the newest last.
     people: Vec<(PersonRef, PersonPage)>,
     revision: u64,
@@ -168,6 +177,11 @@ struct State {
 }
 
 type Events = Vec<StoreEvent>;
+
+/// After this long off the screen, what is shown is out of date.
+const LONG_AWAY: Duration = Duration::from_secs(30 * 60);
+/// How many pages are loaded ahead at once.
+const LOADED_AHEAD: usize = 2;
 
 /// Why work for a screen was dropped.
 fn another_profile() -> &'static str {
@@ -192,6 +206,11 @@ struct Inner {
     /// Lets other devices control this one, on a TV.
     remote: std::sync::OnceLock<crate::remote::RemoteTarget>,
     hand_overs: handover::HandOvers,
+    unfinished: unfinished::Unfinished,
+    /// When the app left the screen.
+    away_since: Mutex<Option<SystemTime>>,
+    /// Pages are loaded ahead a few at a time.
+    ahead: tokio::sync::Semaphore,
     launch_seed: u64,
 }
 
@@ -215,6 +234,9 @@ impl LibraryStore {
         listener: impl Fn(StoreEvent) + Send + Sync + 'static,
     ) -> Self {
         let store = Self(Arc::new(Inner {
+            unfinished: unfinished::Unfinished::load(&cache),
+            away_since: Mutex::default(),
+            ahead: tokio::sync::Semaphore::new(LOADED_AHEAD),
             jf,
             cache,
             listener: Box::new(listener),
@@ -240,10 +262,21 @@ impl LibraryStore {
     }
 
     /// Whether the app is on screen. While it isn't, servers aren't checked, and other devices
-    /// can't control this one.
+    /// can't control this one. After a long time away everything is loaded again.
     pub fn set_foreground(&self, foreground: bool) {
         self.0.foreground.store(foreground, Ordering::Release);
         self.relink(&self.lock());
+        // The clock on the wall also counts while the device sleeps.
+        let now = SystemTime::now();
+        let since = {
+            let mut away = self.0.away_since.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *away, (!foreground).then_some(now))
+        };
+        let away = since.and_then(|since| now.duration_since(since).ok());
+        if foreground && away.is_some_and(|away| away >= LONG_AWAY) && self.active_session().is_some()
+        {
+            self.refresh();
+        }
     }
 
     pub fn cache(&self) -> &Arc<CacheManager> {
@@ -386,6 +419,7 @@ impl LibraryStore {
         st.servers = cache.get_saved_servers().unwrap_or_default();
         st.profiles = cache.get_saved_profiles().unwrap_or_default();
         st.hidden = cache.get_hidden_next_up();
+        st.addresses = accounts::chosen_addresses(cache, &st.servers);
         (st.primary_id, st.links) = match &st.active {
             Some(session) => {
                 let id = origin_tag_for_session(&st.servers, session).server_id;

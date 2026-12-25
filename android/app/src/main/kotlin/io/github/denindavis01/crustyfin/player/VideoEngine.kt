@@ -42,9 +42,12 @@ interface VideoEngine {
     fun retry()
     fun release()
 
-    /** The video with its subtitles, in its own shape. [raised]: the controls cover its lower part. */
+    /**
+     * The video with its subtitles, in its own shape. [raised]: the controls cover its lower part. The video, but not the
+     * subtitles, is [zoom] times as large as fits.
+     */
     @Composable
-    fun Picture(modifier: Modifier, raised: Boolean)
+    fun Picture(modifier: Modifier, raised: Boolean, zoom: () -> Float)
 
     interface Listener {
         /** A picture is on screen, for the first time or after a change. */

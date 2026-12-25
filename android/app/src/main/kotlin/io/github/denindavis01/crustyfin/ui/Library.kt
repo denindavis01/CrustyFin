@@ -27,6 +27,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -155,6 +156,9 @@ fun LibraryScreen(model: LibraryModel, libraries: List<MediaLibrary>) {
             if (focus.holds && focus.last == last && now.first < total) focus.moveTo(now.second)
         }
     }
+    var focused by remember { mutableStateOf<Card?>(null) }
+    // The first place is the header's.
+    MakesReady({ focused }) { state.layoutInfo.visibleItemsInfo.mapNotNull { model.cards[it.index - 1] } }
     val body: @Composable () -> Unit = {
         LazyVerticalGrid(
             GridCells.Adaptive(sizes.gridPoster),
@@ -170,7 +174,11 @@ fun LibraryScreen(model: LibraryModel, libraries: List<MediaLibrary>) {
                     LaunchedEffect(index / PART, listing.version) { model.show(index) }
                     val card = model.cards[index]
                     // With the remote, the first title starts with the focus.
-                    val at = if (card == null) Modifier else Modifier.keepsFocus(focus, card.id, index == 0)
+                    val at = if (card == null) {
+                        Modifier
+                    } else {
+                        Modifier.keepsFocus(focus, card.id, index == 0).onFocusChanged { if (it.isFocused) focused = card }
+                    }
                     PosterCard(card, null, at, navigator::open) { navigator.openMenu(it) }
                 }
             }

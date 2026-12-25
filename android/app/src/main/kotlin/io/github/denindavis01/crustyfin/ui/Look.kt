@@ -45,9 +45,12 @@ class Palette(colors: ThemeColors) {
     val success = Color(colors.success.toInt())
 }
 
-/** Sizes that differ between a phone in the hand and a TV across the room. [cards] makes cards larger or smaller. */
+/**
+ * Sizes that differ between a phone in the hand and a TV across the room. [cards] makes cards larger or smaller, and
+ * [spotlight] the banner at the top of Home.
+ */
 @Immutable
-class Sizes(val isTv: Boolean, cards: Float = 1f) {
+class Sizes(val isTv: Boolean, cards: Float = 1f, val spotlight: Float = 1f) {
     /** TVs may cut off the edges of the picture. */
     val sideMargin: Dp = if (isTv) 48.dp else 16.dp
     /** The same for buttons, which keep 3 dp around them for the focus ring. */
@@ -103,7 +106,7 @@ val sizes: Sizes @Composable get() = LocalSizes.current
 val fonts: Fonts @Composable get() = LocalFonts.current
 
 @Composable
-fun Look(palette: Palette, isTv: Boolean, cards: Float = 1f, content: @Composable () -> Unit) {
+fun Look(palette: Palette, isTv: Boolean, cards: Float = 1f, spotlight: Float = 1f, content: @Composable () -> Unit) {
     val fonts = remember(isTv) { Fonts(isTv) }
     // For Material's own parts: text fields, switches, progress circles.
     val base = if (palette.isLight) lightColorScheme() else darkColorScheme()
@@ -117,7 +120,7 @@ fun Look(palette: Palette, isTv: Boolean, cards: Float = 1f, content: @Composabl
     MaterialTheme(material, typography = fonts.material) {
         CompositionLocalProvider(
             LocalPalette provides palette,
-            LocalSizes provides remember(isTv, cards) { Sizes(isTv, cards) },
+            LocalSizes provides remember(isTv, cards, spotlight) { Sizes(isTv, cards, spotlight) },
             LocalFonts provides fonts,
             LocalTextSelectionColors provides TextSelectionColors(palette.accent, palette.textFaint),
             content = content,
