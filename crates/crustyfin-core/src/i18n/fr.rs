@@ -710,6 +710,7 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("Let other windows cover it", "Les autres fenêtres peuvent la recouvrir"),
     ("The pin button at the top of the picture-in-picture window switches this too.", "Le bouton d'épingle en haut de la fenêtre image dans l'image change aussi ce réglage."),
     ("REMOTE CONTROL", "TÉLÉCOMMANDE"),
+    ("Remote control", "Télécommande"),
     ("Your phone can play and control videos here", "Votre téléphone peut lancer et contrôler les vidéos ici"),
     ("Nothing can control this computer", "Rien ne peut contrôler cet ordinateur"),
     ("Remote control doesn't get through to {}. Its proxy may not allow WebSockets.", "La télécommande ne passe pas jusqu'à {}. Son proxy n'autorise peut-être pas les WebSockets."),

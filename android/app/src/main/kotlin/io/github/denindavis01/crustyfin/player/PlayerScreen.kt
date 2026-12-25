@@ -181,6 +181,8 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
     fun at(place: Place) = requesters.getValue(place)
     LaunchedEffect(place) { at(place).take() }
 
+    LaunchedEffect(model.pausedFromAfar) { if (model.pausedFromAfar > 0) controls = true }
+
     val view = LocalView.current
     SideEffect { view.keepScreenOn = !model.paused && problem == null }
     val stay = controlsStay()

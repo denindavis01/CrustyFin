@@ -492,6 +492,11 @@ impl Playback {
         self.reporter.report_progress(position_secs, paused, event);
     }
 
+    /// How loud it is, 0 to 100, when known. The next report says so.
+    pub fn sound(&self, volume: Option<f64>, muted: bool) {
+        self.reporter.sound_changed(volume, muted);
+    }
+
     /// Playback is over: tell the server, and bring what the app shows up to date.
     pub async fn stop(&self, position_secs: f64, duration_secs: f64, ended: bool, failed: bool) {
         let seen = self.reporter.is_started();

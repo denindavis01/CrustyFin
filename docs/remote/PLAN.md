@@ -1,6 +1,6 @@
 # The phone as a remote: plan
 
-Status: ready to build from, after four council rounds. Claude Fable: 7.5, 8.5, 9.0, 9.2, satisfied. GPT Astra: 6.7, 7.6, 8.2, not satisfied, then out of usage before it could review the fixes for its last findings; Fable checked those. Gemini was out of usage throughout. §12 lists what changed. Astra's review of revision 4 came late, after most of it was built: 8.4, not satisfied; §12 says what became of its findings. Phases 1, 2, 3 and 5 are built (`docs/remote/gates/`); §5 was revised after the council saw the screens as pictures and the user asked for switching devices. Written on `feat/remote-control`, which starts from `android/port` at `6c0bb7b`. File and line numbers are from that commit.
+Status: ready to build from, after four council rounds. Claude Fable: 7.5, 8.5, 9.0, 9.2, satisfied. GPT Astra: 6.7, 7.6, 8.2, not satisfied, then out of usage before it could review the fixes for its last findings; Fable checked those. Gemini was out of usage throughout. §12 lists what changed. Astra's review of revision 4 came late, after most of it was built: 8.4, not satisfied; §12 says what became of its findings. All phases are built (`docs/remote/gates/`); §5 was revised after the council saw the screens as pictures and the user asked for switching devices. Written on `feat/remote-control`, which starts from `android/port` at `6c0bb7b`. File and line numbers are from that commit.
 
 ## 1. Goal and scope
 
@@ -170,10 +170,11 @@ pub enum RemoteAction {
 ### 4.5 TV app
 
 - `LibraryStore::play_by_id(server_id, item_id, start, source, tracks)` gets the title and joins the normal path at `play_card`, which gets a start position and tracks to use.
-- The core sends `CoreEvent::Remote` with the command as an object. `AppEvents` gives it its own channel, like `messages`, instead of the shared flow that drops the oldest.
+- The core hands each command over as an object, through a listener of its own (`RemoteOrders`) instead of the events' shared flow, which drops the oldest. `Controlled` in the app keeps at most 64 waiting and carries them out one after the other.
 - **Playing while the player is open, on the TV only:** `PlayerKeeper.model` becomes Compose state and the screen is keyed by it. `onNewIntent` takes the new order, puts the new model in place and closes the old one. Only the current model's `closed` finishes the activity. On the phone, with its small window, nothing changes.
 - `Stop` also clears an order that the player hasn't picked up yet. A model that is still loading is closed like any other.
-- Volume is the TV's own media volume through `AudioManager`, as the phone's volume swipe already does.
+- Volume is the TV's own media volume through `AudioManager`, as the phone's volume swipe already does. Where the TV refuses to go down to nothing, as Android 7 does, the video itself plays without sound until it's unmuted or the volume changes.
+- When a remote pauses the film, the TV shows its controls, as after its own pause key. Nothing else a remote does brings them up.
 
 ### 4.6 Reports
 

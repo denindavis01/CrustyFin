@@ -22,6 +22,7 @@ import io.github.denindavis01.crustyfin.core.LibraryKind
 import io.github.denindavis01.crustyfin.core.LibraryPart
 import io.github.denindavis01.crustyfin.core.LibraryQuery
 import io.github.denindavis01.crustyfin.core.MediaLibrary
+import io.github.denindavis01.crustyfin.core.NoHandle
 import io.github.denindavis01.crustyfin.core.Person
 import io.github.denindavis01.crustyfin.core.PersonKey
 import io.github.denindavis01.crustyfin.core.PersonPage
@@ -31,8 +32,10 @@ import io.github.denindavis01.crustyfin.core.Profile
 import io.github.denindavis01.crustyfin.core.RemoteCommand
 import io.github.denindavis01.crustyfin.core.RemoteDevice
 import io.github.denindavis01.crustyfin.core.RemoteDevices
+import io.github.denindavis01.crustyfin.core.RemoteOrder
 import io.github.denindavis01.crustyfin.core.RemotePlaying
 import io.github.denindavis01.crustyfin.core.RemoteSession
+import io.github.denindavis01.crustyfin.core.RemoteSetting
 import io.github.denindavis01.crustyfin.core.RemoteTracks
 import io.github.denindavis01.crustyfin.core.SearchResults
 import io.github.denindavis01.crustyfin.core.Server
@@ -74,6 +77,16 @@ fun remotePlaying(id: String, reported: String = "1", server: String = "server",
     durationSecs = 6_000.0, paused = false, muted = false, volume = 40, audio = 1, subtitles = -1, canSeek = true, canFullscreen = true,
     controllable = true, reported = reported,
 )
+
+/** What a remote asks: to play [title], or else [what]. */
+class FakeOrder(private val what: RemoteCommand? = null, private val title: ItemKey? = null, private val server: String = "server") :
+    RemoteOrder(NoHandle) {
+    var current = true
+    override fun serverId() = server
+    override fun isCurrent() = current
+    override fun title() = title
+    override fun command() = what
+}
 
 /** A core with one server, one library of movies and a few of them half watched. */
 open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : CrustyCoreInterface by Nothing {
@@ -144,6 +157,8 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
         return PlaybackSettings(one, one, one, skipIntros = false, playNext = true, one, one, one)
     }
 
+    override suspend fun remoteSetting() = RemoteSetting(on = true, blocked = emptyList())
+
     var playback = FakePlayback()
 
     override suspend fun play(item: ItemKey, version: VersionKey?, page: ULong?, fromStart: Boolean, device: DeviceCaps): Playback =
@@ -190,6 +205,11 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
     override suspend fun remoteTake(from: String, device: DeviceCaps): Playback? {
         sent += "take $from"
         return playback
+    }
+
+    override suspend fun playSent(order: RemoteOrder, device: DeviceCaps): Playback? {
+        sent += "sent ${order.title()?.itemId}"
+        return playback.takeIf { order.isCurrent() }
     }
 
     /** Titles a device was done with. */

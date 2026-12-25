@@ -67,11 +67,13 @@ import io.github.denindavis01.crustyfin.R
 import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.Choice
 import io.github.denindavis01.crustyfin.core.ColorScheme
+import io.github.denindavis01.crustyfin.core.CoreEvent
 import io.github.denindavis01.crustyfin.core.HomeSection
 import io.github.denindavis01.crustyfin.core.HomeSectionChoice
 import io.github.denindavis01.crustyfin.core.HomeSettings
 import io.github.denindavis01.crustyfin.core.PlaybackSettings
 import io.github.denindavis01.crustyfin.core.Profile
+import io.github.denindavis01.crustyfin.core.RemoteSetting
 import io.github.denindavis01.crustyfin.core.Server
 import io.github.denindavis01.crustyfin.core.ServerHealth
 import io.github.denindavis01.crustyfin.tr
@@ -95,6 +97,13 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
         core.events.attempt {
             home = core.ask { homeSettings() }
             playback = core.ask { playbackSettings() }
+        }
+    }
+    // Only a TV can be controlled.
+    var remote by remember { mutableStateOf<RemoteSetting?>(null) }
+    if (sizes.isTv) LaunchedEffect(Unit) {
+        core.events.keepLoaded({ it == CoreEvent.ServersChanged }) {
+            core.events.attempt { remote = core.ask { remoteSetting() } }
         }
     }
     var choosing by remember { mutableStateOf<Setting?>(null) }
@@ -184,6 +193,16 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
                     }
                     Toggle(tr("Skip intros"), tr("Without asking, where they are known"), now.skipIntros, "skip-intros") { save(now.copy(skipIntros = it)) }
                     Toggle(tr("Play the next episode"), tr("By itself, during the credits or at the end"), now.playNext, "play-next") { save(now.copy(playNext = it)) }
+                    remote?.let { control ->
+                        Toggle(tr("Remote control"), tr("Your phone can play and control videos here"), control.on, "remote-control") {
+                            remote = control.copy(on = it)
+                            core.act { setRemoteControl(it) }
+                        }
+                        control.blocked.forEach {
+                            val why = trf("Remote control doesn't get through to {}. Its proxy may not allow WebSockets.", it)
+                            Label(why, Modifier.padding(horizontal = 14.dp, vertical = 6.dp), fonts.small, colors.textMuted, lines = 3)
+                        }
+                    }
                 }
                 panel(tr("How subtitles look")) {
                     Setting("subtitle-size", tr("Size"), now.subtitleSize) { save(now.copy(subtitleSize = now.subtitleSize.copy(chosen = it))) }

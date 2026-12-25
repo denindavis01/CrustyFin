@@ -16,7 +16,9 @@ import io.github.denindavis01.crustyfin.core.CoreEvent
 import io.github.denindavis01.crustyfin.core.CrustyCore
 import io.github.denindavis01.crustyfin.core.CrustyCoreInterface
 import io.github.denindavis01.crustyfin.player.PlayOrder
+import io.github.denindavis01.crustyfin.player.PlayerActivity
 import io.github.denindavis01.crustyfin.player.PlayerModel
+import io.github.denindavis01.crustyfin.player.adjustableSound
 import java.util.Locale
 import java.util.UUID
 import kotlin.random.Random
@@ -74,7 +76,7 @@ private class OnScreen(private val changed: (Boolean) -> Unit) : Application.Act
 
 /** What lives as long as the app does. */
 @OptIn(ExperimentalCoroutinesApi::class)
-class Graph(app: Application) {
+class Graph(app: Application) : Stage {
     /** For work that should finish even when its screen is closed. */
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val events = AppEvents()
@@ -88,13 +90,28 @@ class Graph(app: Application) {
     /** The core as all screens use it. */
     val app: Deferred<AppCore> = scope.async { AppCore(core.await(), events, scope) }
 
-    /** What the player is being opened for. */
-    var order: PlayOrder? = null
+    override var order: PlayOrder? = null
 
     /** The last player opened. It may still play in its small window when another title is chosen. */
-    var player: PlayerModel? = null
+    override var player: PlayerModel? = null
+
+    private val context: Context = app
+    private var onScreen = false
+
+    override fun open(order: PlayOrder) = PlayerActivity.start(context, order)
 
     init {
+        if (isTv) scope.launch {
+            // An order may open the player, which needs it.
+            this@Graph.app.await()
+            val controlled = Controlled(this@Graph)
+            core.await().run {
+                // The system may have started the app for something else, without a screen.
+                setForeground(onScreen)
+                startRemote(volume = context.adjustableSound() != null, controlled)
+            }
+            controlled.run()
+        }
         // What still plays belongs to the profile that was signed in, and would go on with the new one's sign-in.
         scope.launch {
             events.changes.collect {
@@ -109,6 +126,7 @@ class Graph(app: Application) {
     val http = httpClient { if (core.isCompleted && !core.isCancelled) core.getCompleted() else null }
 
     fun showing(onScreen: Boolean) {
+        this.onScreen = onScreen
         scope.launch { runCatching { core.await() }.onSuccess { it.setForeground(onScreen) } }
     }
 }

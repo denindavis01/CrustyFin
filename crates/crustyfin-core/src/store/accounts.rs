@@ -417,6 +417,7 @@ impl LibraryStore {
         if reachable {
             let (jf, session) = (self.0.jf.clone(), session.clone());
             crate::tokio_rt::runtime().spawn(async move {
+                crate::reporter::wait_for_stops(&session.token).await;
                 if let Err(err) = jf.logout_session(&session.server_url, &session.token).await {
                     log::warn!("The server kept the session: {err:#}");
                 }

@@ -1,5 +1,6 @@
 package io.github.denindavis01.crustyfin.player
 
+import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
@@ -20,6 +21,7 @@ import androidx.activity.viewModels
 import androidx.annotation.RequiresApi
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.view.WindowCompat
@@ -39,7 +41,7 @@ private val Shapes = 419..2390
 
 /** Keeps the player when the activity is made again, and ends it when the activity is done. */
 class PlayerKeeper : ViewModel() {
-    var model: PlayerModel? = null
+    var model by mutableStateOf<PlayerModel?>(null)
     override fun onCleared() {
         model?.close()
     }
@@ -58,21 +60,14 @@ class PlayerActivity : ComponentActivity() {
         val bars = SystemBarStyle.dark(TRANSPARENT)
         enableEdgeToEdge(bars, bars)
         super.onCreate(savedInstanceState)
-        val graph = (application as CrustyApp).graph
+        val graph = graph
         val order = graph.order
         graph.order = null
-        if (keeper.model == null && order == null) {
-            // The system closed the app and brings it back. The page this was started from is below.
-            finish()
-            return
+        if (keeper.model == null) {
+            // Without an order the system closed the app and brings it back. The page this was started from is below.
+            if (order == null) return finish()
+            play(order)
         }
-        // The page this was started from is only there once the core is.
-        val core = graph.app.getCompleted()
-        val model = keeper.model ?: run {
-            graph.player?.close()
-            PlayerModel(core, ExoEngine(applicationContext, graph.http), order!!, applicationContext::deviceCaps).also { graph.player = it }
-        }
-        keeper.model = model
         canFloat = Build.VERSION.SDK_INT >= 26 && !graph.isTv && packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
         if (Build.VERSION.SDK_INT >= 28) {
             window.attributes = window.attributes.apply {
@@ -84,12 +79,44 @@ class PlayerActivity : ComponentActivity() {
             }
         }
         setContent {
-            // White on black whatever the theme: it's drawn over video.
-            Look(Palette(StartColors), graph.isTv) { PlayerScreen(model, core, floating) }
-            LaunchedEffect(model.closed) { if (model.closed) finish() }
-            LaunchedEffect(model.playsNow, model.shape) {
-                if (Build.VERSION.SDK_INT >= 26 && canFloat) setPictureInPictureParams(window(model))
+            val model = keeper.model ?: return@setContent
+            key(model) {
+                // White on black whatever the theme: it's drawn over video.
+                Look(Palette(StartColors), graph.isTv) { PlayerScreen(model, graph.app.getCompleted(), floating) }
+                // While a remote's next title is on its way, the player stays for that.
+                LaunchedEffect(model.closed) { if (model.closed && graph.order?.sent?.isCurrent() != true) finish() }
+                LaunchedEffect(model.playsNow, model.shape) {
+                    if (Build.VERSION.SDK_INT >= 26 && canFloat) setPictureInPictureParams(window(model))
+                }
             }
+        }
+    }
+
+    private val graph get() = (application as CrustyApp).graph
+
+    /** Plays [order] in place of anything else. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun play(order: PlayOrder) {
+        val graph = graph
+        graph.player?.close()
+        val engine = ExoEngine(applicationContext, graph.http)
+        // Only a TV can be controlled.
+        val loudness = if (graph.isTv) applicationContext.adjustableSound()?.let { DeviceLoudness(it, engine::silence) } else null
+        // The page or remote this comes from is only there once the core is.
+        val model = PlayerModel(graph.app.getCompleted(), engine, order, applicationContext::deviceCaps, loudness = loudness)
+        graph.player = model
+        keeper.model = model
+    }
+
+    /** A remote sent another title while this one plays. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val order = graph.order
+        graph.order = null
+        when {
+            order?.sent?.isCurrent() == true -> play(order)
+            // It was called off after what played before had ended.
+            keeper.model?.closed == true -> finish()
         }
     }
 
@@ -143,7 +170,7 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        val graph = (application as CrustyApp).graph
+        val graph = graph
         if (isFinishing && graph.player === keeper.model) graph.player = null
     }
 
@@ -160,7 +187,10 @@ class PlayerActivity : ComponentActivity() {
         fun start(from: Context, order: PlayOrder) {
             // Kept in memory only, so nothing plays when the system brings a closed app back.
             (from.applicationContext as CrustyApp).graph.order = order
-            from.startActivity(Intent(from, PlayerActivity::class.java))
+            val player = Intent(from, PlayerActivity::class.java)
+            // Without a screen of the app to start from, this puts it on top of the one that is open.
+            if (from !is Activity) player.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            from.startActivity(player)
         }
     }
 }

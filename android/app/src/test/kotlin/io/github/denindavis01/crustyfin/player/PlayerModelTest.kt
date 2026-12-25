@@ -3,6 +3,7 @@ package io.github.denindavis01.crustyfin.player
 import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.FakeCore
 import io.github.denindavis01.crustyfin.FakeEngine
+import io.github.denindavis01.crustyfin.FakeOrder
 import io.github.denindavis01.crustyfin.FakePlayback
 import io.github.denindavis01.crustyfin.core.DeviceCaps
 import io.github.denindavis01.crustyfin.core.ItemKey
@@ -10,6 +11,7 @@ import io.github.denindavis01.crustyfin.core.PlayCue
 import io.github.denindavis01.crustyfin.core.PlayMoment
 import io.github.denindavis01.crustyfin.core.PlayStream
 import io.github.denindavis01.crustyfin.core.Playback
+import io.github.denindavis01.crustyfin.core.RemoteCommand
 import io.github.denindavis01.crustyfin.core.RemoteDevice
 import io.github.denindavis01.crustyfin.core.VersionKey
 import io.github.denindavis01.crustyfin.failure
@@ -54,7 +56,7 @@ class PlayerModelTest {
         app = AppCore(core, core.events, backgroundScope, main)
         model = PlayerModel(
             app, engine, order, { DeviceCaps(emptyList(), emptyList(), false) },
-            CoroutineScope(main + Job()),
+            CoroutineScope(main + Job()), loudness,
         )
         try {
             runCurrent()
@@ -124,6 +126,100 @@ class PlayerModelTest {
     }
 
     private fun FakeCore.said() = events.messages.tryReceive().getOrNull()?.text
+
+    // Controlled by a remote
+
+    private var loudness: Loudness? = null
+
+    private class FakeLoudness : Loudness {
+        override var percent = 40
+        override var muted = false
+        override fun set(percent: Double) {
+            this.percent = percent.toInt()
+        }
+    }
+
+    @Test fun `it does what a remote asks`() = check {
+        shows()
+        engine.position = 50_000
+        engine.play()
+        playback.told.clear()
+        listOf(
+            RemoteCommand.Pause, RemoteCommand.PlayPause, RemoteCommand.SkipBack, RemoteCommand.SkipForward,
+            RemoteCommand.SeekTo(20.0), RemoteCommand.Previous,
+        ).forEach(model::obey)
+        assertEquals(1, model.pausedFromAfar)
+        assertEquals(listOf("paused 50", "resumed 50", "time 40", "time 50", "time 20", "time 0"), playback.told)
+        model.obey(RemoteCommand.Audio(2))
+        model.obey(RemoteCommand.Subtitles(4))
+        runCurrent()
+        assertEquals("choose 2 4", engine.told.last())
+        model.obey(RemoteCommand.Subtitles(null))
+        runCurrent()
+        assertEquals("choose 2 null", engine.told.last())
+        model.obey(RemoteCommand.Stop)
+        assertTrue(model.closed)
+    }
+
+    @Test fun `a remote gets an answer when there is nothing to do, and one is enough`() = check {
+        shows()
+        engine.play()
+        playback.told.clear()
+        listOf(
+            RemoteCommand.Resume, RemoteCommand.Next, RemoteCommand.Audio(9), RemoteCommand.Subtitles(9),
+            RemoteCommand.Volume(10.0), RemoteCommand.ToggleFullscreen,
+        ).forEach {
+            model.obey(it)
+            runCurrent()
+            assertEquals("$it", emptyList<String>(), playback.told)
+            advanceTimeBy(301)
+            assertEquals("$it", listOf("time 0"), playback.told)
+            playback.told.clear()
+        }
+        model.obey(RemoteCommand.Pause)
+        advanceTimeBy(1_000)
+        assertEquals(listOf("paused 0"), playback.told)
+    }
+
+    @Test fun `a remote is told nothing before the first picture`() = check {
+        model.obey(RemoteCommand.Pause)
+        model.obey(RemoteCommand.SeekTo(20.0))
+        model.tellAgain()
+        advanceTimeBy(1_000)
+        assertEquals(emptyList<String>(), playback.told)
+        assertEquals(listOf("open a/file 0"), engine.told)
+    }
+
+    @Test fun `it says how loud the device is, whoever changes that`() {
+        val loudness = FakeLoudness().also { this.loudness = it }
+        check {
+            assertEquals(listOf("sound 40"), playback.told)
+            shows()
+            model.obey(RemoteCommand.Volume(60.0))
+            model.obey(RemoteCommand.VolumeBy(-5.0))
+            model.obey(RemoteCommand.Mute(null))
+            model.obey(RemoteCommand.Mute(false))
+            assertEquals(listOf("sound 60", "sound 55", "sound 55 muted", "sound 55"), playback.told.filter { "sound" in it })
+            playback.told.clear()
+            loudness.percent = 80
+            advanceTimeBy(300)
+            assertEquals(listOf("sound 80", "time 0"), playback.told)
+        }
+    }
+
+    @Test fun `what a remote sends plays`() = check(order = PlayOrder(key("a"), sent = FakeOrder(title = key("a")))) {
+        assertEquals(listOf("sent a"), core.sent)
+        assertEquals(listOf("open a/file 0"), engine.told)
+    }
+
+    @Test fun `what a remote sends doesn't play once this device can't be controlled`() {
+        val sent = FakeOrder(title = key("a")).apply { current = false }
+        check(order = PlayOrder(key("a"), sent = sent)) {
+            assertTrue(model.closed)
+            assertNull(model.problem)
+            assertEquals(listOf("release"), engine.told)
+        }
+    }
 
     // What the server hears
 

@@ -166,6 +166,11 @@ class ExoEngine(private val context: Context, http: OkHttpClient) : VideoEngine,
     override fun seekTo(position: Long) = player.seekTo(position)
     override fun retry() = player.prepare()
 
+    /** Plays without sound, whatever the device's volume. */
+    fun silence(on: Boolean) {
+        player.volume = if (on) 0f else 1f
+    }
+
     override fun release() {
         listener = null
         session.release()

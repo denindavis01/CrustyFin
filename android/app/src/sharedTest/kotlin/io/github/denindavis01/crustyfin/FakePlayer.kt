@@ -79,6 +79,10 @@ open class FakePlayback(val name: String = "a", private val start: Double = 0.0)
         told += "stop ${positionSecs.at()} of ${durationSecs.at()}" + (if (ended) " ended" else "") + (if (failed) " failed" else "")
     }
 
+    override fun sound(volume: Double?, muted: Boolean) {
+        told += "sound ${volume?.at()}" + if (muted) " muted" else ""
+    }
+
     override suspend fun loadChapters() = Unit
 
     override suspend fun loadExtras() {

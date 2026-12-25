@@ -3,6 +3,7 @@ package io.github.denindavis01.crustyfin.player
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -18,8 +19,11 @@ import io.github.denindavis01.crustyfin.core.PlayChange
 import io.github.denindavis01.crustyfin.core.PlayChapter
 import io.github.denindavis01.crustyfin.core.PlayCue
 import io.github.denindavis01.crustyfin.core.PlayStream
+import io.github.denindavis01.crustyfin.core.PlayTrack
 import io.github.denindavis01.crustyfin.core.PlaybackInterface
+import io.github.denindavis01.crustyfin.core.RemoteCommand
 import io.github.denindavis01.crustyfin.core.RemoteDevice
+import io.github.denindavis01.crustyfin.core.RemoteOrder
 import io.github.denindavis01.crustyfin.core.SeekPicture
 import io.github.denindavis01.crustyfin.core.VersionKey
 import io.github.denindavis01.crustyfin.forPeople
@@ -36,7 +40,7 @@ import kotlinx.coroutines.sync.withLock
 
 /**
  * What was chosen to play. [page] is the generation of the details page it was chosen on. [takenFrom] is the device
- * that plays it now, and this goes on where that one is.
+ * that plays it now, and this goes on where that one is. [sent] is what a remote asked for, with where to begin.
  */
 class PlayOrder(
     val item: ItemKey,
@@ -44,6 +48,7 @@ class PlayOrder(
     val page: ULong? = null,
     val fromStart: Boolean = false,
     val takenFrom: String? = null,
+    val sent: RemoteOrder? = null,
 )
 
 /** Why nothing plays, and what to do again if that may help. */
@@ -52,6 +57,9 @@ class Problem(val text: String, val again: (() -> Unit)?)
 private const val TICK = 250L
 private const val REPORT_TICKS = 40
 private const val LAND = 500L
+
+/** By then the player shows what a remote changed, if anything did. */
+private const val ANSWER = 300L
 
 /** Seeking stops this long before the end, so holding the button doesn't finish the video. */
 private const val END_MARGIN = 5_000L
@@ -70,6 +78,8 @@ class PlayerModel(
     private val order: PlayOrder,
     private val device: () -> DeviceCaps,
     private val scope: CoroutineScope = MainScope(),
+    /** Only where a remote can change it. */
+    private val loudness: Loudness? = null,
 ) : VideoEngine.Listener {
     /** Nothing until the server has answered. */
     var playing by mutableStateOf<NowPlaying?>(null)
@@ -130,6 +140,16 @@ class PlayerModel(
     /** The viewer did something else meanwhile. */
     private var calledOff = false
 
+    /** How often a remote paused it. Those who are watching should see that it isn't stuck. */
+    var pausedFromAfar by mutableIntStateOf(0)
+        private set
+
+    /** How many reports there were. */
+    private var reports = 0
+
+    /** The volume and whether it is muted, as the server knows it. */
+    private var toldSound: Pair<Int, Boolean>? = null
+
     /** The app isn't on screen. Then nothing plays, and the system may take the decoder away. */
     private var away = false
     private var playedBefore = false
@@ -154,6 +174,9 @@ class PlayerModel(
 
     val shape get() = engine.shape
 
+    /** Where the title comes from. */
+    val serverId get() = (playing?.item ?: order.item).serverId
+
     /** A picture is on screen and moves. */
     val playsNow get() = seen && !paused && problem == null && !closed
 
@@ -174,11 +197,14 @@ class PlayerModel(
         scope.launch {
             trying({
                 val ready = core.ask {
-                    val from = order.takenFrom
-                    val playback = if (from != null) remoteTake(from, device()) else play(order.item, order.version, order.page, order.fromStart, device())
+                    val playback = when {
+                        order.sent != null -> playSent(order.sent, device())
+                        order.takenFrom != null -> remoteTake(order.takenFrom, device())
+                        else -> play(order.item, order.version, order.page, order.fromStart, device())
+                    }
                     playback?.let(::Ready)
                 }
-                // Something else was sent to a device meanwhile.
+                // Something else was sent to a device meanwhile, or this TV can't be controlled any more.
                 if (ready == null) return@trying close()
                 order.takenFrom?.let { core.devices.heard(it, null) }
                 show(ready)
@@ -196,6 +222,8 @@ class PlayerModel(
         cue = null
         aim = null
         duration = ready.playing.durationSecs.millis()
+        toldSound = null
+        tellSound()
         if (ready.playing.withoutSubtitle) {
             core.events.say(tr("This device can't show these subtitles, and the server can't draw them"), isError = true)
         }
@@ -235,6 +263,7 @@ class PlayerModel(
         buffered = engine.buffered
         engine.duration.let { if (it > 0) duration = it }
         if (!seen || ended) return
+        tellSound()
         if (++ticks % REPORT_TICKS == 0) report(PlayChange.TIME)
         // Also while paused, when a seek can lead somewhere else.
         val now = playback.moment(position.secs(), duration.secs(), mayMove = !paused && aim == null)
@@ -244,7 +273,20 @@ class PlayerModel(
     }
 
     private fun report(change: PlayChange) {
-        if (seen && !ended && problem == null) playback?.progress(engine.position.secs(), paused, change)
+        if (!seen || ended || problem != null) return
+        reports++
+        playback?.progress(engine.position.secs(), paused, change)
+    }
+
+    /** The server forgot what plays here. */
+    fun tellAgain() = report(PlayChange.TIME)
+
+    private fun tellSound() {
+        val now = loudness?.run { percent to muted } ?: return
+        if (now == toldSound) return
+        toldSound = now
+        playback?.sound(now.first.toDouble(), now.second)
+        report(PlayChange.TIME)
     }
 
     override fun onPicture() {
@@ -436,6 +478,50 @@ class PlayerModel(
             }
             moving = false
         }
+    }
+
+    /** Does what a remote asks. It takes the next report as the answer, so there is one even when nothing changed. */
+    fun obey(command: RemoteCommand) {
+        val before = reports
+        var work: Job? = null
+        when (command) {
+            RemoteCommand.Stop -> return close()
+            RemoteCommand.Resume -> if (paused) togglePause()
+            RemoteCommand.Pause -> if (!paused) pauseFromAfar()
+            RemoteCommand.PlayPause -> if (paused) togglePause() else pauseFromAfar()
+            RemoteCommand.Next -> if (next != null) playNext()
+            RemoteCommand.Previous -> jump(0)
+            RemoteCommand.SkipBack -> jump(engine.position - STEP)
+            RemoteCommand.SkipForward -> jump(engine.position + STEP)
+            is RemoteCommand.SeekTo -> jump(command.secs.millis())
+            is RemoteCommand.Volume -> loudness?.set(command.percent)
+            is RemoteCommand.VolumeBy -> loudness?.run { set(percent + command.percent) }
+            is RemoteCommand.Mute -> loudness?.run { muted = command.on ?: !muted }
+            is RemoteCommand.Audio -> if (playing.has(command.index) { audio }) work = pickSound(command.index)
+            is RemoteCommand.Subtitles -> {
+                val track = command.index
+                if (track == null || playing.has(track) { subtitles }) work = pickSubtitle(track)
+            }
+            RemoteCommand.ToggleFullscreen -> {}
+        }
+        tellSound()
+        scope.launch {
+            work?.join() ?: delay(ANSWER)
+            if (reports == before) report(PlayChange.TIME)
+        }
+    }
+
+    private fun pauseFromAfar() {
+        togglePause()
+        pausedFromAfar++
+    }
+
+    private fun NowPlaying?.has(track: Int, among: NowPlaying.() -> List<PlayTrack>) = this != null && among().any { it.index == track }
+
+    /** Like a seek of the viewer, it stops before the end. */
+    private fun jump(to: Long) {
+        aimAt(to)
+        land()
     }
 
     /** Goes on with the title on another device, and closes the player once it plays there. */
