@@ -206,12 +206,15 @@ pub struct ToastMessage {
 pub enum ToastAction {
     /// Put back what a removal (by its id) took off Continue Watching or Next Up.
     UndoRemoval(u64),
+    /// See [`CrustyFinState::remote_news`].
+    CloseRemoteNews,
 }
 
 impl ToastAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::UndoRemoval(_) => tr("Undo"),
+            Self::CloseRemoteNews => tr("Close"),
         }
     }
 }

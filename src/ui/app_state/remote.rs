@@ -28,6 +28,8 @@ pub struct RemoteControl {
     /// The server a title that a remote sent is being looked up on.
     looking_up: Option<String>,
     external_players: Arc<AtomicUsize>,
+    /// Nobody has closed the message yet that a phone can control this computer.
+    news: bool,
 }
 
 /// An external player that is being started or is open. Counted for the whole computer, so
@@ -48,6 +50,7 @@ impl RemoteControl {
             order: 0,
             looking_up: None,
             external_players: Arc::default(),
+            news: false,
         }
     }
 
@@ -236,9 +239,30 @@ impl CrustyFinState {
             if let Some(target) = &self.remote.target {
                 target.turn_off();
             }
+            self.close_remote_news(cx);
         }
         cx.notify();
         true
+    }
+
+    /// The message that a phone can control this computer. It stays until someone closes it, also
+    /// over a restart. Other messages only cover it for as long as they last.
+    pub fn remote_news(&self) -> Option<ToastMessage> {
+        (self.remote.news && self.active_session.is_some()).then(|| ToastMessage {
+            id: 0,
+            message: tr("Your phone can now control CrustyFin here. You can turn this off in Settings.").into(),
+            is_error: false,
+            action: Some(ToastAction::CloseRemoteNews),
+        })
+    }
+
+    pub fn close_remote_news(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.remote.news) {
+            if let Err(err) = remote::set_introduced(&self.cache) {
+                log::warn!("The message about remote control will come back: {err:#}");
+            }
+            cx.notify();
+        }
     }
 
     /// The names of the servers remote control doesn't get through to.
@@ -261,9 +285,9 @@ impl CrustyFinState {
                 if let Some(session) = session.filter(|s| self.is_on(&s.item, &server_id)) {
                     session.awaited.ask(Sign::None);
                 }
-                if self.why_not_play_remote().is_none() && remote::introduce(&self.cache) {
-                    let message = tr("Your phone can now control CrustyFin here. You can turn this off in Settings.");
-                    self.show_toast(message, false, cx);
+                if self.why_not_play_remote().is_none() && !remote::introduced(&self.cache) {
+                    self.remote.news = true;
+                    cx.notify();
                 }
             }
             RemoteEvent::StatusChanged => cx.notify(),

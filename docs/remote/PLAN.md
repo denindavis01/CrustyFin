@@ -290,7 +290,7 @@ To this phone there is nothing to wait for in step 2, so the old one is stopped 
 | Desktop, Settings → Audio & Subtitles, below picture-in-picture | "Remote control", two cards like those: **On** "Your phone can play and control videos here" / **Off** "Nothing can control this computer" |
 | TV app, Settings → Playback | The same as a switch |
 | Under both, only when a link can't be made | "Remote control doesn't get through to {server}. Its proxy may not allow WebSockets." |
-| Desktop and TV, once, when the first link is ready and the device can play | "Your phone can now control CrustyFin here. You can turn this off in Settings." |
+| Desktop and TV, once, when the first link is ready and the device can play | "Your phone can now control CrustyFin here. You can turn this off in Settings." On the desktop it has a Close button and stays until someone presses it, also over a restart; it waits while a video is open, and other messages only cover it for as long as they last (the user's wish, after missing it) |
 | Phone | No setting |
 
 The setting belongs to the device, not the profile. It's saved next to `client_device_id` and read before the first link is made.

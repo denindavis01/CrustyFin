@@ -16,8 +16,8 @@ pub use title::{FoundTitle, TitleAt};
 /// The saved setting. It belongs to the device, not to a profile, and is on until someone turns
 /// it off.
 const ENABLED: &str = "remote_control";
-/// Set once the device has said that it can be controlled.
-const INTRODUCED: &str = "remote_control_introduced";
+/// Set once people know that the device can be controlled.
+const INTRODUCED: &str = "remote_control_known";
 
 /// Whether this device lets itself be controlled.
 pub fn enabled(cache: &crate::cache::CacheManager) -> bool {
@@ -28,10 +28,13 @@ pub fn set_enabled(cache: &crate::cache::CacheManager, on: bool) -> anyhow::Resu
     cache.set_setting(ENABLED, if on { "on" } else { "off" })
 }
 
-/// Whether to tell people about remote control now. True once in the life of an installation.
-pub fn introduce(cache: &crate::cache::CacheManager) -> bool {
-    !matches!(cache.get_setting(INTRODUCED), Ok(Some(_)))
-        && cache.set_setting(INTRODUCED, "yes").is_ok()
+/// Whether people were told about remote control. That happens once in the life of an installation.
+pub fn introduced(cache: &crate::cache::CacheManager) -> bool {
+    matches!(cache.get_setting(INTRODUCED), Ok(Some(_)))
+}
+
+pub fn set_introduced(cache: &crate::cache::CacheManager) -> anyhow::Result<()> {
+    cache.set_setting(INTRODUCED, "yes")
 }
 
 fn ticks_to_secs(ticks: i64) -> f64 {

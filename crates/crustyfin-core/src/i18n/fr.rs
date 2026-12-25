@@ -98,6 +98,7 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("Genres", "Genres"),
     ("Collections", "Collections"),
     ("Undo", "Annuler"),
+    ("Close", "Fermer"),
     ("Couldn't open the CrustyFin database ({}). Running with a temporary cache, so sign-ins and settings won't be saved this session.", "Impossible d'ouvrir la base de données de CrustyFin ({}). Un cache temporaire est utilisé : les connexions et les réglages ne seront pas enregistrés pendant cette session."),
     ("Local", "Local"),
     ("Remote", "Distant"),

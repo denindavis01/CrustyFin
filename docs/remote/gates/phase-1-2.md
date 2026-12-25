@@ -66,6 +66,10 @@ From the council's first round (Fable 8.5, Helium 8.5):
 
 The second round (Fable 9.2, Helium 9.2) found nothing that had to change. Both are satisfied.
 
+## After the user's own try
+
+On 2026-12-25 the user tried it with their own phone, PC and server, and it worked. Only the message at first use never showed for them: it had come up during an earlier start and gone after 7 s. Now it has a Close button and stays until that is pressed. Tried on the hidden desktop: it is there after 12 s and after a restart, not over a film but again after it, comes back once "Removed … Undo" is gone, and doesn't return after Close or after turning remote control off. It fits the smallest window (960 × 640) in French.
+
 ## Not checked here
 
 - A window behind another one coming to the front: the hidden desktop has no foreground window. Restoring a minimised window goes through the same call.

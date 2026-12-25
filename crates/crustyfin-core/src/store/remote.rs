@@ -138,7 +138,7 @@ impl LibraryStore {
     }
 
     fn introduce_remote(&self) {
-        if remote::introduce(&self.0.cache) {
+        if !remote::introduced(&self.0.cache) && remote::set_introduced(&self.0.cache).is_ok() {
             self.update(|_, events| {
                 events.push(StoreEvent::info(tr(
                     "Your phone can now control CrustyFin here. You can turn this off in Settings.",
