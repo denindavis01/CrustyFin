@@ -387,7 +387,7 @@ An arrow pad for the TV app (`MoveUp`… `Select`, `Back`). External mpv through
 
 Where they disagreed: the line has no Pause button (Fable; Helium wanted one), because its state can be 20 s old and it sits right above the tabs. The icon is Spotify's kind (Fable) rather than Cast (Helium), which promises Chromecast. Cancel stops the new device (Fable); Helium's worry about the other film there is met by not doing so when the device merely refused.
 
-**The code of phases 3 and 5** (round 1: Fable 8.6, satisfied with its first three fixes; Helium 8.2, not yet): in the gate document.
+**The code of phases 3 and 5** (Fable 8.6, 9.1; Helium 8.2, 8.8; both satisfied): in the gate document.
 
 **Astra's late review of revision 4** (8.4), checked against what was built by then:
 

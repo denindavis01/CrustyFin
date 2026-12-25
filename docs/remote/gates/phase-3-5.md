@@ -5,7 +5,7 @@
 ## Automatic tests
 
 - `cargo test -p crustyfin-core -p crustyfin-ffi`: 219 and 5 passed. `cargo test -p crustyfin`: 132 passed, 1 ignored (needs GitHub).
-- Android unit tests: 84 passed, of which 13 are for the devices and the remote page and 4 for the player's part. Lint: no errors.
+- Android unit tests: 85 passed, of which 14 are for the devices and the remote page and 4 for the player's part. Lint: no errors.
 - On the emulator: the touch, player and focus tests, 33 passed.
 
 ## The phone as a remote
@@ -60,6 +60,15 @@ The core's tests (`store::tests::remote`) cover someone changing the title on th
 - The page closes only itself, also when Back is pressed at that moment. The server's refusal reads "Living room PC didn't respond" (Fable).
 
 Not changed: a take that is left with Back is dropped where it is, which leaves the title paused on the PC (Helium wanted it finished, which would stop it there too). Rows that change places when the answer about a title arrives, narrow split screens below 332 dp, and the phone's own volume under a menu stay as they are.
+
+**Round 2** on `d6830b1..f06c069`: Fable 9.1 and Helium 8.8, both satisfied, no must-fix. Changed after it:
+
+- An answer about the devices that was on its way before a title ended, or before someone else signed in, no longer brings the old line back; the phone asks again (both).
+- A page that is fading out can't close the one that was just opened (Helium).
+- With "Best quality only" and that server away, an episode played from the other copy still knows the first one, so it is marked there too and can be sent there (Helium).
+- When looking up the other copy fails, the message names the device (Fable). A channel that ends on a device isn't looked up (Helium).
+
+Not changed, because they are rare and would cost more than they give: a refused send that crosses with a report of the same film at the same spot stops that film there; a device that can't take a title can be tapped for the first third of a second, and then says so.
 
 On the emulator a lone request takes 0.3–0.5 s: its Wi-Fi sleeps between packets, also without our app. So the times here are longer than on a phone that is awake.
 

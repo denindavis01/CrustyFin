@@ -59,6 +59,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.withResumed
 import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.R
 import io.github.denindavis01.crustyfin.Shown
@@ -88,7 +89,8 @@ fun RemoteScreen(model: RemoteModel, core: AppCore) {
     LaunchedEffect(model) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { model.watch() }
     }
-    LaunchedEffect(model.closed) { if (model.closed) navigator.closeRemote() }
+    // While it fades out, the page of another device may be open already.
+    LaunchedEffect(model.closed) { if (model.closed) owner.lifecycle.withResumed { navigator.closeRemote() } }
     var opened by remember { mutableStateOf(Opened.NONE) }
     val way = model.onItsWay
     val playing = model.playing.takeIf { way == null && model.doing == Doing.PLAYS }

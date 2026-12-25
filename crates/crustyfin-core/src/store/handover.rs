@@ -264,8 +264,8 @@ impl LibraryStore {
         match pool.get(source.server_id.as_deref()).is_some() {
             true => self.choose_file(item, Some(&source), &pool),
             false => {
-                let card = self.with_file(card, &pool).await?;
-                self.choose_file(card, None, &pool)
+                let card = self.with_file(card, &pool).await;
+                card.and_then(|card| self.choose_file(card, None, &pool))
             }
         }
         .with_context(|| cannot(device))

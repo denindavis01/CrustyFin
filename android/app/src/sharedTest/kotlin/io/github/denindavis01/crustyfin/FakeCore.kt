@@ -160,7 +160,14 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
     /** Whether the title that is on its way plays there. */
     var arrival = CompletableDeferred<Boolean>()
 
-    override suspend fun remoteDevices(item: ItemKey?) = RemoteDevices(devices, false)
+    /** Holds up the answer to which devices there are. */
+    var slow: CompletableDeferred<Unit>? = null
+
+    override suspend fun remoteDevices(item: ItemKey?): RemoteDevices {
+        val then = devices
+        slow?.await()
+        return RemoteDevices(then, false)
+    }
 
     override suspend fun remoteDevice(id: String, serverId: String?) = RemoteDevices(devices.filter { it.id == id }, false)
 

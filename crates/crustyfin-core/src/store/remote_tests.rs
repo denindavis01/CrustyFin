@@ -163,7 +163,7 @@ async fn a_title_is_sent_from_a_server_the_device_is_on() {
         Fake::start("a", "", 1).await,
         Fake::start("b", "/jf", 1).await,
     );
-    let (store, _events, [first, _]) = unified(&a, &b).await;
+    let (store, _events, [first, second]) = unified(&a, &b).await;
     sessions_on(&b, json!([pc("b", None)]));
     devices_obey(&b, |_| true);
     let device = the_pc(&store).await;
@@ -188,6 +188,17 @@ async fn a_title_is_sent_from_a_server_the_device_is_on() {
     });
     assert!(store.remote_play(&wanted, "pc").await.unwrap());
     assert_eq!(b.saw(play), 2);
+    // The one found there goes on where the title was left, and still knows the first.
+    let mut left = shared(&store);
+    left.playback_position_seconds = Some(300);
+    let pool = store.pool().0.only(|server| server == second);
+    let found = store.with_file(left, &pool).await.unwrap();
+    assert_eq!(found.merged_origins.len(), 2);
+    let choice = store.choose_file(found, None, &pool).unwrap();
+    assert_eq!(
+        (choice.item.id.as_str(), choice.start_secs),
+        ("b-arrival", 300.0)
+    );
 
     // A show goes on with an episode that is there.
     let show = store.with_library(|lib| ItemRef::of(&lib.shows[0]));

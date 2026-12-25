@@ -140,7 +140,6 @@ impl LibraryStore {
         Ok(choice)
     }
 
-    /// The file to play of a film or an episode, from where it was left.
     /// `card` with a file on a server of `pool`. "Best quality only" leaves out the files of the
     /// other copies.
     pub(super) async fn with_file(
@@ -164,14 +163,17 @@ impl LibraryStore {
             audio: None,
             subtitle: None,
         };
-        let copy = title.fetch(&self.0.jf, &tag, &session).await?.item;
-        Ok(MediaItem {
-            // It goes on where the title was left, on whichever server that was.
-            playback_position_seconds: card.playback_position_seconds,
-            ..copy
-        })
+        let mut copy = title.fetch(&self.0.jf, &tag, &session).await?.item;
+        copy.merged_origins = card.merged_origins;
+        // It goes on where the title was left, on whichever server that was.
+        let left_at = card.playback_position_seconds;
+        copy.update_copy(&tag.server_id, &title.item_id, |copy| {
+            copy.progress = left_at
+        });
+        Ok(copy)
     }
 
+    /// The file to play of a film or an episode, from where it was left.
     pub(super) fn choose_file(
         &self,
         card: MediaItem,

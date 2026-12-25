@@ -8,6 +8,7 @@ import io.github.denindavis01.crustyfin.core.CrustyCoreInterface
 import io.github.denindavis01.crustyfin.core.ItemKey
 import io.github.denindavis01.crustyfin.core.PlaybackInterface
 import io.github.denindavis01.crustyfin.core.RemoteDevice
+import io.github.denindavis01.crustyfin.core.RemoteDevices
 import io.github.denindavis01.crustyfin.core.RemotePlaying
 import io.github.denindavis01.crustyfin.player.PlayOrder
 import kotlinx.coroutines.CompletableDeferred
@@ -54,6 +55,9 @@ class Devices(private val core: AppCore) {
 
     private var askedAt: Long? = null
 
+    /** Goes up when [known] changes other than by [ask]. */
+    private var changes = 0
+
     /** Asks again, unless that was done just now. */
     suspend fun askNowAndThen() {
         if (askedAt.let { it == null || System.nanoTime() - it > NOT_SOONER }) ask()
@@ -64,7 +68,12 @@ class Devices(private val core: AppCore) {
         askedAt = System.nanoTime()
         var found = known
         core.events.attempt {
-            val answer = core.ask { remoteDevices(item) }
+            var answer: RemoteDevices
+            do {
+                // An answer on its way since before that would bring the old state back.
+                val before = changes
+                answer = core.ask { remoteDevices(item) }
+            } while (changes != before)
             val silent = known.filter { old -> answer.incomplete && answer.devices.none { it.id == old.id } }
             found = answer.devices + silent
             // Another title may be fine.
@@ -82,18 +91,23 @@ class Devices(private val core: AppCore) {
     }
 
     /** What the page of one device learned. */
-    fun heard(id: String, playing: RemotePlaying?) = hear(known.map { if (it.id == id) it.copy(playing = playing) else it })
+    fun heard(id: String, playing: RemotePlaying?) {
+        val old = known.find { it.id == id } ?: return
+        if (old.playing?.item != playing?.item) changes++
+        hear(known.map { if (it === old) it.copy(playing = playing) else it })
+    }
 
     /** Another account has other devices. */
     fun forget() {
         if (onItsWay != null) callOff()
+        changes++
         known = emptyList()
         playing = null
     }
 
     private fun hear(devices: List<RemoteDevice>) {
         for (old in known) {
-            val item = old.playing?.item ?: continue
+            val item = old.playing?.takeUnless { it.isChannel }?.item ?: continue
             // The title's page and the first page show how far it got.
             if (devices.find { it.id == old.id }?.playing?.item != item) core.act { remoteEnded(item) }
         }

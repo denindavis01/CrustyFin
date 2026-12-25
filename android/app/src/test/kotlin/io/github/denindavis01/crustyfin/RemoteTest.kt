@@ -8,6 +8,7 @@ import io.github.denindavis01.crustyfin.core.RemotePlaying
 import io.github.denindavis01.crustyfin.player.PlayOrder
 import io.github.denindavis01.crustyfin.ui.Doing
 import io.github.denindavis01.crustyfin.ui.RemoteModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
@@ -101,6 +102,21 @@ class RemoteTest {
         runCurrent()
         assertEquals(listOf("play m2 on pc", "call off"), core.sent)
         assertNull(app.devices.onItsWay)
+    }
+
+    @Test fun `a late answer does not bring back what is over`() = check {
+        core.devices = listOf(device("pc", remotePlaying("m1")))
+        app.devices.ask()
+        val slow = CompletableDeferred<Unit>().also { core.slow = it }
+        backgroundScope.launch { app.devices.ask() }
+        runCurrent()
+        core.devices = listOf(device("pc", null))
+        app.devices.heard("pc", null)
+        slow.complete(Unit)
+        runCurrent()
+        assertNull(app.devices.playing)
+        assertEquals(listOf(null), app.devices.known.map { it.playing })
+        assertEquals(listOf("m1"), core.ended)
     }
 
     // Did it arrive?
