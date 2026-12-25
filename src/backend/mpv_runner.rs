@@ -2237,7 +2237,7 @@ fn spawn_mpv_at(
     let mut cmd = Command::new(mpv_path);
     cmd.arg(format!("--title=CrustyFin - {}", title));
     cmd.arg("--force-window=immediate");
-    let hwdec_caps = crate::backend::models::HwdecCapabilities::detect();
+    let hwdec_caps = crate::platform::hwdec::detect();
     let resolved_hwdec = match hwdec {
         Some(raw) => hwdec_caps.resolve_hwdec(raw),
         None => hwdec_caps.default_hwdec(),

@@ -1,0 +1,84 @@
+name: Tests
+
+# Checks a branch without building or publishing a release (release.yml does that for main and tags).
+on:
+  push:
+    branches: ['android/**', 'feat/remote-control']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: Windows, os: windows-latest }
+          - { label: macOS, os: macos-latest }
+          - { label: Linux, os: ubuntu-24.04 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Ensure Xcode Metal toolchain is active
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+            XCODE_DEV=$(ls -d /Applications/Xcode*.app/Contents/Developer | tail -n 1)
+            sudo xcode-select -s "$XCODE_DEV"
+          fi
+          xcrun -sdk macosx --find metal
+
+      # The same list as release.yml.
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libssl-dev \
+            libasound2-dev \
+            libclang-dev \
+            libfontconfig-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            dbus
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run unit tests
+        run: cargo test --workspace --locked
+
+      # Alone, the core is built without the features GPUI switches on in shared crates, as it is
+      # for Android.
+      - name: Run the core's tests on their own
+        run: cargo test --package crustyfin-core --locked
+
+  android:
+    name: Android
+    uses: ./.github/workflows/android.yml

@@ -1,0 +1,696 @@
+//! Playing a title: which file, how it gets here, what its server is told, and what comes next.
+
+use std::sync::{Mutex, MutexGuard};
+
+use anyhow::{Context as _, ensure};
+
+use super::{Epoch, ItemRef, LibraryStore, State, TitleAt};
+use crate::chapters::{self, Chapter};
+use crate::cues::{Cues, Moment};
+use crate::federation;
+use crate::i18n::tr;
+use crate::library::{PoolView, TrackOverrides, UserChange, playback_selection, send_changes};
+use crate::models::{
+    FederatedItemRef, JellyfinSession, MediaItem, MediaSourceItem, SourceKey, TrickplayInfo,
+    matching_source, next_episode_after,
+};
+use crate::playback::{
+    DeviceCaps, NotConverted, StreamRequest, SubtitleDelivery, VideoStream, choose_stream,
+    playback_info_body,
+};
+use crate::reporter::{
+    PlayMethod, PlaybackReportMeta, PlaybackSessionReporter, Rebind, ReporterPolicy,
+    effective_playback_stop_secs,
+};
+
+/// About the width a seek preview is shown at.
+const PREVIEW_WIDTH: u32 = 320;
+/// Resume points before this are the beginning.
+const MIN_RESUME_SECS: i64 = 5;
+
+/// What was chosen on a title's page.
+#[derive(Debug, Clone)]
+pub struct PlayRequest {
+    pub item: ItemRef,
+    pub source: Option<SourceKey>,
+    /// The [`LibraryStore::generation`] the page was drawn under.
+    pub generation: u64,
+    /// Ignore the resume point.
+    pub from_start: bool,
+}
+
+/// Which tracks to play, by index. No subtitle: they are off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrackPick {
+    pub audio: Option<i32>,
+    pub subtitle: Option<i32>,
+    /// Have the server draw the subtitles into the picture even if the player could show them.
+    pub burn_in: bool,
+}
+
+/// The file a title plays from, and where it begins.
+pub(super) struct Choice {
+    /// The title with all its copies.
+    pub card: MediaItem,
+    /// The copy to play, with its server's ids.
+    pub item: MediaItem,
+    pub server_id: String,
+    pub session: JellyfinSession,
+    pub source: MediaSourceItem,
+    pub start_secs: f64,
+}
+
+/// One title being played. It lives until [`Self::stop`].
+pub struct Playback {
+    pub(super) store: LibraryStore,
+    pub(super) generation: u64,
+    /// The copy being played, with its server's ids, and the title with all its copies.
+    pub(super) item: MediaItem,
+    pub(super) card: MediaItem,
+    pub(super) server_id: String,
+    session: JellyfinSession,
+    pub(super) source: MediaSourceItem,
+    caps: DeviceCaps,
+    start_secs: f64,
+    reporter: PlaybackSessionReporter,
+    now: Mutex<Now>,
+    cues: Mutex<Cues>,
+    next: Mutex<Option<MediaItem>>,
+    chapters: Mutex<Vec<Chapter>>,
+    without_subtitle: bool,
+}
+
+struct Now {
+    stream: VideoStream,
+    burn_in: bool,
+    /// The file itself didn't play here, so it isn't tried again.
+    convert: bool,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl LibraryStore {
+    /// Get a title ready to play. A show plays the episode to go on with.
+    pub async fn play(&self, request: &PlayRequest, caps: DeviceCaps) -> anyhow::Result<Playback> {
+        let pool = self.pool_at(request.generation)?;
+        let choice = self.choose(request, &pool).await?;
+        let tracks = TrackOverrides::default();
+        self.open(choice, request.generation, tracks, caps).await
+    }
+
+    /// Which file to play of a title, among the servers in `pool`. A show becomes the episode to
+    /// go on with.
+    pub(super) async fn choose(
+        &self,
+        request: &PlayRequest,
+        pool: &PoolView,
+    ) -> anyhow::Result<Choice> {
+        let (card, usual) = {
+            let st = self.lock();
+            let card = st
+                .find(&request.item)
+                .context(tr("Open this title again"))?;
+            let card = st.full_card(card);
+            let reachable = |server: Option<&str>| pool.get(server).is_some();
+            let usual = super::items::source_to_offer(card, &request.item, reachable);
+            (card.clone(), usual)
+        };
+        let is_show = card
+            .media_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("Series"));
+        let card = if is_show {
+            pool.next_in_series(&self.0.jf, &card).await?
+        } else {
+            card
+        };
+        let source = request.source.as_ref().or(usual.as_ref());
+        let source = source.filter(|_| !is_show);
+        ensure!(
+            request.generation == self.generation(),
+            super::another_profile()
+        );
+        let card = self.with_file(card, pool).await?;
+        let mut choice = self.choose_file(card, source, pool)?;
+        if request.from_start {
+            choice.start_secs = 0.0;
+        }
+        Ok(choice)
+    }
+
+    /// `card` with a file on a server of `pool`. "Best quality only" leaves out the files of the
+    /// other copies.
+    pub(super) async fn with_file(
+        &self,
+        card: MediaItem,
+        pool: &PoolView,
+    ) -> anyhow::Result<MediaItem> {
+        let mut files = card.media_sources.iter().flatten();
+        let usual = card.origin_server_id.as_deref();
+        if files.any(|s| pool.get(s.origin_server_id.as_deref().or(usual)).is_some()) {
+            return Ok(card);
+        }
+        let Some((tag, session, item_id)) = pool.copies(&card).into_iter().next() else {
+            return Ok(card);
+        };
+        let title = TitleAt {
+            server_id: tag.server_id.clone(),
+            item_id,
+            start_secs: 0.0,
+            source_id: None,
+            audio: None,
+            subtitle: None,
+        };
+        let mut copy = title.fetch(&self.0.jf, &tag, &session).await?.item;
+        copy.merged_origins = card.merged_origins;
+        // It goes on where the title was left, on whichever server that was.
+        let left_at = card.playback_position_seconds;
+        copy.update_copy(&tag.server_id, &title.item_id, |copy| {
+            copy.progress = left_at
+        });
+        Ok(copy)
+    }
+
+    /// The file to play of a film or an episode, from where it was left.
+    pub(super) fn choose_file(
+        &self,
+        card: MediaItem,
+        source: Option<&SourceKey>,
+        pool: &PoolView,
+    ) -> anyhow::Result<Choice> {
+        let copy = super::items::copy_among(pool, &card, source)?;
+        let (item, session) = (copy.item, copy.session);
+        let source = copy
+            .source
+            .and_then(|key| {
+                item.media_sources
+                    .iter()
+                    .flatten()
+                    .find(|s| s.matches(&key))
+            })
+            .context(tr("There is no file to play"))?
+            .clone();
+        let resume = item
+            .playback_position_seconds
+            .filter(|&s| s > MIN_RESUME_SECS);
+        let server_id = match &item.origin_server_id {
+            Some(id) => id.clone(),
+            None => self.lock().primary_id.clone(),
+        };
+        Ok(Choice {
+            card,
+            item,
+            server_id,
+            session,
+            source,
+            start_secs: resume.unwrap_or(0) as f64,
+        })
+    }
+
+    /// Ask the server how the player gets `choice`.
+    pub(super) async fn open(
+        &self,
+        choice: Choice,
+        generation: u64,
+        tracks: TrackOverrides,
+        caps: DeviceCaps,
+    ) -> anyhow::Result<Playback> {
+        let Choice {
+            card,
+            item,
+            server_id,
+            session,
+            source,
+            start_secs,
+        } = choice;
+        let prefs = self.media_prefs();
+        let choice = playback_selection(&item, &source.media_streams, &prefs, tracks);
+        let mut request = StreamRequest {
+            media_source_id: source.id.clone(),
+            audio: choice.audio,
+            subtitle: choice.subtitle,
+            start_secs,
+            burn_in: false,
+            convert: false,
+        };
+        let mut stream = self
+            .negotiate(generation, &server_id, &session, &item.id, &request, &caps)
+            .await;
+        // Some subtitles only the server can draw. Without them the film may still play.
+        let without_subtitle =
+            request.subtitle.is_some() && matches!(&stream, Err(err) if err.is::<NotConverted>());
+        if without_subtitle {
+            request.subtitle = None;
+            stream = self
+                .negotiate(generation, &server_id, &session, &item.id, &request, &caps)
+                .await;
+        }
+        let stream = stream?;
+        let meta = PlaybackReportMeta {
+            play_session_id: stream.play_session_id.clone(),
+            play_method: stream.method,
+            audio_stream_index: stream.audio,
+            subtitle_stream_index: Some(stream.subtitle.unwrap_or(-1)),
+            policy: ReporterPolicy::FirstFrame,
+            ..PlaybackReportMeta::new(&item.id, Some(source.id.clone()))
+        };
+        let reporter = PlaybackSessionReporter::spawn_watched(
+            self.0.jf.clone(),
+            session.server_url.clone(),
+            session.token.clone(),
+            meta,
+            start_secs,
+            crate::tokio_rt::runtime().handle().clone(),
+            Some((server_id.clone(), self.sink(generation))),
+        );
+        let mut cues = Cues::default();
+        cues.auto_skip = prefs.auto_skip_intros_for(item.series_id.as_deref());
+        cues.auto_play = prefs.auto_play_next;
+        Ok(Playback {
+            store: self.clone(),
+            generation,
+            card,
+            server_id,
+            session,
+            source,
+            caps,
+            start_secs,
+            reporter,
+            now: Mutex::new(Now {
+                stream,
+                burn_in: false,
+                convert: false,
+            }),
+            cues: Mutex::new(cues),
+            next: Mutex::default(),
+            chapters: Mutex::default(),
+            without_subtitle,
+            item,
+        })
+    }
+
+    async fn negotiate(
+        &self,
+        generation: u64,
+        server_id: &str,
+        session: &JellyfinSession,
+        item_id: &str,
+        request: &StreamRequest,
+        caps: &DeviceCaps,
+    ) -> anyhow::Result<VideoStream> {
+        let (url, token) = (&session.server_url, &session.token);
+        let body = playback_info_body(&session.user_id, request, caps);
+        let answer = self
+            .0
+            .jf
+            .playback_info(url, item_id, &body, token)
+            .await
+            .inspect_err(|err| self.sink(generation).report(server_id, err))?;
+        ensure!(generation == self.generation(), super::another_profile());
+        choose_stream(url, item_id, request, &answer)
+    }
+
+    /// Ask one server again for the rows that change with watching.
+    pub(super) async fn reload_watching(&self, server_id: &str, at: Epoch) {
+        let target = {
+            let st = self.lock();
+            st.member(server_id).map(|m| st.target(m))
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let s = &target.session;
+        let (url, uid, token) = (&s.server_url, &s.user_id, &s.token);
+        let jf = &self.0.jf;
+        let (watching, next_up) = tokio::join!(
+            jf.fetch_continue_watching(url, uid, token),
+            jf.fetch_next_up(url, uid, token, target.next_up_limit, None),
+        );
+        let errors = [watching.as_ref().err(), next_up.as_ref().err()];
+        self.note_errors(server_id, at.generation, errors.into_iter().flatten());
+        let tagged = |list: anyhow::Result<Vec<MediaItem>>| {
+            list.map(|mut items| {
+                federation::tag_items(&mut items, &target.tag);
+                items
+            })
+        };
+        let (watching, next_up) = (tagged(watching), tagged(next_up));
+        self.update_at(at, |st, events| {
+            self.watching_arrived(st, server_id, watching, next_up);
+            self.rebuild(st, events);
+        });
+    }
+}
+
+impl State {
+    /// The show an episode belongs to, on every server that has it.
+    fn series_origins(&self, episode: &MediaItem) -> Option<Vec<FederatedItemRef>> {
+        let series_id = episode.series_id.clone().filter(|s| !s.is_empty())?;
+        let server = episode.origin_server_id.as_deref();
+        let known = self
+            .pages
+            .iter()
+            .rev()
+            .map(|p| &p.item)
+            .chain(&self.lib.shows)
+            .chain(self.tabs.values().flatten())
+            .find(|m| m.has_origin(server, &series_id) && !m.merged_origins.is_empty());
+        Some(match known {
+            Some(show) => show.merged_origins.clone(),
+            None => vec![FederatedItemRef {
+                user_id: episode.origin_user_id.clone(),
+                state: Default::default(),
+                server_id: server.unwrap_or(&self.primary_id).to_owned(),
+                server_name: episode.origin_server_name.clone().unwrap_or_default(),
+                item_id: series_id.clone(),
+                series_id: Some(series_id),
+                season_id: None,
+            }],
+        })
+    }
+}
+
+impl Playback {
+    pub fn item(&self) -> &MediaItem {
+        &self.item
+    }
+
+    /// The file being played, with its tracks.
+    pub fn source(&self) -> &MediaSourceItem {
+        &self.source
+    }
+
+    /// The subtitles the settings ask for were left out, because the server would have to draw
+    /// them and doesn't.
+    pub fn without_subtitle(&self) -> bool {
+        self.without_subtitle
+    }
+
+    /// Where to begin.
+    pub fn start_secs(&self) -> f64 {
+        self.start_secs
+    }
+
+    pub fn stream(&self) -> VideoStream {
+        locked(&self.now).stream.clone()
+    }
+
+    /// The tracks being played.
+    pub fn tracks(&self) -> TrackPick {
+        let now = locked(&self.now);
+        TrackPick {
+            audio: now.stream.audio,
+            subtitle: now.stream.subtitle,
+            burn_in: now.burn_in,
+        }
+    }
+
+    /// Change tracks. The player can switch subtitles by itself, and is then told so at once.
+    /// Otherwise the server is asked for another stream: play it from the same position when its
+    /// address differs from the one playing.
+    pub async fn pick(&self, pick: TrackPick, position_secs: f64) -> anyhow::Result<VideoStream> {
+        {
+            let mut now = locked(&self.now);
+            let by_player = |index: Option<i32>, burn_in: bool| {
+                let way = |i| now.stream.subtitles.iter().find(|(index, _)| *index == i);
+                !burn_in
+                    && index.is_none_or(|i| {
+                        way(i).is_some_and(|(_, d)| *d != SubtitleDelivery::BurnedIn)
+                    })
+            };
+            if pick.audio == now.stream.audio
+                && by_player(now.stream.subtitle, now.burn_in)
+                && by_player(pick.subtitle, pick.burn_in)
+            {
+                now.stream.subtitle = pick.subtitle;
+                self.reporter
+                    .tracks_changed(pick.audio, Some(pick.subtitle.unwrap_or(-1)));
+                return Ok(now.stream.clone());
+            }
+        }
+        let convert = locked(&self.now).convert;
+        self.ask_again(pick, convert, position_secs).await
+    }
+
+    /// The file didn't play here. Returns a stream the server converts, or `None` when that is
+    /// what failed.
+    pub async fn convert(&self, position_secs: f64) -> anyhow::Result<Option<VideoStream>> {
+        let pick = self.tracks();
+        if self.stream().method == PlayMethod::Transcode {
+            return Ok(None);
+        }
+        self.ask_again(pick, true, position_secs).await.map(Some)
+    }
+
+    async fn ask_again(
+        &self,
+        pick: TrackPick,
+        convert: bool,
+        position_secs: f64,
+    ) -> anyhow::Result<VideoStream> {
+        let request = StreamRequest {
+            media_source_id: self.source.id.clone(),
+            audio: pick.audio,
+            subtitle: pick.subtitle,
+            start_secs: position_secs,
+            burn_in: pick.burn_in,
+            convert,
+        };
+        let stream = self
+            .store
+            .negotiate(
+                self.generation,
+                &self.server_id,
+                &self.session,
+                &self.item.id,
+                &request,
+                &self.caps,
+            )
+            .await?;
+        self.reporter.rebind(Rebind {
+            play_session_id: stream.play_session_id.clone(),
+            play_method: stream.method,
+            audio_stream_index: stream.audio,
+            subtitle_stream_index: Some(stream.subtitle.unwrap_or(-1)),
+        });
+        *locked(&self.now) = Now {
+            stream: stream.clone(),
+            burn_in: pick.burn_in,
+            convert,
+        };
+        Ok(stream)
+    }
+
+    /// The first picture is on screen.
+    pub fn started(&self, position_secs: f64, paused: bool) {
+        self.reporter.report_start(position_secs, paused);
+    }
+
+    pub fn progress(&self, position_secs: f64, paused: bool, event: &'static str) {
+        self.reporter.report_progress(position_secs, paused, event);
+    }
+
+    /// How loud it is, 0 to 100, when known. The next report says so.
+    pub fn sound(&self, volume: Option<f64>, muted: bool) {
+        self.reporter.sound_changed(volume, muted);
+    }
+
+    /// Playback is over: tell the server, and bring what the app shows up to date.
+    pub async fn stop(&self, position_secs: f64, duration_secs: f64, ended: bool, failed: bool) {
+        let seen = self.reporter.is_started();
+        let duration = if duration_secs > 0.0 {
+            duration_secs
+        } else {
+            self.item.total_duration_seconds.unwrap_or(0) as f64
+        };
+        let pos =
+            effective_playback_stop_secs(position_secs, duration, seen, ended, self.start_secs);
+        let Some(stopped) = self.reporter.stop_with(pos, failed) else {
+            return;
+        };
+        if !seen {
+            stopped.await;
+            return;
+        }
+        let completed = ended || (duration > 60.0 && pos >= duration * 0.90);
+        let (server, id) = (&self.server_id, &self.item.id);
+        let at = self.store.update_for(self.generation, |st, events| {
+            st.apply(server, id, UserChange::Progress(pos.round() as i64), events);
+            if completed {
+                st.apply(server, id, UserChange::Watched(true), events);
+            }
+            st.epoch()
+        });
+        stopped.await;
+        let Some(at) = at else {
+            return;
+        };
+        if completed {
+            self.mark_other_copies().await;
+        }
+        self.store.reload_watching(server, at).await;
+    }
+
+    /// The server marks the copy it played as watched. The others follow, as the profile's
+    /// settings say.
+    async fn mark_other_copies(&self) {
+        let (pool, generation) = self.store.pool();
+        let targets = {
+            let st = self.store.lock();
+            // Another profile may have signed in since. These would be its copies.
+            if generation != self.generation || st.generation != self.generation {
+                return;
+            }
+            let cross_server = st.members.len() > 1 && st.links.sync_watched;
+            let card = st.full_card(&self.card);
+            pool.write_targets(card, &self.server_id, &self.item.id, cross_server, true)
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let change = UserChange::Watched(true);
+        let sink = self.store.sink(self.generation);
+        let results = send_changes(self.store.0.jf.clone(), targets, change, Some(&sink)).await;
+        self.store.update_for(self.generation, |st, events| {
+            for (server, id, ok) in results {
+                if ok {
+                    st.apply(&server, &id, change, events);
+                }
+            }
+        });
+    }
+
+    /// Load the chapters and the parts to skip.
+    pub async fn load_chapters(&self) {
+        let jf = &self.store.0.jf;
+        let (url, token) = (&self.session.server_url, &self.session.token);
+        let (segments, chapters) = tokio::join!(
+            jf.fetch_media_segments(url, &self.item.id, token),
+            jf.fetch_chapters(url, &self.session.user_id, &self.source.id, token),
+        );
+        let mut segments = noted(segments, "the parts to skip").unwrap_or_default();
+        let (chapters, duration) = noted(chapters, "the chapters").unwrap_or_default();
+        if self.item.series_id.is_some() {
+            // Another copy of the episode can be longer or shorter.
+            let duration =
+                duration.unwrap_or(self.item.total_duration_seconds.unwrap_or(0) as f64);
+            chapters::add_skips(&mut segments, &chapters, duration);
+        }
+        *locked(&self.chapters) = chapters;
+        locked(&self.cues).know(segments);
+    }
+
+    /// Load the next episode. Returns the pictures for seeking, if the server has them.
+    pub async fn load_extras(&self) -> Option<TrickplayInfo> {
+        let jf = &self.store.0.jf;
+        let (url, token) = (&self.session.server_url, &self.session.token);
+        let (id, source) = (&self.item.id, Some(self.source.id.as_str()));
+        let user = &self.session.user_id;
+        let next = async {
+            let next = noted(self.find_next().await, "the next episode").flatten();
+            locked(&self.cues).has_next = next.is_some();
+            *locked(&self.next) = next;
+        };
+        let pictures = jf.fetch_trickplay_info(url, user, id, source, PREVIEW_WIDTH, token);
+        let (_, pictures) = tokio::join!(next, pictures);
+        noted(pictures, "the seek pictures").flatten()
+    }
+
+    /// The address of one sheet of seek pictures.
+    pub fn picture_sheet_url(&self, pictures: &TrickplayInfo, sheet: u32) -> String {
+        let base = crate::normalizer::normalize_server_url(&self.session.server_url);
+        let id = crate::normalizer::encode_path_segment(&self.item.id);
+        let source = crate::normalizer::encode_path_segment(&self.source.id);
+        let width = pictures.width;
+        format!("{base}/Videos/{id}/Trickplay/{width}/{sheet}.jpg?MediaSourceId={source}")
+    }
+
+    async fn find_next(&self) -> anyhow::Result<Option<MediaItem>> {
+        let (pool, _) = self.store.pool();
+        let Some(show) = self.store.lock().series_origins(&self.item) else {
+            return Ok(None);
+        };
+        let jf = &self.store.0.jf;
+        let seasons = pool.fetch_merged_seasons(jf, &show).await;
+        let season = self.item.season_id.as_deref().and_then(|id| {
+            let key = crate::models::SeasonItem::key_for(self.item.origin_server_id.as_deref(), id);
+            seasons.iter().position(|s| s.contains_key(&key))
+        });
+        let number = self.item.season_number;
+        let Some(season) =
+            season.or_else(|| seasons.iter().position(|s| Some(s.season_number) == number))
+        else {
+            return Ok(None);
+        };
+        let episodes = |i: usize| {
+            let origins = seasons.get(i).map(federation::season_origins);
+            let (pool, show) = (&pool, &show);
+            async move {
+                match origins {
+                    Some(origins) => pool.fetch_merged_episodes(jf, &origins, show).await,
+                    None => Ok(Vec::new()),
+                }
+            }
+        };
+        let (server, id) = (self.item.origin_server_id.as_deref(), &self.item.id);
+        let current = episodes(season).await?;
+        if let Some(next) = next_episode_after(server, id, &current, None) {
+            return Ok(Some(next.clone()));
+        }
+        let following = episodes(season + 1).await?;
+        Ok(next_episode_after(server, id, &current, Some(&following)).cloned())
+    }
+
+    /// The chapters, once [`Self::load_chapters`] found them.
+    pub fn chapters(&self) -> Vec<Chapter> {
+        locked(&self.chapters).clone()
+    }
+
+    /// The episode after this one, once [`Self::load_extras`] found it.
+    pub fn next(&self) -> Option<MediaItem> {
+        locked(&self.next).clone()
+    }
+
+    /// Get the next episode ready, in the version being watched when it has that too.
+    pub async fn play_next(&self) -> anyhow::Result<Playback> {
+        let next = self.next().context(tr("There is no next episode"))?;
+        let same = matching_source(
+            &self.source,
+            next.media_sources.as_deref().unwrap_or_default(),
+        );
+        let same = same.map(|s| s.key());
+        let pool = self.store.pool_at(self.generation)?;
+        let choice = self.store.choose_file(next, same.as_ref(), &pool)?;
+        let (tracks, caps) = (TrackOverrides::default(), self.caps.clone());
+        self.store.open(choice, self.generation, tracks, caps).await
+    }
+
+    /// What to show and do at `position_secs`. Ask a few times a second.
+    pub fn moment(&self, position_secs: f64, duration_secs: f64, may_move: bool) -> Moment {
+        locked(&self.cues).at(position_secs, duration_secs, may_move)
+    }
+
+    /// The viewer went here, other than by skipping a part.
+    pub fn went_to(&self, position_secs: f64) {
+        locked(&self.cues).went_to(position_secs);
+    }
+
+    /// Don't go on to the next episode.
+    pub fn stay(&self) {
+        locked(&self.cues).stay = true;
+    }
+
+    /// Whether the end of this one starts the next episode.
+    pub fn goes_on(&self) -> bool {
+        locked(&self.cues).goes_on()
+    }
+}
+
+/// The player works without these, so a failure is only logged.
+fn noted<T>(result: anyhow::Result<T>, what: &str) -> Option<T> {
+    result
+        .inspect_err(|err| log::warn!("Couldn't load {what}: {err:#}"))
+        .ok()
+}

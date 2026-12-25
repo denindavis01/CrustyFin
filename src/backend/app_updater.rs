@@ -922,6 +922,61 @@ mod tests {
     }
 
     #[test]
+    fn a_release_with_android_apps_still_updates_the_desktop() {
+        // Every file of a release, in the order GitHub lists them.
+        let base = "https://github.com/denindavis01/CrustyFin/releases";
+        let names = [
+            "CrustyFin-99.0.0-android-arm64-v8a.apk",
+            "CrustyFin-99.0.0-android-armeabi-v7a.apk",
+            "CrustyFin-99.0.0-android-universal.apk",
+            "CrustyFin-linux-x86_64.tar.gz",
+            "CrustyFin-macos-arm64.app.zip",
+            "CrustyFin-macos-arm64.dmg",
+            "CrustyFin-macos-x64.app.zip",
+            "CrustyFin-macos-x64.dmg",
+            "CrustyFin-windows-x86_64.zip",
+            "CrustyFin-x86_64.AppImage",
+            "CrustyFin.exe",
+            "SHA256SUMS.txt",
+        ];
+        let assets: Vec<_> = names
+            .iter()
+            .map(|name| {
+                serde_json::json!({
+                    "name": name,
+                    "browser_download_url": format!("{base}/download/v99.0.0/{name}"),
+                    "size": 1000,
+                })
+            })
+            .collect();
+        let release: GhReleaseResponse = serde_json::from_value(serde_json::json!({
+            "tag_name": "v99.0.0",
+            "html_url": format!("{base}/tag/v99.0.0"),
+            "published_at": "2026-12-22T00:00:00Z",
+            "assets": assets,
+        }))
+        .unwrap();
+
+        assert_eq!(
+            select_linux_x86_64_asset(&release.assets, None).map(|a| a.name.as_str()),
+            Some("CrustyFin-linux-x86_64.tar.gz")
+        );
+        let info = app_update_from_release(release, "1.0.0");
+        assert!(info.update_available);
+        assert!(info.checksum_asset_url.is_some_and(|url| url.ends_with("/SHA256SUMS.txt")));
+        let picked = info.asset_name.unwrap_or_default();
+        assert!(!picked.contains("android"), "{picked}");
+        #[cfg(target_os = "windows")]
+        assert_eq!(picked, "CrustyFin.exe");
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(picked, "CrustyFin-macos-arm64.app.zip");
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        assert_eq!(picked, "CrustyFin-macos-x64.app.zip");
+        #[cfg(target_os = "linux")]
+        assert!(picked.starts_with("CrustyFin-linux-") || picked.ends_with(".AppImage"), "{picked}");
+    }
+
+    #[test]
     fn linux_x86_64_prefers_appimage_only_when_appimage_env_is_non_empty() {
         use std::ffi::OsStr;
 

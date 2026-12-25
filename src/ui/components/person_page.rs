@@ -1,7 +1,7 @@
 //! A person's page, opened from a title's credits: their photo, birth date and bio, then every
 //! movie and show they worked on across the connected servers.
 
-use crate::i18n::{Language, language, tr, trf};
+use crate::i18n::{tr, trf};
 use gpui::{AnyElement, Entity, IntoElement, SharedString, div, prelude::*, px};
 
 use crate::backend::models::MediaItem;
@@ -10,31 +10,6 @@ use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{AmbientPagePalette, DisplayMetrics, colors, radii};
 use crate::ui::widgets::cover_image::cover_img;
 use crate::ui::widgets::media_card::render_poster_card_scaled;
-
-const MONTHS: [&str; 12] = [
-    "January", "February", "March", "April", "May", "June", "July", "August", "September",
-    "October", "November", "December",
-];
-
-/// "12 March 1970" from a Jellyfin date ("1970-03-12T00:00:00.0000000Z"); `None` when the date
-/// isn't one.
-pub fn long_date(raw: Option<&str>) -> Option<String> {
-    let s = raw?.trim();
-    let (y, rest) = s.split_once('-')?;
-    let (m, rest) = rest.split_once('-')?;
-    let d = rest.get(..2)?;
-    let (y, m, d): (i32, usize, u32) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
-    // Jellyfin writes 0001-01-01 for "unknown".
-    if y <= 1 || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let month = tr(MONTHS[m - 1]);
-    Some(if language() == Language::BrazilianPortuguese {
-        format!("{d} de {month} de {y}")
-    } else {
-        format!("{d} {month} {y}")
-    })
-}
 
 fn initials(name: &str) -> String {
     name.split_whitespace()
@@ -47,19 +22,7 @@ fn initials(name: &str) -> String {
 fn header(person: &MediaItem, metrics: &DisplayMetrics, ambient: &AmbientPagePalette) -> AnyElement {
     let photo_w = metrics.s(190.);
     let photo_h = (photo_w * 1.5).round();
-    let born = long_date(person.premiere_date.as_deref());
-    let place = person
-        .production_locations
-        .as_ref()
-        .and_then(|l| l.first())
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty());
-    let born_line = match (born, place) {
-        (Some(d), Some(p)) => Some(trf("Born {} in {}", &[&d, &p])),
-        (Some(d), None) => Some(trf("Born {}", &[&d])),
-        (None, Some(p)) => Some(trf("Born in {}", &[&p])),
-        (None, None) => None,
-    };
+    let born_line = crate::backend::credits::born_line(person);
     let name_initials = initials(&person.title);
 
     div()
@@ -250,23 +213,4 @@ pub fn render_person_page(
                 .child(body),
         )
         .into_any_element()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::long_date;
-
-    #[test]
-    fn birth_dates_read_as_words_and_unknown_ones_are_left_out() {
-        assert_eq!(
-            long_date(Some("1970-03-12T00:00:00.0000000Z")).as_deref(),
-            Some("12 March 1970")
-        );
-        assert_eq!(long_date(Some("1985-11-05")).as_deref(), Some("5 November 1985"));
-        assert_eq!(long_date(Some("0001-01-01T00:00:00.0000000Z")), None);
-        assert_eq!(long_date(Some("soon")), None);
-        assert_eq!(long_date(None), None);
-        crate::i18n::set_test_language(crate::i18n::Language::BrazilianPortuguese);
-        assert_eq!(long_date(Some("1970-03-12")).as_deref(), Some("12 de março de 1970"));
-    }
 }

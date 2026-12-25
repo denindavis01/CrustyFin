@@ -1,0 +1,68 @@
+{
+  "both: default": {
+    "item": {
+      "all_fields": "b5dd94bb5f563b4d",
+      "items": [
+        "srv-b/b-m12 Movie 04 [srv-a/a-m12 srv-b/b-m12]"
+      ]
+    },
+    "sources": [
+      "src-b-12"
+    ],
+    "token": "tok-b",
+    "url": "http://b.example.test"
+  },
+  "both: src-a-12": {
+    "item": {
+      "all_fields": "95d4fad2eebf3fb3",
+      "items": [
+        "srv-a/a-m12 Movie 04 [srv-a/a-m12 srv-b/b-m12]"
+      ]
+    },
+    "sources": [
+      "src-a-12"
+    ],
+    "token": "tok-a",
+    "url": "http://a.example.test"
+  },
+  "both: src-b-12": {
+    "item": {
+      "all_fields": "b5dd94bb5f563b4d",
+      "items": [
+        "srv-b/b-m12 Movie 04 [srv-a/a-m12 srv-b/b-m12]"
+      ]
+    },
+    "sources": [
+      "src-b-12"
+    ],
+    "token": "tok-b",
+    "url": "http://b.example.test"
+  },
+  "only b: default": {
+    "item": {
+      "all_fields": "b5dd94bb5f563b4d",
+      "items": [
+        "srv-b/b-m12 Movie 04 [srv-a/a-m12 srv-b/b-m12]"
+      ]
+    },
+    "sources": [
+      "src-b-12"
+    ],
+    "token": "tok-b",
+    "url": "http://b.example.test"
+  },
+  "only b: src-a-12": null,
+  "only b: src-b-12": {
+    "item": {
+      "all_fields": "b5dd94bb5f563b4d",
+      "items": [
+        "srv-b/b-m12 Movie 04 [srv-a/a-m12 srv-b/b-m12]"
+      ]
+    },
+    "sources": [
+      "src-b-12"
+    ],
+    "token": "tok-b",
+    "url": "http://b.example.test"
+  }
+}

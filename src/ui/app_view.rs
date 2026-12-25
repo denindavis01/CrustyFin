@@ -1038,7 +1038,9 @@ impl Render for CrustyFinApp {
         let nav_alpha = transitions::get_or_init("top-nav-alpha", desired_nav_alpha);
 
         let auth_failed = state.session_auth_failed;
-        let toast = state.toast.clone();
+        // The news waits until the video is over.
+        let news = || state.remote_news().filter(|_| state.active_inbuilt_player.is_none());
+        let toast = state.toast.clone().or_else(news);
         let ctx_menu = state.context_menu.clone();
         let txt_menu = state.text_input_menu.clone();
         let inbuilt_player = state.active_inbuilt_player.clone();
@@ -1739,6 +1741,7 @@ impl Render for CrustyFinApp {
                                         cx.stop_propagation();
                                         st_action.update(cx, |s, cx| match action {
                                             ToastAction::UndoRemoval(id) => s.undo_row_removal(id, cx),
+                                            ToastAction::CloseRemoteNews => s.close_remote_news(cx),
                                         });
                                     })
                                     .child(action.label()),

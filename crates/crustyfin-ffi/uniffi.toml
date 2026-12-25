@@ -1,0 +1,5 @@
+[bindings.kotlin]
+package_name = "io.github.denindavis01.crustyfin.core"
+android = true
+# Otherwise it calls Reference.reachabilityFence, which came with Android 9.
+java_8_compatible = true

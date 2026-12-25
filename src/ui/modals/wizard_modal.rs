@@ -902,6 +902,7 @@ impl StartupWizardModal {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.manual_mode = !this.manual_mode;
                                     this.selected_user = None;
+                                    this.manual_pass_input.update(cx, |i, cx| i.clear(cx));
                                     this.auth_error = None;
                                     cx.notify();
                                 }))

@@ -78,6 +78,13 @@ mod tests {
     }
 
     #[test]
+    fn embeds_password_visibility_icons() {
+        for name in [IconName::Eye, IconName::EyeOff] {
+            assert!(EmbeddedAssets::get(name.asset_path()).is_some(), "{name:?}");
+        }
+    }
+
+    #[test]
     fn embeds_window_control_icons() {
         for name in [
             IconName::WindowMinimize,

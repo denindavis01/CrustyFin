@@ -1,0 +1,912 @@
+//! The store against two fake servers that share a film: staged loading, servers going away and
+//! coming back, expired sign-ins, switching profiles, and changes to titles.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, mpsc};
+
+use super::*;
+use crate::library::{HomeRow, UserChange};
+use crate::playback::DeviceCaps;
+
+#[path = "play_tests.rs"]
+mod play;
+#[path = "remote_tests.rs"]
+mod remote;
+
+#[derive(Clone)]
+enum Rule {
+    Status(&'static str),
+    /// Answer once this is notified.
+    Hold(Arc<Notify>),
+    /// Close the connection, as a server that is down does.
+    Drop,
+}
+
+type Reaction = Box<dyn FnMut(&str, &mut Value) + Send>;
+
+/// Jellyfin as the store sees it. Server "a" has the ids `a-…`, accepts `tok-a` from the user
+/// `u-a`, and so on.
+struct Fake {
+    key: &'static str,
+    url: String,
+    /// "METHOD path" of each request.
+    seen: Mutex<Vec<String>>,
+    /// The same with the JSON sent, for those that have some.
+    bodies: Mutex<Vec<(String, Value)>>,
+    /// Files are never played as they are.
+    convert: AtomicBool,
+    /// It would have to draw every subtitle, and never does.
+    no_drawing: AtomicBool,
+    /// The first rule whose text a request's "METHOD path" contains applies.
+    rules: Mutex<Vec<(String, Rule)>>,
+    /// The devices it lists.
+    sessions: Mutex<Value>,
+    /// What those do when they are sent something. It is given the path.
+    reacts: Mutex<Option<Reaction>>,
+    movies: Vec<Value>,
+}
+
+fn movie(id: &str, name: &str, tmdb: &str) -> Value {
+    json!({
+        "Id": id, "Name": name, "Type": "Movie", "ProviderIds": { "Tmdb": tmdb },
+        "BackdropImageTags": ["b"], "ProductionYear": 2016,
+        "UserData": { "PlaybackPositionTicks": 0, "Played": false, "IsFavorite": false },
+        "MediaSources": [{ "Id": format!("src-{id}"), "Name": "1080p", "Container": "mkv", "MediaStreams": [
+            { "Type": "Subtitle", "Index": 0, "Codec": "subrip", "Language": "eng", "IsExternal": true },
+            { "Type": "Audio", "Index": 1, "Codec": "aac", "Language": "eng" },
+            { "Type": "Audio", "Index": 2, "Codec": "aac", "Language": "jpn" },
+            { "Type": "Subtitle", "Index": 3, "Codec": "ass", "Language": "jpn" },
+            { "Type": "Video", "Index": 4, "Height": 1080, "Width": 1920 }
+        ] }],
+    })
+}
+
+/// A film both servers have, which only a person's page lists.
+fn short(key: &str) -> Value {
+    movie(&format!("{key}-short"), "The Short", "77")
+}
+
+fn episode(key: &str, season: i32, number: i32) -> Value {
+    let id = format!("{key}-s{season}e{number}");
+    let mut episode = movie(&id, &format!("Episode {number}"), "");
+    let own = json!({
+        "Type": "Episode", "ProviderIds": {}, "SeriesId": format!("{key}-show"), "SeriesName": "The Show",
+        "SeasonId": format!("{key}-s{season}"), "ParentIndexNumber": season, "IndexNumber": number, "RunTimeTicks": 72_000_000_000_i64,
+    });
+    episode
+        .as_object_mut()
+        .unwrap()
+        .extend(own.as_object().unwrap().clone());
+    episode
+}
+
+/// Whether the headers and the whole body are in: closing earlier resets the connection.
+fn whole_request(buf: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(buf).to_ascii_lowercase();
+    text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+        let length = head.lines().find_map(|l| l.strip_prefix("content-length:"));
+        body.len() >= length.map_or(0, |v| v.trim().parse().unwrap())
+    })
+}
+
+impl Fake {
+    /// A server with the film both have, plus `extra` of its own.
+    async fn start(key: &'static str, base: &str, extra: usize) -> Arc<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut movies = vec![movie(&format!("{key}-arrival"), "Arrival", "329865")];
+        movies.extend((0..extra).map(|n| {
+            movie(
+                &format!("{key}-{n}"),
+                &format!("Film {key} {n:04}"),
+                &format!("{key}{n}"),
+            )
+        }));
+        let fake = Arc::new(Self {
+            key,
+            url: format!("http://{}{base}", listener.local_addr().unwrap()),
+            seen: Mutex::default(),
+            bodies: Mutex::default(),
+            convert: AtomicBool::new(false),
+            no_drawing: AtomicBool::new(false),
+            rules: Mutex::default(),
+            sessions: Mutex::new(json!([])),
+            reacts: Mutex::default(),
+            movies,
+        });
+        let (server, base) = (fake.clone(), base.to_owned());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (server, base) = (server.clone(), base.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    while !whole_request(&buf) {
+                        if sock.read_buf(&mut buf).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&buf).to_string();
+                    let mut words = request.split_whitespace();
+                    let method = words.next().unwrap_or_default();
+                    let path = words.next().unwrap_or_default();
+                    let Some(path) = path.strip_prefix(&base) else {
+                        return;
+                    };
+                    let line = format!("{method} {path}");
+                    let sent = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                    if let Ok(sent) = serde_json::from_str(sent) {
+                        server.bodies.lock().unwrap().push((line.clone(), sent));
+                    }
+                    server.seen.lock().unwrap().push(line.clone());
+                    let rule = server.rule_for(&line);
+                    let (mut status, mut body) = server.answer(&request, path);
+                    match rule {
+                        Some(Rule::Drop) => return,
+                        Some(Rule::Status(s)) => (status, body) = (s, Value::Null),
+                        Some(Rule::Hold(gate)) => gate.notified().await,
+                        None => {}
+                    }
+                    let body = if body.is_null() {
+                        String::new()
+                    } else {
+                        body.to_string()
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all((head + &body).as_bytes()).await;
+                });
+            }
+        });
+        fake
+    }
+
+    fn rule_for(&self, line: &str) -> Option<Rule> {
+        let rules = self.rules.lock().unwrap();
+        rules
+            .iter()
+            .find(|(text, _)| line.contains(text.as_str()))
+            .map(|(_, rule)| rule.clone())
+    }
+
+    fn set(&self, rules: &[(&str, Rule)]) {
+        *self.rules.lock().unwrap() = rules
+            .iter()
+            .map(|(text, rule)| (text.to_string(), rule.clone()))
+            .collect();
+    }
+
+    fn saw(&self, text: &str) -> usize {
+        let seen = self.seen.lock().unwrap();
+        seen.iter().filter(|line| line.contains(text)).count()
+    }
+
+    fn answer(&self, request: &str, path: &str) -> (&'static str, Value) {
+        let key = self.key;
+        let (route, query) = path.split_once('?').unwrap_or((path, ""));
+        let user = json!({ "Id": format!("u-{key}"), "Name": "viewer" });
+        let sign_in = json!({ "AccessToken": format!("tok-{key}"), "ServerId": format!("jf-{key}"), "User": user });
+        let body = match route {
+            "/System/Info/Public" => {
+                json!({ "ServerName": format!("Server {key}"), "Version": "12.4.0", "Id": format!("jf-{key}") })
+            }
+            "/Users/AuthenticateByName" | "/Users/AuthenticateWithQuickConnect" => sign_in,
+            "/QuickConnect/Initiate" => json!({ "Code": "123456", "Secret": "s" }),
+            "/QuickConnect/Connect" => {
+                json!({ "Code": "123456", "Secret": "s", "Authenticated": true })
+            }
+            _ if !request.contains(&format!("Token=\"tok-{key}\"")) => {
+                return ("401 Unauthorized", Value::Null);
+            }
+            "/Users/Me" => user,
+            "/Sessions" => self.sessions.lock().unwrap().clone(),
+            "/Shows/NextUp" if query.contains(&format!("{key}-show")) => {
+                json!({ "Items": [episode(key, 1, 2)] })
+            }
+            "/Shows/NextUp" => json!({ "Items": [episode(key, 1, 4)] }),
+            _ if route.ends_with("/PlaybackInfo") => self.playback_info(request, route),
+            _ if route.starts_with("/Sessions/") || route == "/Videos/ActiveEncodings" => {
+                if let Some(react) = &mut *self.reacts.lock().unwrap() {
+                    react(path, &mut self.sessions.lock().unwrap());
+                }
+                return ("204 No Content", Value::Null);
+            }
+            _ if route == format!("/Shows/{key}-show/Seasons") => json!({ "Items": [
+                { "Id": format!("{key}-s1"), "Name": "Season 1", "IndexNumber": 1 },
+                { "Id": format!("{key}-s2"), "Name": "Season 2", "IndexNumber": 2 },
+            ] }),
+            _ if route == format!("/Shows/{key}-show/Episodes") => {
+                let second = query.contains(&format!("{key}-s2"));
+                let season = if second {
+                    vec![episode(key, 2, 1)]
+                } else {
+                    vec![episode(key, 1, 1), episode(key, 1, 2)]
+                };
+                json!({ "Items": season })
+            }
+            _ if route.starts_with("/MediaSegments/") => json!({ "Items": [
+                { "Type": "Intro", "StartTicks": 100_000_000, "EndTicks": 900_000_000 },
+            ] }),
+            "/Items" if query.contains("Fields=Chapters") => json!({ "Items": [{ "Chapters": [
+                { "Name": "Opening Credits", "StartPositionTicks": 0 },
+                { "Name": "Part 1", "StartPositionTicks": 900_000_000 },
+                { "Name": "Ending Credits", "StartPositionTicks": 65_000_000_000_i64 },
+            ] }] }),
+            "/Items" if query.contains("Fields=Trickplay") => {
+                let id = query
+                    .split('&')
+                    .find_map(|p| p.strip_prefix("ids="))
+                    .unwrap();
+                json!({ "Items": [{ "Id": id, "Trickplay": { format!("src-{id}"): { "320": {
+                    "Width": 320, "Height": 180, "TileWidth": 10, "TileHeight": 10, "ThumbnailCount": 250, "Interval": 10_000,
+                } } } }] })
+            }
+            _ => {
+                let path = route.trim_start_matches(&format!("/Users/u-{key}"));
+                match path {
+                    "/Views" => {
+                        json!({ "Items": [{ "Id": format!("{key}-movies"), "Name": "Movies", "CollectionType": "movies" }] })
+                    }
+                    "/Items/Resume" => {
+                        let mut film = self.movies[0].clone();
+                        film["UserData"]["PlaybackPositionTicks"] = json!(600 * 10_000_000_i64);
+                        json!({ "Items": [film] })
+                    }
+                    "/Items" if query.contains("IncludeItemTypes=Movie&SortBy=SortName") => {
+                        let get = |name: &str| {
+                            query
+                                .split('&')
+                                .find_map(|p| p.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+                        };
+                        let start: usize = get("StartIndex").unwrap_or(0);
+                        let limit = get("Limit").unwrap_or(usize::MAX);
+                        let page: Vec<_> = self.movies.iter().skip(start).take(limit).collect();
+                        json!({ "Items": page, "TotalRecordCount": self.movies.len() })
+                    }
+                    "/Items" if query.contains("IncludeItemTypes=Series&SortBy=SortName") => {
+                        json!({ "Items": [
+                        { "Id": format!("{key}-show"), "Name": "The Show", "Type": "Series", "ProviderIds": { "Tvdb": "9" } },
+                    ], "TotalRecordCount": 1 })
+                    }
+                    // The short is in no library that is loaded with the others.
+                    "/Items"
+                        if query.contains(&format!("PersonIds={key}-ana"))
+                            || query.contains("Person=Ana") =>
+                    {
+                        json!({ "Items": [self.movies[0], short(key)] })
+                    }
+                    _ if path == format!("/Items/{key}-ana") => json!({
+                        "Id": format!("{key}-ana"), "Name": "Ana", "Type": "Person", "Overview": "An actor.",
+                    }),
+                    _ if path == format!("/Items/{key}-short") => short(key),
+                    _ => match path.strip_prefix("/Items/") {
+                        Some(id) => match self.movies.iter().find(|m| m["Id"] == id) {
+                            Some(film) => film.clone(),
+                            None => return ("404 Not Found", Value::Null),
+                        },
+                        None => json!({ "Items": [] }),
+                    },
+                }
+            }
+        };
+        ("200 OK", body)
+    }
+
+    /// Plays the file as it is unless the request, or `convert`, says otherwise.
+    fn playback_info(&self, request: &str, route: &str) -> Value {
+        let asked: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let id = route
+            .trim_start_matches("/Items/")
+            .trim_end_matches("/PlaybackInfo");
+        let burn = asked["DeviceProfile"]["SubtitleProfiles"] == json!([]);
+        let direct =
+            asked["EnableDirectPlay"] == true && !burn && !self.convert.load(Ordering::Relaxed);
+        let inside = match (burn, direct) {
+            (true, _) => json!({ "Type": "Subtitle", "Index": 3, "DeliveryMethod": "Encode" }),
+            (_, true) => json!({ "Type": "Subtitle", "Index": 3, "DeliveryMethod": "Embed" }),
+            _ => {
+                json!({ "Type": "Subtitle", "Index": 3, "DeliveryMethod": "External", "DeliveryUrl": "/s/3/Stream.ass" })
+            }
+        };
+        let nth = self.saw("/PlaybackInfo");
+        if self.no_drawing.load(Ordering::Relaxed) && asked["SubtitleStreamIndex"] != -1 {
+            return json!({ "PlaySessionId": format!("session-{nth}"), "MediaSources": [{ "Id": asked["MediaSourceId"] }] });
+        }
+        json!({ "PlaySessionId": format!("session-{nth}"), "MediaSources": [{
+            "Id": asked["MediaSourceId"], "SupportsDirectPlay": direct,
+            "TranscodingUrl": (!direct).then(|| format!("/videos/{id}/master.m3u8?PlaySessionId=session-{nth}&ApiKey=secret")),
+            "MediaStreams": [
+                { "Type": "Subtitle", "Index": 0, "DeliveryMethod": "External", "DeliveryUrl": "/s/0/Stream.subrip?ApiKey=secret" },
+                { "Type": "Audio", "Index": 1 }, { "Type": "Audio", "Index": 2 }, inside,
+            ],
+        }] })
+    }
+}
+
+type Seen = mpsc::UnboundedReceiver<StoreEvent>;
+
+fn store_with(cache: Arc<CacheManager>) -> (LibraryStore, Seen) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let store = LibraryStore::new(Arc::new(JellyfinService::new()), cache, 7, move |event| {
+        let _ = tx.send(event);
+    });
+    (store, rx)
+}
+
+fn memory_cache() -> CacheManager {
+    let secrets = Arc::new(crate::secrets::PlainStore);
+    CacheManager::new_in_memory_with_secrets(std::env::temp_dir(), secrets).unwrap()
+}
+
+fn new_store() -> (LibraryStore, Seen) {
+    store_with(Arc::new(memory_cache()))
+}
+
+/// Read events until `pick` accepts one.
+async fn until<R>(events: &mut Seen, mut pick: impl FnMut(&StoreEvent) -> Option<R>) -> R {
+    let wait = async {
+        loop {
+            let event = events.recv().await.expect("the store is still there");
+            if let Some(found) = pick(&event) {
+                return found;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .expect("the event never came")
+}
+
+/// Wait until the store looks a certain way, passing over the events on the way there.
+async fn until_store(
+    store: &LibraryStore,
+    events: &mut Seen,
+    ready: impl Fn(&LibraryStore) -> bool,
+) {
+    let mut changed = store.0.changed.subscribe();
+    let wait = async {
+        while !ready(store) {
+            tokio::select! {
+                _ = events.recv() => {}
+                _ = changed.changed() => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .expect("the store never got there");
+}
+
+fn loaded(store: &LibraryStore) -> bool {
+    !store.home_loading() && !store.catalogs_loading()
+}
+
+async fn toast(events: &mut Seen) -> (String, Option<u64>) {
+    until(events, |event| match event {
+        StoreEvent::Toast { message, undo, .. } => Some((message.clone(), *undo)),
+        _ => None,
+    })
+    .await
+}
+
+async fn sign_in(store: &LibraryStore, fake: &Fake, link: bool) -> String {
+    let server = store.add_server(&fake.url, "", "").await.unwrap();
+    store
+        .sign_in(&server.id, "viewer", "pw", link)
+        .await
+        .unwrap();
+    server.id
+}
+
+/// Signed in to `a`, with `b` in the Unified Library, and everything loaded.
+async fn unified(a: &Fake, b: &Fake) -> (LibraryStore, Seen, [String; 2]) {
+    let (store, mut events) = new_store();
+    let first = sign_in(&store, a, false).await;
+    let second = sign_in(&store, b, true).await;
+    store.set_unified_library(true).unwrap();
+    until_store(&store, &mut events, loaded).await;
+    assert_eq!(store.members().len(), 2);
+    (store, events, [first, second])
+}
+
+fn titles(store: &LibraryStore) -> Vec<String> {
+    store.with_library(|lib| lib.movies.iter().map(|m| m.title.clone()).collect())
+}
+
+/// The film both servers have, as the merged list shows it.
+fn shared(store: &LibraryStore) -> MediaItem {
+    store.with_library(|lib| {
+        lib.movies
+            .iter()
+            .find(|m| m.title == "Arrival")
+            .unwrap()
+            .clone()
+    })
+}
+
+fn copy_on(item: &MediaItem, server_id: &str) -> ItemRef {
+    let origin = crate::federation::item_origins(item)
+        .into_iter()
+        .find(|o| o.server_id == server_id)
+        .unwrap();
+    ItemRef {
+        server_id: origin.server_id,
+        user_id: origin.user_id.unwrap_or_default(),
+        item_id: origin.item_id,
+        series_id: None,
+        season_id: None,
+    }
+}
+
+#[tokio::test]
+async fn a_linked_profile_that_leaves_is_told_like_a_sign_out() {
+    let (a, b) = (Fake::start("a", "", 0).await, Fake::start("b", "", 0).await);
+    let (store, mut events, [_, second]) = unified(&a, &b).await;
+    let user = store.unified_library().members[0].user_id.clone();
+    let mut told = || {
+        let all = std::iter::from_fn(|| events.try_recv().ok());
+        all.filter(|e| *e == StoreEvent::AccountChanged).count()
+    };
+    told();
+    store.link_profile(&second, None).unwrap();
+    assert_eq!(told(), 1);
+    store.link_profile(&second, Some(&user)).unwrap();
+    assert_eq!(told(), 0, "nobody left");
+    store.forget_profile(&second, &user).unwrap();
+    assert_eq!(told(), 1);
+}
+
+/// The request for a whole movie library, not the few newest that Home asks for.
+const CATALOG: &str = "IncludeItemTypes=Movie&SortBy=SortName";
+const REFUSED: Rule = Rule::Status("401 Unauthorized");
+
+#[tokio::test]
+async fn home_shows_before_the_catalog_and_search_says_so() {
+    let a = Fake::start("a", "", 1200).await;
+    let gate = Arc::new(Notify::new());
+    a.set(&[(CATALOG, Rule::Hold(gate.clone()))]);
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, |s| !s.home_loading()).await;
+    store.with_library(|lib| {
+        assert_eq!(lib.continue_watching.len(), 1);
+        assert_eq!(lib.next_up.len(), 1);
+    });
+    let (found, more) = store.search("Film a 1100", 18);
+    assert!(found.is_empty() && more, "the library hasn't arrived");
+
+    a.set(&[]);
+    gate.notify_waiters();
+    until_store(&store, &mut events, loaded).await;
+    let (found, more) = store.search("Film a 1100", 18);
+    assert_eq!(found.len(), 1);
+    assert!(!more);
+    assert_eq!(titles(&store).len(), 1201);
+}
+
+/// The copy that would play for a screen drawn under `generation`.
+fn copy_to_play(
+    store: &LibraryStore,
+    card: &MediaItem,
+    generation: u64,
+) -> anyhow::Result<PlaybackCopy> {
+    items::copy_among(&store.pool_at(generation)?, card, None)
+}
+
+#[tokio::test]
+async fn a_server_that_goes_down_keeps_its_titles_and_comes_back() {
+    let (a, b) = (
+        Fake::start("a", "", 1).await,
+        Fake::start("b", "/jf", 1).await,
+    );
+    let (store, mut events, [first, second]) = unified(&a, &b).await;
+    assert_eq!(titles(&store), ["Arrival", "Film a 0000", "Film b 0000"]);
+    let film = shared(&store);
+    assert_eq!(film.server_count(), 2);
+    let generation = store.generation();
+    let copy = |item: &MediaItem| copy_to_play(&store, item, generation);
+    assert_eq!(copy(&film).unwrap().session.token, "tok-a");
+
+    a.set(&[("", Rule::Drop)]);
+    store.check_servers(true);
+    assert_eq!(toast(&mut events).await.0, "Server a is unavailable");
+    let health = |id: &str| {
+        store
+            .members()
+            .iter()
+            .find(|m| m.tag.server_id == id)
+            .unwrap()
+            .health
+    };
+    assert_eq!(
+        (health(&first), health(&second)),
+        (Health::Offline, Health::Online)
+    );
+    assert_eq!(titles(&store).len(), 3, "its titles stay");
+    // The shared film plays from the server that answers, with that server's ids.
+    let playing = copy(&film).unwrap();
+    assert_eq!(
+        (playing.item.id.as_str(), playing.session.token.as_str()),
+        ("b-arrival", "tok-b")
+    );
+    let own = store.with_library(|lib| lib.movies[1].clone());
+    assert!(copy(&own).is_err());
+
+    // Down: asked again only after a while. The state is changed so the test needn't wait.
+    a.set(&[]);
+    store.check_servers(false);
+    assert_eq!(health(&first), Health::Offline);
+    store.update(|st, _| st.members[0].last_probe = None);
+    store.check_servers(false);
+    until_store(&store, &mut events, |s| {
+        loaded(s) && s.members().iter().all(|m| m.health == Health::Online)
+    })
+    .await;
+    assert_eq!(copy(&film).unwrap().session.token, "tok-a");
+}
+
+#[tokio::test]
+async fn a_sign_in_that_expires_on_the_second_page_is_noticed() {
+    let a = Fake::start("a", "", 1200).await;
+    let (store, mut events) = new_store();
+    a.set(&[("StartIndex=500", REFUSED)]);
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, |s| {
+        loaded(s) && s.members()[0].incomplete && s.lock().confirming.is_empty()
+    })
+    .await;
+    // The sign-in still works when asked again, so one refused request isn't the end of it.
+    assert_eq!(a.saw("GET /Users/Me"), 2);
+    assert!(!store.session_expired());
+
+    let gate = Arc::new(Notify::new());
+    a.set(&[(CATALOG, Rule::Hold(gate.clone()))]);
+    store.refresh();
+    until_store(&store, &mut events, |s| !s.home_loading()).await;
+    a.set(&[("StartIndex=500", REFUSED), ("GET /Users/Me", REFUSED)]);
+    gate.notify_waiters();
+    until(&mut events, |e| {
+        (*e == StoreEvent::SessionExpired).then_some(())
+    })
+    .await;
+    assert!(store.session_expired());
+    assert!(titles(&store).is_empty());
+    assert!(store.active_session().is_some(), "who to sign in again");
+}
+
+#[tokio::test]
+async fn a_second_servers_expired_sign_in_takes_only_its_titles() {
+    // Found while opening the shared film's page, then while marking it.
+    for marking in [false, true] {
+        let (a, b) = (Fake::start("a", "", 1).await, Fake::start("b", "", 1).await);
+        let (store, mut events, [first, _]) = unified(&a, &b).await;
+        let film = shared(&store);
+        b.set(&[("u-b/", REFUSED), ("/Users/Me", REFUSED)]);
+        if marking {
+            store.set_favorite(&copy_on(&film, &first), true).await;
+        } else {
+            let page = store
+                .details(&copy_on(&film, &first), None, true)
+                .await
+                .unwrap();
+            assert_eq!(page.item.id, "a-arrival");
+        }
+        let signed_out = "Server b requires sign-in. Open Profiles to reconnect.";
+        until(&mut events, |e| {
+            matches!(e, StoreEvent::Toast { message, .. } if message == signed_out).then_some(())
+        })
+        .await;
+        assert_eq!(
+            titles(&store),
+            ["Arrival", "Film a 0000"],
+            "marking: {marking}"
+        );
+        assert!(!store.session_expired());
+        assert_eq!(store.members()[1].health, Health::NeedsSignIn);
+        assert_eq!(store.auth_header_for(&format!("{}/Items", b.url)), None);
+    }
+}
+
+#[tokio::test]
+async fn a_late_refusal_for_the_previous_profile_changes_nothing() {
+    let (a, b) = (Fake::start("a", "", 1).await, Fake::start("b", "", 1).await);
+    let (store, mut events, [first, second]) = unified(&a, &b).await;
+    let film = shared(&store);
+    let generation = store.generation();
+    let gate = Arc::new(Notify::new());
+    b.set(&[("FavoriteItems", Rule::Hold(gate.clone()))]);
+    let marking = {
+        let (store, copy) = (store.clone(), copy_on(&film, &first));
+        tokio::spawn(async move { store.set_favorite(&copy, true).await })
+    };
+    while b.saw("FavoriteItems") == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    store.switch_profile(&second, "u-b").unwrap();
+    until_store(&store, &mut events, loaded).await;
+    assert_ne!(store.generation(), generation);
+    // The same server is now the signed-in one. The old request's refusal isn't about it.
+    let old = store.sink(generation);
+    let refused = {
+        b.set(&[("/Users/Me", REFUSED), ("/Views", REFUSED)]);
+        let jf = JellyfinService::new();
+        jf.get_user_views(&b.url, "u-b", "tok-b").await.unwrap_err()
+    };
+    let checks = b.saw("GET /Users/Me");
+    old.report(&second, &refused);
+    gate.notify_waiters();
+    marking.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(b.saw("GET /Users/Me"), checks, "nothing was even asked");
+    assert!(!store.session_expired());
+    assert_eq!(titles(&store), ["Arrival", "Film b 0000"]);
+
+    // A screen drawn for the old profile can't start playback for the new one.
+    let film = shared(&store);
+    assert!(copy_to_play(&store, &film, generation).is_err());
+    assert!(copy_to_play(&store, &film, store.generation()).is_ok());
+
+    store.sink(store.generation()).report(&second, &refused);
+    until(&mut events, |e| {
+        (*e == StoreEvent::SessionExpired).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_page_opens_on_one_copy_then_adds_the_others() {
+    let (a, b) = (
+        Fake::start("a", "", 0).await,
+        Fake::start("b", "/jf", 0).await,
+    );
+    let (store, _events, [first, second]) = unified(&a, &b).await;
+    let film = copy_on(&shared(&store), &second);
+    let known = store.known_details(&film).unwrap();
+    assert!(known.more_copies);
+    let before = a.saw("Items/a-arrival");
+    let page = store.details(&film, None, false).await.unwrap();
+    assert_eq!(page.item.id, "b-arrival");
+    assert_eq!(page.item.media_sources.as_ref().unwrap().len(), 1);
+    assert!(page.more_copies);
+    assert_eq!(
+        a.saw("Items/a-arrival"),
+        before,
+        "the other server isn't asked yet"
+    );
+
+    let page = store.details(&film, None, true).await.unwrap();
+    assert_eq!(page.item.media_sources.as_ref().unwrap().len(), 2);
+    assert!(!page.more_copies);
+    // The version of the copy that was opened stays chosen.
+    assert_eq!(page.source.unwrap().item_id.as_deref(), Some("b-arrival"));
+
+    store.set_watched(&copy_on(&page.item, &first), true).await;
+    assert_eq!(
+        (
+            a.saw("POST /Users/u-a/PlayedItems"),
+            b.saw("POST /Users/u-b/PlayedItems")
+        ),
+        (1, 1)
+    );
+    assert_eq!(
+        store.known_details(&film).unwrap().item.is_played,
+        Some(true)
+    );
+    assert_eq!(shared(&store).is_played, Some(true));
+}
+
+#[tokio::test]
+async fn marks_stay_on_one_server_when_the_profile_wants_that() {
+    let (a, b) = (Fake::start("a", "", 0).await, Fake::start("b", "", 0).await);
+    let (store, mut events, [first, _]) = unified(&a, &b).await;
+    store.set_sync(false, true).unwrap();
+    let film = copy_on(&shared(&store), &first);
+    store.set_watched(&film, true).await;
+    assert_eq!(toast(&mut events).await.0, "Marked as watched");
+    assert_eq!((a.saw("PlayedItems"), b.saw("PlayedItems")), (1, 0));
+    b.set(&[("FavoriteItems", Rule::Status("500 Internal Server Error"))]);
+    store.set_favorite(&film, true).await;
+    assert_eq!(
+        toast(&mut events).await.0,
+        "Updated 1 of 2 copies. Check server connections and sign-ins."
+    );
+}
+
+#[tokio::test]
+async fn titles_leave_a_row_and_come_back() {
+    let a = Fake::start("a", "", 0).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let rows = || store.with_library(|l| (l.continue_watching.len(), l.next_up.len()));
+    let (film, episode) = store.with_library(|l| {
+        (
+            ItemRef::of(&l.continue_watching[0]),
+            ItemRef::of(&l.next_up[0]),
+        )
+    });
+    assert_eq!(rows(), (1, 1));
+
+    store
+        .remove_from_row(&film, HomeRow::ContinueWatching)
+        .await
+        .unwrap();
+    let (message, undo) = toast(&mut events).await;
+    assert_eq!(message, "Removed Arrival from Continue Watching");
+    assert_eq!((rows(), a.saw("/UserData")), ((0, 1), 1));
+    store.undo(undo.unwrap()).await;
+    assert_eq!((rows(), a.saw("/UserData")), ((1, 1), 2));
+    let secs = store.with_library(|l| l.continue_watching[0].playback_position_seconds);
+    assert_eq!(secs, Some(600));
+
+    store
+        .remove_from_row(&episode, HomeRow::NextUp)
+        .await
+        .unwrap();
+    let (message, undo) = toast(&mut events).await;
+    assert_eq!(message, "Removed The Show from Next Up");
+    assert_eq!(rows(), (1, 0));
+    // It stays off after a refresh, while the server still offers the same episode.
+    store.refresh();
+    until_store(&store, &mut events, loaded).await;
+    assert_eq!(rows(), (1, 0));
+    store.undo(undo.unwrap()).await;
+    assert_eq!(rows(), (1, 1));
+
+    // The server refused: the card goes back and the toast says why.
+    a.set(&[("/UserData", Rule::Status("500 Internal Server Error"))]);
+    store
+        .remove_from_row(&film, HomeRow::ContinueWatching)
+        .await
+        .unwrap();
+    let (message, undo) = toast(&mut events).await;
+    assert!(
+        message.starts_with("Couldn't remove Arrival from Continue Watching: "),
+        "{message}"
+    );
+    assert!(undo.is_none());
+    assert_eq!(rows(), (1, 1));
+}
+
+#[tokio::test]
+async fn a_restarted_app_picks_up_where_it_was() {
+    let a = Fake::start("a", "/jf", 0).await;
+    let cache = Arc::new(memory_cache());
+    let film = {
+        let (store, mut events) = store_with(cache.clone());
+        let server = store.add_server(&a.url, "", "Home").await.unwrap();
+        let request = store.quick_connect_start(&server.id).await.unwrap();
+        assert_eq!(request.code, "123456");
+        store.quick_connect_finish(&request, false).await.unwrap();
+        until_store(&store, &mut events, loaded).await;
+        ItemRef::of(&shared(&store))
+    };
+    let (store, _events) = store_with(cache);
+    assert_eq!(store.active_session().unwrap().username, "viewer");
+    // The page asks for its title at once, before the server has answered.
+    store.refresh();
+    assert_eq!(store.members()[0].health, Health::Connecting);
+    let page = store.details(&film, None, false).await.unwrap();
+    assert_eq!(page.item.title, "Arrival");
+
+    store.sign_out().unwrap();
+    assert!(store.active_session().is_none() && store.profiles().is_empty());
+    assert_eq!(store.servers().len(), 1, "the server stays saved");
+}
+
+#[tokio::test]
+async fn headers_go_only_to_the_server_they_are_for() {
+    let (a, b) = (
+        Fake::start("a", "", 0).await,
+        Fake::start("b", "/jf", 0).await,
+    );
+    let (store, _events, _) = unified(&a, &b).await;
+    let token = |url: String| {
+        let header = store.auth_header_for(&url)?;
+        let token = header.split("Token=\"").nth(1)?.trim_end_matches('"');
+        Some(token.to_owned())
+    };
+    assert_eq!(
+        token(format!("{}/Items/1/Images/Primary", a.url)).as_deref(),
+        Some("tok-a")
+    );
+    assert_eq!(
+        token(format!("{}/Items/1/Images/Primary", b.url)).as_deref(),
+        Some("tok-b")
+    );
+    let host = b.url.trim_end_matches("/jf");
+    for elsewhere in [
+        format!("{host}/Items"),
+        format!("{host}/JF/Items"),
+        format!("{host}/jfx/Items"),
+        format!("{host}/jf/../Items"),
+        format!("{}@example.com/", a.url),
+        a.url.replace("http://", "https://"),
+        a.url.replace("http://", "http://user@"),
+        "not a url".into(),
+    ] {
+        assert_eq!(token(elsewhere.clone()), None, "{elsewhere}");
+    }
+    let shouted = format!("{host}/JF");
+    let refused = store.add_server(&shouted, "", "").await.unwrap_err();
+    assert!(
+        refused.to_string().contains("upper and lower case"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_persons_page_lists_titles_that_can_be_opened_and_marked() {
+    let (a, b) = (Fake::start("a", "", 0).await, Fake::start("b", "", 0).await);
+    let (store, _events, [first, second]) = unified(&a, &b).await;
+    let ana = PersonRef {
+        server_id: first.clone(),
+        person_id: "a-ana".into(),
+        name: "Ana".into(),
+    };
+    assert!(store.known_person(&ana).is_none());
+    let page = store.person(&ana).await.unwrap();
+    assert_eq!(page.about.unwrap().overview, "An actor.");
+    let short = page.titles.iter().find(|m| m.title == "The Short").unwrap();
+    assert_eq!((page.titles.len(), short.server_count()), (2, 2));
+
+    // Only this page knows the short is on both servers.
+    let opened = copy_on(short, &first);
+    assert!(store.known_details(&opened).unwrap().more_copies);
+    let details = store.details(&opened, None, true).await.unwrap();
+    assert_eq!(details.item.media_sources.as_ref().unwrap().len(), 2);
+    store.set_watched(&copy_on(short, &second), true).await;
+    assert_eq!((a.saw("PlayedItems"), b.saw("PlayedItems")), (1, 1));
+    let known = store.known_person(&ana).unwrap();
+    let played = |m: &MediaItem| m.is_played == Some(true);
+    assert_eq!(known.titles.iter().filter(|m| played(m)).count(), 1);
+
+    // Another profile's page isn't shown.
+    store.switch_profile(&second, "u-b").unwrap();
+    assert!(store.known_person(&ana).is_none());
+}
+
+#[tokio::test]
+async fn combining_choices_are_kept_and_count_only_together() {
+    let (a, b) = (Fake::start("a", "", 0).await, Fake::start("b", "", 0).await);
+    let (store, mut events, _) = unified(&a, &b).await;
+    let generation = store.generation();
+    store.set_combining(true, false).unwrap();
+    assert_ne!(
+        store.generation(),
+        generation,
+        "the library is loaded again"
+    );
+    until_store(&store, &mut events, loaded).await;
+    let links = store.unified_library();
+    assert!(links.combine_libraries_by_type && !links.best_copy_only);
+    assert_eq!(store.views().len(), 1);
+
+    store.set_unified_library(false).unwrap();
+    let generation = store.generation();
+    store.set_combining(false, false).unwrap();
+    assert_eq!(store.generation(), generation, "nothing to load again");
+    assert!(!store.unified_library().combine_libraries_by_type);
+}
+
+#[tokio::test]
+async fn a_choice_for_home_is_kept_and_home_is_drawn_again() {
+    let a = Fake::start("a", "", 0).await;
+    let (store, mut events) = new_store();
+    assert!(store.set_home_prefs(&store.home_prefs()).is_err());
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    while events.try_recv().is_ok() {}
+    let mut prefs = store.home_prefs();
+    prefs.home_card_size_pct = 70;
+    store.set_home_prefs(&prefs).unwrap();
+    assert_eq!(store.home_prefs().home_card_size_pct, 70);
+    let event = events.try_recv().unwrap();
+    assert!(matches!(event, StoreEvent::LibraryUpdated { .. }));
+}

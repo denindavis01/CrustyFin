@@ -14,6 +14,7 @@ use libloading::{Library, Symbol};
 
 use super::models::SubtitleStyleSettings;
 use super::mpv_runner::libmpv_candidates;
+use super::track_map::TrackMap;
 use super::wake_lock::{WakeLockGuard, wake_mode_for};
 
 // ── libmpv C ABI constants & structs (verified against libmpv v0.42.0 headers) ──
@@ -380,6 +381,8 @@ pub struct PlayerTrack {
     pub title: Option<String>,
     pub lang: Option<String>,
     pub selected: bool,
+    /// Where a track that isn't inside the stream was loaded from.
+    pub external_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -434,6 +437,34 @@ pub struct PlayerSnapshot {
     pub video_rotate: i64,
 }
 
+impl Default for PlayerSnapshot {
+    fn default() -> Self {
+        Self {
+            item_id: String::new(),
+            title: String::new(),
+            paused: false,
+            buffering: false,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            cache_duration_secs: 0.0,
+            cache_end_secs: 0.0,
+            volume: 100.0,
+            muted: false,
+            speed: 1.0,
+            aid: "auto".into(),
+            sid: "no".into(),
+            sub_visible: true,
+            tracks: Vec::new(),
+            stats: PlayerStreamStats::default(),
+            file_loaded: false,
+            eof_reached: false,
+            error: None,
+            video_aspect: None,
+            video_rotate: 0,
+        }
+    }
+}
+
 impl PlayerSnapshot {
     /// Width / height of the picture as shown, with any 90-degree rotation applied.
     pub fn shown_aspect(&self) -> Option<f64> {
@@ -485,6 +516,7 @@ pub struct InbuiltPlaybackRequest {
     pub subtitle_lang: Option<String>,
     pub subtitle_style: SubtitleStyleSettings,
     pub external_subtitles: Vec<ExternalSubtitle>,
+    pub track_map: TrackMap,
     pub audio_only: bool,
     pub initial_volume: Option<f64>,
     pub initial_muted: bool,
@@ -581,6 +613,7 @@ pub struct InbuiltMpvPlayer {
     mpv_cell: Arc<MpvHandleCell>,
     cmd_tx: Sender<PlayerCmd>,
     ctrl_thread: Mutex<Option<JoinHandle<()>>>,
+    track_map: TrackMap,
 }
 
 pub fn inbuilt_hwdec_option(hwdec: &str) -> String {
@@ -671,26 +704,15 @@ impl InbuiltMpvPlayer {
         let snapshot = Arc::new(Mutex::new(PlayerSnapshot {
             item_id: req.item_id.clone(),
             title: req.title.clone(),
-            paused: false,
             buffering: true,
             position_secs: req.start_seconds.unwrap_or(0) as f64,
-            duration_secs: 0.0,
-            cache_duration_secs: 0.0,
             cache_end_secs: req.start_seconds.unwrap_or(0) as f64,
-            volume: 100.0,
-            muted: false,
-            speed: 1.0,
             aid: req.audio_id.clone().unwrap_or_else(|| "auto".into()),
             sid: req.subtitle_id.clone().unwrap_or_else(|| "no".into()),
             sub_visible: !req.subtitle_hidden,
-            tracks: Vec::new(),
-            stats: PlayerStreamStats::default(),
-            file_loaded: false,
-            eof_reached: false,
-            error: None,
-            video_aspect: None,
-            video_rotate: 0,
+            ..PlayerSnapshot::default()
         }));
+        let track_map = req.track_map.clone();
 
         let latest_frame = Arc::new(Mutex::new(None));
         let frame_seq = Arc::new(FrameSignal::new());
@@ -749,6 +771,7 @@ impl InbuiltMpvPlayer {
             mpv_cell,
             cmd_tx,
             ctrl_thread: Mutex::new(Some(ctrl_thread)),
+            track_map,
         })
     }
 
@@ -794,29 +817,12 @@ impl InbuiltMpvPlayer {
     }
 
     pub fn snapshot(&self) -> PlayerSnapshot {
-        self.snapshot.lock().map(|g| g.clone()).unwrap_or(PlayerSnapshot {
-            item_id: String::new(),
-            title: String::new(),
-            paused: false,
-            buffering: false,
-            position_secs: 0.0,
-            duration_secs: 0.0,
-            cache_duration_secs: 0.0,
-            cache_end_secs: 0.0,
-            volume: 100.0,
-            muted: false,
-            speed: 1.0,
-            aid: "auto".into(),
-            sid: "no".into(),
-            sub_visible: true,
-            tracks: Vec::new(),
-            stats: PlayerStreamStats::default(),
-            file_loaded: false,
-            eof_reached: false,
-            error: None,
-            video_aspect: None,
-            video_rotate: 0,
-        })
+        self.snapshot.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Which of the server's tracks its own are.
+    pub fn track_map(&self) -> &TrackMap {
+        &self.track_map
     }
 
     fn send_cmd(&self, cmd: PlayerCmd) {
@@ -1203,8 +1209,7 @@ fn run_mpv_session(
                 api.set_opt(mpv, "vo", "null")?;
                 api.set_opt(mpv, "keep-open", "no")?;
             } else {
-                let resolved_hwdec =
-                    crate::backend::models::HwdecCapabilities::detect().resolve_hwdec(&req.hwdec);
+                let resolved_hwdec = crate::platform::hwdec::detect().resolve_hwdec(&req.hwdec);
                 api.set_opt(mpv, "vo", "libmpv")?;
                 if d3d11_dev.is_some() {
                     #[cfg(target_os = "windows")]
@@ -2047,12 +2052,16 @@ fn refresh_tracks(api: &LibMpvApi, mpv: *mut MpvHandle, snapshot: &Arc<Mutex<Pla
             .filter(|s| !s.is_empty());
         let selected = unsafe { api.get_prop_flag(mpv, &format!("track-list/{}/selected", i)) }
             .unwrap_or(false);
+        let external_file =
+            unsafe { api.get_prop_str(mpv, &format!("track-list/{}/external-filename", i)) }
+                .filter(|s| !s.is_empty());
         tracks.push(PlayerTrack {
             id,
             track_type,
             title,
             lang,
             selected,
+            external_file,
         });
     }
     if let Ok(mut s) = snapshot.lock() {
@@ -2137,6 +2146,7 @@ mod tests {
             subtitle_lang: None,
             subtitle_style: Default::default(),
             external_subtitles: vec![],
+            track_map: TrackMap::default(),
             audio_only: false,
             initial_volume: None,
             initial_muted: true,
