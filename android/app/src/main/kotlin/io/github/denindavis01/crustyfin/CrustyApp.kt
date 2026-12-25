@@ -127,7 +127,10 @@ class Graph(app: Application) : Stage {
 
     fun showing(onScreen: Boolean) {
         this.onScreen = onScreen
-        scope.launch { runCatching { core.await() }.onSuccess { it.setForeground(onScreen) } }
+        scope.launch {
+            runCatching { core.await() }.onSuccess { it.setForeground(onScreen) }
+            if (onScreen) runCatching { app.await() }.onSuccess { it.updates.appOpened() }
+        }
     }
 }
 
@@ -140,6 +143,9 @@ private fun Context.coreConfig(isTv: Boolean) = CoreConfig(
     installSeed = UUID.randomUUID().toString(),
     launchSeed = Random.nextULong(),
     allowedHosts = BuildConfig.TEST_SERVERS.takeIf { it.isNotEmpty() }?.split(","),
+    apk = apkKind(BuildConfig.VERSION_CODE),
+    updateDir = cacheDir.resolve("updates").path,
+    testReleases = BuildConfig.TEST_RELEASES.ifEmpty { null },
     verboseLog = BuildConfig.DEBUG,
 )
 

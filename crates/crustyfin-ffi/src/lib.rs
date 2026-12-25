@@ -8,6 +8,7 @@ mod play;
 mod records;
 mod remote;
 mod theme;
+mod update;
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -36,6 +37,7 @@ pub use play::*;
 pub use records::*;
 pub use remote::*;
 pub use theme::*;
+pub use update::*;
 
 uniffi::setup_scaffolding!();
 
@@ -137,6 +139,12 @@ pub struct CoreConfig {
     pub launch_seed: u64,
     /// Test builds may reach only these addresses; `None` allows any.
     pub allowed_hosts: Option<Vec<String>>,
+    /// Which APK of a release this app is, as "arm64-v8a".
+    pub apk: String,
+    /// A folder for a downloaded new version and nothing else. The system may empty it.
+    pub update_dir: String,
+    /// Where test builds look for new versions.
+    pub test_releases: Option<String>,
     pub verbose_log: bool,
 }
 
@@ -160,6 +168,7 @@ pub struct CrustyCore {
     store: LibraryStore,
     policy: Arc<HostPolicy>,
     listing: Arc<Mutex<Option<Listing>>>,
+    releases: Arc<Releases>,
 }
 
 /// Stops the work when Kotlin stops waiting for it, as when its screen is closed.
@@ -222,6 +231,12 @@ impl CrustyCore {
             ),
             None => HostPolicy::any_host(),
         });
+        let releases = Arc::new(Releases::new(
+            &config.app_version,
+            config.apk,
+            config.update_dir.into(),
+            config.test_releases.map(|at| (at, policy.clone())),
+        ));
         crustyfin_core::init(CorePlatform {
             identity: ClientIdentity {
                 client: "CrustyFin".into(),
@@ -279,6 +294,7 @@ impl CrustyCore {
             store,
             policy,
             listing: Arc::default(),
+            releases,
         }))
     }
 

@@ -31,6 +31,14 @@ keytool -genkeypair -keystore crustyfin-release.jks -storetype PKCS12 -alias cru
 
 Nothing extra. Change the version in `Cargo.toml`, write the changelog and push the tag. The minor and patch numbers must stay below 100.
 
+The app offers the new version to everyone who has an older one, within a day. Its card shows what each changelog entry has in bold at the start, so keep that short and clear on its own. Entries that aren't for Android get "(desktop)" after the bold part, and the app leaves them out:
+
+```
+- **Tray icon** (desktop): CrustyFin can stay next to the clock.
+```
+
+The app looks for the APKs by the names below and needs them in `SHA256SUMS.txt`, which the workflow takes care of. To see the card before a release, use `tools/test-servers/releases.py`.
+
 | File | For | Version code ends in |
 |---|---|---|
 | `CrustyFin-<version>-android-arm64-v8a.apk` | most phones, newer TVs | 3 |
@@ -38,6 +46,10 @@ Nothing extra. Change the version in `Cargo.toml`, write the changelog and push 
 | `CrustyFin-<version>-android-universal.apk` | everything, and the largest | 0 |
 
 Someone who has the arm64 APK can't install the universal APK of the same version over it, because Android takes that for an older one. The next version works either way.
+
+## Google Play
+
+Google Play doesn't allow apps that update themselves. Before the app goes there, that build needs to leave out the updater and `REQUEST_INSTALL_PACKAGES`.
 
 ## On your own computer
 

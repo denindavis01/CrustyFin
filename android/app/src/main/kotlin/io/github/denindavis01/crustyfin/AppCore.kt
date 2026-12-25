@@ -17,6 +17,7 @@ class AppCore(
     private val background: CoroutineDispatcher = Dispatchers.Default,
 ) {
     val devices = Devices(this)
+    val updates = Updates(this)
 
     /** Asks the core something. Unpacking a long answer takes a while, so not on the main thread. */
     suspend fun <T> ask(question: suspend CrustyCoreInterface.() -> T): T =

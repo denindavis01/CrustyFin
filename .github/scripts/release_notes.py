@@ -56,7 +56,7 @@ def main(argv: list[str]) -> int:
         f"- **Android and Android TV** (7.1 and later): `{apk}-arm64-v8a.apk` for most phones and newer TVs, `{apk}-armeabi-v7a.apk` for many TV boxes and sticks, or `{apk}-universal.apk` if unsure",
     ] if android else []
     android_notes = [
-        "- Android asks once whether your browser or file manager may install apps. The app doesn't update itself: install a newer APK over it, or let [Obtainium](https://github.com/ImranR98/Obtainium) do it.",
+        "- Android asks once whether your browser or file manager may install apps. After that the app offers new versions itself, once a day; a switch in its Settings turns that off.",
     ] if android else []
     parts = [
         "Native Jellyfin client for desktop, Android and Android TV, built with Rust." if android

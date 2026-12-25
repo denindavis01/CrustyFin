@@ -24,11 +24,11 @@ uniffi = "=0.33.0"
 anyhow = { workspace = true }
 log = { workspace = true }
 reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
-
-[dev-dependencies]
-serde_json = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22"
