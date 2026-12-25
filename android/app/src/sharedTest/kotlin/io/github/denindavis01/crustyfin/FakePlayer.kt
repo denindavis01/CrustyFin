@@ -18,6 +18,7 @@ import io.github.denindavis01.crustyfin.core.SubtitleLook
 import io.github.denindavis01.crustyfin.core.SubtitleSource
 import io.github.denindavis01.crustyfin.core.SubtitleWay
 import io.github.denindavis01.crustyfin.player.VideoEngine
+import kotlinx.coroutines.CompletableDeferred
 
 /** One title of 100 seconds with two sound tracks and two subtitles. Notes what the server would be told. */
 open class FakePlayback(val name: String = "a", private val start: Double = 0.0) : Playback(NoHandle) {
@@ -34,8 +35,16 @@ open class FakePlayback(val name: String = "a", private val start: Double = 0.0)
 
     private fun Double.at() = "%.0f".format(this)
 
+    /** Whether it plays on the device it was handed over to. */
+    var arrival = CompletableDeferred<Boolean>()
+
+    override suspend fun handOver(deviceId: String, positionSecs: Double): Boolean {
+        told += "to $deviceId at ${positionSecs.at()}"
+        return arrival.await()
+    }
+
     override fun now() = NowPlaying(
-        "Title $name", "2020", start, 100.0,
+        key(name), "Title $name", "2020", start, 100.0,
         listOf(PlayTrack(1, "English", "Dolby Digital • 5.1", "eng", 0u), PlayTrack(2, "Dutch", "", "nld", 1u)),
         listOf(PlayTrack(3, "English text", "", "eng", 0u), PlayTrack(4, "Dutch text", "", "nld", null)),
         SubtitleLook(1f, 0xFFFFFFFFu, 0u, false, true),

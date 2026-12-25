@@ -8,6 +8,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import io.github.denindavis01.crustyfin.AppCore
+import io.github.denindavis01.crustyfin.OnItsWay
+import io.github.denindavis01.crustyfin.Shown
 import io.github.denindavis01.crustyfin.core.Card
 import io.github.denindavis01.crustyfin.core.DeviceCaps
 import io.github.denindavis01.crustyfin.core.ItemKey
@@ -17,6 +19,7 @@ import io.github.denindavis01.crustyfin.core.PlayChapter
 import io.github.denindavis01.crustyfin.core.PlayCue
 import io.github.denindavis01.crustyfin.core.PlayStream
 import io.github.denindavis01.crustyfin.core.PlaybackInterface
+import io.github.denindavis01.crustyfin.core.RemoteDevice
 import io.github.denindavis01.crustyfin.core.SeekPicture
 import io.github.denindavis01.crustyfin.core.VersionKey
 import io.github.denindavis01.crustyfin.forPeople
@@ -31,8 +34,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** What was chosen to play. [page] is the generation of the details page it was chosen on. */
-class PlayOrder(val item: ItemKey, val version: VersionKey? = null, val page: ULong? = null, val fromStart: Boolean = false)
+/**
+ * What was chosen to play. [page] is the generation of the details page it was chosen on. [takenFrom] is the device
+ * that plays it now, and this goes on where that one is.
+ */
+class PlayOrder(
+    val item: ItemKey,
+    val version: VersionKey? = null,
+    val page: ULong? = null,
+    val fromStart: Boolean = false,
+    val takenFrom: String? = null,
+)
 
 /** Why nothing plays, and what to do again if that may help. */
 class Problem(val text: String, val again: (() -> Unit)?)
@@ -93,6 +105,10 @@ class PlayerModel(
     var problem by mutableStateOf<Problem?>(null)
         private set
     var closed by mutableStateOf(false)
+        private set
+
+    /** The title is on its way to another device. Until it plays there it stays paused here. */
+    var leaving by mutableStateOf<OnItsWay?>(null)
         private set
 
     private var playback: PlaybackInterface? = null
@@ -157,7 +173,13 @@ class PlayerModel(
         waiting = true
         scope.launch {
             trying({
-                show(core.ask { Ready(play(order.item, order.version, order.page, order.fromStart, device())) })
+                val ready = core.ask {
+                    val from = order.takenFrom
+                    val playback = if (from != null) remoteTake(from, device()) else play(order.item, order.version, order.page, order.fromStart, device())
+                    playback?.let(::Ready)
+                }
+                // Something else was sent to a device meanwhile.
+                if (ready == null) close() else show(ready)
             }) { problem = Problem(it, ::begin) }
         }
     }
@@ -306,6 +328,7 @@ class PlayerModel(
     }
 
     fun togglePause() {
+        if (leaving != null) return
         if (paused) engine.play() else engine.pause()
     }
 
@@ -387,7 +410,7 @@ class PlayerModel(
 
     /** [byItself]: nobody asked for it, so until it is there it can be called off. */
     fun playNext(byItself: Boolean = false) {
-        if (moving) return
+        if (moving || leaving != null) return
         moving = true
         calledOff = false
         scope.launch {
@@ -410,6 +433,27 @@ class PlayerModel(
                 }
             }
             moving = false
+        }
+    }
+
+    /** Goes on with the title on another device, and closes the player once it plays there. */
+    fun handOver(to: RemoteDevice) {
+        val meant = playback
+        scope.launch {
+            turns.withLock {
+                // Meanwhile the next episode may have come.
+                val (playback, playing) = (playback?.takeIf { it === meant } ?: return@withLock) to (playing ?: return@withLock)
+                forgetAim()
+                engine.pause()
+                val way = core.devices.handOver(playback, engine.position.secs(), Shown(playing.title, playing.subtitle, null), to)
+                leaving = way
+                val plays = way.end.await() == OnItsWay.End.PLAYS
+                leaving = null
+                if (plays) {
+                    core.devices.opening = to
+                    close()
+                }
+            }
         }
     }
 
@@ -442,6 +486,7 @@ class PlayerModel(
     fun close() {
         if (closed) return
         closed = true
+        if (leaving != null) core.devices.callOff()
         end()
         scope.cancel()
         engine.release()

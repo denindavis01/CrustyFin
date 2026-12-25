@@ -191,6 +191,7 @@ fun PillButton(
     @DrawableRes icon: Int? = null,
     filled: Boolean = false,
     enabled: Boolean = true,
+    @DrawableRes after: Int? = null,
 ) {
     val ink = (if (filled) colors.onAccent else colors.text).copy(alpha = if (enabled) 1f else 0.4f)
     Row(
@@ -206,7 +207,8 @@ fun PillButton(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         icon?.let { Glyph(it, ink, 16.dp) }
-        Label(text, style = fonts.label, color = ink)
+        Label(text, Modifier.weight(1f, fill = false), fonts.label, ink)
+        after?.let { Glyph(it, ink, 14.dp) }
     }
 }
 

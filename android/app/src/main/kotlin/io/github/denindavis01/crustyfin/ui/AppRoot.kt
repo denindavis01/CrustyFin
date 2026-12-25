@@ -55,6 +55,7 @@ class AppModel(val core: AppCore) : ViewModel() {
     val libraries = librariesNow.asStateFlow()
     private val themeNow = MutableStateFlow<Theme?>(null)
     val theme = themeNow.asStateFlow()
+    val messagePlace = MessagePlace()
     private var systemIsLight = false
     private val languageNow = MutableStateFlow<Language?>(null)
     val language = languageNow.asStateFlow()
@@ -118,7 +119,7 @@ class AppModel(val core: AppCore) : ViewModel() {
 @Composable
 fun AppRoot(graph: Graph) {
     val opened by produceState<Result<AppCore>?>(null) {
-        value = runCatching { AppCore(graph.core.await(), graph.events, graph.scope) }
+        value = runCatching { graph.app.await() }
     }
     val core = opened?.getOrNull()
     if (core == null) {
@@ -155,7 +156,7 @@ fun AppRoot(graph: Graph) {
                 // Another profile starts over at its own Home.
                 else -> key(active.serverId, active.userId) { Main(app, now) { PlayerActivity.start(context, it) } }
             }
-            Messages(core)
+            Messages(core, app.messagePlace)
         }
     }
 }

@@ -28,6 +28,12 @@ import io.github.denindavis01.crustyfin.core.PersonPage
 import io.github.denindavis01.crustyfin.core.Playback
 import io.github.denindavis01.crustyfin.core.PlaybackSettings
 import io.github.denindavis01.crustyfin.core.Profile
+import io.github.denindavis01.crustyfin.core.RemoteCommand
+import io.github.denindavis01.crustyfin.core.RemoteDevice
+import io.github.denindavis01.crustyfin.core.RemoteDevices
+import io.github.denindavis01.crustyfin.core.RemotePlaying
+import io.github.denindavis01.crustyfin.core.RemoteSession
+import io.github.denindavis01.crustyfin.core.RemoteTracks
 import io.github.denindavis01.crustyfin.core.SearchResults
 import io.github.denindavis01.crustyfin.core.Server
 import io.github.denindavis01.crustyfin.core.ServerHealth
@@ -35,6 +41,7 @@ import io.github.denindavis01.crustyfin.core.Spotlight
 import io.github.denindavis01.crustyfin.core.VersionKey
 import io.github.denindavis01.crustyfin.core.WatchFilter
 import java.lang.reflect.Proxy
+import kotlinx.coroutines.CompletableDeferred
 
 /** Fails for everything a test didn't expect to be asked. */
 private val Nothing = Proxy.newProxyInstance(
@@ -60,6 +67,13 @@ fun details(id: String, season: String? = null, more: Boolean = false) =
         card(id), NoFacts, null, null, directors = listOf(Director), writers = emptyList(), cinematographers = emptyList(), cast = listOf(Someone),
         versions = emptyList(), version = null, seasons = emptyList(), season = season, episodes = emptyList(), moreCopies = more, generation = 7uL,
     )
+
+/** What a device plays, last [reported] as said. */
+fun remotePlaying(id: String, reported: String = "1", server: String = "server", episode: Boolean = false) = RemotePlaying(
+    RemoteSession(server, "session"), key(id), "file", "Title $id", "2020", null, episode, isChannel = false, positionSecs = 60.0,
+    durationSecs = 6_000.0, paused = false, muted = false, volume = 40, audio = 1, subtitles = -1, canSeek = true, canFullscreen = true,
+    controllable = true, reported = reported,
+)
 
 /** A core with one server, one library of movies and a few of them half watched. */
 open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : CrustyCoreInterface by Nothing {
@@ -134,6 +148,47 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
 
     override suspend fun play(item: ItemKey, version: VersionKey?, page: ULong?, fromStart: Boolean, device: DeviceCaps): Playback =
         playback
+
+    var devices = emptyList<RemoteDevice>()
+
+    /** What was sent to other devices, and to where. */
+    val sent = mutableListOf<String>()
+
+    /** What the devices do when something is sent to them. */
+    var onSent: (RemoteCommand) -> Unit = {}
+
+    /** Whether the title that is on its way plays there. */
+    var arrival = CompletableDeferred<Boolean>()
+
+    override suspend fun remoteDevices(item: ItemKey?) = RemoteDevices(devices, false)
+
+    override suspend fun remoteDevice(id: String, serverId: String?) = RemoteDevices(devices.filter { it.id == id }, false)
+
+    override suspend fun remoteSend(to: RemoteSession, command: RemoteCommand) {
+        sent += "$command"
+        onSent(command)
+    }
+
+    override suspend fun remoteTracks(item: ItemKey, version: String?) = RemoteTracks(emptyList(), emptyList())
+
+    private suspend fun arrives(what: String): Boolean {
+        sent += what
+        return arrival.await()
+    }
+
+    override suspend fun remotePlay(item: ItemKey, version: VersionKey?, page: ULong?, deviceId: String) = arrives("play ${item.itemId} on $deviceId")
+
+    override suspend fun remoteMove(from: String, to: String) = arrives("move $from to $to")
+
+    override suspend fun remoteTake(from: String, device: DeviceCaps): Playback? {
+        sent += "take $from"
+        return playback
+    }
+
+    override fun callOffHandOver() {
+        sent += "call off"
+        arrival.complete(false)
+    }
 
     override suspend fun setWatched(item: ItemKey, watched: Boolean) {
         if (watched) this.watched += item.itemId else this.watched -= item.itemId

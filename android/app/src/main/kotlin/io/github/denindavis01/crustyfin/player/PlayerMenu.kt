@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -59,6 +60,7 @@ import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.BuildConfig
 import io.github.denindavis01.crustyfin.R
 import io.github.denindavis01.crustyfin.tr
@@ -68,14 +70,18 @@ import io.github.denindavis01.crustyfin.ui.Glyph
 import io.github.denindavis01.crustyfin.ui.Label
 import io.github.denindavis01.crustyfin.ui.Pinned
 import io.github.denindavis01.crustyfin.ui.colors
+import io.github.denindavis01.crustyfin.ui.devicesFor
 import io.github.denindavis01.crustyfin.ui.fonts
+import io.github.denindavis01.crustyfin.ui.inOrder
 import io.github.denindavis01.crustyfin.ui.pressable
+import io.github.denindavis01.crustyfin.ui.remark
 import io.github.denindavis01.crustyfin.ui.sizes
 import io.github.denindavis01.crustyfin.ui.take
+import io.github.denindavis01.crustyfin.ui.thisDevice
 import kotlinx.coroutines.flow.first
 
 /** What a menu over the video is for. */
-internal enum class Menu { TRACKS, CHAPTERS }
+internal enum class Menu { TRACKS, CHAPTERS, DEVICES }
 
 @Stable
 internal class MenuState {
@@ -105,7 +111,7 @@ private val MenuShape = RoundedCornerShape(16.dp)
  * with the focus.
  */
 @Composable
-internal fun BoxScope.PlayerMenu(model: PlayerModel, state: MenuState, first: Modifier) {
+internal fun BoxScope.PlayerMenu(model: PlayerModel, core: AppCore, state: MenuState, first: Modifier) {
     val isTv = sizes.isTv
     // A line pressed while the card fades out does nothing any more.
     fun choose(act: () -> Unit) {
@@ -136,7 +142,13 @@ internal fun BoxScope.PlayerMenu(model: PlayerModel, state: MenuState, first: Mo
                 .clip(MenuShape).background(Color(0xF2131317)).border(1.dp, colors.borderStrong, MenuShape)
                 // Between its lines a tap isn't beside the card.
                 .pointerInput(Unit) { detectTapGestures {} }
-                .semantics { paneTitle = if (state.menu == Menu.TRACKS) tr("Sound and subtitles") else tr("Chapters") }
+                .semantics {
+                    paneTitle = when (state.menu) {
+                        Menu.TRACKS -> tr("Sound and subtitles")
+                        Menu.CHAPTERS -> tr("Chapters")
+                        Menu.DEVICES -> tr("Play on")
+                    }
+                }
                 // The arrows stay inside. Closing it gives the focus back while it is still fading out, and then they stay outside.
                 .focusProperties {
                     onExit = { if (state.open) cancelFocusChange() }
@@ -148,6 +160,7 @@ internal fun BoxScope.PlayerMenu(model: PlayerModel, state: MenuState, first: Mo
             when (state.menu) {
                 Menu.TRACKS -> Tracks(model, state, first, ::choose)
                 Menu.CHAPTERS -> Chapters(model, first, ::choose)
+                Menu.DEVICES -> OtherDevices(model, core, first, ::choose)
             }
         }
     }
@@ -202,6 +215,21 @@ private fun Chapters(model: PlayerModel, first: Modifier, choose: (() -> Unit) -
     }
 }
 
+/** Where to go on with the video. */
+@Composable
+private fun OtherDevices(model: PlayerModel, core: AppCore, first: Modifier, choose: (() -> Unit) -> Unit) {
+    val playing = model.playing ?: return
+    val devices = devicesFor(core, playing.item)
+    val here = thisDevice()
+    Title(tr("Play on"))
+    Lines(0) {
+        item { Line(here, chosen = true, first) { choose {} } }
+        items(devices.inOrder(), { it.id }) {
+            Line(it.name, chosen = false, detail = it.remark().orEmpty(), enabled = it.refusal == null) { choose { model.handOver(it) } }
+        }
+    }
+}
+
 @Composable
 private fun Tracks(model: PlayerModel, state: MenuState, first: Modifier, choose: (() -> Unit) -> Unit) {
     val playing = model.playing ?: return
@@ -248,16 +276,24 @@ private fun Tracks(model: PlayerModel, state: MenuState, first: Modifier, choose
 
 /** One of several. The [chosen] one stands out as in the desktop's menus. */
 @Composable
-private fun Line(name: String, chosen: Boolean, modifier: Modifier = Modifier, detail: String = "", time: String = "", onClick: () -> Unit) {
+private fun Line(
+    name: String,
+    chosen: Boolean,
+    modifier: Modifier = Modifier,
+    detail: String = "",
+    time: String = "",
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
     val look = if (chosen) Modifier.background(Color(0x1EFFFFFF), CardShape).border(1.dp, Color(0x44FFFFFF), CardShape) else Modifier
     Row(
-        modifier.semantics { selected = chosen }.pressable(CardShape, onClick, grow = 1f).then(look).fillMaxWidth().heightIn(min = 44.dp)
+        modifier.semantics { selected = chosen }.pressable(CardShape, onClick, enabled = enabled, grow = 1f).then(look).fillMaxWidth().heightIn(min = 44.dp)
             .padding(horizontal = 12.dp, vertical = 6.dp),
         Arrangement.spacedBy(12.dp),
         Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Label(name, style = fonts.label, color = if (chosen) colors.text else colors.textSecondary, lines = 2)
+            Label(name, style = fonts.label, color = if (chosen) colors.text else if (enabled) colors.textSecondary else colors.textMuted, lines = 2)
             if (detail.isNotEmpty()) Label(detail, style = fonts.small, color = colors.textMuted, lines = 2)
         }
         if (time.isNotEmpty()) Label(time, style = fonts.small, color = if (chosen) colors.text else colors.textMuted)

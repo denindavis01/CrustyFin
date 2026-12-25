@@ -16,11 +16,15 @@ class AppCore(
     private val lasting: CoroutineScope,
     private val background: CoroutineDispatcher = Dispatchers.Default,
 ) {
+    val devices = Devices(this)
+
     /** Asks the core something. Unpacking a long answer takes a while, so not on the main thread. */
     suspend fun <T> ask(question: suspend CrustyCoreInterface.() -> T): T =
         withContext(background) { core.question() }
 
     /** Changes something even if the screen is closed meanwhile, and shows what went wrong. */
-    fun act(change: suspend CrustyCoreInterface.() -> Unit): Job =
-        lasting.launch { events.attempt { ask(change) } }
+    fun act(change: suspend CrustyCoreInterface.() -> Unit): Job = outlasting { events.attempt { ask(change) } }
+
+    /** Work that goes on when the screen it was begun on is closed. */
+    fun outlasting(work: suspend () -> Unit): Job = lasting.launch { work() }
 }

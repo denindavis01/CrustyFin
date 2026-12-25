@@ -10,6 +10,7 @@ import io.github.denindavis01.crustyfin.core.PlayCue
 import io.github.denindavis01.crustyfin.core.PlayMoment
 import io.github.denindavis01.crustyfin.core.PlayStream
 import io.github.denindavis01.crustyfin.core.Playback
+import io.github.denindavis01.crustyfin.core.RemoteDevice
 import io.github.denindavis01.crustyfin.core.VersionKey
 import io.github.denindavis01.crustyfin.failure
 import io.github.denindavis01.crustyfin.key
@@ -46,10 +47,13 @@ class PlayerModelTest {
 
     @After fun after() = Dispatchers.resetMain()
 
+    private lateinit var app: AppCore
+
     /** Opens the player and runs a test on it. */
-    private fun check(core: FakeCore = this.core, what: suspend TestScope.() -> Unit) = runTest(main) {
+    private fun check(core: FakeCore = this.core, order: PlayOrder = PlayOrder(key("a")), what: suspend TestScope.() -> Unit) = runTest(main) {
+        app = AppCore(core, core.events, backgroundScope, main)
         model = PlayerModel(
-            AppCore(core, core.events, backgroundScope, main), engine, PlayOrder(key("a")), { DeviceCaps(emptyList(), emptyList(), false) },
+            app, engine, order, { DeviceCaps(emptyList(), emptyList(), false) },
             CoroutineScope(main + Job()),
         )
         try {
@@ -65,6 +69,58 @@ class PlayerModelTest {
         runCurrent()
         playback.told.clear()
         engine.told.clear()
+    }
+
+    // Other devices
+
+    private val tv = RemoteDevice("tv", "Bedroom TV", null, null)
+
+    @Test fun `it goes on where another device was`() = check(order = PlayOrder(key("a"), takenFrom = "tv")) {
+        assertEquals(listOf("take tv"), core.sent)
+        assertEquals(listOf("open a/file 0"), engine.told)
+    }
+
+    @Test fun `it stays paused until another device plays it, and then closes`() = check {
+        shows()
+        engine.position = 9_000
+        model.handOver(tv)
+        runCurrent()
+        assertEquals(listOf("paused 9", "to tv at 9"), playback.told)
+        assertEquals("Title a", model.leaving?.title?.title)
+        // As from a headset.
+        model.togglePause()
+        model.playNext()
+        runCurrent()
+        assertFalse(engine.playing)
+        playback.arrival.complete(true)
+        runCurrent()
+        assertTrue(model.closed)
+        assertEquals(tv, app.devices.opening)
+        assertEquals("stop 9 of 100", playback.told.last())
+        assertFalse("call off" in core.sent)
+    }
+
+    @Test fun `it stays when it does not get to the other device`() = check {
+        shows()
+        model.handOver(tv)
+        runCurrent()
+        playback.arrival.completeExceptionally(failure("Bedroom TV didn't start it"))
+        runCurrent()
+        assertNull(model.leaving)
+        assertFalse(model.closed)
+        assertNull(app.devices.opening)
+        assertEquals("Bedroom TV didn't start it", core.said())
+        model.togglePause()
+        assertTrue(engine.playing)
+    }
+
+    @Test fun `closing the player calls it off`() = check {
+        shows()
+        model.handOver(tv)
+        runCurrent()
+        model.close()
+        runCurrent()
+        assertEquals(listOf("call off"), core.sent)
     }
 
     private fun FakeCore.said() = events.messages.tryReceive().getOrNull()?.text

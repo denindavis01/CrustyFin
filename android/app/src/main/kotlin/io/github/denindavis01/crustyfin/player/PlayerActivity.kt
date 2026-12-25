@@ -27,7 +27,6 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
-import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.CrustyApp
 import io.github.denindavis01.crustyfin.ui.Look
 import io.github.denindavis01.crustyfin.ui.Palette
@@ -68,7 +67,7 @@ class PlayerActivity : ComponentActivity() {
             return
         }
         // The page this was started from is only there once the core is.
-        val core = AppCore(graph.core.getCompleted(), graph.events, graph.scope)
+        val core = graph.app.getCompleted()
         val model = keeper.model ?: run {
             graph.player?.close()
             PlayerModel(core, ExoEngine(applicationContext, graph.http), order!!, applicationContext::deviceCaps).also { graph.player = it }

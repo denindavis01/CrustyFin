@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,11 +44,14 @@ import androidx.lifecycle.compose.dropUnlessResumed
 import androidx.lifecycle.viewModelScope
 import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.R
+import io.github.denindavis01.crustyfin.Shown
+import io.github.denindavis01.crustyfin.core.Card
 import io.github.denindavis01.crustyfin.core.CoreEvent
 import io.github.denindavis01.crustyfin.core.Details
 import io.github.denindavis01.crustyfin.core.Episode
 import io.github.denindavis01.crustyfin.core.ItemKey
 import io.github.denindavis01.crustyfin.core.Person
+import io.github.denindavis01.crustyfin.core.RemoteDevice
 import io.github.denindavis01.crustyfin.core.VersionKey
 import io.github.denindavis01.crustyfin.forPeople
 import io.github.denindavis01.crustyfin.player.PlayOrder
@@ -63,10 +67,14 @@ private const val SEASON = "season"
 private const val MOST_CREDITED = 8
 private const val MOST_CAST = 40
 
-class DetailsModel(private val core: AppCore, private val key: ItemKey, private val saved: SavedStateHandle) : ViewModel() {
+class DetailsModel(val core: AppCore, private val key: ItemKey, private val saved: SavedStateHandle) : ViewModel() {
     var page by mutableStateOf<Details?>(null)
         private set
     var problem by mutableStateOf<String?>(null)
+        private set
+
+    /** The devices that are there, and whether they can play this title. */
+    var where by mutableStateOf(emptyList<RemoteDevice>())
         private set
 
     /** The file picked by hand. Until then it's the one the core starts with. */
@@ -128,6 +136,10 @@ class DetailsModel(private val core: AppCore, private val key: ItemKey, private 
     /** Only a file picked by hand is named, so the core can take another server's when this one is down. */
     fun order(fromStart: Boolean) = page?.let { PlayOrder(key, stillThere, it.generation, fromStart) }
 
+    suspend fun askWhere() {
+        where = core.devices.ask(key)
+    }
+
     fun setWatched(watched: Boolean) = page?.card?.key?.let { core.act { setWatched(it, watched) } }
     fun setFavorite(favorite: Boolean) = page?.card?.key?.let { core.act { setFavorite(it, favorite) } }
 }
@@ -187,7 +199,7 @@ private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modif
     FactsLine(page.facts)
     // Several versions get a row of their own to choose from.
     page.versions.singleOrNull()?.detail?.ifEmpty { null }?.let { Label(it, style = fonts.small, color = colors.textMuted) }
-    Row(Modifier.offset(x = (-3).dp), Arrangement.spacedBy(5.dp), Alignment.CenterVertically) {
+    FlowRow(Modifier.offset(x = (-3).dp), Arrangement.spacedBy(5.dp), itemVerticalAlignment = Alignment.CenterVertically) {
         val navigator = LocalNavigator.current
         fun play(fromStart: Boolean) = model.order(fromStart)?.let(navigator::play)
         PillButton(
@@ -210,6 +222,7 @@ private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modif
             if (card.favorite) tr("Remove from favorites") else tr("Add to favorites"), { model.setFavorite(!card.favorite) },
             Modifier.keepsFocus(focus, "favorite"), loved,
         )
+        if (!sizes.isTv) PlayOnButton(model, card)
         card.server?.let { Label(it, Modifier.padding(start = 6.dp), fonts.small, colors.textMuted) }
     }
     card.progress?.let {
@@ -229,6 +242,27 @@ private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modif
         Credits(tr("Directed by"), "director", page.directors, focus)
         Credits(tr("Written by"), "writer", page.writers, focus)
         Credits(tr("Cinematography"), "cinematographer", page.cinematographers, focus)
+    }
+}
+
+/** Plays the title on another device. It is there when one is. */
+@Composable
+private fun PlayOnButton(model: DetailsModel, card: Card) {
+    val devices = model.core.devices
+    // A PC that is opened while the page is on screen turns up too.
+    val ids = devices.known.map { it.id }
+    LaunchedEffect(ids) { model.askWhere() }
+    if (model.where.isEmpty()) return
+    var open by remember { mutableStateOf(false) }
+    RoundButton(R.drawable.ic_monitor_smartphone, tr("Play on"), { open = true })
+    if (!open) return
+    LaunchedEffect(Unit) { model.askWhere() }
+    val navigator = LocalNavigator.current
+    PlayOnDialog(model.where, now = null, onClose = { open = false }) { device ->
+        model.order(fromStart = false)?.let {
+            devices.play(it, Shown(card.title, card.subtitle, card.poster), device)
+            navigator.remote(device)
+        }
     }
 }
 

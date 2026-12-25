@@ -19,8 +19,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -29,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.CompositionLocalProvider
@@ -44,6 +47,8 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
@@ -74,6 +79,7 @@ import io.github.denindavis01.crustyfin.core.HomeSection
 import io.github.denindavis01.crustyfin.core.ItemKey
 import io.github.denindavis01.crustyfin.core.ItemKind
 import io.github.denindavis01.crustyfin.core.LibraryKind
+import io.github.denindavis01.crustyfin.core.RemoteDevice
 import io.github.denindavis01.crustyfin.core.ServerHealth
 import io.github.denindavis01.crustyfin.player.PlayOrder
 import io.github.denindavis01.crustyfin.tr
@@ -110,6 +116,9 @@ import kotlinx.serialization.Serializable
     val key get() = PersonKey(serverId, personId, name)
 }
 
+/** What another device plays, and its buttons. */
+@Serializable data class RemoteRoute(val id: String, val name: String)
+
 /** What a card's menu is about. */
 private class MenuFor(val card: Card, val section: HomeSection?)
 
@@ -122,6 +131,10 @@ class Navigator(private val nav: NavHostController, private val onPlay: (PlayOrd
     fun open(card: Card) = open(card.key)
     fun open(person: Person) = person.key.run { nav.navigate(PersonRoute(serverId, personId, name, person.image)) }
     fun play(order: PlayOrder) = onPlay(order)
+    fun remote(device: RemoteDevice) = nav.navigate(RemoteRoute(device.id, device.name)) {
+        // From one device's page to another's.
+        popUpTo<RemoteRoute> { inclusive = true }
+    }
     fun openMenu(card: Card, section: HomeSection? = null) {
         menu = MenuFor(card, section)
     }
@@ -155,6 +168,7 @@ private class Destination(@param:DrawableRes val icon: Int, val name: String, va
 @Composable
 fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
     val core = app.core
+    val devices = core.devices
     val nav = rememberNavController()
     val navigator = remember(nav) { Navigator(nav, onPlay) }
     val libraries by app.libraries.collectAsStateWithLifecycle()
@@ -188,6 +202,10 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
                 val route = at.toRoute<PersonRoute>()
                 PersonScreen(viewModel { PersonModel(core, route.key, route.image) })
             }
+            composable<RemoteRoute> { at ->
+                val route = at.toRoute<RemoteRoute>()
+                RemoteScreen(viewModel { RemoteModel(core, route.id, route.name) }, core)
+            }
             composable<SignInRoute> { at ->
                 val route = at.toRoute<SignInRoute>()
                 SignInScreen(core, accounts, serverId = route.serverId, link = route.link, onDone = navigator::back)
@@ -214,8 +232,26 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
             // Registered after the screens, so it comes before going back a screen.
             BackHandler(isTop && !rail.focused) { rail.requester.take() }
         } else {
+            val owner = LocalLifecycleOwner.current
+            LaunchedEffect(Unit) { owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { devices.watch() } }
+            LaunchedEffect(devices.opening) {
+                devices.opening?.let(navigator::remote)
+                devices.opening = null
+            }
+            val onRemote = here?.hasRoute<RemoteRoute>() == true
+            val line = devices.playing.takeIf { !onRemote }
+            val density = LocalDensity.current
+            SideEffect {
+                app.messagePlace.atTop = onRemote
+                if (line == null) app.messagePlace.raised = 0.dp
+            }
             Column(Modifier.fillMaxSize()) {
                 screens(Modifier.weight(1f).fillMaxWidth())
+                if (onRemote) return@Column
+                line?.let {
+                    val raises = Modifier.onSizeChanged { size -> app.messagePlace.raised = with(density) { size.height.toDp() } }
+                    PlayingLine(it, raises) { navigator.remote(it) }
+                }
                 val places = listOf(
                     Destination(R.drawable.ic_home, tr("Home"), HomeRoute),
                     Destination(R.drawable.ic_film, tr("Library"), LibraryRoute()),
@@ -343,7 +379,7 @@ fun Card.playName() = if (progress == null) tr("Play") else tr("Resume")
 
 /** A short list to choose from. The part given `first` starts with the focus. */
 @Composable
-fun MenuDialog(title: String, onClose: () -> Unit, lines: @Composable (first: Modifier) -> Unit) {
+fun MenuDialog(title: String, onClose: () -> Unit, scrolls: Boolean = true, lines: @Composable (first: Modifier) -> Unit) {
     Dialog(onClose) {
         val first = remember { FocusRequester() }
         LaunchedEffect(Unit) { first.take() }
@@ -357,28 +393,49 @@ fun MenuDialog(title: String, onClose: () -> Unit, lines: @Composable (first: Mo
                 .padding(12.dp),
         ) {
             Label(title, Modifier.padding(horizontal = 12.dp, vertical = 10.dp), fonts.section, lines = 2)
-            Column(Modifier.verticalScroll(rememberScrollState())) { lines(Modifier.focusRequester(first)) }
+            Column(if (scrolls) Modifier.verticalScroll(rememberScrollState()) else Modifier) { lines(Modifier.focusRequester(first)) }
         }
     }
 }
 
+/** The [chosen] one of several has a tick. [detail] says more, such as why it can't be chosen. */
 @Composable
-fun MenuLine(name: String, modifier: Modifier = Modifier, @DrawableRes icon: Int? = null, onClick: () -> Unit) = Row(
+fun MenuLine(
+    name: String,
+    modifier: Modifier = Modifier,
+    @DrawableRes icon: Int? = null,
+    detail: String? = null,
+    chosen: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) = Row(
     modifier
-        .pressable(CardShape, onClick, grow = 1f)
+        .semantics(mergeDescendants = true) { if (chosen) selected = true }
+        .pressable(CardShape, onClick, enabled = enabled, grow = 1f)
         .fillMaxWidth()
-        .height(48.dp)
-        .padding(horizontal = 12.dp),
+        .heightIn(min = 48.dp)
+        .padding(horizontal = 12.dp, vertical = 6.dp),
     Arrangement.spacedBy(12.dp),
     Alignment.CenterVertically,
 ) {
-    icon?.let { Glyph(it, colors.textSecondary) }
-    Label(name, style = fonts.label)
+    icon?.let { Glyph(it, if (enabled) colors.textSecondary else colors.textFaint) }
+    Column(Modifier.weight(1f)) {
+        Label(name, style = fonts.label, color = if (enabled) colors.text else colors.textMuted, lines = 2)
+        detail?.let { Label(it, style = fonts.small, color = colors.textMuted, lines = 2) }
+    }
+    if (chosen) Glyph(R.drawable.ic_check, colors.text, 16.dp)
+}
+
+/** Where messages stand: at the bottom, higher by what is shown above the bottom bar, or at the top. */
+@Stable
+class MessagePlace {
+    var raised by mutableStateOf(0.dp)
+    var atTop by mutableStateOf(false)
 }
 
 /** Shows what the core and the app have to say, one at a time. */
 @Composable
-fun BoxScope.Messages(core: AppCore) {
+fun BoxScope.Messages(core: AppCore, at: MessagePlace? = null) {
     var shown by remember { mutableStateOf<CoreEvent.Message?>(null) }
     var visible by remember { mutableStateOf(false) }
     var undoFocused by remember { mutableStateOf(false) }
@@ -410,18 +467,21 @@ fun BoxScope.Messages(core: AppCore) {
     }
     BackHandler(undoFocused) { hide() }
     val margin = if (isTv) 28.dp else 76.dp
-    AnimatedVisibility(
-        visible, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(16.dp).padding(bottom = margin),
-        fadeIn(), fadeOut(),
-    ) {
+    val stands = if (at?.atTop == true) {
+        // Below the name of the device.
+        Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(16.dp).padding(top = 48.dp)
+    } else {
+        Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(16.dp).padding(bottom = margin + (at?.raised ?: 0.dp))
+    }
+    AnimatedVisibility(visible, stands, fadeIn(), fadeOut()) {
         val message = shown ?: return@AnimatedVisibility
         Row(
             Modifier
                 .semantics { liveRegion = LiveRegionMode.Polite }
                 .background(colors.raised, CircleShape)
                 .border(1.dp, colors.borderStrong, CircleShape)
-                .padding(start = 18.dp, end = 8.dp)
-                .height(52.dp),
+                .padding(start = 18.dp, end = 8.dp, top = 4.dp, bottom = 4.dp)
+                .heightIn(min = 44.dp),
             Arrangement.spacedBy(10.dp),
             Alignment.CenterVertically,
         ) {

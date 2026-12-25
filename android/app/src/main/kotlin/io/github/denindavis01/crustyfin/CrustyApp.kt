@@ -85,6 +85,9 @@ class Graph(app: Application) {
         CrustyCore.open(app.coreConfig(isTv), DeviceKeys(), events)
     }
 
+    /** The core as all screens use it. */
+    val app: Deferred<AppCore> = scope.async { AppCore(core.await(), events, scope) }
+
     /** What the player is being opened for. */
     var order: PlayOrder? = null
 
@@ -93,7 +96,14 @@ class Graph(app: Application) {
 
     init {
         // What still plays belongs to the profile that was signed in, and would go on with the new one's sign-in.
-        scope.launch { events.changes.collect { if (it == CoreEvent.AccountChanged || it == CoreEvent.SessionExpired) player?.close() } }
+        scope.launch {
+            events.changes.collect {
+                if (it != CoreEvent.AccountChanged && it != CoreEvent.SessionExpired) return@collect
+                player?.close()
+                // The devices are that account's.
+                this@Graph.app.await().devices.forget()
+            }
+        }
     }
 
     val http = httpClient { if (core.isCompleted && !core.isCancelled) core.getCompleted() else null }

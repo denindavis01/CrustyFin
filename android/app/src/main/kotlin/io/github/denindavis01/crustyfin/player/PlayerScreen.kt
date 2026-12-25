@@ -95,6 +95,7 @@ import coil3.SingletonImageLoader
 import coil3.request.ImageRequest
 import coil3.size.Size as PictureSize
 import io.github.denindavis01.crustyfin.AppCore
+import io.github.denindavis01.crustyfin.OnItsWay
 import io.github.denindavis01.crustyfin.R
 import io.github.denindavis01.crustyfin.core.PlayCue
 import io.github.denindavis01.crustyfin.core.SeekPicture
@@ -130,8 +131,14 @@ private val Steering = setOf(
     Key.Spacebar, Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight,
 )
 
+/** These wait while the title is on its way to another device. */
+private val Playing = Steering + setOf(
+    Key.MediaPlayPause, Key.MediaPlay, Key.MediaPause, Key.MediaStop, Key.MediaNext,
+    Key.MediaFastForward, Key.MediaSkipForward, Key.MediaRewind, Key.MediaSkipBackward,
+)
+
 /** What has the focus when a remote is used. */
-private enum class Place { ROOT, CONTROLS, CUE, MENU, PROBLEM, LOCK }
+private enum class Place { ROOT, CONTROLS, CUE, MENU, PROBLEM, LOCK, LEAVING }
 
 /** [floating]: it is a small window over other apps, with room for the picture only. */
 @Composable
@@ -151,16 +158,18 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
     }
     // Each key or tap keeps the controls a little longer.
     var touched by remember { mutableIntStateOf(0) }
-    val problem = model.problem
+    val leaving = model.leaving
+    val problem = model.problem.takeIf { leaving == null }
     // The next episode has other chapters and tracks.
     LaunchedEffect(model.playing, problem) { menu.close() }
     var locked by rememberSaveable { mutableStateOf(false) }
     // Each try to use the locked screen shows how to unlock it.
     var tries by remember { mutableIntStateOf(0) }
     val shut = locked && problem == null
-    val offered = model.cue?.takeIf { !shut && !floating && !menu.open && (it !is PlayCue.Skip || it.fresh || controls) }
+    val offered = model.cue?.takeIf { !shut && !floating && leaving == null && !menu.open && (it !is PlayCue.Skip || it.fresh || controls) }
 
     val place = when {
+        leaving != null -> Place.LEAVING
         problem != null -> Place.PROBLEM
         shut -> Place.LOCK
         menu.open -> Place.MENU
@@ -183,6 +192,7 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
     }
     val back: () -> Unit = {
         when {
+            leaving != null -> core.devices.callOff()
             shut -> tries++
             menu.open -> menu.close()
             controls && isTv && problem == null -> controls = false
@@ -199,6 +209,7 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
             .onPreviewKeyEvent { event ->
                 touched++
                 keys.handle(event) { key, held ->
+                    if (leaving != null && key in Playing) return@handle true
                     if (shut && key in Steering) return@handle once(held) { tries++ }
                     // While the controls are hidden the arrows seek, except between two buttons.
                     val seeks = place == Place.ROOT || place == Place.CUE && offered !is PlayCue.UpNext
@@ -291,12 +302,12 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
         }
         if (slow) CircularProgressIndicator(Modifier.align(Alignment.Center).size(36.dp), Color.White, strokeWidth = 2.dp)
 
-        AnimatedVisibility(controls, Modifier.fillMaxSize(), fadeIn(), fadeOut()) {
+        AnimatedVisibility(controls && leaving == null, Modifier.fillMaxSize(), fadeIn(), fadeOut()) {
             Box(Modifier.fillMaxSize().background(Scrim)) {
                 // A menu can reach up to them.
                 AnimatedVisibility(!menu.open, Modifier.fillMaxSize(), fadeIn(), fadeOut()) {
                     Box {
-                        TopLine(model, onLock = { locked = true; controls = false })
+                        TopLine(model, core, onDevices = { menu.show(Menu.DEVICES) }, onLock = { locked = true; controls = false })
                         if (!isTv && !slow) {
                             val button = Modifier.align(Alignment.Center).background(Color(0x66000000), CircleShape)
                             PauseButton(model, button.focusRequester(at(Place.CONTROLS)), 56.dp)
@@ -310,7 +321,7 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
                 .padding(sizes.sideMargin, if (isTv) 28.dp else 10.dp),
         ) {
             offered?.let { Box(Modifier.align(Alignment.End).padding(bottom = 8.dp)) { Offer(model, it, Modifier.focusRequester(at(Place.CUE))) } }
-            AnimatedVisibility(bar, enter = fadeIn(), exit = fadeOut()) {
+            AnimatedVisibility(bar && leaving == null, enter = fadeIn(), exit = fadeOut()) {
                 Column {
                     if (!isTv && controls && model.aim == null) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -332,13 +343,26 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
                 }
             }
         }
-        PlayerMenu(model, menu, Modifier.focusRequester(at(Place.MENU)))
+        PlayerMenu(model, core, menu, Modifier.focusRequester(at(Place.MENU)))
         swipes?.let { SwipeSays(it, Modifier.padding(top = 20.dp)) }
         JumpsSay(jumps)
         SheetsAhead(model)
         if (shut) Locked(tries, Modifier.focusRequester(at(Place.LOCK)), onTry = { tries++ }, onUnlock = { locked = false; controls = true })
+        leaving?.let { Leaving(it, Modifier.focusRequester(at(Place.LEAVING)), core.devices::callOff) }
         Messages(core)
     }
+}
+
+/** Covers everything while the title is on its way to another device, so that nothing else can be done with it. */
+@Composable
+private fun Leaving(way: OnItsWay, button: Modifier, onCancel: () -> Unit) = Column(
+    Modifier.fillMaxSize().background(OnVideo).pointerInput(Unit) { detectTapGestures {} },
+    Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+    Alignment.CenterHorizontally,
+) {
+    CircularProgressIndicator(Modifier.size(36.dp), Color.White, strokeWidth = 2.dp)
+    Label(trf("Moving to {}…", way.to.name), Modifier.padding(horizontal = 24.dp), lines = 2, align = TextAlign.Center)
+    PillButton(tr("Cancel"), onCancel, button)
 }
 
 /** Dark only where text stands. The rest of the picture stays as it is. */
@@ -422,9 +446,10 @@ private fun ChapterButton(model: PlayerModel, onClick: () -> Unit) {
 }
 
 @Composable
-private fun BoxScope.TopLine(model: PlayerModel, onLock: () -> Unit) {
+private fun BoxScope.TopLine(model: PlayerModel, core: AppCore, onDevices: () -> Unit, onLock: () -> Unit) {
     val playing = model.playing ?: return
     val isTv = sizes.isTv
+    if (!isTv) LaunchedEffect(Unit) { core.devices.askNowAndThen() }
     Row(
         Modifier.align(Alignment.TopStart).fillMaxWidth().windowInsetsPadding(WindowInsets.displayCutout)
             .padding(horizontal = if (isTv) sizes.sideMargin else 6.dp, vertical = if (isTv) 28.dp else 6.dp),
@@ -436,6 +461,7 @@ private fun BoxScope.TopLine(model: PlayerModel, onLock: () -> Unit) {
             Label(playing.title, style = if (isTv) fonts.section else fonts.label)
             if (playing.subtitle.isNotEmpty()) Label(playing.subtitle, style = fonts.small, color = colors.textSecondary)
         }
+        if (!isTv && core.devices.known.isNotEmpty()) PlainButton(R.drawable.ic_monitor_smartphone, tr("Play on"), onDevices)
         if (!isTv) PlainButton(R.drawable.ic_lock, tr("Lock the screen"), onLock)
     }
 }
