@@ -7,7 +7,7 @@ use super::message::without_dashes;
 use super::{RemoteAction, ticks_to_secs};
 use crate::jellyfin::JellyfinService;
 use crate::models::{JellyfinSession, MediaItem};
-use crate::normalizer::{client_device_id, normalize_jellyfin_item};
+use crate::normalizer::{build_image_url, client_device_id, normalize_jellyfin_item};
 
 /// A device as one server sees it.
 #[derive(Debug, Clone)]
@@ -31,6 +31,8 @@ pub struct DeviceSession {
 #[derive(Debug, Clone)]
 pub struct NowPlaying {
     pub item: MediaItem,
+    /// The show's for an episode, so it stays the same when the next one begins.
+    pub poster_url: String,
     pub source_id: Option<String>,
     pub position_secs: f64,
     pub paused: bool,
@@ -103,8 +105,14 @@ fn now_playing(session: &Value, server_url: &str) -> Option<NowPlaying> {
     }
     let state = &session["PlayState"];
     let index = |key: &str| state[key].as_i64().and_then(|i| i32::try_from(i).ok());
+    let item = normalize_jellyfin_item(item, server_url);
+    let poster_url = match &item.series_id {
+        Some(show) => build_image_url(server_url, show, "Primary", None, Some(340), Some(90)),
+        None => item.poster_url.clone(),
+    };
     Some(NowPlaying {
-        item: normalize_jellyfin_item(item, server_url),
+        item,
+        poster_url,
         source_id: state["MediaSourceId"].as_str().map(str::to_owned),
         position_secs: ticks_to_secs(state["PositionTicks"].as_i64().unwrap_or(0)),
         paused: state["IsPaused"].as_bool().unwrap_or(false),

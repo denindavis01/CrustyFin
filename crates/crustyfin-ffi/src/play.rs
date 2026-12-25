@@ -80,6 +80,7 @@ pub struct SubtitleLook {
 /// What is being played. It doesn't change while it plays.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct NowPlaying {
+    pub item: ItemKey,
     pub title: String,
     /// The show and number of an episode, or a film's year.
     pub subtitle: String,
@@ -181,12 +182,16 @@ pub struct Playback {
 }
 
 impl Playback {
-    fn new(store: LibraryStore, playing: store::Playback) -> Arc<Self> {
+    pub(crate) fn new(store: LibraryStore, playing: store::Playback) -> Arc<Self> {
         Arc::new(Self {
             store,
             playing: Arc::new(playing),
             pictures: Mutex::default(),
         })
+    }
+
+    pub(crate) fn playing(&self) -> Arc<store::Playback> {
+        self.playing.clone()
     }
 
     fn describe(&self, stream: playback::VideoStream) -> PlayStream {
@@ -254,6 +259,7 @@ impl Playback {
         let item = self.playing.item();
         let tracks = |kind| tracks(&self.playing.source().media_streams, kind);
         NowPlaying {
+            item: store::ItemRef::of(item).into(),
             title: item.title.clone(),
             subtitle: subtitle(item),
             start_secs: self.playing.start_secs(),
@@ -425,7 +431,7 @@ impl Playback {
     }
 }
 
-fn subtitle(item: &MediaItem) -> String {
+pub(crate) fn subtitle(item: &MediaItem) -> String {
     let show = item.series_title.clone().filter(|s| !s.is_empty());
     let year = (show.is_none() && item.year > 0).then(|| item.year.to_string());
     let number = show.is_some().then(|| crate::records::episode_number(item));
@@ -498,7 +504,7 @@ fn region<'a>(said: &'a str, name: &str) -> Option<&'a str> {
     same.then_some(more)
 }
 
-fn tracks(streams: &[MediaStreamTrack], kind: &str) -> Vec<PlayTrack> {
+pub(crate) fn tracks(streams: &[MediaStreamTrack], kind: &str) -> Vec<PlayTrack> {
     let mut place = 0;
     let of_kind = |t: &&MediaStreamTrack| t.stream_type.eq_ignore_ascii_case(kind);
     streams

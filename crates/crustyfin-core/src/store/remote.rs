@@ -1,15 +1,14 @@
 //! Remote control. A TV lets the account's other devices control it; a phone finds those devices
 //! and tells them what to do.
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 use futures::future::join_all;
 
-use super::play::{Choice, PlayRequest, Playback};
+use super::play::Playback;
 use super::{Health, ItemRef, LibraryStore, State, StoreEvent};
 use crate::federation;
 use crate::i18n::tr;
-use crate::library::PoolView;
-use crate::models::MediaItem;
+use crate::models::MediaStreamTrack;
 use crate::playback::DeviceCaps;
 pub use crate::remote::TitleAt;
 use crate::remote::control::{self, DeviceSession};
@@ -34,7 +33,7 @@ impl RemoteDevice {
     }
 
     /// The session a title from `server_id` can be sent to.
-    fn takes_from(&self, server_id: &str) -> Option<&DeviceSession> {
+    pub(super) fn takes_from(&self, server_id: &str) -> Option<&DeviceSession> {
         let mut sessions = self.sessions.iter();
         sessions.find(|s| s.server_id == server_id && s.can_play)
     }
@@ -55,16 +54,6 @@ pub enum Refusal {
     NotOnItsServers,
     /// Another player is open there, or its own is missing.
     CantPlayNow,
-}
-
-/// What a device was asked to play, to recognise it once it does.
-#[derive(Debug, Clone)]
-pub struct SentTitle {
-    pub server_id: String,
-    pub session_id: String,
-    pub item: MediaItem,
-    pub source_id: String,
-    pub start_secs: f64,
 }
 
 /// The TV being controlled.
@@ -217,7 +206,10 @@ impl LibraryStore {
             (tag, sessions)
         }))
         .await;
-        let mut found = RemoteDevices::default();
+        let mut found = RemoteDevices {
+            devices: Vec::new(),
+            incomplete: server_id.is_some() && answers.is_empty(),
+        };
         for (tag, sessions) in answers {
             let sessions = match sessions {
                 Ok(sessions) => sessions,
@@ -286,84 +278,18 @@ impl LibraryStore {
         }
     }
 
-    /// Play a title on `device` as it would play here: a show goes on with its next episode, and
-    /// a film where it was left.
-    pub async fn remote_play(
-        &self,
-        request: &PlayRequest,
-        device: &RemoteDevice,
-    ) -> anyhow::Result<SentTitle> {
-        let pool = self.pool_on(device, request.generation)?;
-        let mut request = request.clone();
-        // A version that isn't on a server of the device makes way for the usual one.
-        let there = |key: &crate::models::SourceKey| pool.get(key.server_id.as_deref()).is_some();
-        request.source = request.source.filter(there);
-        let choice = self.choose(&request, &pool).await?;
-        self.send_title(choice, None, None, device).await
-    }
-
-    /// The servers a title can be sent to `device` from.
-    fn pool_on(&self, device: &RemoteDevice, generation: u64) -> anyhow::Result<PoolView> {
-        let pool = self.pool_at(generation)?;
-        Ok(pool.only(|server| device.takes_from(server).is_some()))
-    }
-
-    async fn send_title(
-        &self,
-        choice: Choice,
-        audio: Option<i32>,
-        subtitle: Option<Option<i32>>,
-        device: &RemoteDevice,
-    ) -> anyhow::Result<SentTitle> {
-        let there = device
-            .takes_from(&choice.server_id)
+    /// The tracks of the version a device plays.
+    pub async fn remote_tracks(&self, title: &TitleAt) -> anyhow::Result<Vec<MediaStreamTrack>> {
+        let (pool, generation) = self.pool();
+        let (tag, session) = pool
+            .get(Some(&title.server_id))
             .context(tr("The server this title is on isn't connected"))?;
-        let action = RemoteAction::Play {
-            item_id: choice.item.id.clone(),
-            start_secs: choice.start_secs,
-            source_id: Some(choice.source.id.clone()),
-            audio,
-            subtitle,
-        };
-        self.remote_send(&there.server_id, &there.session_id, &action)
-            .await?;
-        Ok(SentTitle {
-            server_id: there.server_id.clone(),
-            session_id: there.session_id.clone(),
-            item: choice.item,
-            source_id: choice.source.id,
-            start_secs: choice.start_secs,
-        })
-    }
-}
-
-impl Playback {
-    /// Go on with this title on `device`, from `position_secs`: with the same file and tracks if
-    /// the device is signed in to its server, else with another copy.
-    pub async fn play_on(
-        &self,
-        device: &RemoteDevice,
-        position_secs: f64,
-    ) -> anyhow::Result<SentTitle> {
-        let pool = self.store.pool_on(device, self.generation)?;
-        ensure!(
-            !pool.members().is_empty(),
-            tr("The server this title is on isn't connected")
-        );
-        let same_server = pool.get(Some(&self.server_id)).is_some();
-        let (card, source) = if same_server {
-            (self.item.clone(), Some(self.source.key()))
-        } else {
-            let st = self.store.lock();
-            (st.full_card(&self.card).clone(), None)
-        };
-        let mut choice = self.store.choose_file(card, source.as_ref(), &pool)?;
-        choice.start_secs = position_secs;
-        let now = self.tracks();
-        let (audio, subtitle) = match same_server {
-            true => (now.audio, Some(now.subtitle)),
-            false => (None, None),
-        };
-        self.store.send_title(choice, audio, subtitle, device).await
+        let found = title.fetch(&self.0.jf, tag, session);
+        let found = found
+            .await
+            .inspect_err(|err| self.sink(generation).report(&title.server_id, err))?;
+        let mut sources = found.item.media_sources.into_iter().flatten();
+        let source = sources.find(|s| s.matches(&found.source));
+        Ok(source.map(|s| s.media_streams).unwrap_or_default())
     }
 }

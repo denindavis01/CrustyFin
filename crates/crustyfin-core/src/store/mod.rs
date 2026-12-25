@@ -6,6 +6,7 @@
 //! released, so a listener can call straight back in.
 
 mod accounts;
+mod handover;
 mod items;
 mod load;
 mod people;
@@ -38,7 +39,7 @@ pub use accounts::{QuickConnect, ServerRow};
 pub use items::{DetailsPage, LibraryTab};
 pub use people::{PersonPage, PersonRef};
 pub use play::{PlayRequest, Playback, TrackPick};
-pub use remote::{Refusal, RemoteDevice, RemoteDevices, SentTitle, TitleAt};
+pub use remote::{Refusal, RemoteDevice, RemoteDevices, TitleAt};
 
 /// Names one server's copy of a title. It means the same after the app restarts, so it is what
 /// screens keep to find their way back.
@@ -190,6 +191,7 @@ struct Inner {
     foreground: AtomicBool,
     /// Lets other devices control this one, on a TV.
     remote: std::sync::OnceLock<crate::remote::RemoteTarget>,
+    hand_overs: handover::HandOvers,
     launch_seed: u64,
 }
 
@@ -221,6 +223,7 @@ impl LibraryStore {
             headers: RwLock::default(),
             foreground: AtomicBool::new(true),
             remote: std::sync::OnceLock::new(),
+            hand_overs: handover::HandOvers::default(),
             launch_seed,
         }));
         store.update(|st, _| {

@@ -13,9 +13,10 @@ ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
 RES = ROOT / "android/app/src/main/res"
 # ic_pause.xml is drawn by hand; the desktop has no such icon.
-ICONS = """alert-circle arrow-left arrow-up-down check chevron-right chevron-up film forward-10 heart heart-filled home
-info layers log-out play-filled plus refresh-cw rewind-10 rotate-ccw search server settings skip-forward star-filled
-subtitles trash2 tv user video x""".split()
+ICONS = """alert-circle arrow-left arrow-up-down check chevron-down chevron-right chevron-up film forward-10 heart
+heart-filled home info layers log-out maximize2 monitor monitor-smartphone more-vertical play-filled plus refresh-cw rewind-10
+rotate-ccw search server settings skip-forward smartphone square-filled star-filled subtitles trash2 tv user video
+x""".split()
 # The launcher icon's own background.
 BACKGROUND = "#111214"
 
@@ -74,9 +75,10 @@ def icon(name):
         if el is root or el.tag.split("}")[-1] in ("g", "title"):
             continue
         fill = el.get("fill", root.get("fill", "none"))
+        width = el.get("stroke-width", root.get("stroke-width", "2"))
         filled = '\n        android:fillColor="#FFFFFFFF"' if fill != "none" else ""
         lines.append(f'    <path android:pathData="{shape_path(el)}"{filled}\n'
-                     '        android:strokeColor="#FFFFFFFF" android:strokeWidth="2"\n'
+                     f'        android:strokeColor="#FFFFFFFF" android:strokeWidth="{width}"\n'
                      '        android:strokeLineCap="round" android:strokeLineJoin="round" />')
     lines.append("</vector>\n")
     text = "\n".join(lines)

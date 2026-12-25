@@ -27,6 +27,8 @@ enum Rule {
     Drop,
 }
 
+type Reaction = Box<dyn FnMut(&str, &mut Value) + Send>;
+
 /// Jellyfin as the store sees it. Server "a" has the ids `a-…`, accepts `tok-a` from the user
 /// `u-a`, and so on.
 struct Fake {
@@ -44,6 +46,8 @@ struct Fake {
     rules: Mutex<Vec<(String, Rule)>>,
     /// The devices it lists.
     sessions: Mutex<Value>,
+    /// What those do when they are sent something. It is given the path.
+    reacts: Mutex<Option<Reaction>>,
     movies: Vec<Value>,
 }
 
@@ -111,6 +115,7 @@ impl Fake {
             no_drawing: AtomicBool::new(false),
             rules: Mutex::default(),
             sessions: Mutex::new(json!([])),
+            reacts: Mutex::default(),
             movies,
         });
         let (server, base) = (fake.clone(), base.to_owned());
@@ -206,6 +211,9 @@ impl Fake {
             "/Shows/NextUp" => json!({ "Items": [episode(key, 1, 4)] }),
             _ if route.ends_with("/PlaybackInfo") => self.playback_info(request, route),
             _ if route.starts_with("/Sessions/") || route == "/Videos/ActiveEncodings" => {
+                if let Some(react) = &mut *self.reacts.lock().unwrap() {
+                    react(path, &mut self.sessions.lock().unwrap());
+                }
                 return ("204 No Content", Value::Null);
             }
             _ if route == format!("/Shows/{key}-show/Seasons") => json!({ "Items": [

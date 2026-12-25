@@ -6,6 +6,7 @@ mod android;
 mod language;
 mod play;
 mod records;
+mod remote;
 mod theme;
 
 use std::future::Future;
@@ -33,6 +34,7 @@ use url::Url;
 pub use language::*;
 pub use play::*;
 pub use records::*;
+pub use remote::*;
 pub use theme::*;
 
 uniffi::setup_scaffolding!();
