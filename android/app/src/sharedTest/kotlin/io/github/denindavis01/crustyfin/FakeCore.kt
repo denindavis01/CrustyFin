@@ -1,6 +1,7 @@
 package io.github.denindavis01.crustyfin
 
 import io.github.denindavis01.crustyfin.core.Accounts
+import io.github.denindavis01.crustyfin.core.AppUpdate
 import io.github.denindavis01.crustyfin.core.Card
 import io.github.denindavis01.crustyfin.core.CardRow
 import io.github.denindavis01.crustyfin.core.Choice
@@ -9,6 +10,7 @@ import io.github.denindavis01.crustyfin.core.CoreException
 import io.github.denindavis01.crustyfin.core.CrustyCoreInterface
 import io.github.denindavis01.crustyfin.core.Details
 import io.github.denindavis01.crustyfin.core.DeviceCaps
+import io.github.denindavis01.crustyfin.core.DownloadProgress
 import io.github.denindavis01.crustyfin.core.ErrorKind
 import io.github.denindavis01.crustyfin.core.Facts
 import io.github.denindavis01.crustyfin.core.Home
@@ -149,6 +151,29 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
     override suspend fun setLanguage(code: String?) {
         languageChosen = code
     }
+
+    var looks = true
+
+    /** What GitHub has, or why it can't be asked. */
+    var newest: () -> AppUpdate? = { null }
+    var downloads: suspend (DownloadProgress) -> String = { throw failure("Not expected") }
+    private var update: AppUpdate? = null
+
+    override suspend fun looksForUpdates() = looks
+
+    override suspend fun setLooksForUpdates(on: Boolean) {
+        looks = on
+    }
+
+    override suspend fun knownUpdate() = update
+
+    override suspend fun checkForUpdate(byItself: Boolean): AppUpdate? {
+        if (byItself && !looks) return null
+        update = newest()
+        return update
+    }
+
+    override suspend fun downloadUpdate(update: AppUpdate, progress: DownloadProgress) = downloads(progress)
 
     override suspend fun homeSettings() = HomeSettings(emptyList(), 100u)
 

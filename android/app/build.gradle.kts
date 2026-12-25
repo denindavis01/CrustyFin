@@ -20,8 +20,11 @@ val verifierVersion = Regex("name = \"rustls-platform-verifier-android\"\\s+vers
 
 /** The only servers test builds may reach: tools/test-servers, from an emulator or over adb reverse. */
 val testServers = listOf("10.0.2.2", "127.0.0.1").flatMap { host ->
-    listOf(8097, 8098, 18096, 18097).map { "http://$host:$it" } + listOf(8443, 8444, 8445).map { "https://$host:$it" }
+    listOf(8097, 8098, 8099, 18096, 18097).map { "http://$host:$it" } + listOf(8443, 8444, 8445).map { "https://$host:$it" }
 }
+
+/** Where they look for new versions: tools/test-servers/releases.py, over adb reverse. */
+val testReleases = "http://127.0.0.1:8099/releases/latest"
 
 android {
     namespace = "io.github.denindavis01.crustyfin"
@@ -40,6 +43,7 @@ android {
         ndk { abiFilters += rustAbis }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "TEST_SERVERS", "\"\"")
+        buildConfigField("String", "TEST_RELEASES", "\"\"")
     }
     // Only a release has the key: see docs/android/RELEASING.md. Without it the APK comes out unsigned.
     val key = System.getenv("CRUSTYFIN_KEYSTORE")
@@ -55,6 +59,7 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             buildConfigField("String", "TEST_SERVERS", "\"${testServers.joinToString(",")}\"")
+            buildConfigField("String", "TEST_RELEASES", "\"$testReleases\"")
         }
         release {
             isMinifyEnabled = true
@@ -68,6 +73,7 @@ android {
             applicationIdSuffix = ".sandbox"
             signingConfig = signingConfigs.getByName("debug")
             buildConfigField("String", "TEST_SERVERS", "\"${testServers.joinToString(",")}\"")
+            buildConfigField("String", "TEST_RELEASES", "\"$testReleases\"")
         }
     }
     buildFeatures {

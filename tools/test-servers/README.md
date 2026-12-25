@@ -33,6 +33,7 @@ An emulator reaches this computer as `10.0.2.2`. Both sandboxes use the user `te
 | `fake_jellyfin.py` | the fake server on its own; its header lists the faults it can inject |
 | `proxy.py --segments` | adds intro, recap and credits segments to a sandbox; stop the fake server first and use its port, since test builds refuse any other |
 | `remote.py` | plays the phone's part: lists, starts and controls a CrustyFin signed in to a sandbox; `channels` adds silent test channels |
+| `releases.py app.apk 0.9.9 [notes.md] [--damaged]` | plays GitHub for the app's updater, on port 8099: offers the APK as that version, or a damaged one. Run `adb reverse tcp:8099 tcp:8099` first |
 | `capture_playbackinfo.py` | records PlaybackInfo answers as sanitized fixtures; `check` rechecks the saved ones |
 | `verify_streams.py` | plays through a transcode with the token only in the header |
 | `check_16kb.py app.apk` | checks an APK for 16 KB page support |

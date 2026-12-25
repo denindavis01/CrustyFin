@@ -160,6 +160,7 @@ fun AppRoot(graph: Graph) {
                 else -> key(active.serverId, active.userId) { Main(app, now) { PlayerActivity.start(context, it) } }
             }
             Messages(core, app.messagePlace)
+            if (core.updates.open) UpdateCard(core.updates)
         }
     }
 }

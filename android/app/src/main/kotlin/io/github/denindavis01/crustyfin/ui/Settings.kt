@@ -64,6 +64,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.BuildConfig
 import io.github.denindavis01.crustyfin.R
+import io.github.denindavis01.crustyfin.Updates
 import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.Choice
 import io.github.denindavis01.crustyfin.core.ColorScheme
@@ -106,6 +107,9 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
             core.events.attempt { remote = core.ask { remoteSetting() } }
         }
     }
+    val updates = core.updates
+    var looksForUpdates by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(Unit) { core.events.attempt { looksForUpdates = core.ask { looksForUpdates() } } }
     var choosing by remember { mutableStateOf<Setting?>(null) }
     fun save(next: HomeSettings) {
         home = next
@@ -238,6 +242,16 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
 
             panel(tr("About")) {
                 Line("CrustyFin ${BuildConfig.VERSION_NAME}", tr("A Jellyfin client"), Modifier.keepsFocus(focus, "about"), R.drawable.ic_info) {}
+                val (title, detail) = updates.shown()
+                Line(title, detail, Modifier.keepsFocus(focus, "update"), R.drawable.ic_cloud_download) {
+                    if (updates.found == null) updates.check() else updates.open = true
+                }
+                looksForUpdates?.let { on ->
+                    Toggle(tr("Look for new versions"), tr("Once a day, on GitHub"), on, "look-for-updates") {
+                        looksForUpdates = it
+                        core.act { setLooksForUpdates(it) }
+                    }
+                }
             }
         }
         StatusBarShade()
@@ -260,6 +274,26 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
     }
     editing?.let { EditServer(core, it) { editing = null } }
     linking?.let { LinkMenu(core, it, accounts, navigator) { linking = null } }
+}
+
+/** What the line for new versions says. */
+@Composable
+private fun Updates.shown(): Pair<String, String> {
+    val update = found
+    val percent = progress
+    return if (update == null) {
+        tr("Check for updates") to when {
+            checking -> tr("Checking…")
+            isNewest -> tr("You have the newest version")
+            else -> ""
+        }
+    } else {
+        trf("Update to {}", update.version) to when {
+            percent != null -> trf("Downloading… {}%", percent)
+            ready != null -> tr("Downloaded")
+            else -> update.megabytes()
+        }
+    }
 }
 
 /** How big cards can be, in percent. */

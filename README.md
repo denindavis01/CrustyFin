@@ -184,7 +184,7 @@ One app for phones, tablets, TVs and TV boxes, for Android 7.1 and later. Downlo
 | `CrustyFin-<version>-android-universal.apk` | Everything, if unsure (the largest) |
 
 - **Installing**: Android asks once whether your browser or file manager may install apps.
-- **Updating**: the app doesn't update itself. Install a newer APK over it, or let [Obtainium](https://github.com/ImranR98/Obtainium) do it.
+- **Updating**: once a day the app asks GitHub for a new version. When there is one, it shows what's new and offers **Update**; Android then asks before installing it, and the first time also whether CrustyFin may install apps. **Settings → Look for new versions** turns the daily check off, and **Check for updates** looks right away. [Obtainium](https://github.com/ImranR98/Obtainium) works too.
 - **Not in it yet**: music, Live TV, external players, and editing metadata.
 - **TVs**: it was built and tested for TVs on emulators only, so [reports](https://github.com/denindavis01/CrustyFin/issues) from real ones are welcome.
 - **Servers with their own certificate authority** work once that certificate is installed on the device. Google TV has no way to install one, so use HTTP on your own network there, or a public certificate.

@@ -13,7 +13,7 @@ Ship CrustyFin on Android phones, tablets and Android TV (Google TV, and Android
 - Play may come later, so the app stays Play-compatible:
   - targetSdk 36;
   - 64-bit `.so` files aligned to 16 KB;
-  - no `REQUEST_INSTALL_PACKAGES`;
+  - no `REQUEST_INSTALL_PACKAGES` (given up for the app's own updater, see §29);
   - a user-owned signing key;
   - developer-verification registration at release time.
 
@@ -37,7 +37,7 @@ Ship CrustyFin on Android phones, tablets and Android TV (Google TV, and Android
 1. Background music.
 2. Live TV. It switches `live_stream_from_playback_info` (`normalizer.rs:542`, which joins `TranscodingUrl` with `format!`) to `resolve_server_url`.
 3. Phone picture-in-picture.
-4. In-app updater. v1 relies on GitHub assets and Obtainium.
+4. ~~In-app updater.~~ Built after all, see §29.
 5. External players.
 6. Frame-rate matching and passthrough.
 7. ~~An LGPL FFmpeg audio decoder.~~ Built after all, see §25.
@@ -501,7 +501,7 @@ strip = "none"   # AGP strips packaged .so files
 
 **Signing.** The user-owned keystore lives outside the repo, with a backup, and is stored in GitHub secrets. The same key is used for Play App Signing later. Developer verification happens before the first public release.
 
-**Updates in v1:** Obtainium, or manual download.
+**Updates in v1:** the app's own updater (§29), Obtainium, or manual download.
 
 ## 9. Phases and gates
 
@@ -916,3 +916,18 @@ A video whose length isn't known can't be sought in any more. It went back to it
 All 21 such files of a real library open, with every track the server lists. Three of them opened before too, but without their DTS. One is VC-1. Each was played at four or more places with each of its sound tracks, from the network, on emulators. Those can't decode 4K HEVC, so of the two 4K films only the sound and the subtitles were tried. On a disc the picture comes about a second before its sound, so a buffer of 13 MB isn't enough for 4K. The app's smallest is 32 MB.
 
 **Choosing a sound track.** The player lists tracks by what decodes them, and the app took them for the order of the file. A film with tracks for both the device's decoders and the app's own could play another one than chosen. They are in the file's order now.
+
+## 29. The app's own updater
+
+The user asked for it before 0.9.8, the first release with Android, so that nobody has to come back for the second one by hand.
+
+- **Looking.** When the app comes on screen, at most once a day, `crates/crustyfin-ffi/src/update.rs` asks GitHub for the latest release. The request names the app and its version, and nothing about the person or their server. Without an answer the app says nothing and asks at the next start. **Settings → Look for new versions** turns it off; **Check for updates** asks at once and does say what went wrong.
+- **Telling.** A card shows the version, its size and the headlines of its changelog, up to eight on a phone and six on a TV. It comes by itself once for each version, and again after a week if that isn't installed. Until then it is behind **Update to …** in Settings.
+- **The changelog in brief** is what stands in bold at the start of each entry, by heading. It is in English, as the changelog is. Entries marked "(desktop)" are left out.
+- **Downloading.** The APK of the kind that is installed, or the universal one if a release has no other, from GitHub's own hosts over HTTPS only. It has to match the release's `SHA256SUMS.txt`; a release without that, or without an APK, isn't offered. Closing the card doesn't stop the download, and nothing opens by itself then.
+- **Installing** is Android's part. It asks each time, and refuses an APK that isn't signed with the same key. Its dialog runs in a task of its own. In the app's task, its **Open** put the new version on top of the installer's pages, and `MainActivity` closed itself as it does for launchers that start it twice.
+- **After it** the download is deleted at the next start.
+
+Checked from 0.9.8 to a made-up 0.9.9 with `tools/test-servers/releases.py`, on emulators: a phone with Android 16, and TVs with Android 16 and 7.1, with the remote only. Also a damaged download, no connection, **Not now**, **Cancel** in Android's dialog, closing the card during a download, turning the phone, and all three languages.
+
+**Google Play** doesn't allow apps that update themselves. A build for it has to leave out `REQUEST_INSTALL_PACKAGES`, the card and the two lines in Settings.
