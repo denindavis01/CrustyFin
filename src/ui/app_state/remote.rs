@@ -221,10 +221,11 @@ impl CrustyFinState {
         target.set_servers(servers.collect());
     }
 
-    pub fn set_remote_control(&mut self, on: bool, cx: &mut Context<Self>) {
+    /// Whether it could be saved.
+    pub fn set_remote_control(&mut self, on: bool, cx: &mut Context<Self>) -> bool {
         if remote::set_enabled(&self.cache, on).is_err() {
             self.show_toast(tr("Could not save this setting"), true, cx);
-            return;
+            return false;
         }
         self.remote.on = on;
         crustyfin_core::use_computer_name(on);
@@ -237,6 +238,7 @@ impl CrustyFinState {
             }
         }
         cx.notify();
+        true
     }
 
     /// The names of the servers remote control doesn't get through to.
@@ -354,6 +356,9 @@ impl CrustyFinState {
             &self.details_episodes,
             &self.continue_watching,
             &self.next_up_shows,
+            &self.recently_added,
+            &self.recently_added_movies,
+            &self.recently_added_shows,
         ];
         let tabs = self.library_items.values();
         lists.into_iter().chain(tabs).flatten().find(here)
