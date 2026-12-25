@@ -29,7 +29,7 @@ An emulator reaches this computer as `10.0.2.2`. Both sandboxes use the user `te
 |---|---|
 | `sandbox.py status`, `stop` | check or stop the two sandboxes |
 | `make_certs.py` | makes a private CA and the three certificates for the TLS proxies |
-| `gate_servers.py [seconds]` | runs the TLS proxies, the fake server and the counter together |
+| `gate_servers.py [seconds] [--sockets]` | runs the TLS proxies, the fake server and the counter together; with `--sockets`, tunnels that let sockets through |
 | `fake_jellyfin.py` | the fake server on its own; its header lists the faults it can inject |
 | `proxy.py --segments` | adds intro, recap and credits segments to a sandbox; stop the fake server first and use its port, since test builds refuse any other |
 | `remote.py` | plays the phone's part: lists, starts and controls a CrustyFin signed in to a sandbox; `channels` adds silent test channels |

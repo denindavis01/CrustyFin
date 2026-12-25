@@ -143,6 +143,10 @@ def jobs():
         *video("640x360", 300), *silence(300), *silence(300), "-i", str(MEDIA / "src" / "Quiet.srt"), "-map", "0:v",
         "-map", "1:a", "-map", "2:a", "-map", "3:s", *H264, "-c:a", "aac", "-c:s", "srt", "-metadata:s:a:0", "language=eng",
         "-metadata:s:a:1", "language=jpn", "-metadata:s:s:0", "language=eng", "-disposition:a:0", "default"]
+    yield movie("Quiet Long Film (2020)", "mkv"), [*video("640x360", LONG), *silence(LONG), *H264, "-c:a", "aac"]
+    # In a format only computers play, so any server has to convert it for a phone or TV.
+    yield movie("Quiet Old Film (2020)", "mkv"), [
+        *video("640x360", LONG), *silence(LONG), "-c:v", "wmv2", "-b:v", "800k", "-c:a", "aac"]
     for ep in (1, 2, 3):
         yield SHOWS / "Quiet Show (2020)" / "Season 01" / f"Quiet Show S01E{ep:02d}.mkv", [
             *video("640x360", 120), *silence(120), *H264, "-c:a", "aac"]
