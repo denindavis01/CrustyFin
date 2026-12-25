@@ -96,7 +96,7 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
             core.events.changes.collect { event ->
                 when (event) {
                     // The seasons are there before the rest, and then the episodes.
-                    is CoreEvent.PageArrived -> if (event.serverId == key.serverId && event.itemId == key.itemId) refresh()
+                    is CoreEvent.PageArrived -> if (!isWhole && event.serverId == key.serverId && event.itemId == key.itemId) refresh()
                     // A mark made here or elsewhere shows on the page.
                     is CoreEvent.ItemChanged -> if (loading?.isActive != true) refresh()
                     else -> {}

@@ -84,7 +84,7 @@ fun PlayerSettingsScreen(core: AppCore) {
                 save(now.copy(skipOffer = offers[it.toInt()]))
             }
             if (now.skipOffer != SkipOffer.NOTHING) {
-                Number("offer-secs", tr("It shows for"), OfferSecs, now.skipOfferSecs, seconds) { save(now.copy(skipOfferSecs = it)) }
+                Number("offer-secs", tr("Show it for"), OfferSecs, now.skipOfferSecs, seconds) { save(now.copy(skipOfferSecs = it)) }
             }
             Toggle(tr("Skip intros"), tr("Without asking, where they are known"), skipping.skipIntros, "skip-intros") {
                 val next = skipping.copy(skipIntros = it)

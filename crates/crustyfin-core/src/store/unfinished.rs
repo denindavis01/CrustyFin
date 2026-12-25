@@ -20,8 +20,10 @@ const KEPT_SECS: i64 = 30 * 24 * 3600;
 /// Less than this isn't worth coming back to, and neither is a video shorter than that.
 const WORTH_KEEPING_SECS: f64 = 60.0;
 const SHORT_VIDEO_SECS: f64 = 300.0;
-/// Home doesn't wait longer than this for what was left earlier.
-const CATCH_UP_LIMIT: Duration = Duration::from_secs(6);
+/// Home doesn't wait longer than this for what was left earlier. It arrives all the same.
+pub(super) const CATCH_UP_WAIT: Duration = Duration::from_secs(3);
+/// So far apart may the clocks of this device and a server be.
+const CLOCKS_APART_SECS: i64 = 300;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Stage {
@@ -42,17 +44,22 @@ pub(super) struct Left {
     pub play_session_id: String,
     pub position_secs: f64,
     pub duration_secs: f64,
-    /// When playing it began, and when this was noted, in Unix seconds.
-    pub began: i64,
+    /// Whether it counted as watched when it was begun.
+    #[serde(default)]
+    pub was_played: bool,
+    /// In Unix seconds.
     pub noted: i64,
     #[serde(skip)]
     pub stage: Stage,
 }
 
 impl Left {
+    pub(super) fn is_about(&self, server_id: &str, user_id: &str, item_id: &str) -> bool {
+        (&*self.server_id, &*self.user_id, &*self.item_id) == (server_id, user_id, item_id)
+    }
+
     fn same_title(&self, other: &Self) -> bool {
-        (&self.server_id, &self.user_id, &self.item_id)
-            == (&other.server_id, &other.user_id, &other.item_id)
+        self.is_about(&other.server_id, &other.user_id, &other.item_id)
     }
 
     fn seen_through(&self) -> bool {
@@ -61,13 +68,17 @@ impl Left {
 
     /// Whether the server should still hear of this, going by what it has.
     fn is_news(&self, marks: &ItemMarks) -> bool {
-        // Jellyfin notes when a title is begun. Some time after this one was, it was begun
-        // elsewhere. The clocks can be a little apart.
-        let leeway = ((self.noted - self.began) / 2).min(120);
-        let begun_again = marks.last_begun().is_some_and(|at| at > self.began + leeway);
+        // Jellyfin 12 dates a title when it is begun and with each report after its first 5 %, older
+        // versions only when it is begun. What was reported from here isn't later than the note.
+        let played_since = marks
+            .last_played()
+            .is_some_and(|at| at > self.noted + CLOCKS_APART_SECS);
+        // Marking a title as watched isn't dated.
+        let marked_since = marks.played && !self.was_played;
         let there = marks.playback_position_ticks as f64 / TICKS_PER_SECOND as f64;
-        let known = (there - self.position_secs).abs() <= 15.0;
-        !begun_again && !known && !(marks.played && self.seen_through())
+        let is_there = there >= self.position_secs - 15.0;
+        let seen = marks.played && self.seen_through();
+        !played_since && !marked_since && !is_there && !seen
     }
 }
 
@@ -105,14 +116,12 @@ impl Unfinished {
 }
 
 impl LibraryStore {
-    pub(super) fn note_left(&self, mut left: Left) {
+    pub(super) fn note_left(&self, left: Left) {
         {
             let mut list = locked(&self.0.unfinished.list);
             if let Some(i) = list.iter().position(|l| l.same_title(&left)) {
                 let known = &list[i];
-                if known.stage == Stage::Playing {
-                    left.began = known.began;
-                } else if known.play_session_id == left.play_session_id {
+                if known.stage != Stage::Playing && known.play_session_id == left.play_session_id {
                     // It has stopped.
                     return;
                 }
@@ -163,6 +172,8 @@ impl LibraryStore {
         match done {
             Err(err) if !heard || never_arrived(&err) => {
                 log::warn!("Where the title was left is sent later: {err:#}");
+                // The server is looked at again soon, also after an error of its own.
+                crate::http::note_network_trouble();
                 let mut list = locked(&self.0.unfinished.list);
                 for l in list.iter_mut().filter(|l| is_over(l, &left)) {
                     l.stage = Stage::Waiting;
@@ -177,40 +188,36 @@ impl LibraryStore {
         }
     }
 
-    /// Tell a server that was just reached what it hasn't heard of.
-    pub(super) async fn catch_up(&self, member: &ValidatedMember) {
-        let waiting: Vec<Left> = {
-            let list = locked(&self.0.unfinished.list);
+    /// Tell a server that was just reached what it hasn't heard of. Returns whether there was
+    /// something.
+    pub(super) async fn catch_up(&self, member: &ValidatedMember) -> bool {
+        let waiting = || {
+            let mut mine = locked(&self.0.unfinished.list).clone();
             let (server, user) = (&member.tag.server_id, &member.session.user_id);
-            let mine = list
-                .iter()
-                .filter(|l| &l.server_id == server && &l.user_id == user);
-            if mine.clone().any(|l| l.stage != Stage::Waiting) {
-                // The server would take what is said about one title for the one that plays.
-                return;
-            }
-            mine.cloned().collect()
+            mine.retain(|l| &l.server_id == server && &l.user_id == user);
+            // The server would take what is said about one title for the one that plays.
+            let plays = mine.iter().any(|l| l.stage != Stage::Waiting);
+            if plays { Vec::new() } else { mine }
         };
-        if waiting.is_empty() {
-            return;
+        let mut told = false;
+        for left in waiting() {
+            if !waiting().iter().any(|l| is_over(l, &left)) {
+                break;
+            }
+            match tell(&self.0.jf, &member.session, &left).await {
+                Err(err) if never_arrived(&err) => return told,
+                Err(err) => log::warn!("The server didn't take where a title was left: {err:#}"),
+                Ok(()) => told = true,
+            }
+            self.drop_left(|l| is_over(l, &left));
         }
-        let send = async {
-            for left in waiting {
-                match tell(&self.0.jf, &member.session, &left).await {
-                    Err(err) if never_arrived(&err) => return,
-                    Err(err) => log::warn!("The server didn't take where a title was left: {err:#}"),
-                    Ok(()) => {}
-                }
-                self.drop_left(|l| is_over(l, &left));
-            }
-        };
-        let _ = tokio::time::timeout(CATCH_UP_LIMIT, send).await;
+        told
     }
 }
 
 /// `l` is the note of `left`, and the title hasn't been started again.
 fn is_over(l: &Left, left: &Left) -> bool {
-    l.stage != Stage::Playing && l.same_title(left)
+    l.stage != Stage::Playing && l.play_session_id == left.play_session_id && l.same_title(left)
 }
 
 async fn tell(jf: &JellyfinService, session: &JellyfinSession, left: &Left) -> anyhow::Result<()> {
@@ -249,4 +256,54 @@ async fn keep_point(
     let ticks = (left.position_secs * TICKS_PER_SECOND as f64) as i64;
     jf.set_resume_position(url, user, &left.item_id, ticks, token)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_hears_only_what_it_doesnt_know_better() {
+        const NOTED: i64 = 1_800_000_000;
+        let news = |at: f64, was_played, played, there: i64, since: i64| {
+            let left = Left {
+                server_id: "s".into(),
+                user_id: "u".into(),
+                item_id: "i".into(),
+                source_id: "i".into(),
+                play_session_id: "p".into(),
+                position_secs: at,
+                duration_secs: 6000.0,
+                was_played,
+                noted: NOTED,
+                stage: Stage::Waiting,
+            };
+            let date = chrono::DateTime::from_timestamp(NOTED + since, 0).unwrap();
+            left.is_news(&ItemMarks {
+                playback_position_ticks: there * TICKS_PER_SECOND,
+                played,
+                last_played_date: Some(date.to_rfc3339()),
+            })
+        };
+        // It heard of the start, or of an earlier place.
+        assert!(news(400.0, false, false, 0, -400));
+        assert!(news(2000.0, false, false, 1500, -500));
+        // The clocks differ a little.
+        assert!(news(2000.0, false, false, 1500, 200));
+        assert!(!news(2000.0, false, false, 1990, -10), "it knows");
+        assert!(!news(2000.0, false, false, 3000, -10), "it is further");
+        assert!(
+            !news(2000.0, false, false, 100, 3600),
+            "begun elsewhere since"
+        );
+        assert!(
+            !news(2000.0, false, true, 0, -10),
+            "marked as watched since"
+        );
+        assert!(news(2000.0, true, true, 0, -10), "watched again");
+        assert!(
+            !news(5900.0, true, true, 0, -10),
+            "watched again to the end"
+        );
+    }
 }

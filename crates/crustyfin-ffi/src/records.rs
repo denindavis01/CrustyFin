@@ -282,7 +282,7 @@ pub struct HomeSettings {
     pub sections: Vec<HomeSectionChoice>,
     /// The size of the cards, from 50 to 130.
     pub card_percent: u32,
-    /// How high the spotlight is, from 45 to 100.
+    /// How high the spotlight is, from 50 to 100.
     pub spotlight_percent: u32,
 }
 

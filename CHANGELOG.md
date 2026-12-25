@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Zoom in the player** (Android): pinch to make the picture larger, to where the black bars are gone, or back. It sticks to the size that fits and to the one that fills the screen. Subtitles stay where they can be read.
 - **Settings for the player** (Android), under **Settings → Playback → Player**: turn each gesture on or off, choose how far a step back or forward goes, start videos without black bars, keep the brightness for the next video, and choose for which parts the skip button shows and for how long. Credits can be skipped without asking, like intros. Chapter marks and preview pictures can be turned off.
-- **Hold the left or right side of a video** to go to the chapter before or after (Android).
+- **Hold the left or right side of a video** to go to the chapter before or after (Android). Hold the other side soon after to go back to where you were.
 - **Choose which address a server is reached at** (Android), when it has two: **Settings → Servers**, then the server. Usually the first that answers is used.
 - **Spotlight size** (Android), in **Settings → Home**.
 
@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The spotlight shows titles from the whole library** (Android), picked anew each time the app starts, refreshes or comes back after half an hour. It was built from the newest titles only, so it hardly ever changed. It now slides on by itself every 6.5 seconds, follows your finger, and a line shows when the next one comes.
 - **Show pages open faster** (Android): the seasons and episodes no longer wait for the rest of the page, shows on screen are loaded before you open them, and so are the other seasons of the show you are looking at.
 - **Tapping a server in Settings** opens its name and addresses at once (Android), and all about subtitles is in one place.
+- **Less data from your servers**: lists and pages are now sent compressed when the server can do that, which makes them several times smaller.
 
 ### Fixed
 - **Films left in their first minutes were forgotten** (Android): Jellyfin drops the place in the first 5 % of a video, which is up to nine minutes of a long film. It is now kept from one minute on.

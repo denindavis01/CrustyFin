@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import io.github.denindavis01.crustyfin.R
 import io.github.denindavis01.crustyfin.core.PlayerSettings
 import io.github.denindavis01.crustyfin.tr
+import io.github.denindavis01.crustyfin.trf
 import io.github.denindavis01.crustyfin.ui.Glyph
 import io.github.denindavis01.crustyfin.ui.Label
 import io.github.denindavis01.crustyfin.ui.fonts
@@ -231,7 +232,8 @@ class Swipes(private val model: PlayerModel, private val context: Context, priva
 
     /** Takes the brightness of last time, if it is to be remembered. */
     fun recall() {
-        if (chosen.value == null) chosen.value = model.settings.brightness
+        // Without the swipe nothing could change it back.
+        if (chosen.value == null && model.settings.swipeLevels) chosen.value = model.settings.brightness
         apply()
     }
 
@@ -290,6 +292,9 @@ private const val HELD = 650L
 
 /** What a finger moves that is held in its place. */
 private val Trembling = 3.dp
+
+/** So far from where a held finger led, the other side is a jump of its own. */
+private const val REGRETS = 10_000L
 
 /** A second finger that comes later than this doesn't belong to a pinch. */
 private const val JOINS = 300L
@@ -491,7 +496,7 @@ fun BoxScope.ZoomSays(zoom: Zoom, modifier: Modifier) = Says(zoom.active, modifi
     Label(if (zoom.fills) tr("Fill") else if (times == 1f) tr("Fit") else "${(times * 100).roundToInt()}%", style = fonts.label)
 }
 
-/** Holds one side of the video to go to the chapter that way. */
+/** Holds one side of the video to go to the chapter that way. The other side soon after goes back to where that began. */
 @Stable
 class ChapterHolds(private val model: PlayerModel) {
     var side by mutableIntStateOf(0)
@@ -503,11 +508,24 @@ class ChapterHolds(private val model: PlayerModel) {
     var active by mutableStateOf(false)
         private set
 
-    /** Returns whether there was one. */
+    private class Went(val side: Int, val from: Long, val to: Long)
+
+    private val went = ArrayDeque<Went>()
+
+    /** Returns whether it went anywhere. */
     fun go(side: Int): Boolean {
-        val chapter = model.toChapter(side) ?: return false
+        val at = model.position
+        if (went.isNotEmpty() && abs(at - went.last().to) > REGRETS) went.clear()
+        if (went.isNotEmpty() && went.last().side == -side) {
+            val from = went.removeAt(went.lastIndex).from
+            model.goTo(from / 1000.0)
+            name = trf("Back to {}", clock(from))
+        } else {
+            val chapter = model.toChapter(side) ?: return false
+            went += Went(side, at, (chapter.startSecs * 1000).toLong())
+            name = chapter.name
+        }
         this.side = side
-        name = chapter.name
         active = true
         times++
         return true

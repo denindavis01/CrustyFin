@@ -226,12 +226,12 @@ pub struct UserData {
 pub struct ItemMarks {
     pub playback_position_ticks: i64,
     pub played: bool,
-    last_played_date: Option<String>,
+    pub last_played_date: Option<String>,
 }
 
 impl ItemMarks {
-    /// When it was last begun, in Unix seconds.
-    pub fn last_begun(&self) -> Option<i64> {
+    /// In Unix seconds.
+    pub fn last_played(&self) -> Option<i64> {
         let at = chrono::DateTime::parse_from_rfc3339(self.last_played_date.as_deref()?);
         Some(at.ok()?.timestamp())
     }

@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -121,6 +122,7 @@ fun HomeScreen(model: HomeModel, accounts: Accounts) {
     val focus = rememberFocusKeeper(home)
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val atTop by remember { derivedStateOf { list.firstVisibleItemIndex == 0 } }
     val rows: @Composable () -> Unit = {
         LazyColumn(
             Modifier.fillMaxSize(), list,
@@ -131,7 +133,7 @@ fun HomeScreen(model: HomeModel, accounts: Accounts) {
             if (spotlight.isNotEmpty()) {
                 item("spotlight") {
                     SpotlightBanner(
-                        spotlight, focus,
+                        spotlight, focus, atTop,
                         // Shows all of the banner, not just its buttons.
                         Modifier.onFocusChanged { if (it.hasFocus) scope.launch { list.animateScrollToItem(0) } },
                     )
@@ -215,7 +217,7 @@ fun CardStrip(
 }
 
 @Composable
-private fun SpotlightBanner(titles: List<Spotlight>, focus: FocusKeeper, modifier: Modifier = Modifier) {
+private fun SpotlightBanner(titles: List<Spotlight>, focus: FocusKeeper, inSight: Boolean, modifier: Modifier = Modifier) {
     val navigator = LocalNavigator.current
     val scope = rememberCoroutineScope()
     val count = titles.size
@@ -223,8 +225,8 @@ private fun SpotlightBanner(titles: List<Spotlight>, focus: FocusKeeper, modifie
     val at = pager.currentPage.mod(count)
     var focused by remember { mutableStateOf(false) }
     val dragged by pager.interactionSource.collectIsDraggedAsState()
-    // It doesn't change under someone about to press a button.
-    val held = focused || dragged || count < 2
+    // It doesn't change under someone about to press a button, nor where nobody sees it.
+    val held = focused || dragged || !inSight || count < 2
     var passed by remember { mutableFloatStateOf(1f) }
     suspend fun next() = pager.animateScrollToPage(pager.currentPage + 1, animationSpec = tween(650, easing = FastOutSlowInEasing))
     LaunchedEffect(pager, pager.settledPage, held) {

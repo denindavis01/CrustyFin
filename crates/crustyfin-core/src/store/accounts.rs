@@ -12,7 +12,7 @@ use super::{Health, LibraryStore, State, StoreEvent};
 use crate::cache::{CacheManager, server_endpoint_id};
 use crate::i18n::{tr, trf};
 use crate::jellyfin::{JellyfinAuthResponse, QuickConnectState};
-use crate::library::{linked_profile, server_display_label};
+use crate::library::{linked_profile, origin_tag_for_session, server_display_label};
 use crate::models::{
     FederationMember, FederationSettings, JellyfinPublicUser, JellyfinServer, JellyfinSession,
 };
@@ -460,7 +460,7 @@ impl LibraryStore {
             .cache
             .delete_profile(Some(&profile.server_url), user_id)
             .context(tr("Could not remove this profile"))?;
-        self.drop_left(|l| l.user_id == user_id);
+        self.drop_left(|l| l.server_id == server.id && l.user_id == user_id);
         let loads = self.update(|st, events| self.accounts_changed(st, false, events));
         self.run_loads(loads);
         Ok(())
@@ -488,7 +488,8 @@ impl LibraryStore {
             .0
             .cache
             .delete_profile(Some(&session.server_url), &session.user_id);
-        self.drop_left(|l| l.user_id == session.user_id);
+        let server_id = origin_tag_for_session(&self.lock().servers, &session).server_id;
+        self.drop_left(|l| l.server_id == server_id && l.user_id == session.user_id);
         self.update(|st, events| self.forget_active(st, events));
         deleted.context(tr("Could not remove the saved sign-in from this device"))
     }

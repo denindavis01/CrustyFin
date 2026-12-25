@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::Url;
 
+use super::unfinished::CATCH_UP_WAIT;
 use super::{Epoch, Events, Health, LibraryStore, Member, State, StoreEvent};
 use crate::federation::{self, OriginTag};
 use crate::i18n::trf;
@@ -84,7 +85,11 @@ impl LibraryStore {
             }
         };
         // First, so that Continue Watching already lists it.
-        self.catch_up(&member).await;
+        let mut telling = tokio::spawn({
+            let (store, member) = (self.clone(), member.clone());
+            async move { store.catch_up(&member).await }
+        });
+        let told = tokio::time::timeout(CATCH_UP_WAIT, &mut telling).await;
         let picking = tokio::spawn({
             let (jf, member) = (jf.clone(), member.clone());
             async move { load_spotlight(&jf, &member).await }
@@ -103,6 +108,14 @@ impl LibraryStore {
         let Some(Some(youtube)) = youtube else {
             return;
         };
+        if told.is_err() {
+            let (store, id) = (self.clone(), id.clone());
+            tokio::spawn(async move {
+                if telling.await.unwrap_or(false) {
+                    store.reload_watching(&id, at).await;
+                }
+            });
+        }
         let catalogs = load_catalogs(jf, &member, &youtube).await;
         self.note_errors(&id, at.generation, catalog_errors(&catalogs));
         self.update_at(at, |st, events| {

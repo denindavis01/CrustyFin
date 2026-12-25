@@ -445,6 +445,27 @@ class PlayerModelTest {
         }
     }
 
+    @Test fun `holding the other side soon after goes back to where it began`() {
+        playback.parts = listOf(PlayChapter("One", 0.0), PlayChapter("Two", 30.0), PlayChapter("Three", 60.0))
+        check {
+            shows()
+            val holds = ChapterHolds(model)
+            fun hold(at: Long, side: Int): String {
+                engine.position = at
+                advanceTimeBy(300)
+                holds.go(side)
+                return engine.told.last()
+            }
+            assertEquals("seek 30000", hold(12_000, 1))
+            assertEquals("seek 60000", hold(34_000, 1))
+            assertEquals("seek 34000", hold(65_000, -1))
+            assertEquals("seek 12000", hold(35_000, -1))
+            // Later it is a jump like any other.
+            assertEquals("seek 30000", hold(12_000, 1))
+            assertEquals("seek 30000", hold(45_000, -1))
+        }
+    }
+
     @Test fun `the brightness is only kept when that is wanted`() = check {
         shows()
         model.keepBrightness(0.4f)

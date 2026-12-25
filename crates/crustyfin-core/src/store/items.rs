@@ -396,6 +396,14 @@ impl LibraryStore {
         }
         let sink = self.sink(generation);
         let results = send_changes(self.0.jf.clone(), targets, change, Some(&sink)).await;
+        if let UserChange::Watched(_) = change {
+            // Where it was left doesn't count any more, even if the server hasn't heard of it.
+            for (server, id, _) in results.iter().filter(|(_, _, ok)| *ok) {
+                if let Some((_, session)) = pool.get(Some(server)) {
+                    self.drop_left(|l| l.is_about(server, &session.user_id, id));
+                }
+            }
+        }
         self.update_for(generation, |st, events| {
             let total = results.len();
             let mut saved = 0;

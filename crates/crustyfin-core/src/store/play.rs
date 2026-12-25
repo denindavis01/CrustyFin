@@ -505,7 +505,6 @@ impl Playback {
     }
 
     fn left(&self, position_secs: f64, stage: Stage) -> Left {
-        let now = chrono::Utc::now().timestamp();
         Left {
             server_id: self.server_id.clone(),
             user_id: self.session.user_id.clone(),
@@ -514,8 +513,8 @@ impl Playback {
             play_session_id: self.stream().play_session_id,
             position_secs,
             duration_secs: self.item.total_duration_seconds.unwrap_or(0) as f64,
-            began: now,
-            noted: now,
+            was_played: self.item.is_played.unwrap_or(false),
+            noted: chrono::Utc::now().timestamp(),
             stage,
         }
     }
