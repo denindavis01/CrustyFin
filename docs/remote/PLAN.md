@@ -1,6 +1,6 @@
 # The phone as a remote: plan
 
-Status: ready to build from, after four council rounds. Claude Fable: 7.5, 8.5, 9.0, 9.2, satisfied. GPT Astra: 6.7, 7.6, 8.2, not satisfied, then out of usage before it could review the fixes for its last findings; Fable checked those. Gemini was out of usage throughout. §12 lists what changed. Nothing is built. Written on `feat/remote-control`, which starts from `android/port` at `6c0bb7b`. File and line numbers are from that commit.
+Status: ready to build from, after four council rounds. Claude Fable: 7.5, 8.5, 9.0, 9.2, satisfied. GPT Astra: 6.7, 7.6, 8.2, not satisfied, then out of usage before it could review the fixes for its last findings; Fable checked those. Gemini was out of usage throughout. §12 lists what changed. Phases 1 and 2 are built (`docs/remote/gates/phase-1-2.md`); §5 was revised after the council saw the screens as pictures and the user asked for switching devices. Written on `feat/remote-control`, which starts from `android/port` at `6c0bb7b`. File and line numbers are from that commit.
 
 ## 1. Goal and scope
 
@@ -10,9 +10,10 @@ It uses Jellyfin's own remote control. The phone asks the server, and the server
 
 **Agreed with the user (2026-12-25):**
 - Jellyfin's remote control, not our own protocol.
-- The first version has: "Play on…" from the phone; a remote page with pause, seeking, skipping, next episode, volume, sound and subtitle tracks; moving playback between the phone and the device; a switch on each device to turn it off.
+- The first version has: "Play on" from the phone; a remote page with pause, seeking, skipping, next episode, volume, sound and subtitle tracks; moving playback between the phone and the device; a switch on each device to turn it off.
 - CrustyFin must already be open on the PC or TV.
 - Only the built-in player is controlled.
+- Switching the device that plays, as in Spotify: one list with every device and this phone, and what plays goes on where one taps (§5.4).
 - Work starts after Android's first release (0.9.7), so it doesn't delay it.
 
 **Chosen here, for the user to overrule:**
@@ -22,7 +23,7 @@ It uses Jellyfin's own remote control. The phone asks the server, and the server
 
 **Not in this version:**
 - on the device: external players, music, starting a Live TV channel, queues ("play next", shuffle), waking a device up, messages from the server, an arrow pad for the TV app;
-- on the phone: controlling other apps than CrustyFin, a notification or lock-screen remote. The PC and TV aren't remotes themselves.
+- on the phone: controlling other apps than CrustyFin, a notification or lock-screen remote, moving a Live TV channel. The PC and TV aren't remotes themselves, so devices are switched from the phone.
 
 ## 2. Facts
 
@@ -205,60 +206,80 @@ Only on phones and tablets (`!isTv`).
 
 ### 5.2 What is on the screen
 
-**Title page.** A round button "Play on…" after Play, only when a device is there. It opens the usual menu with one line per device: its name, and what it plays now. Choosing one sends the title and opens the remote page. "Play from the start" keeps meaning this phone.
+The council judged these as pictures first (§12). Layout, texts and states below are the result.
+
+**Title page.** A round button "Play on", only when a device is there. Its icon is a screen with a phone in front of it, the sign Spotify uses for this. It stands last in the row, so that nothing moves under a thumb when a device appears, and the row wraps where it's too narrow. It opens the list of §5.4 without this phone. Choosing a device sends the title and opens the remote page. "Play from the start" keeps meaning this phone.
 
 What is sent is worked out as for playing here, but **only among the servers where the device is**: `LibraryStore::play` is split before it asks the server for a stream, and both use the first part with a `PoolView` of the servers that count. It finds the episode a show goes on with, the copy, its version and its own resume point. That way the episode always exists where the device is. A chosen version that isn't there falls back to the usual one.
 
-A device is greyed out, with the reason, when it isn't signed in to a server with this title, or can't play now (another player is open, or its player is missing).
-
-**"Playing on" line.** Above the bottom bar, only while one of our devices plays a video: the title and the device's name. With several, the one that reported last. A tap opens the remote page. This is how to control something started on the PC itself.
+**"Playing on" line.** Above the bottom bar on every screen that has one, only while one of our devices has a video open: a small poster, the title, and "Playing on {}" or "Paused on {}". A tap opens the remote page. This is how to control something started on the PC itself. With several, one that plays comes before a paused one, and the one shown stays as long as it has its title. It has no Pause and no progress: what it knows can be 20 s old. Messages stand above it.
 
 **Remote page.** Everything is on one screen:
 
 ```
- ‹   Living room PC ▾                  ⋮   (Move here, Full screen, Stop)
+ ‹        Living room PC ▾         ⋮   (Full screen, Stop)
 
               [ poster ]
         Show • Season 2, episode 5
                Title
 
-   0:41:12 ───────●──────────── 1:32:40
+   0:41:12                     1:32:40
+   ────────────●──────────────────────
 
-           ↺10     ❚❚     10↻     ⏭
+   ▤     ↺10     ( ❚❚ )     10↻     ⏭
 
-   🔈 ────────●────────────   Sound and subtitles
+   🔈 ──────────────●─────────────────
 ```
 
-- Pause and the two skips are the largest and in reach of one thumb. On a short screen the poster gives way first.
-- The name changes to another device when there are several.
+- Pause is in the middle and everything keeps its place, also when a part is left out, so that a thumb finds it in the dark. The first button is sound and subtitles, with the icon the phone's player has for it.
+- **Stop** can't be undone, so it isn't among these buttons. Where the menu would hold nothing else (a TV), the Stop button itself stands in its place.
+- The times are above the bar, where the thumb doesn't cover them.
+- **The two bars** react to dragging only. A tap that missed Pause must not move the film or the volume. A drag that ends far away from the bar is called off, as in the phone's player. Dragging the seek bar sends one command, on letting go. Dragging the volume sends at most one every 150 ms, and the last one always.
+- The speaker shows when the device is muted, and a tap turns that on and off.
 - The phone's volume buttons change the device's volume while this page is open.
-- Parts that don't apply are left out: volume and full screen when the device doesn't list them, next when it isn't an episode, the seek bar, the skips and Move here for a channel.
-- Dragging the seek bar sends one command, on letting go. Dragging the volume sends at most one every 150 ms, and the last one always.
-- When the device plays in another player, the page says so in place of the buttons.
+- For an episode the poster is the show's, so nothing jumps when the next one begins. On a short screen the poster gives way first. On its side, and on a wide and low window, it stands at the left. The column is 480 dp wide at most.
+- Left out when they don't apply: volume and full screen when the device doesn't list them, next when it isn't an episode, the seek bar and the skips for a channel.
 - The track names come from the title itself, fetched once for the version that plays, and shown like in the phone's own player. The session's list can be another version's.
-- The page has its own simple bars. The phone player's seek bar and swipes stay untouched.
+- The page has its own simple bars in the theme's colours. The phone player's seek bar and swipes stay untouched.
+- **Texts in place of the buttons**, without the ▾ and ⋮ that could do nothing: starting or moving (with a button), playing in another player, waiting for the next episode, nothing playing, device gone. The page closes by itself only after its own Stop, never under a thumb.
+- Its messages stand at the top, below the name, one at a time.
+- Long names end in "…", rows grow with the font, and all of it works in a light theme, at 200 % and with TalkBack.
 
 ### 5.3 Did it arrive?
 
 - **Asking:** `GET /Sessions?deviceId=…&controllableByUserId=…` on the server it plays from, then our session is picked by its id. Every 2 s, and 0.3 s and 1 s after a command; during a drag only after the last one. The position moves along by itself in between. It stops when the page or the app isn't on screen.
 - One question at a time. An answer to a question asked before the last command is thrown away.
 - **Shown at once:** the seek bar, pause and volume move immediately. The device's answer at 0.3 s confirms them. An answer that disagrees is believed from the 1 s question on, so nothing flickers.
-- **The answer** to a control is a newer `LastPlaybackCheckIn` than before the command (J9, rule 6). What the device then says is what is shown, also if someone else changed it meanwhile. Without one in 4 s: "Living room PC didn't react". A regular report can count as the answer by chance; what is shown is still true.
+- **The answer** to a control is a newer `LastPlaybackCheckIn` than before the command (J9, rule 6). What the device then says is what is shown, also if someone else changed it meanwhile. Without one in 4 s: "Living room PC didn't respond", and the buttons go back to what the device last said. A regular report can count as the answer by chance; what is shown is still true.
 - **`Stop` is different:** it doesn't change `LastPlaybackCheckIn`. Its answer is that the session is still there and plays nothing. The page then closes.
 - **For a title** the answer is that this title plays there, reported after the command and near the position sent, within 15 s. Until then the page shows that it's loading, with only Stop.
 - **Nothing plays, or the session is missing**, and we didn't send `Stop`: a next episode may be loading, perhaps from another server. The page stays as it is for 10 s and asks all of the device's servers each time. It follows the title to where it turns up, with its version and tracks. After that it says that nothing plays, or that the device is gone when it's missing everywhere.
 - A 204 only means that the server took it.
 
-### 5.4 Moving playback
+### 5.4 Switching the device
 
-Jellyfin doesn't say who caused a change, so a move checks the state it needs instead of trusting any report.
+**One list, "Play on".** The name on the remote page opens it, and in the phone's own player the icon from the title page, left of the lock and only when a device is there. In the player it's a card like the ones for sound and chapters.
 
-- **Move here** (remote page): send `Pause` and wait until the same title on the same server is **paused**; that report has the position. Send `Stop` and wait until the session is still there and plays nothing on any of the device's servers. Then play here from that position with `play_by_id`. If either doesn't come in 4 s, or something else plays there by now, nothing starts here and the phone says so.
-- **Play on…** (phone player): pause here, send the title with position, version and tracks, and wait for its answer. Then close the player and open the remote page. If it doesn't start, the film stays here, paused, with "Living room PC didn't start it". The button sits in the top line next to the lock, only when a device is there.
-- **Where the position ends up:** the device gets the exact position with the command. Our own stop then reaches the server after the device's first report, so the saved position can be a few seconds behind until the device's next one.
+- This phone first, then the devices by name, then those that can't play it, greyed out with the reason: not signed in to a server with this title, another player is open, its player is missing. The order doesn't depend on what plays; only the tick moves.
+- A second line stands only where it says something: the reason, or "Replaces Moss" on a device that has another title open.
+- "Also playing" below it names what other devices play, and opens their remote page. Only on the remote page.
+- Choosing a device moves what plays there, to the same spot, with its version and tracks. The volume stays each device's own.
+- A channel can't be moved, so its page shows a plain name, or only "Also playing".
+
+**A move is one task in the core**, not tied to a page: it ends properly when the page is left or the phone is locked. Only one runs at a time. Jellyfin doesn't say who caused a change, so it checks the state it needs instead of trusting any report.
+
+1. **Pause the old one** and wait until the same title on the same server is **paused**; that report has the position. On this phone the player is simply paused. After 4 s without it, or if something else plays there by now, nothing moves and the phone says so.
+2. **Send the title** to the new one with position, version and tracks. It's looked up among the new device's servers (§5.2). On another server's copy the version and tracks are left out, because their numbers belong to one server. The answer is that this title plays there near the position sent, within 15 s.
+3. **Stop the old one**, but only if it still has that title and is still paused. The session being gone counts as stopped. If it doesn't confirm (§5.3) the phone says so, and the old copy stands under "Also playing".
+
+To this phone there is nothing to wait for in step 2, so the old one is stopped first, and then `play_by_id` plays here from that position. From this phone, the player closes once the new one plays, and the remote page opens.
+
+- **Until step 3** the old device keeps the title, paused. The page says "Moving to Bedroom TV…" with **Cancel**.
+- **Cancel** sends `Stop` to the new device, which calls off a waiting title (§4.3, rule 4), and goes back to the old one, still paused. What the new one had open ends too; that was already agreed to by choosing it.
+- **If it doesn't start** in time, the same, but without the `Stop` when the new device still has its other title: it refused, and someone may be watching that. "Bedroom TV didn't start it".
+- **Where the position ends up:** the new device gets the exact position with the command. The old one's stop then reaches the server after the new one's first report, so the saved position can be a few seconds behind until the next one.
 - **In the last tenth** a film counts as watched when one side stops, on every server that is kept in step, as closing it there does today. It still goes on at the right spot.
 - `NowPlaying` tells the phone which server, title and version really play, also after the next episode started. `PlayOrder` gets a start position and tracks.
-- Version and track indexes belong to one server. If the title moves to another server's copy, they are left out and only the position goes along.
 
 ## 6. Settings and texts
 
@@ -272,7 +293,7 @@ Jellyfin doesn't say who caused a change, so a move checks the state it needs in
 
 The setting belongs to the device, not the profile. It's saved next to `client_device_id` and read before the first link is made.
 
-Every text goes through `tr`/`trf` with French in `fr.rs`; the existing test fails when one is missing. To be decided with the screens: "Play on…" (*Lire sur…*), "Playing on {}" (*Lecture sur {}*), "Move here" (*Continuer ici*), "{} didn't react" (*{} n'a pas réagi*), "Playing in another player" (*Lecture dans un autre lecteur*).
+Every text goes through `tr`/`trf` with French in `fr.rs`; the existing test fails when one is missing. On the phone: "Play on" (*Lire sur*), "This phone" / "This tablet" (*Ce téléphone* / *Cette tablette*), "Replaces {}" (*Remplace {}*), "Also playing" (*Aussi en lecture*), "Playing on {}" (*Lecture sur {}*), "Paused on {}" (*En pause sur {}*), "Moving to {}…" (*Transfert vers {}…*), "Cancel" (*Annuler*), "{} didn't respond" (*{} n'a pas répondu*), "{} didn't start it" (*La lecture n'a pas démarré sur {}*), "Playing in another player" (*Lecture dans un autre lecteur*).
 
 ## 7. Privacy and safety
 
@@ -293,9 +314,9 @@ Each phase ends with a gate, noted in `docs/remote/gates/`. Nothing is pushed, m
 | 2 | Desktop as a device, its setting, the one-time message | From the command line (§9): play with position and tracks, every command, picture-in-picture, a film from the other server, an external player being started, open, and started just before a change of profile, libmpv missing, a sent file that mpv can't open, a sent title while the window is minimised, behind another or showing a dialog, a server restart in the middle of a film, and in the middle of a channel: a dropped link, quitting, signing out, a failing player with its error left on screen |
 | 3 | Phone: devices, title page, remote page | Phone emulator against the desktop on the sandbox, also with the PC opened after the phone, and a next episode that loads slowly from the other server. **Screens go to the council first, as pictures.** Then the user's own phone and PC |
 | 4 | TV app as a device | TV emulator: play from Home, play while a film is open, commands, leaving the app also while a sent title still loads, a dropped link while the server converts |
-| 5 | Moving playback both ways | Goes on within 2 s of where it was; the resume point on the server is right after the next report; the last tenth as written in §5.4; a device that doesn't answer or can't open the film; a second remote that changes the title during a move; the phone's small window and lock still work |
+| 5 | Switching the device: phone to PC, PC to phone, PC to PC (two test profiles) | Goes on within 2 s of where it was; the resume point on the server is right after the next report; the last tenth as written in §5.4; a device that doesn't answer or can't open the film; Cancel, early and late; a second remote that changes the title on either side during a move; the old device gone before step 3; the phone locked during a move; the phone's small window and lock still work |
 
-What was agreed is complete after phase 5. Phase 3 is a good point to try it out, and a release can come there if the user wants one.
+**Order: 1, 2, 3, 5, 0, 4.** The phone only sends requests, so it doesn't need the link on Android; the TV app does. Phone and PC can then be used while the TV app is still to come, and phase 4 checks moving to and from it. What was agreed is complete after phase 4. Phase 3 is a good point to try it out.
 
 **Keeping it small.** If something needs a change to how either app plays videos beyond what is written here, stop and ask the user.
 
@@ -324,7 +345,11 @@ The rules of `docs/android/PLAN.md` §10 apply: sandbox servers and accounts, a 
 - "Next" does nothing in the desktop's picture-in-picture or on the last episode, as with the media keys today.
 - When two CrustyFins watch the same converted channel, and the close from one arrives but its stop doesn't, Jellyfin closes the channel a second time after a minute and the other one loses the picture.
 - Signing out in the second or two while a channel is being opened leaves the tuner on, as today.
-- A device that starts a title after the phone gave up on it plays it anyway.
+- A device that is out of reach when the phone gives up on it can still start the title later.
+- When the old device is out of reach at the end of a move, it keeps the title, paused at the old spot. Closing it there later saves that spot over the newer one.
+- Turning remote control off and on again while the server takes seconds to answer can leave the PC out of the phone's list until something changes there. Turning it off and on once more helps.
+- Someone who chooses a channel on the PC in the same second as a title is sent there may see neither, when the title turns out not to be a video.
+- Once the phone is locked, pausing takes an unlock.
 - A sent episode that the device hasn't loaded itself may be marked as watched only on the server it played from. Phase 2 checks this; if so, it's written down rather than built.
 - On a Mac, a player that can't be tracked (§2.2) isn't noticed, so a sent film starts next to it.
 - Volume on a TV that leaves it to the amplifier or HDMI can't be changed from here.
@@ -354,6 +379,12 @@ An arrow pad for the TV app (`MoveUp`… `Select`, `Back`). External mpv through
 | Fable | A phone is never a device (§4.1). API keys (§7). Where the ports of phase 0 come from (§8). An instrumented test that phase 4 already covers is gone (§9) |
 
 **Round 4** (Fable 9.2 and satisfied; Astra no score, out of usage). Four small corrections: rule 6 covers titles started on the PC too, where phase 0's redirect comes from, API keys, and what Jellyfin does by itself with a converted channel (§4.6, §10), instead of a wait in phase 1 that couldn't have failed.
+
+**The code of phases 1 and 2** (Fable 8.5, 9.2; Helium 8.5, 9.2; both satisfied): in the gate document.
+
+**The phone's screens as pictures** (Fable 7.5, Helium 7.8, neither satisfied before the changes that are now in §5.2–5.4). Both: Pause in the middle, Stop in the menu, the message at the top, the show's poster, no bare monitor as the icon, a button row that wraps, Cancel during a move, a last Stop only for the same title, a move that doesn't depend on the page, no menus where they could do nothing. Fable: bars that ignore a tap, the button last in its row, a fixed order in the list, "Replaces {}", which device the line shows. Helium: the times above the bar, the muted speaker, messages above the line, its edges and sizes.
+
+Where they disagreed: the line has no Pause button (Fable; Helium wanted one), because its state can be 20 s old and it sits right above the tabs. The icon is Spotify's kind (Fable) rather than Cast (Helium), which promises Chromecast. Cancel stops the new device (Fable); Helium's worry about the other film there is met by not doing so when the device merely refused.
 
 **Not taken over**
 - Off by default for people who update (Astra, round 1). It's the user's choice, listed in §1; the one-time message makes it visible.
