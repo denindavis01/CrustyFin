@@ -218,7 +218,7 @@ private fun Start(model: SignInModel, accounts: Accounts, adding: Boolean) {
     }
     Label(tr("Sign in to"), Modifier.padding(top = 6.dp), color = colors.textSecondary)
     accounts.servers.forEachIndexed { i, server ->
-        Line(server.label, server.address, Modifier.keepsFocus(focus, "server/$i", ready.isEmpty() && i == 0), R.drawable.ic_server) {
+        Line(server.label, server.chosenAddress ?: server.address, Modifier.keepsFocus(focus, "server/$i", ready.isEmpty() && i == 0), R.drawable.ic_server) {
             model.go(SignInStep.User(server.id))
         }
     }
@@ -269,7 +269,7 @@ private fun User(model: SignInModel, server: Server?, serverId: String, expired:
         when {
             expired != null -> trf("{} no longer accepts the saved sign-in.", server?.label ?: tr("The server"))
             link -> tr("The profile you sign in with adds its libraries to yours.")
-            else -> server?.address.orEmpty()
+            else -> server?.run { chosenAddress ?: address }.orEmpty()
         },
         color = colors.textSecondary, lines = 3,
     )

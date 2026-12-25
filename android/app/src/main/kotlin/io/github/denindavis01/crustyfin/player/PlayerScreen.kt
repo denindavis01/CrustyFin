@@ -242,7 +242,7 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
     ) {
         val swipes = if (isTv) null else rememberSwipes(model, locked)
         val zoom = rememberZoom(model)
-        val holds = remember(model, model.playing) { ChapterHolds(model) }
+        val holds = remember(model) { ChapterHolds(model) }
         val settings = model.settings
         val jumps = remember(model) { Jumps(model) }
         val seeking = swipes?.takeIf { it.active && it.kind == Swipes.Kind.SEEK }

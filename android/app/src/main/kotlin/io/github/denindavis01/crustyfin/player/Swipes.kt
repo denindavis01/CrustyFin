@@ -511,11 +511,13 @@ class ChapterHolds(private val model: PlayerModel) {
     private class Went(val side: Int, val from: Long, val to: Long)
 
     private val went = ArrayDeque<Went>()
+    private var title = model.playing
 
     /** Returns whether it went anywhere. */
     fun go(side: Int): Boolean {
         val at = model.position
-        if (went.isNotEmpty() && abs(at - went.last().to) > REGRETS) went.clear()
+        if (title != model.playing || went.isNotEmpty() && abs(at - went.last().to) > REGRETS) went.clear()
+        title = model.playing
         if (went.isNotEmpty() && went.last().side == -side) {
             val from = went.removeAt(went.lastIndex).from
             model.goTo(from / 1000.0)
@@ -532,7 +534,7 @@ class ChapterHolds(private val model: PlayerModel) {
     }
 
     suspend fun fade() {
-        delay(1_000)
+        delay(1_500)
         active = false
     }
 }

@@ -645,22 +645,23 @@ impl State {
         if let Some(snap) = self.snapshots.get_mut(server) {
             snap.apply_change(id, change);
         }
-        let seasons = self.seasons.iter_mut().flat_map(|s| &mut s.episodes);
-        for episode in seasons.chain(self.pages.iter_mut().flat_map(|p| &mut p.episodes)) {
-            let of = [&episode.series_id, &episode.season_id];
+        let kept = self.seasons.iter_mut().flat_map(|s| &mut s.episodes);
+        let pages = self.pages.iter_mut();
+        let shown = pages.flat_map(|p| p.episodes.iter_mut().chain([&mut p.item]));
+        for item in kept.chain(shown) {
+            let of = [&item.series_id, &item.season_id];
             if matches!(change, UserChange::Watched(_))
-                && episode.origin_server_id.as_deref() == Some(server)
+                && item.origin_server_id.as_deref() == Some(server)
                 && of.iter().any(|of| of.as_deref() == Some(id))
             {
                 // A show or a season is marked with all of its episodes.
-                let id = episode.id.clone();
-                change.apply_to(episode, server, &id);
+                let id = item.id.clone();
+                change.apply_to(item, server, &id);
             } else {
-                change.apply_to(episode, server, id);
+                change.apply_to(item, server, id);
             }
         }
         for page in &mut self.pages {
-            change.apply_to(&mut page.item, server, id);
             if let UserChange::Watched(watched) = change {
                 for season in &mut page.seasons {
                     if season.id == id && season.origin_server_id.as_deref() == Some(server) {

@@ -447,6 +447,7 @@ class PlayerModelTest {
 
     @Test fun `holding the other side soon after goes back to where it began`() {
         playback.parts = listOf(PlayChapter("One", 0.0), PlayChapter("Two", 30.0), PlayChapter("Three", 60.0))
+        playback.after = FakePlayback("b").apply { parts = playback.parts }
         check {
             shows()
             val holds = ChapterHolds(model)
@@ -463,6 +464,12 @@ class PlayerModelTest {
             // Later it is a jump like any other.
             assertEquals("seek 30000", hold(12_000, 1))
             assertEquals("seek 30000", hold(45_000, -1))
+            // And in the next episode there is nothing to go back to.
+            assertEquals("seek 30000", hold(12_000, 1))
+            model.playNext()
+            runCurrent()
+            shows()
+            assertEquals("seek 30000", hold(38_000, -1))
         }
     }
 

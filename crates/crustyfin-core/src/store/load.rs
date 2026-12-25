@@ -90,24 +90,31 @@ impl LibraryStore {
             async move { store.catch_up(&server, &session).await }
         });
         let told = tokio::time::timeout(CATCH_UP_WAIT, &mut telling).await;
-        let picking = tokio::spawn({
+        let mut picking = tokio::spawn({
             let (jf, member) = (jf.clone(), member.clone());
             async move { load_spotlight(&jf, &member).await }
         });
         let home = load_home_snapshot(jf, &member).await;
-        let picks = tokio::time::timeout(PICKS_GRACE, picking).await;
+        let picks = tokio::time::timeout(PICKS_GRACE, &mut picking).await;
         self.note_errors(&id, at.generation, home_errors(&home));
         let youtube = self.update_at(at, |st, events| {
-            if let Ok(Ok(Ok(mut picks))) = picks {
-                let videos: Vec<&str> = home.youtube.iter().flatten().map(|m| &*m.id).collect();
-                picks.retain(|m| !videos.contains(&m.id.as_str()));
-                st.picks.insert(id.clone(), picks);
+            if let Ok(Ok(Ok(picks))) = &picks {
+                st.keep_picks(&id, picks, home.youtube.as_deref().unwrap_or_default());
             }
             self.home_arrived(st, &member, home, events)
         });
         let Some(Some(youtube)) = youtube else {
             return;
         };
+        if picks.is_err() {
+            // They come too late for this spotlight. The next one takes them.
+            let (store, id, youtube) = (self.clone(), id.clone(), youtube.clone());
+            tokio::spawn(async move {
+                if let Ok(Ok(picks)) = picking.await {
+                    store.update_at(at, |st, _| st.keep_picks(&id, &picks, &youtube));
+                }
+            });
+        }
         if told.is_err() {
             let (store, id) = (self.clone(), id.clone());
             tokio::spawn(async move {
@@ -588,6 +595,12 @@ impl State {
             remote_url,
             next_up_limit: RESUME_LIMIT + hidden.min(RESUME_LIMIT * 2),
         }
+    }
+
+    fn keep_picks(&mut self, id: &str, picks: &[MediaItem], youtube: &[MediaItem]) {
+        let videos = |m: &&MediaItem| !youtube.iter().any(|v| v.id == m.id);
+        let picks = picks.iter().filter(videos).cloned().collect();
+        self.picks.insert(id.to_owned(), picks);
     }
 
     /// Drop what a server returned.

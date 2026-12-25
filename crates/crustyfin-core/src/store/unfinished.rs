@@ -212,7 +212,7 @@ impl LibraryStore {
                 let list = locked(&self.0.unfinished.list);
                 list.iter()
                     .filter(of_user)
-                    .any(|l| l.stage == Stage::Playing)
+                    .any(|l| l.stage != Stage::Waiting && !is_over(l, &left))
             };
             match tell(&self.0.jf, session, &left, plays).await {
                 Ok(Told::Later) => {
@@ -277,7 +277,7 @@ async fn keep_point(
     left: &Left,
 ) -> anyhow::Result<()> {
     if left.position_secs < WORTH_KEEPING_SECS
-        || left.duration_secs < SHORT_VIDEO_SECS
+        || left.duration_secs <= SHORT_VIDEO_SECS
         || left.seen_through()
     {
         return Ok(());

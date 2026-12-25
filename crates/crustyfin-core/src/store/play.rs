@@ -494,13 +494,15 @@ impl Playback {
     /// The first picture is on screen.
     pub fn started(&self, position_secs: f64, paused: bool) {
         self.reporter.report_start(position_secs, paused);
-        self.store.note_left(self.left(position_secs, Stage::Playing));
+        self.store
+            .note_left(self.left(position_secs, Stage::Playing));
     }
 
     pub fn progress(&self, position_secs: f64, paused: bool, event: &'static str) {
         self.reporter.report_progress(position_secs, paused, event);
         if self.reporter.is_started() && !self.reporter.is_stopped() {
-            self.store.note_left(self.left(position_secs, Stage::Playing));
+            self.store
+                .note_left(self.left(position_secs, Stage::Playing));
         }
     }
 
@@ -557,6 +559,8 @@ impl Playback {
         });
         let heard = stopped.await;
         self.store.finish_left(left, &self.session, heard).await;
+        // What waited because this one played.
+        self.store.catch_up(server, &self.session).await;
         let Some(at) = at else {
             return;
         };
@@ -607,8 +611,7 @@ impl Playback {
         let (chapters, duration) = noted(chapters, "the chapters").unwrap_or_default();
         if self.item.series_id.is_some() {
             // Another copy of the episode can be longer or shorter.
-            let duration =
-                duration.unwrap_or(self.item.total_duration_seconds.unwrap_or(0) as f64);
+            let duration = duration.unwrap_or(self.item.total_duration_seconds.unwrap_or(0) as f64);
             chapters::add_skips(&mut segments, &chapters, duration);
         }
         *locked(&self.chapters) = chapters;
