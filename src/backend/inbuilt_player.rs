@@ -195,7 +195,7 @@ fn first_that_loads<'a, T>(
             }
         }
     }
-    Err(first_error.unwrap_or_else(|| anyhow!(LIBMPV_NOT_INSTALLED)))
+    Err(first_error.unwrap_or_else(|| anyhow!(crate::i18n::tr(LIBMPV_NOT_INSTALLED))))
 }
 
 /// Why a library didn't load, on one short line: Windows' OS error, or the first line of dlopen's
@@ -1443,7 +1443,7 @@ fn run_mpv_session(
             let rc = unsafe { (api.command)(mpv, args.as_ptr()) };
             if rc < 0 {
                 cleanup_early(&api);
-                bail!("Failed loading media stream: {}", api.err_msg(rc));
+                bail!(crate::i18n::trf("Failed loading media stream: {}", &[&api.err_msg(rc)]));
             }
         }
         _ => {

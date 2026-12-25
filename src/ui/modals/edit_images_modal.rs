@@ -30,6 +30,23 @@ const IMAGE_TYPES: &[&str] = &[
     "Menu",
 ];
 
+/// The name shown for one of Jellyfin's image types; an unknown type keeps its own.
+fn image_type_label(kind: &str) -> &str {
+    match kind {
+        "Primary" => tr("Primary"),
+        "Backdrop" => tr("Backdrop"),
+        "Logo" => tr("Logo"),
+        "Thumb" => tr("Thumb"),
+        "Banner" => tr("Banner"),
+        "Art" => tr("Art"),
+        "Disc" => tr("Disc"),
+        "Box" => tr("Box"),
+        "Screenshot" => tr("Screenshot"),
+        "Menu" => tr("Menu"),
+        other => other,
+    }
+}
+
 /// Remote results drawn per "Show more" step; fills whole rows at 2, 3, 4 or 5 columns.
 const REMOTE_PAGE: usize = 60;
 
@@ -513,7 +530,7 @@ impl Render for EditImagesModal {
                                         .text_size(px(crate::ui::theme::ft(12.)))
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(colors::emerald_light())
-                                        .child(trf("Direct {} URL:", &[&utype])),
+                                        .child(trf("Direct {} URL:", &[&image_type_label(&utype)])),
                                 )
                                 .child(
                                     div()
@@ -686,7 +703,7 @@ impl EditImagesModal {
                                                             .text_size(px(crate::ui::theme::ft(13.)))
                                                             .font_weight(gpui::FontWeight::BOLD)
                                                             .text_color(colors::text_primary())
-                                                            .child(itype),
+                                                            .child(image_type_label(&itype).to_string()),
                                                     )
                                                     .child(
                                                         div()
@@ -888,7 +905,7 @@ impl EditImagesModal {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_search_for(&ts, cx);
                                     }))
-                                    .child(*t)
+                                    .child(image_type_label(t))
                             })),
                     )
                     .child(
@@ -1219,7 +1236,7 @@ fn missing_art_slot(itype: &'static str, cx: &mut Context<EditImagesModal>) -> i
                 .text_size(px(crate::ui::theme::ft(13.)))
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(colors::text_secondary())
-                .child(trf("Add {}", &[&itype])),
+                .child(trf("Add {}", &[&image_type_label(itype)])),
         )
         .child(
             div()

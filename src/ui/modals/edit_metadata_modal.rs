@@ -771,7 +771,16 @@ impl Render for EditMetadataModal {
                                                     .text_size(px(crate::ui::theme::ft(10.)))
                                                     .font_weight(gpui::FontWeight::BOLD)
                                                     .text_color(colors::text_muted())
-                                                    .child(header_type.to_uppercase()),
+                                                    .child(
+                                                        match header_type.as_str() {
+                                                            "Movie" => tr("Movie"),
+                                                            "Series" => tr("Series"),
+                                                            "Season" => tr("Season"),
+                                                            "Episode" => tr("Episode"),
+                                                            other => other,
+                                                        }
+                                                        .to_uppercase(),
+                                                    ),
                                             ),
                                     ),
                             )

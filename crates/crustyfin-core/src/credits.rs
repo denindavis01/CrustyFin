@@ -6,7 +6,7 @@
 //! the TMDb importer files a "Casting Director" or a "Screenplay" credit under Director in some
 //! libraries. So the role decides first and the type second.
 
-use crate::i18n::{tr, trf};
+use crate::i18n::{Language, language, tr, trf};
 use crate::models::{CastMember, MediaItem};
 
 /// The credits of one title, each list in the order the server gave, one entry per person.
@@ -145,7 +145,12 @@ fn long_date(raw: Option<&str>) -> Option<String> {
     if y <= 1 || !(1..=31).contains(&d) {
         return None;
     }
-    Some(format!("{d} {} {y}", month(m)?))
+    let month = month(m)?;
+    Some(if language() == Language::BrazilianPortuguese {
+        format!("{d} de {month} de {y}")
+    } else {
+        format!("{d} {month} {y}")
+    })
 }
 
 /// When and where a person was born, as far as the server knows.
@@ -198,6 +203,11 @@ mod tests {
         assert_eq!(person(None, &[]), None);
         crate::i18n::set_test_language(crate::i18n::Language::French);
         assert_eq!(person(day, &["Lyon"]).as_deref(), Some("Né(e) le 12 mars 1970 à Lyon"));
+        crate::i18n::set_test_language(crate::i18n::Language::BrazilianPortuguese);
+        assert_eq!(
+            person(day, &["Lyon"]).as_deref(),
+            Some("Nascimento: 12 de março de 1970, Lyon")
+        );
     }
 
     fn p(id: &str, name: &str, ty: Option<&str>, role: Option<&str>) -> CastMember {

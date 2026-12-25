@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -628,8 +628,8 @@ impl LiveTvProgram {
 
     /// "9:00 – 10:30 pm" in local time, when both times are known.
     pub fn time_range_label(&self) -> Option<String> {
-        // French reads times on a 24-hour clock: "21:00 – 22:30".
-        if crate::i18n::language() == crate::i18n::Language::French {
+        // French and Portuguese read times on a 24-hour clock: "21:00 – 22:30".
+        if crate::i18n::language() != crate::i18n::Language::English {
             let hm = |t: chrono::DateTime<chrono::Utc>| {
                 t.with_timezone(&chrono::Local).format("%H:%M").to_string()
             };
@@ -1710,18 +1710,15 @@ impl RemoteImageItem {
 
     /// The vote line Jellyfin's web client shows, e.g. "7.3 • 12 votes" or "4 likes".
     pub fn rating_label(&self) -> Option<String> {
-        let plural = |n: i64, one: &str, many: &str| {
-            format!("{} {}", n, if n == 1 { one } else { many })
-        };
         if self.is_likes() {
-            return self.community_rating.map(|_| plural(self.votes(), "like", "likes"));
+            return self.community_rating.map(|_| count_label(self.votes(), tr("1 like"), "{} likes"));
         }
         let votes = self.votes();
         match (self.score(), votes) {
             (Some(score), 0) => Some(format!("{:.1}", score)),
-            (Some(score), n) => Some(format!("{:.1} • {}", score, plural(n, "vote", "votes"))),
+            (Some(score), n) => Some(format!("{:.1} • {}", score, count_label(n, tr("1 vote"), "{} votes"))),
             (None, 0) => None,
-            (None, n) => Some(plural(n, "vote", "votes")),
+            (None, n) => Some(count_label(n, tr("1 vote"), "{} votes")),
         }
     }
 
@@ -2532,6 +2529,11 @@ impl ThemePreferences {
         }
         out
     }
+}
+
+/// `one` for a single thing, else `many` with the number in it.
+fn count_label(n: i64, one: &str, many: &'static str) -> String {
+    if n == 1 { one.to_string() } else { trf(many, &[&n]) }
 }
 
 #[cfg(test)]

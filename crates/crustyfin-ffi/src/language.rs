@@ -31,10 +31,10 @@ fn chosen(cache: &CacheManager) -> Option<i18n::Language> {
     i18n::Language::from_code(&code)
 }
 
-/// The language to use on a device set to `device`, a code such as "fr".
+/// The language to use on a device set to `device`, a code such as "fr" or "pt".
 pub(crate) fn in_use(cache: &CacheManager, device: &str) -> i18n::Language {
     chosen(cache)
-        .or_else(|| i18n::Language::from_code(device))
+        .or_else(|| i18n::Language::from_locale(device))
         .unwrap_or(i18n::Language::English)
 }
 
@@ -83,6 +83,7 @@ mod tests {
         let cache = CacheManager::new_in_memory_with_secrets(std::env::temp_dir(), secrets);
         let cache = cache.unwrap();
         assert_eq!(in_use(&cache, "fr"), i18n::Language::French);
+        assert_eq!(in_use(&cache, "pt"), i18n::Language::BrazilianPortuguese);
         assert_eq!(in_use(&cache, "de"), i18n::Language::English);
         cache.set_setting(SETTING, "en").unwrap();
         assert_eq!(in_use(&cache, "fr"), i18n::Language::English);

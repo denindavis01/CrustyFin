@@ -326,7 +326,7 @@ const LINUX_LIBMPV_HINT: &str = "Install libmpv with your package manager: `sudo
 /// How to get libmpv where CrustyFin can't install it itself: on Linux it comes from the
 /// distribution's packages, so there is no release to check or download. `None` elsewhere.
 pub fn libmpv_package_hint() -> Option<&'static str> {
-    (!cfg!(any(target_os = "windows", target_os = "macos"))).then_some(LINUX_LIBMPV_HINT)
+    (!cfg!(any(target_os = "windows", target_os = "macos"))).then(|| crate::i18n::tr(LINUX_LIBMPV_HINT))
 }
 
 pub fn find_libmpv_library() -> Option<(PathBuf, MpvInstallSource)> {
@@ -827,7 +827,7 @@ pub async fn install_or_update_libmpv(release: &MpvReleaseInfo) -> Result<Inbuil
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = release;
-        bail!(LINUX_LIBMPV_HINT)
+        bail!(crate::i18n::tr(LINUX_LIBMPV_HINT))
     }
 }
 
