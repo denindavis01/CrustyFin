@@ -3,6 +3,7 @@ package io.github.denindavis01.crustyfin.player
 import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.FakeCore
 import io.github.denindavis01.crustyfin.FakeEngine
+import io.github.denindavis01.crustyfin.FakeLoudness
 import io.github.denindavis01.crustyfin.FakeOrder
 import io.github.denindavis01.crustyfin.FakePlayback
 import io.github.denindavis01.crustyfin.core.DeviceCaps
@@ -130,14 +131,6 @@ class PlayerModelTest {
     // Controlled by a remote
 
     private var loudness: Loudness? = null
-
-    private class FakeLoudness : Loudness {
-        override var percent = 40
-        override var muted = false
-        override fun set(percent: Double) {
-            this.percent = percent.toInt()
-        }
-    }
 
     @Test fun `it does what a remote asks`() = check {
         shows()
@@ -338,8 +331,9 @@ class PlayerModelTest {
         model.onStopped(Trouble.CONNECTION)
         assertNotNull(model.problem)
         advanceTimeBy(60_000)
-        assertEquals(emptyList<String>(), playback.told + engine.told)
+        assertEquals(listOf("paused 0"), playback.told + engine.told)
         model.problem!!.again!!()
+        assertEquals(listOf("paused 0", "time 0"), playback.told)
         assertEquals(listOf("retry"), engine.told)
         assertNull(model.problem)
         assertTrue(model.waiting)

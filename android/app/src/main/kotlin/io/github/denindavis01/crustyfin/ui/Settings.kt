@@ -198,7 +198,7 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
                             remote = control.copy(on = it)
                             core.act { setRemoteControl(it) }
                         }
-                        control.blocked.forEach {
+                        if (control.on) control.blocked.forEach {
                             val why = trf("Remote control doesn't get through to {}. Its proxy may not allow WebSockets.", it)
                             Label(why, Modifier.padding(horizontal = 14.dp, vertical = 6.dp), fonts.small, colors.textMuted, lines = 3)
                         }

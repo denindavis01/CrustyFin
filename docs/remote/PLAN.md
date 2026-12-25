@@ -173,8 +173,8 @@ pub enum RemoteAction {
 - The core hands each command over as an object, through a listener of its own (`RemoteOrders`) instead of the events' shared flow, which drops the oldest. `Controlled` in the app keeps at most 64 waiting and carries them out one after the other.
 - **Playing while the player is open, on the TV only:** `PlayerKeeper.model` becomes Compose state and the screen is keyed by it. `onNewIntent` takes the new order, puts the new model in place and closes the old one. Only the current model's `closed` finishes the activity. On the phone, with its small window, nothing changes.
 - `Stop` also clears an order that the player hasn't picked up yet. A model that is still loading is closed like any other.
-- Volume is the TV's own media volume through `AudioManager`, as the phone's volume swipe already does. Where the TV refuses to go down to nothing, as Android 7 does, the video itself plays without sound until it's unmuted or the volume changes.
-- When a remote pauses the film, the TV shows its controls, as after its own pause key. Nothing else a remote does brings them up.
+- Volume is the TV's own media volume through `AudioManager`, as the phone's volume swipe already does. Where the TV refuses to go down to nothing, as Android 7 does, the video itself plays without sound until it's unmuted or the volume changes. That lasts when a remote sends another title.
+- When a remote pauses the film, the TV shows its controls, as after its own pause key. When a remote changes the volume or mutes, the TV shows its own volume bar. Nothing else a remote does shows there.
 
 ### 4.6 Reports
 
@@ -389,6 +389,8 @@ An arrow pad for the TV app (`MoveUp`… `Select`, `Back`). External mpv through
 Where they disagreed: the line has no Pause button (Fable; Helium wanted one), because its state can be 20 s old and it sits right above the tabs. The icon is Spotify's kind (Fable) rather than Cast (Helium), which promises Chromecast. Cancel stops the new device (Fable); Helium's worry about the other film there is met by not doing so when the device merely refused.
 
 **The code of phases 3 and 5** (Fable 8.6, 9.1; Helium 8.2, 8.8; both satisfied): in the gate document.
+
+**The code of phases 0 and 4** (round 1: Fable 8.9, satisfied; Helium 8.4, not yet): in the gate document.
 
 **Astra's late review of revision 4** (8.4), checked against what was built by then:
 

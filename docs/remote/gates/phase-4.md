@@ -42,6 +42,24 @@
 - Tapping Play twice left an order behind, which would have kept the closed player on screen.
 - When Android starts the app without a screen, the TV no longer opens a link.
 
+## Council
+
+**Round 1** on `87a0169..f5c48b8`: Fable 8.9, satisfied; Helium 8.4, not yet. No must-fix. Checked against the code, then changed:
+
+- A core that can't open closed the app on a TV, where it should say that CrustyFin couldn't start (Fable). Tried with a build whose core fails on purpose.
+- A title that was called off no longer asks the server, and leaves no error page when that fails (both). Tried with Home during a slow answer that then broke off.
+- A player that is closing no longer takes commands, so a late one can't change the TV's volume (both). Tried with a volume right after Stop.
+- Where the video itself is silent instead of the TV, that lasts when another title is sent, and the volume it goes back to is still known (Helium). On Android 7.1 the sound stayed at minus infinity across two films.
+- When the server stops sending the video, the TV reports it as paused until it's tried again. Before, the phone showed it playing on (Fable). Tried by refusing only the video.
+- A remote that changes the volume or mutes brings up the TV's own volume bar (Fable). Seen on Android 16 and 7.1.
+- Settings names the servers it doesn't get through to only while the switch is on (Helium).
+
+Not changed:
+
+- A sent title that can't be fetched ends what played before; the PC fetches first. The TV then says why.
+- Signing out doesn't wait for the stop of a film that is still open in the phone's small window, as before. It does wait for one that was closed just before.
+- Dolby or DTS sound that an old TV passes on to an amplifier may ignore the silence. That needs a real device.
+
 ## Not checked here
 
 - A real TV, a TV's own HDMI volume, and HTTPS on a TV.

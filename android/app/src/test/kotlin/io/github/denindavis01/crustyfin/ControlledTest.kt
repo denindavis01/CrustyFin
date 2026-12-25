@@ -28,6 +28,7 @@ class ControlledTest {
     private val main = StandardTestDispatcher()
     private val core = FakeCore()
     private val engine = FakeEngine()
+    private val loudness = FakeLoudness()
 
     private val stage = object : Stage {
         override var order: PlayOrder? = null
@@ -45,7 +46,10 @@ class ControlledTest {
     /** With a film from "server" on screen. */
     private fun check(what: suspend TestScope.() -> Unit) = runTest(main) {
         val app = AppCore(core, core.events, backgroundScope, main)
-        val player = PlayerModel(app, engine, PlayOrder(key("a")), { DeviceCaps(emptyList(), emptyList(), false) }, CoroutineScope(main + Job()))
+        val player = PlayerModel(
+            app, engine, PlayOrder(key("a")), { DeviceCaps(emptyList(), emptyList(), false) },
+            CoroutineScope(main + Job()), loudness,
+        )
         stage.player = player
         backgroundScope.launch { controlled.run() }
         try {
@@ -67,8 +71,11 @@ class ControlledTest {
     @Test fun `only a video from the server it came through obeys`() = check {
         asked(FakeOrder(RemoteCommand.Stop, server = "other"))
         assertFalse(stage.player!!.closed)
+        asked(FakeOrder(RemoteCommand.Volume(60.0)))
         asked(FakeOrder(RemoteCommand.Stop))
         assertTrue(stage.player!!.closed)
+        asked(FakeOrder(RemoteCommand.Volume(80.0)))
+        assertEquals(60, loudness.percent)
     }
 
     @Test fun `what comes from a server that was left is dropped`() = check {

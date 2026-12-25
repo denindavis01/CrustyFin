@@ -272,7 +272,7 @@ class PlayerModel(
         if (now.playNext) playNext(byItself = true)
     }
 
-    private fun report(change: PlayChange) {
+    private fun report(change: PlayChange, paused: Boolean = this.paused) {
         if (!seen || ended || problem != null) return
         reports++
         playback?.progress(engine.position.secs(), paused, change)
@@ -351,8 +351,11 @@ class PlayerModel(
     }
 
     private fun offerRetry() {
+        // Otherwise the server, and a remote with it, takes it to play on.
+        report(PlayChange.PAUSED, paused = true)
         problem = Problem(tr("The server stopped sending the video")) {
             problem = null
+            report(PlayChange.TIME)
             waiting = true
             engine.retry()
         }

@@ -17,6 +17,7 @@ import io.github.denindavis01.crustyfin.core.SeekPicture
 import io.github.denindavis01.crustyfin.core.SubtitleLook
 import io.github.denindavis01.crustyfin.core.SubtitleSource
 import io.github.denindavis01.crustyfin.core.SubtitleWay
+import io.github.denindavis01.crustyfin.player.Loudness
 import io.github.denindavis01.crustyfin.player.VideoEngine
 import kotlinx.coroutines.CompletableDeferred
 
@@ -117,6 +118,14 @@ open class FakePlayback(val name: String = "a", private val start: Double = 0.0)
     }
 
     override fun goesOn() = goesOn
+}
+
+class FakeLoudness : Loudness {
+    override var percent = 40
+    override var muted = false
+    override fun set(percent: Double) {
+        this.percent = percent.toInt()
+    }
 }
 
 /** Plays nothing, but says it does what it is told. */

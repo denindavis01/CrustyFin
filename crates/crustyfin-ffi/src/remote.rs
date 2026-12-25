@@ -413,11 +413,15 @@ impl CrustyCore {
     ) -> Result<Option<Arc<Playback>>> {
         let store = self.store.clone();
         run(async move {
-            let Some(title) = order.0.title() else {
+            let Some(title) = order.0.title().filter(|_| order.is_current()) else {
                 return Ok(None);
             };
-            let playing = store.play_by_id(&title, device.into()).await?;
-            Ok(order.is_current().then(|| Playback::new(store, playing)))
+            let playing = store.play_by_id(&title, device.into()).await;
+            // Nobody waits for it any more, also when it failed.
+            if !order.is_current() {
+                return Ok(None);
+            }
+            Ok(Some(Playback::new(store, playing?)))
         })
         .await
     }

@@ -37,8 +37,8 @@ class Controlled(private val stage: Stage) : RemoteOrders {
         for (work in waiting) work()
     }
 
-    /** Orders are only for a video from the server they came through. */
-    private fun playerFrom(serverId: String) = stage.player?.takeIf { it.serverId == serverId }
+    /** Orders are only for a video from the server they came through, while it plays. */
+    private fun playerFrom(serverId: String) = stage.player?.takeIf { !it.closed && it.serverId == serverId }
 
     private fun carryOut(order: RemoteOrder) {
         if (!order.isCurrent()) return

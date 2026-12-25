@@ -42,6 +42,10 @@ private val Shapes = 419..2390
 /** Keeps the player when the activity is made again, and ends it when the activity is done. */
 class PlayerKeeper : ViewModel() {
     var model by mutableStateOf<PlayerModel?>(null)
+
+    /** Only on a TV. It stays for all titles that remotes send, so what was muted stays so. */
+    var loudness: DeviceLoudness? = null
+
     override fun onCleared() {
         model?.close()
     }
@@ -65,7 +69,7 @@ class PlayerActivity : ComponentActivity() {
         graph.order = null
         if (keeper.model == null) {
             // Without an order the system closed the app and brings it back. The page this was started from is below.
-            if (order == null) return finish()
+            if (order == null || order.sent?.isCurrent() == false) return finish()
             play(order)
         }
         canFloat = Build.VERSION.SDK_INT >= 26 && !graph.isTv && packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
@@ -101,9 +105,10 @@ class PlayerActivity : ComponentActivity() {
         graph.player?.close()
         val engine = ExoEngine(applicationContext, graph.http)
         // Only a TV can be controlled.
-        val loudness = if (graph.isTv) applicationContext.adjustableSound()?.let { DeviceLoudness(it, engine::silence) } else null
+        if (graph.isTv && keeper.loudness == null) keeper.loudness = applicationContext.adjustableSound()?.let(::DeviceLoudness)
+        keeper.loudness?.silenceVideo = engine::silence
         // The page or remote this comes from is only there once the core is.
-        val model = PlayerModel(graph.app.getCompleted(), engine, order, applicationContext::deviceCaps, loudness = loudness)
+        val model = PlayerModel(graph.app.getCompleted(), engine, order, applicationContext::deviceCaps, loudness = keeper.loudness)
         graph.player = model
         keeper.model = model
     }

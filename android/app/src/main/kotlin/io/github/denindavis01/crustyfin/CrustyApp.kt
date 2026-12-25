@@ -102,8 +102,8 @@ class Graph(app: Application) : Stage {
 
     init {
         if (isTv) scope.launch {
-            // An order may open the player, which needs it.
-            this@Graph.app.await()
+            // An order may open the player, which needs it. When it doesn't open, the page says so.
+            runCatching { this@Graph.app.await() }.getOrNull() ?: return@launch
             val controlled = Controlled(this@Graph)
             core.await().run {
                 // The system may have started the app for something else, without a screen.

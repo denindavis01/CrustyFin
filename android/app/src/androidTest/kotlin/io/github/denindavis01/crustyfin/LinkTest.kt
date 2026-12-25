@@ -7,7 +7,6 @@ import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -24,7 +23,6 @@ private const val COUNTER = "http://$HOST:9999"
  * The link through which a TV is controlled, with Android's own check of certificates. It needs both sandboxes
  * and `gate_servers.py --sockets`, and is skipped without them.
  */
-@OptIn(ExperimentalCoroutinesApi::class)
 class LinkTest {
     @Before fun before() {
         assumeTrue(listOf(8097, 8098, 8443, 8444, 8445, 18096, 9999).all(::answers))
