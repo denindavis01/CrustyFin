@@ -51,7 +51,7 @@
 - A player that is closing no longer takes commands, so a late one can't change the TV's volume (both). Tried with a volume right after Stop.
 - Where the video itself is silent instead of the TV, that lasts when another title is sent, and the volume it goes back to is still known (Helium). On Android 7.1 the sound stayed at minus infinity across two films.
 - When the server stops sending the video, the TV reports it as paused until it's tried again. Before, the phone showed it playing on (Fable). Tried by refusing only the video.
-- A remote that changes the volume or mutes brings up the TV's own volume bar (Fable). Seen on Android 16 and 7.1.
+- A remote that changes the volume or mutes brings up the TV's own volume bar (Fable). Seen on Android 16, and on 7.1 for the volume. A TV that refuses to mute shows nothing.
 - Settings names the servers it doesn't get through to only while the switch is on (Helium).
 
 Not changed:
@@ -59,6 +59,14 @@ Not changed:
 - A sent title that can't be fetched ends what played before; the PC fetches first. The TV then says why.
 - Signing out doesn't wait for the stop of a film that is still open in the phone's small window, as before. It does wait for one that was closed just before.
 - Dolby or DTS sound that an old TV passes on to an amplifier may ignore the silence. That needs a real device.
+
+**Round 2** on `f5c48b8..1ab693e`: Fable 9.3 and Helium 9.0, both satisfied, no must-fix. Changed after it: when remote control is turned off and on again in Settings, a server it didn't get through to before is only named again if that is still so (Helium).
+
+Not changed:
+
+- On a TV that refuses to mute, the silence ends when the player closes (Helium wanted it to last). Nothing on such a TV says that it's muted, so a film started days later would be silent for no visible reason (Fable agrees).
+- While the TV shows that the server stopped sending the video, only Stop works from the phone. The others end in "didn't respond" (both).
+- Louder and quieter from other Jellyfin apps do nothing on a TV with fewer than 10 volume steps. Android's own number is 15, and our phone sends the volume itself (Fable).
 
 ## Not checked here
 

@@ -195,7 +195,8 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
                     Toggle(tr("Play the next episode"), tr("By itself, during the credits or at the end"), now.playNext, "play-next") { save(now.copy(playNext = it)) }
                     remote?.let { control ->
                         Toggle(tr("Remote control"), tr("Your phone can play and control videos here"), control.on, "remote-control") {
-                            remote = control.copy(on = it)
+                            // Turned on again, it starts anew.
+                            remote = control.copy(on = it, blocked = emptyList())
                             core.act { setRemoteControl(it) }
                         }
                         if (control.on) control.blocked.forEach {

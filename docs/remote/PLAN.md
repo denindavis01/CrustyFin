@@ -390,7 +390,7 @@ Where they disagreed: the line has no Pause button (Fable; Helium wanted one), b
 
 **The code of phases 3 and 5** (Fable 8.6, 9.1; Helium 8.2, 8.8; both satisfied): in the gate document.
 
-**The code of phases 0 and 4** (round 1: Fable 8.9, satisfied; Helium 8.4, not yet): in the gate document.
+**The code of phases 0 and 4** (Fable 8.9, 9.3; Helium 8.4, 9.0; both satisfied): in the gate document.
 
 **Astra's late review of revision 4** (8.4), checked against what was built by then:
 
