@@ -558,9 +558,10 @@ impl Playback {
             st.epoch()
         });
         let heard = stopped.await;
-        self.store.finish_left(left, &self.session, heard).await;
-        // What waited because this one played.
-        self.store.catch_up(server, &self.session).await;
+        if self.store.finish_left(left, &self.session, heard).await {
+            // What waited because this one played.
+            self.store.catch_up(server, &self.session).await;
+        }
         let Some(at) = at else {
             return;
         };

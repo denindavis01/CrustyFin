@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Films left in their first minutes were forgotten** (Android): Jellyfin drops the place in the first 5 % of a video, which is up to nine minutes of a long film. It is now kept from one minute on.
 - **The place in a video was lost when the app was closed while it played** (Android), or when the server couldn't be reached at that moment. The app keeps it, and tells the server when it is there again.
 - **Swiping back** (Android) let the page behind show through the one that was leaving.
+- **Marking a show or a season as watched** (Android) ticks its episodes at once.
 
 ## [0.9.8] - 2026-12-25
 

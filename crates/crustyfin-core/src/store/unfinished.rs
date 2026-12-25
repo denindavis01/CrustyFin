@@ -155,8 +155,13 @@ impl LibraryStore {
         });
     }
 
-    /// The server heard that `left` stopped, or it couldn't be told.
-    pub(super) async fn finish_left(&self, left: Left, session: &JellyfinSession, heard: bool) {
+    /// The server heard that `left` stopped, or it couldn't be told. Returns whether it is settled.
+    pub(super) async fn finish_left(
+        &self,
+        left: Left,
+        session: &JellyfinSession,
+        heard: bool,
+    ) -> bool {
         let done = if heard {
             keep_point(&self.0.jf, session, &left).await
         } else {
@@ -168,12 +173,14 @@ impl LibraryStore {
                 // The server is looked at again soon, also after an error of its own.
                 crate::http::note_network_trouble();
                 self.set_stage(&left, Stage::Waiting);
+                false
             }
             done => {
                 if let Err(err) = done {
                     log::warn!("The server didn't keep where the title was left: {err:#}");
                 }
                 self.drop_left(|l| is_over(l, &left));
+                true
             }
         }
     }
