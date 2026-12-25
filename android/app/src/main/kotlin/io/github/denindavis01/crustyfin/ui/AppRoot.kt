@@ -16,6 +16,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -139,7 +140,9 @@ fun AppRoot(graph: Graph) {
     val theme by app.theme.collectAsStateWithLifecycle()
     val palette = remember(theme) { Palette(theme?.colors ?: StartColors) }
     val activity = LocalActivity.current as? ComponentActivity
-    LaunchedEffect(palette.isLight) {
+    // After a rotation the library goes back to the style MainActivity started with, which follows
+    // the system's theme and not the app's.
+    LaunchedEffect(palette.isLight, LocalConfiguration.current) {
         val bars = if (palette.isLight) SystemBarStyle.light(TRANSPARENT, TRANSPARENT) else SystemBarStyle.dark(TRANSPARENT)
         activity?.enableEdgeToEdge(bars, bars)
     }
