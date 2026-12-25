@@ -20,6 +20,7 @@ import io.github.denindavis01.crustyfin.shown
 import io.github.denindavis01.crustyfin.trf
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -47,6 +48,11 @@ private const val SKIP = 10.0
 
 /** What a device is doing, as far as this page is concerned. */
 enum class Doing { ASKING, PLAYS, BETWEEN_EPISODES, NOTHING, GONE }
+
+private class Order(val to: RemoteSession, val command: RemoteCommand) {
+    /** The server took it, or never will. */
+    val done = CompletableDeferred<Unit>()
+}
 
 /** Controls what one device plays, and follows the title when it moves to another. */
 class RemoteModel(
@@ -96,20 +102,21 @@ class RemoteModel(
     private var volume: Int? = null
     private var volumeJob: Job? = null
     private val askSoon = Channel<Unit>(Channel.CONFLATED)
-    private val outgoing = Channel<Pair<RemoteSession, RemoteCommand>>(Channel.UNLIMITED)
+    private val outgoing = Channel<Order>(Channel.UNLIMITED)
 
     init {
         core.devices.onItsWay?.takeIf { it.to.id == id || it.from?.id == id }?.let(::follow)
         // One after the other, so that they arrive in order.
         viewModelScope.launch {
-            for ((to, command) in outgoing) {
+            for (order in outgoing) {
                 try {
-                    core.ask { remoteSend(to, command) }
+                    core.ask { remoteSend(order.to, order.command) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
                     noAnswer()
                 }
+                order.done.complete(Unit)
             }
         }
     }
@@ -287,8 +294,8 @@ class RemoteModel(
     }
 
     /** Sends [command], and shows at once what it will [change]. */
-    private fun tell(command: RemoteCommand, change: RemotePlaying.() -> RemotePlaying = { this }) {
-        val before = playing ?: return
+    private fun tell(command: RemoteCommand, change: RemotePlaying.() -> RemotePlaying = { this }): Order? {
+        val before = playing ?: return null
         playing = before.change()
         toldAt = now()
         if (command == RemoteCommand.Stop) {
@@ -296,8 +303,10 @@ class RemoteModel(
         } else {
             awaited = (awaited?.first ?: toldAt) to heard?.reported.orEmpty()
         }
-        outgoing.trySend(before.session to command)
+        val order = Order(before.session, command)
+        outgoing.trySend(order)
         askSoon.trySend(Unit)
+        return order
     }
 
     fun togglePause() {
@@ -316,11 +325,25 @@ class RemoteModel(
         tell(RemoteCommand.SeekTo(secs))
     }
 
-    fun next() = tell(RemoteCommand.Next)
-    fun stop() = tell(RemoteCommand.Stop)
-    fun toggleFullscreen() = tell(RemoteCommand.ToggleFullscreen)
-    fun pickSound(index: Int) = tell(RemoteCommand.Audio(index)) { copy(audio = index) }
-    fun pickSubtitles(index: Int?) = tell(RemoteCommand.Subtitles(index)) { copy(subtitles = index ?: -1) }
+    fun next() {
+        tell(RemoteCommand.Next)
+    }
+
+    fun stop() {
+        tell(RemoteCommand.Stop)
+    }
+
+    fun toggleFullscreen() {
+        tell(RemoteCommand.ToggleFullscreen)
+    }
+
+    fun pickSound(index: Int) {
+        tell(RemoteCommand.Audio(index)) { copy(audio = index) }
+    }
+
+    fun pickSubtitles(index: Int?) {
+        tell(RemoteCommand.Subtitles(index)) { copy(subtitles = index ?: -1) }
+    }
 
     fun toggleMute() {
         val muted = playing?.muted ?: return
@@ -337,7 +360,8 @@ class RemoteModel(
             while (true) {
                 val next = volume ?: break
                 volume = null
-                tell(RemoteCommand.Volume(next.toDouble()))
+                // On a slow connection they would pile up.
+                tell(RemoteCommand.Volume(next.toDouble()))?.done?.await()
                 delay(VOLUME_EVERY)
             }
         }

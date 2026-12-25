@@ -3,7 +3,7 @@ name: Tests
 # Checks a branch without building or publishing a release (release.yml does that for main and tags).
 on:
   push:
-    branches: ['android/**']
+    branches: ['android/**', 'feat/remote-control']
   workflow_dispatch:
 
 permissions:

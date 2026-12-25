@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
@@ -330,6 +331,8 @@ private fun DragBar(
             .fillMaxWidth()
             // Taller than it looks, for fingers.
             .height(44.dp)
+            // At its ends the thumb is where the system's swipe back begins.
+            .systemGestureExclusion()
             .semantics {
                 contentDescription = description
                 stateDescription = state

@@ -202,7 +202,7 @@ Only on phones and tablets (`!isTv`).
 
 - `control::devices()` asks each online member for `GET /Sessions?controllableByUserId={me}` and keeps sessions of **our own account** and of **CrustyFin** that aren't this phone.
 - One device on several servers is one entry, joined by `DeviceId`. It remembers its session on each server.
-- It asks when Home, a title's page or the player's controls open, and when the app comes back on screen, but not twice within 10 s. While Home is on screen it asks again, every 20 s when a device is known and every 60 s when none is, so that a PC opened later and a film started there show up. Opening the menu of devices asks too.
+- While the app is on screen it asks every 20 s when a device is known, and every 60 s when none is, so that a PC opened later and a film started there show up. A title's page and every list of devices ask when they open, also whether the title can play there. In the phone's player only its controls ask, at most every 10 s.
 
 ### 5.2 What is on the screen
 
@@ -266,7 +266,7 @@ What is sent is worked out as for playing here, but **only among the servers whe
 - Choosing a device moves what plays there, to the same spot, with its version and tracks. The volume stays each device's own.
 - A channel can't be moved, so its page shows a plain name, or only "Also playing".
 
-**A move is one task in the core**, not tied to a page: it ends properly when the page is left or the phone is locked. Only one runs at a time. Jellyfin doesn't say who caused a change, so it checks the state it needs instead of trusting any report.
+**A move is one task in the core** (`store/handover.rs`), not tied to a page: it ends properly when the page is left or the phone is locked. Sending a title from its page is the same task without an old device. Only one runs at a time; a newer one calls off the one before and waits for its end. Jellyfin doesn't say who caused a change, so it checks the state it needs instead of trusting any report.
 
 1. **Pause the old one** and wait until the same title on the same server is **paused**; that report has the position. On this phone the player is simply paused. After 4 s without it, or if something else plays there by now, nothing moves and the phone says so.
 2. **Send the title** to the new one with position, version and tracks. It's looked up among the new device's servers (§5.2). On another server's copy the version and tracks are left out, because their numbers belong to one server. The answer is that this title plays there near the position sent, within 15 s.

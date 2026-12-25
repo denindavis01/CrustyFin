@@ -340,6 +340,29 @@ async fn what_plays_moves_from_one_device_to_another() {
     assert_eq!(a.saw("/session-pc/Playing/Stop"), stops);
     assert_eq!(now("pc").as_deref(), Some("a-arrival"));
 
+    // The old one is gone by then, which is as good as stopped.
+    start(None);
+    while events.try_recv().is_ok() {}
+    let mut obey = {
+        devices_obey(&a, |_| true);
+        a.reacts.lock().unwrap().take().unwrap()
+    };
+    *a.reacts.lock().unwrap() = Some(Box::new(move |path, sessions| {
+        obey(path, sessions);
+        if path.contains("/session-tv/Playing?") {
+            sessions.as_array_mut().unwrap().remove(0);
+        }
+    }));
+    assert!(store.remote_move("pc", "tv").await.unwrap());
+    assert_eq!(a.saw("/session-pc/Playing/Stop"), stops);
+    let toasts = std::iter::from_fn(|| events.try_recv().ok());
+    assert_eq!(
+        toasts
+            .filter(|e| matches!(e, StoreEvent::Toast { .. }))
+            .count(),
+        0
+    );
+
     // The old one doesn't stop. The new one plays all the same, and that is said.
     start(None);
     devices_obey(&a, |_| true);

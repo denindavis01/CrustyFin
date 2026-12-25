@@ -23,12 +23,22 @@ class MainActivity : ComponentActivity() {
 
     /** While a device's page is open, the volume buttons are for that device. */
     @OptIn(ExperimentalCoroutinesApi::class)
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    private fun volumeKeys(code: Int): (() -> Unit)? {
         val app = (application as CrustyApp).graph.app
-        val change = if (app.isCompleted && !app.isCancelled) app.getCompleted().devices.volumeKeys else null
-        val up = event.keyCode == KeyEvent.KEYCODE_VOLUME_UP
-        if (change == null || !up && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) return super.dispatchKeyEvent(event)
-        if (event.action == KeyEvent.ACTION_DOWN) change(up)
+        val change = (if (app.isCompleted && !app.isCancelled) app.getCompleted().devices.volumeKeys else null) ?: return null
+        return when (code) {
+            KeyEvent.KEYCODE_VOLUME_UP -> ({ change(true) })
+            KeyEvent.KEYCODE_VOLUME_DOWN -> ({ change(false) })
+            else -> null
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val change = volumeKeys(keyCode) ?: return super.onKeyDown(keyCode, event)
+        change()
         return true
     }
+
+    // Otherwise the system still makes its sound for it.
+    override fun onKeyUp(keyCode: Int, event: KeyEvent) = volumeKeys(keyCode) != null || super.onKeyUp(keyCode, event)
 }

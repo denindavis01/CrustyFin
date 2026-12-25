@@ -64,6 +64,8 @@ From the council's first round (Fable 8.5, Helium 8.5):
 - "Saved" in Settings only shows when the setting was saved.
 - The event that carries a token can't be printed any more.
 
+The second round (Fable 9.2, Helium 9.2) found nothing that had to change. Both are satisfied.
+
 ## Not checked here
 
 - A window behind another one coming to the front: the hidden desktop has no foreground window. Restoring a minimised window goes through the same call.
