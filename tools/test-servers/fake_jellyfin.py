@@ -10,7 +10,8 @@ item ids), for the Unified Library. Sign in with any name and any password.
 Test control, on each server:
     POST /__fault {"mode": "none" | "offline" | "slow" | "unauthorized" | "unauthorized_page2" |
                            "expires_on_page2",
-                   "path": "regex", "delay": 2.0, "redirect_images": "http://10.0.2.2:9999/"}
+                   "path": "regex", "delay": 2.0, "redirect_images": "http://10.0.2.2:9999/",
+                   "redirect_socket": "http://10.0.2.2:9999/"}
     GET  /__log      requests so far, with bodies and whether a token was in the URL
     POST /__reset    clear the log, the faults and all watched state
     GET  /__redirect?to=URL
@@ -237,6 +238,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.empty(401)
         if fault.get("redirect_images") and "/Images/" in path:
             return self.empty(302, Location=fault["redirect_images"])
+        if fault.get("redirect_socket") and path == "/socket":
+            return self.empty(302, Location=fault["redirect_socket"])
         self.route(lib, path, query, body)
 
     do_GET = do_HEAD = do_POST = do_DELETE = handle_any
