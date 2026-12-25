@@ -161,6 +161,8 @@ class FocusTest {
         focusIsOn("Français")
         press(Key.DirectionCenter)
         focusIsOn("Language")
+        // Until its window is gone, the dialog still gets the keys.
+        rule.waitUntil(5_000) { rule.activity.hasWindowFocus() }
         back()
         focusIsOn("Settings")
         press(Key.DirectionUp, 2)

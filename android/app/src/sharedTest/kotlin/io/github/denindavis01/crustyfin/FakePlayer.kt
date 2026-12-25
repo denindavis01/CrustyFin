@@ -36,8 +36,8 @@ open class FakePlayback(val name: String = "a", private val start: Double = 0.0)
 
     override fun now() = NowPlaying(
         "Title $name", "2020", start, 100.0,
-        listOf(PlayTrack(1, "English", "eng", 0u), PlayTrack(2, "Dutch", "nld", 1u)),
-        listOf(PlayTrack(3, "English text", "eng", 0u), PlayTrack(4, "Dutch text", "nld", null)),
+        listOf(PlayTrack(1, "English", "Dolby Digital • 5.1", "eng", 0u), PlayTrack(2, "Dutch", "", "nld", 1u)),
+        listOf(PlayTrack(3, "English text", "", "eng", 0u), PlayTrack(4, "Dutch text", "", "nld", null)),
         SubtitleLook(1f, 0xFFFFFFFFu, 0u, false, true),
         withoutSubtitle = false,
     )

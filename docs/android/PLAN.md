@@ -888,6 +888,8 @@ A video whose length isn't known can't be sought in any more. It went back to it
 - **Double taps** go 10 seconds, and each further tap adds 10. The sum stands on that side.
 - **For TalkBack** the video itself can show the controls and jump 10 seconds either way.
 - **Chapters** are gaps in the bar. The current one has its name by the bar, and pressing that opens the list.
+- **Menus** (`PlayerMenu.kt`) are cards above the bar, near the button that opens them, and look like those of the desktop's player. The bar stays in view. Subtitles and sound have a tab each. A list opens at what is chosen, and fades out where there is more. A tap beside the card only closes it.
+- **Tracks** are named by their language, with the title and format below, as titles are often only "DD 5.1" or "Forced". Those with neither a title nor a language, as in raw Blu-ray files, are numbered (`track_name` in the FFI crate). A track chosen while the next episode loads isn't chosen in that one.
 - **Seeking** shows the picture, the time, how far it is and the chapter. Letting go far above the bar calls it off.
 - **Picture-in-picture:** leaving a playing video for the home screen keeps it in a small window (Android 8 and later, not on a TV). Playing something else ends it, and so does another profile, also one for a linked server.
 
