@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.repeatOnLifecycle
 import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.R
@@ -85,21 +86,20 @@ fun RemoteScreen(model: RemoteModel, core: AppCore) {
     val navigator = LocalNavigator.current
     val owner = LocalLifecycleOwner.current
     LaunchedEffect(model) {
-        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            val keys: (Boolean) -> Unit = { up -> model.volumeBy(if (up) VOLUME_STEP else -VOLUME_STEP) }
-            core.devices.volumeKeys = keys
-            try {
-                model.watch()
-            } finally {
-                if (core.devices.volumeKeys === keys) core.devices.volumeKeys = null
-            }
-        }
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { model.watch() }
     }
-    LaunchedEffect(model.closed) { if (model.closed) navigator.back() }
+    LaunchedEffect(model.closed) { if (model.closed) navigator.closeRemote() }
     var opened by remember { mutableStateOf(Opened.NONE) }
     val way = model.onItsWay
     val playing = model.playing.takeIf { way == null && model.doing == Doing.PLAYS }
     val controlled = playing?.takeIf { it.controllable }
+    // Without a volume to change there, the buttons are for the phone.
+    val hasVolume = controlled?.volume != null
+    LifecycleResumeEffect(model, hasVolume) {
+        val keys: (Boolean) -> Unit = { up -> model.volumeBy(if (up) VOLUME_STEP else -VOLUME_STEP) }
+        if (hasVolume) core.devices.volumeKeys = keys
+        onPauseOrDispose { if (core.devices.volumeKeys === keys) core.devices.volumeKeys = null }
+    }
     // What a menu was about is gone.
     LaunchedEffect(controlled == null, playing?.item) { opened = Opened.NONE }
 

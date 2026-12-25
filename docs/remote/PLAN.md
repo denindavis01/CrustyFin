@@ -1,6 +1,6 @@
 # The phone as a remote: plan
 
-Status: ready to build from, after four council rounds. Claude Fable: 7.5, 8.5, 9.0, 9.2, satisfied. GPT Astra: 6.7, 7.6, 8.2, not satisfied, then out of usage before it could review the fixes for its last findings; Fable checked those. Gemini was out of usage throughout. §12 lists what changed. Phases 1 and 2 are built (`docs/remote/gates/phase-1-2.md`); §5 was revised after the council saw the screens as pictures and the user asked for switching devices. Written on `feat/remote-control`, which starts from `android/port` at `6c0bb7b`. File and line numbers are from that commit.
+Status: ready to build from, after four council rounds. Claude Fable: 7.5, 8.5, 9.0, 9.2, satisfied. GPT Astra: 6.7, 7.6, 8.2, not satisfied, then out of usage before it could review the fixes for its last findings; Fable checked those. Gemini was out of usage throughout. §12 lists what changed. Astra's review of revision 4 came late, after most of it was built: 8.4, not satisfied; §12 says what became of its findings. Phases 1, 2, 3 and 5 are built (`docs/remote/gates/`); §5 was revised after the council saw the screens as pictures and the user asked for switching devices. Written on `feat/remote-control`, which starts from `android/port` at `6c0bb7b`. File and line numbers are from that commit.
 
 ## 1. Goal and scope
 
@@ -250,10 +250,10 @@ What is sent is worked out as for playing here, but **only among the servers whe
 - **Asking:** `GET /Sessions?deviceId=…&controllableByUserId=…` on the server it plays from, then our session is picked by its id. Every 2 s, and 0.3 s and 1 s after a command; during a drag only after the last one. The position moves along by itself in between. It stops when the page or the app isn't on screen.
 - One question at a time. An answer to a question asked before the last command is thrown away.
 - **Shown at once:** the seek bar, pause and volume move immediately. The device's answer at 0.3 s confirms them. An answer that disagrees is believed from the 1 s question on, so nothing flickers.
-- **The answer** to a control is a newer `LastPlaybackCheckIn` than before the command (J9, rule 6). What the device then says is what is shown, also if someone else changed it meanwhile. Without one in 4 s: "Living room PC didn't respond", and the buttons go back to what the device last said. A regular report can count as the answer by chance; what is shown is still true.
+- **The answer** to a control is a newer `LastPlaybackCheckIn` than before the command (J9, rule 6). What the device then says is what is shown, also if someone else changed it meanwhile. Without one in 4 s after the last command: "Living room PC didn't respond", and the buttons go back to what the device last said. A regular report can count as the answer by chance; what is shown is still true.
 - **`Stop` is different:** it doesn't change `LastPlaybackCheckIn`. Its answer is that the session is still there and plays nothing. The page then closes.
 - **For a title** the answer is that this title plays there, reported after the command and near the position sent, within 15 s. Until then the page shows that it's loading, with only Stop.
-- **Nothing plays, or the session is missing**, and we didn't send `Stop`: a next episode may be loading, perhaps from another server. The page stays as it is for 10 s and asks all of the device's servers each time. It follows the title to where it turns up, with its version and tracks. After that it says that nothing plays, or that the device is gone when it's missing everywhere.
+- **Nothing plays, or the session is missing**, and we didn't send `Stop`: a next episode may be loading, perhaps from another server. The page stays as it is for 10 s and asks all of the device's servers each time. It follows the title to where it turns up, with its version and tracks. After that it says that nothing plays, or that the device is gone when it's missing everywhere. A film that ends with its session still there has nothing to wait for, and says so at once.
 - A 204 only means that the server took it.
 
 ### 5.4 Switching the device
@@ -279,6 +279,7 @@ To this phone there is nothing to wait for in step 2, so the old one is stopped 
 - **If it doesn't start** in time, the same, but without the `Stop` when the new device still has its other title: it refused, and someone may be watching that. "Bedroom TV didn't start it".
 - **Where the position ends up:** the new device gets the exact position with the command. The old one's stop then reaches the server after the new one's first report, so the saved position can be a few seconds behind until the next one.
 - **In the last tenth** a film counts as watched when one side stops, on every server that is kept in step, as closing it there does today. It still goes on at the right spot.
+- **Where it was left** shows on the phone too: once a device is done with a title, the phone asks the title's server how far it got (`remote_ended`), so its page and Home offer to resume there.
 - `NowPlaying` tells the phone which server, title and version really play, also after the next episode started. `PlayOrder` gets a start position and tracks.
 
 ## 6. Settings and texts
@@ -378,13 +379,21 @@ An arrow pad for the TV app (`MoveUp`… `Select`, `Back`). External mpv through
 | Fable | A channel in a player that can't be tracked is left alone (§4.6) |
 | Fable | A phone is never a device (§4.1). API keys (§7). Where the ports of phase 0 come from (§8). An instrumented test that phase 4 already covers is gone (§9) |
 
-**Round 4** (Fable 9.2 and satisfied; Astra no score, out of usage). Four small corrections: rule 6 covers titles started on the PC too, where phase 0's redirect comes from, API keys, and what Jellyfin does by itself with a converted channel (§4.6, §10), instead of a wait in phase 1 that couldn't have failed.
+**Round 4** (Fable 9.2 and satisfied; Astra 8.4, late, see below). Four small corrections: rule 6 covers titles started on the PC too, where phase 0's redirect comes from, API keys, and what Jellyfin does by itself with a converted channel (§4.6, §10), instead of a wait in phase 1 that couldn't have failed.
 
 **The code of phases 1 and 2** (Fable 8.5, 9.2; Helium 8.5, 9.2; both satisfied): in the gate document.
 
 **The phone's screens as pictures** (Fable 7.5, Helium 7.8, neither satisfied before the changes that are now in §5.2–5.4). Both: Pause in the middle, Stop in the menu, the message at the top, the show's poster, no bare monitor as the icon, a button row that wraps, Cancel during a move, a last Stop only for the same title, a move that doesn't depend on the page, no menus where they could do nothing. Fable: bars that ignore a tap, the button last in its row, a fixed order in the list, "Replaces {}", which device the line shows. Helium: the times above the bar, the muted speaker, messages above the line, its edges and sizes.
 
 Where they disagreed: the line has no Pause button (Fable; Helium wanted one), because its state can be 20 s old and it sits right above the tabs. The icon is Spotify's kind (Fable) rather than Cast (Helium), which promises Chromecast. Cancel stops the new device (Fable); Helium's worry about the other film there is met by not doing so when the device merely refused.
+
+**The code of phases 3 and 5** (round 1: Fable 8.6, satisfied with its first three fixes; Helium 8.2, not yet): in the gate document.
+
+**Astra's late review of revision 4** (8.4), checked against what was built by then:
+
+- Taken over: with "Best quality only", a device that has only another copy was offered and then refused. The phone's page of a title kept the position from before it was watched on a device.
+- Already so: the wait for the next episode ends the wait for a report; a title that never started keeps its place on the PC.
+- Not taken over: reporting a start on the PC only with its first picture. A file that opens and then shows no picture is rare, and the PC says so on its screen. Treating the spot a film is moved to as chosen by the viewer, so that an intro or the credits there aren't skipped: it matters only to someone who turned on automatic skipping, went back into that part and moves the film just then. Waiting for a half-finished sign-in or theme on the PC before a film starts there.
 
 **Not taken over**
 - Off by default for people who update (Astra, round 1). It's the user's choice, listed in §1; the one-time message makes it visible.

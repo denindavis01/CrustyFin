@@ -8,6 +8,7 @@ use super::play::Playback;
 use super::{Health, ItemRef, LibraryStore, State, StoreEvent};
 use crate::federation;
 use crate::i18n::tr;
+use crate::library::UserChange;
 use crate::models::MediaStreamTrack;
 use crate::playback::DeviceCaps;
 pub use crate::remote::TitleAt;
@@ -275,6 +276,32 @@ impl LibraryStore {
             Some(Refusal::CantPlayNow)
         } else {
             None
+        }
+    }
+
+    /// A device is done with a title: show here how far it got there.
+    pub async fn remote_ended(&self, item: &ItemRef) {
+        let (pool, generation) = self.pool();
+        let server = item.server_id.as_str();
+        let Some((_, session)) = pool.get(Some(server)) else {
+            return;
+        };
+        let (url, user, token) = (&session.server_url, &session.user_id, &session.token);
+        let jf = &self.0.jf;
+        let found = jf.fetch_typed_item_details(url, user, &item.item_id, token);
+        let found = match found.await {
+            Ok(found) => found,
+            Err(err) => return log::debug!("Couldn't ask how far a title got: {err:#}"),
+        };
+        let watched = UserChange::Watched(found.is_played.unwrap_or(false));
+        let at = UserChange::Progress(found.playback_position_seconds.unwrap_or(0));
+        let epoch = self.update_for(generation, |st, events| {
+            st.apply(server, &item.item_id, watched, events);
+            st.apply(server, &item.item_id, at, events);
+            st.epoch()
+        });
+        if let Some(epoch) = epoch {
+            self.reload_watching(server, epoch).await;
         }
     }
 

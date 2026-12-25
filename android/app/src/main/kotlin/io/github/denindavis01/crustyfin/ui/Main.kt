@@ -148,6 +148,9 @@ class Navigator(private val nav: NavHostController, private val onPlay: (PlayOrd
     fun signIn(serverId: String? = null, link: Boolean = false) = nav.navigate(SignInRoute(serverId, link))
     fun back() = nav.popBackStack()
 
+    /** Unless someone just left it. */
+    fun closeRemote() = nav.popBackStack<RemoteRoute>(inclusive = true)
+
     @Composable
     fun Menu(core: AppCore) {
         (menu as? MenuFor)?.let { CardMenu(core, it.card, it.section, this) { menu = null } }

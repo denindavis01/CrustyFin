@@ -84,6 +84,19 @@ struct Sent {
     /// The device's session as it was before.
     before: DeviceSession,
     item_id: String,
+    start_secs: f64,
+}
+
+impl Sent {
+    /// It plays there. The same title at another spot isn't the one that was sent.
+    fn arrived(&self, now: &DeviceSession) -> bool {
+        let Some(playing) = plays(Some(now), &self.item_id) else {
+            return false;
+        };
+        let again = plays(Some(&self.before), &self.item_id).is_some();
+        let near = self.start_secs - 15.0..self.start_secs + 30.0;
+        !again || now.reported != self.before.reported && near.contains(&playing.position_secs)
+    }
 }
 
 fn plays<'a>(session: Option<&'a DeviceSession>, item_id: &str) -> Option<&'a NowPlaying> {
@@ -129,13 +142,8 @@ impl LibraryStore {
             };
             self.start_on(&device, title, &sent).await
         };
-        match turn.unless_called_off(work).await {
-            Some(started) => started.map(|()| true),
-            None => {
-                self.take_back(sent.get(), true).await;
-                Ok(false)
-            }
-        }
+        let ended = turn.unless_called_off(work).await;
+        Ok(self.or_take_back(ended, &sent).await?.is_some())
     }
 
     /// Go on with what plays on one device on another, from the same spot. The old one stops only
@@ -156,8 +164,12 @@ impl LibraryStore {
             self.start_on(&to, title, &sent).await?;
             Ok((from, at))
         };
-        self.end_move(turn.unless_called_off(work).await, &sent)
-            .await
+        let ended = turn.unless_called_off(work).await;
+        let Some((from, at)) = self.or_take_back(ended, &sent).await? else {
+            return Ok(false);
+        };
+        self.stop_there(&from, &at).await;
+        Ok(true)
     }
 
     /// Go on here with what plays on a device. `None`: it was called off.
@@ -185,26 +197,16 @@ impl LibraryStore {
         Ok(Some(playback))
     }
 
-    /// The old device stops when the new one plays. Otherwise the new one gives the title back.
-    async fn end_move(
+    /// A title that didn't start on a device, or was called off, isn't wanted there any more.
+    async fn or_take_back<T>(
         &self,
-        ended: Option<anyhow::Result<(RemoteDevice, DeviceSession)>>,
+        ended: Option<anyhow::Result<T>>,
         sent: &OnceLock<Sent>,
-    ) -> anyhow::Result<bool> {
-        match ended {
-            Some(Ok((from, at))) => {
-                self.stop_there(&from, &at).await;
-                Ok(true)
-            }
-            Some(Err(err)) => {
-                self.take_back(sent.get(), false).await;
-                Err(err)
-            }
-            None => {
-                self.take_back(sent.get(), true).await;
-                Ok(false)
-            }
+    ) -> anyhow::Result<Option<T>> {
+        if !matches!(ended, Some(Ok(_))) {
+            self.take_back(sent.get(), ended.is_none()).await;
         }
+        ended.transpose()
     }
 
     async fn device_there(&self, id: &str) -> anyhow::Result<RemoteDevice> {
@@ -233,7 +235,7 @@ impl LibraryStore {
             let known = st.find(&ItemRef::of(&item)).unwrap_or(&item);
             st.full_card(known).clone()
         };
-        let choice = self.copy_for(to, generation, (item, source), card)?;
+        let choice = self.copy_for(to, generation, (item, source), card).await?;
         Ok(match choice.server_id == title.server_id {
             true => Outgoing {
                 choice,
@@ -249,7 +251,7 @@ impl LibraryStore {
     }
 
     /// The same file when `device` is signed in to its server, else another copy of the title.
-    fn copy_for(
+    async fn copy_for(
         &self,
         device: &RemoteDevice,
         generation: u64,
@@ -261,7 +263,10 @@ impl LibraryStore {
         let (item, source) = same;
         match pool.get(source.server_id.as_deref()).is_some() {
             true => self.choose_file(item, Some(&source), &pool),
-            false => self.choose_file(card, None, &pool),
+            false => {
+                let card = self.with_file(card, &pool).await?;
+                self.choose_file(card, None, &pool)
+            }
         }
         .with_context(|| cannot(device))
     }
@@ -284,19 +289,16 @@ impl LibraryStore {
             audio: title.audio,
             subtitle: title.subtitle,
         };
-        let _ = sent.set(Sent {
+        let sent = sent.get_or_init(|| Sent {
             before: before.clone(),
-            item_id: item_id.clone(),
+            item_id,
+            start_secs: start,
         });
         self.remote_send(&before.server_id, &before.session_id, &action)
-            .await?;
-        // The same title at another spot isn't the one that was sent.
-        let again = plays(Some(&before), &item_id).is_some();
+            .await
+            .with_context(|| no_answer(device))?;
         let started = self.until(&before, START_LIMIT, |now| {
-            let at = plays(now, &item_id)?.position_secs;
-            let new = now.is_some_and(|s| s.reported != before.reported);
-            let near = (start - 15.0..start + 30.0).contains(&at);
-            (!again || new && near).then_some(())
+            now.is_some_and(|s| sent.arrived(s)).then_some(())
         });
         let started = started.await;
         started.with_context(|| trf("{} didn't start it", &[&device.name]))
@@ -310,7 +312,8 @@ impl LibraryStore {
         item_id: &str,
     ) -> anyhow::Result<NowPlaying> {
         self.remote_send(&at.server_id, &at.session_id, &RemoteAction::Pause)
-            .await?;
+            .await
+            .with_context(|| no_answer(device))?;
         let answer = self.until(at, ANSWER_LIMIT, |now| match plays(now, item_id) {
             Some(playing) => playing.paused.then(|| Some(playing.clone())),
             None => Some(None),
@@ -348,15 +351,16 @@ impl LibraryStore {
     }
 
     /// The title isn't wanted on the new device any more. When nobody called it off, that device
-    /// may just not have taken it, and still show someone the title it had before.
+    /// may just not have taken it, and still show someone what it had before.
     async fn take_back(&self, sent: Option<&Sent>, called_off: bool) {
-        let Some(Sent { before, item_id }) = sent else {
+        let Some(sent) = sent else {
             return;
         };
-        let another = |s: &DeviceSession| s.playing.as_ref().is_some_and(|p| p.item.id != *item_id);
+        let before = &sent.before;
+        let other = |s: &DeviceSession| s.playing.is_some() && !sent.arrived(s);
         if !called_off {
-            let now = self.until(before, ANSWER_LIMIT, |now| Some(now.is_some_and(another)));
-            if now.await.unwrap_or(another(before)) {
+            let now = self.until(before, ANSWER_LIMIT, |now| Some(now.is_some_and(other)));
+            if now.await.unwrap_or(other(before)) {
                 return;
             }
         }
@@ -406,7 +410,8 @@ impl Playback {
             let device = store.device_there(device_id).await?;
             let card = store.lock().full_card(&self.card).clone();
             let same = (self.item.clone(), self.source.key());
-            let mut choice = store.copy_for(&device, self.generation, same, card)?;
+            let choice = store.copy_for(&device, self.generation, same, card);
+            let mut choice = choice.await?;
             choice.start_secs = position_secs;
             let now = self.tracks();
             let same_server = choice.server_id == self.server_id;
@@ -417,17 +422,8 @@ impl Playback {
             };
             store.start_on(&device, title, &sent).await
         };
-        match turn.unless_called_off(work).await {
-            Some(Ok(())) => Ok(true),
-            Some(Err(err)) => {
-                store.take_back(sent.get(), false).await;
-                Err(err)
-            }
-            None => {
-                store.take_back(sent.get(), true).await;
-                Ok(false)
-            }
-        }
+        let ended = turn.unless_called_off(work).await;
+        Ok(store.or_take_back(ended, &sent).await?.is_some())
     }
 }
 

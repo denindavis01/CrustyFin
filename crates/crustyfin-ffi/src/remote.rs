@@ -292,6 +292,16 @@ impl CrustyCore {
         .await
     }
 
+    /// A device is done with `item`: show here how far it got there.
+    pub async fn remote_ended(&self, item: ItemKey) -> Result<()> {
+        let store = self.store.clone();
+        run(async move {
+            store.remote_ended(&item.into()).await;
+            Ok(())
+        })
+        .await
+    }
+
     /// Call off the title that is on its way to another device.
     pub fn call_off_hand_over(&self) {
         self.store.call_off_hand_over();

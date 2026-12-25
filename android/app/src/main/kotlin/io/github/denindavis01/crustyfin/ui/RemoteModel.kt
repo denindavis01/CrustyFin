@@ -49,7 +49,7 @@ private const val SKIP = 10.0
 /** What a device is doing, as far as this page is concerned. */
 enum class Doing { ASKING, PLAYS, BETWEEN_EPISODES, NOTHING, GONE }
 
-private class Order(val to: RemoteSession, val command: RemoteCommand) {
+private class Order(val device: String, val to: RemoteSession, val command: RemoteCommand) {
     /** The server took it, or never will. */
     val done = CompletableDeferred<Unit>()
 }
@@ -114,7 +114,8 @@ class RemoteModel(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    noAnswer()
+                    // The title may be on another device by now.
+                    if (order.device == id) noAnswer()
                 }
                 order.done.complete(Unit)
             }
@@ -175,7 +176,10 @@ class RemoteModel(
         while (true) {
             if (onItsWay == null) ask()
             giveUp()
-            withTimeoutOrNull(untilNext()) { askSoon.receive() }
+            // While one step follows another, it asks only after the last.
+            do {
+                val woken = withTimeoutOrNull(untilNext()) { askSoon.receive() } != null
+            } while (woken && now() - toldAt < FIRST)
         }
     }
 
@@ -232,7 +236,7 @@ class RemoteModel(
         val same = before != null && before.item == new.item && before.session == new.session
         heard = new
         // The device may not have come to it yet.
-        if (same && askedAt - toldAt < SECOND) return
+        if (same && doing == Doing.PLAYS && askedAt - toldAt < SECOND) return
         show(new)
         if (!same || before.version != new.version) {
             // A title that begins isn't the one that was to stop.
@@ -259,9 +263,12 @@ class RemoteModel(
             askSoon.trySend(Unit)
             return
         }
+        val recent = now() - since < BETWEEN_EPISODES
+        // One that lost its connection is back in a moment.
+        if (recent && !isThere && doing == Doing.PLAYS) return
         core.devices.heard(id, null)
         awaited = null
-        val episodeMayCome = heard?.isEpisode == true && now() - since < BETWEEN_EPISODES
+        val episodeMayCome = recent && heard?.isEpisode == true
         doing = if (episodeMayCome) Doing.BETWEEN_EPISODES else if (isThere) Doing.NOTHING else Doing.GONE
     }
 
@@ -295,15 +302,16 @@ class RemoteModel(
 
     /** Sends [command], and shows at once what it will [change]. */
     private fun tell(command: RemoteCommand, change: RemotePlaying.() -> RemotePlaying = { this }): Order? {
-        val before = playing ?: return null
+        // A finger may still be on a button when the title ends.
+        val before = playing?.takeIf { doing == Doing.PLAYS } ?: return null
         playing = before.change()
         toldAt = now()
         if (command == RemoteCommand.Stop) {
             stoppedAt = toldAt
         } else {
-            awaited = (awaited?.first ?: toldAt) to heard?.reported.orEmpty()
+            awaited = toldAt to (awaited?.second ?: heard?.reported.orEmpty())
         }
-        val order = Order(before.session, command)
+        val order = Order(id, before.session, command)
         outgoing.trySend(order)
         askSoon.trySend(Unit)
         return order
@@ -352,8 +360,10 @@ class RemoteModel(
 
     /** Shows it at once and sends it now and then, the last one always. */
     fun setVolume(percent: Int) {
+        val before = playing?.takeIf { doing == Doing.PLAYS } ?: return
         val wanted = percent.coerceIn(0, 100)
-        playing = playing?.copy(volume = wanted) ?: return
+        if (wanted == before.volume) return
+        playing = before.copy(volume = wanted)
         volume = wanted
         if (volumeJob?.isActive == true) return
         volumeJob = viewModelScope.launch {

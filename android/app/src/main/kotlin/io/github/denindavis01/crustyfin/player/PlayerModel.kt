@@ -179,7 +179,9 @@ class PlayerModel(
                     playback?.let(::Ready)
                 }
                 // Something else was sent to a device meanwhile.
-                if (ready == null) close() else show(ready)
+                if (ready == null) return@trying close()
+                order.takenFrom?.let { core.devices.heard(it, null) }
+                show(ready)
             }) { problem = Problem(it, ::begin) }
         }
     }
@@ -359,7 +361,7 @@ class PlayerModel(
     fun aimAt(target: Long) {
         landing?.cancel()
         // Without a length every target would be the start.
-        if (seen && duration > 0) aim = target.coerceIn(0, maxOf(duration - END_MARGIN, minOf(engine.position, duration), 0))
+        if (seen && duration > 0 && leaving == null) aim = target.coerceIn(0, maxOf(duration - END_MARGIN, minOf(engine.position, duration), 0))
     }
 
     fun land() {

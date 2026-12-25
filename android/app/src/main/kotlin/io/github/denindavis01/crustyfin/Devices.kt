@@ -62,12 +62,15 @@ class Devices(private val core: AppCore) {
     /** Which devices there are now, and whether they can play [item]. */
     suspend fun ask(item: ItemKey? = null): List<RemoteDevice> {
         askedAt = System.nanoTime()
+        var found = known
         core.events.attempt {
             val answer = core.ask { remoteDevices(item) }
             val silent = known.filter { old -> answer.incomplete && answer.devices.none { it.id == old.id } }
-            hear(answer.devices + silent)
+            found = answer.devices + silent
+            // Another title may be fine.
+            hear(found.map { it.copy(refusal = null) })
         }
-        return known
+        return found
     }
 
     /** Keeps asking while the app is on screen, so that a PC opened later shows up. */
@@ -84,10 +87,16 @@ class Devices(private val core: AppCore) {
     /** Another account has other devices. */
     fun forget() {
         if (onItsWay != null) callOff()
-        hear(emptyList())
+        known = emptyList()
+        playing = null
     }
 
     private fun hear(devices: List<RemoteDevice>) {
+        for (old in known) {
+            val item = old.playing?.item ?: continue
+            // The title's page and the first page show how far it got.
+            if (devices.find { it.id == old.id }?.playing?.item != item) core.act { remoteEnded(item) }
+        }
         known = devices
         val before = playing
         // One with another player open can't be controlled.
@@ -115,6 +124,8 @@ class Devices(private val core: AppCore) {
             core.events.attempt { end = if (core.ask(work)) OnItsWay.End.PLAYS else OnItsWay.End.CALLED_OFF }
             if (onItsWay === way) onItsWay = null
             way.ended.complete(end)
+            // The old device has stopped, or is paused.
+            ask()
         }
         return way
     }

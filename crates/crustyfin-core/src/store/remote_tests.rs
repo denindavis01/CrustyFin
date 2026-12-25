@@ -179,6 +179,16 @@ async fn a_title_is_sent_from_a_server_the_device_is_on() {
     let play = "POST /Sessions/session-b/Playing?playCommand=PlayNow&itemIds=b-arrival&startPositionTicks=0&mediaSourceId=src-b-arrival";
     assert_eq!(b.saw(play), 1);
 
+    // "Best quality only" left the file on the second server out of the list.
+    store.update(|st, _| {
+        for film in &mut st.lib.movies {
+            let files = film.media_sources.iter_mut();
+            files.for_each(|all| all.retain(|s| s.origin_server_id.as_ref() == Some(&first)));
+        }
+    });
+    assert!(store.remote_play(&wanted, "pc").await.unwrap());
+    assert_eq!(b.saw(play), 2);
+
     // A show goes on with an episode that is there.
     let show = store.with_library(|lib| ItemRef::of(&lib.shows[0]));
     let show = request(&store, show, None);
@@ -215,6 +225,23 @@ async fn a_title_is_sent_from_a_server_the_device_is_on() {
 }
 
 #[tokio::test]
+async fn how_far_a_title_got_elsewhere_shows_here() {
+    let a = Fake::start("a", "", 1).await;
+    let (store, mut events) = new_store();
+    let server = sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let place = || shared(&store).playback_position_seconds;
+    store.update(|st, events| {
+        let old = crate::library::UserChange::Progress(300);
+        st.apply(&server, "a-arrival", old, events);
+    });
+    assert_eq!(place(), Some(300));
+    let rows = a.saw("/Items/Resume");
+    store.remote_ended(&copy_on(&shared(&store), &server)).await;
+    assert_eq!((place(), a.saw("/Items/Resume")), (Some(0), rows + 1));
+}
+
+#[tokio::test]
 async fn a_sent_title_starts_or_is_called_off() {
     let a = Fake::start("a", "", 2).await;
     let (store, mut events) = new_store();
@@ -241,6 +268,12 @@ async fn a_sent_title_starts_or_is_called_off() {
     elsewhere["PlayState"]["PositionTicks"] = json!(40_000_000_000_i64);
     sessions_on(&a, json!([elsewhere]));
     assert!(store.remote_play(&film("a-1"), "tv").await.is_err());
+    assert_eq!((stops(), playing_on(&a, "tv").as_deref()), (0, Some("a-1")));
+
+    // Nothing is open there. It isn't to start later, when nobody waits for it any more.
+    sessions_on(&a, json!([device("tv", pc("a", None))]));
+    assert!(store.remote_play(&film("a-0"), "tv").await.is_err());
+    assert_eq!(stops(), 1);
 
     // Called off by hand.
     let (waiting, calls) = (store.clone(), a.saw("/Playing?"));
@@ -249,7 +282,7 @@ async fn a_sent_title_starts_or_is_called_off() {
     until_true("sending it", || a.saw("/Playing?") == calls + 1).await;
     store.call_off_hand_over();
     assert!(!task.await.unwrap().unwrap());
-    assert_eq!(stops(), 1);
+    assert_eq!(stops(), 2);
 
     // Called off by a newer one, which starts after the stop.
     let (waiting, first) = (store.clone(), film("a-0"));
@@ -258,7 +291,7 @@ async fn a_sent_title_starts_or_is_called_off() {
     devices_obey(&a, |_| true);
     assert!(store.remote_play(&film("a-1"), "tv").await.unwrap());
     assert!(!task.await.unwrap().unwrap());
-    assert_eq!((stops(), playing_on(&a, "tv").as_deref()), (2, Some("a-1")));
+    assert_eq!((stops(), playing_on(&a, "tv").as_deref()), (3, Some("a-1")));
 }
 
 #[tokio::test]

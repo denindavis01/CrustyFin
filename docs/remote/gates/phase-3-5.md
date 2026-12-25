@@ -4,8 +4,8 @@
 
 ## Automatic tests
 
-- `cargo test -p crustyfin-core -p crustyfin-ffi`: 218 and 5 passed. `cargo test -p crustyfin`: 132 passed, 1 ignored (needs GitHub).
-- Android unit tests: 83 passed, of which 12 are for the devices and the remote page and 4 for the player's part. Lint: no errors.
+- `cargo test -p crustyfin-core -p crustyfin-ffi`: 219 and 5 passed. `cargo test -p crustyfin`: 132 passed, 1 ignored (needs GitHub).
+- Android unit tests: 84 passed, of which 13 are for the devices and the remote page and 4 for the player's part. Lint: no errors.
 - On the emulator: the touch, player and focus tests, 33 passed.
 
 ## The phone as a remote
@@ -16,9 +16,10 @@
 | Pause, both skips, next, Stop, sound, subtitles, mute | The device reports each 20–60 ms after the phone sent it |
 | Seek bar | Dragged to the middle it goes there with one command. A tap does nothing. Dragged far away it does nothing |
 | Volume bar | Follows the finger. Dragged far away, the volume from before comes back |
-| The phone's volume buttons | 5 % each on the device while its page is open, the phone's own elsewhere |
+| The phone's volume buttons | 5 % each on the device while its page shows a volume, the phone's own elsewhere |
 | Next episode reported 6 s late | "Waiting for the next episode", then the new one |
-| The PC quits, and comes back | "Living room PC isn't there any more" after about 10 s, then "Nothing is playing" |
+| The PC quits, and comes back | The page stays for 10 s, as for a connection that drops. Then "Living room PC isn't there any more", and later "Nothing is playing" |
+| Stopped from the phone halfway | The film's page says "Resume", and Home "4m left" |
 | PC opened after the phone, with a film started there | The line shows up by itself, within a minute |
 | Line above the tabs | "Playing on" and "Paused on", also right after opening the app; opens the page |
 | Sideways, text at 200 %, light theme, English and French | Everything fits; the poster makes room |
@@ -45,6 +46,22 @@ The core's tests (`store::tests::remote`) cover someone changing the title on th
 
 - With the volume at 100 % its thumb is where Android's swipe back begins, so dragging it left the page. The bars keep that gesture away now.
 - On a slow connection the steps of a dragged volume could pile up. Each waits for the one before.
+
+## Council
+
+**Round 1** on `b03c378..d6830b1`: Fable 8.6, satisfied once its first three findings are fixed; Helium 8.2, not yet. Checked against the code, then changed:
+
+- The volume buttons belong to the phone when the page has no volume to change (both).
+- After a move the line names the new device at once, not up to 20 s later (Fable).
+- A film sent from its page is taken back when it doesn't start, as in a move, so it can't begin later by itself (both). It isn't stopped there when the device already had the same film open elsewhere in it (Helium).
+- Several quick taps no longer end in a false "didn't respond" (Fable), and a row of steps is asked about only after the last (both).
+- A device whose connection drops keeps its page for 10 s, also during a film (Fable).
+- A command that failed on the old device isn't blamed on the new one (Helium). What one title says about the devices doesn't show for the next (both).
+- The page closes only itself, also when Back is pressed at that moment. The server's refusal reads "Living room PC didn't respond" (Fable).
+
+Not changed: a take that is left with Back is dropped where it is, which leaves the title paused on the PC (Helium wanted it finished, which would stop it there too). Rows that change places when the answer about a title arrives, narrow split screens below 332 dp, and the phone's own volume under a menu stay as they are.
+
+On the emulator a lone request takes 0.3–0.5 s: its Wi-Fi sleeps between packets, also without our app. So the times here are longer than on a phone that is awake.
 
 ## Not checked here
 

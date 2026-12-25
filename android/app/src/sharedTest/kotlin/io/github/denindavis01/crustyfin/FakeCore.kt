@@ -185,6 +185,13 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
         return playback
     }
 
+    /** Titles a device was done with. */
+    val ended = mutableListOf<String>()
+
+    override suspend fun remoteEnded(item: ItemKey) {
+        ended += item.itemId
+    }
+
     override fun callOffHandOver() {
         sent += "call off"
         arrival.complete(false)

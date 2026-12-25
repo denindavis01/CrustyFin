@@ -95,10 +95,11 @@ class RemoteTest {
         app.devices.ask()
         app.devices.play(PlayOrder(key("m2")), Shown("Title m2", "", null), core.devices[0])
         runCurrent()
+        core.devices = emptyList()
         app.devices.forget()
+        assertNull(app.devices.playing)
         runCurrent()
         assertEquals(listOf("play m2 on pc", "call off"), core.sent)
-        assertNull(app.devices.playing)
         assertNull(app.devices.onItsWay)
     }
 
@@ -160,6 +161,14 @@ class RemoteTest {
             assertEquals(60, model.playing?.volume)
             assertTrue("${core.sent}", core.sent.size in 3..5)
             assertEquals("${RemoteCommand.Volume(60.0)}", core.sent.last())
+            // There is nothing left to change.
+            pc(null)
+            passes(3_000)
+            val sent = core.sent.size
+            model.volumeBy(5)
+            passes(5_000)
+            assertEquals(sent, core.sent.size)
+            assertNull(said())
         }
     }
 
@@ -172,6 +181,7 @@ class RemoteTest {
             passes(3_000)
             assertEquals(Doing.NOTHING, model.doing)
             assertFalse(model.closed)
+            assertEquals(listOf("m1"), core.ended)
             pc(remotePlaying("m2", "2"))
             passes(3_000)
             assertEquals("Title m2", model.title?.title)
@@ -215,6 +225,22 @@ class RemoteTest {
         }
     }
 
+    @Test fun `a device that is gone for a moment keeps its page`() {
+        pc(remotePlaying("m1"))
+        page { model ->
+            core.devices = emptyList()
+            passes(6_000)
+            assertEquals(Doing.PLAYS, model.doing)
+            pc(remotePlaying("m1", "2"))
+            passes(3_000)
+            core.devices = emptyList()
+            passes(9_000)
+            assertEquals(Doing.PLAYS, model.doing)
+            passes(5_000)
+            assertEquals(Doing.GONE, model.doing)
+        }
+    }
+
     // On its way
 
     @Test fun `the page follows a title to another device`() {
@@ -233,6 +259,7 @@ class RemoteTest {
             assertNull(model.onItsWay)
             assertEquals(Doing.PLAYS, model.doing)
             assertEquals("The tv", model.name)
+            assertEquals("tv", app.devices.playing?.id)
         }
     }
 

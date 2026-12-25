@@ -4,7 +4,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context as _, ensure};
 
-use super::{Epoch, ItemRef, LibraryStore, State};
+use super::{Epoch, ItemRef, LibraryStore, State, TitleAt};
 use crate::chapters::{self, Chapter};
 use crate::cues::{Cues, Moment};
 use crate::federation;
@@ -132,6 +132,7 @@ impl LibraryStore {
             request.generation == self.generation(),
             super::another_profile()
         );
+        let card = self.with_file(card, pool).await?;
         let mut choice = self.choose_file(card, source, pool)?;
         if request.from_start {
             choice.start_secs = 0.0;
@@ -140,6 +141,37 @@ impl LibraryStore {
     }
 
     /// The file to play of a film or an episode, from where it was left.
+    /// `card` with a file on a server of `pool`. "Best quality only" leaves out the files of the
+    /// other copies.
+    pub(super) async fn with_file(
+        &self,
+        card: MediaItem,
+        pool: &PoolView,
+    ) -> anyhow::Result<MediaItem> {
+        let mut files = card.media_sources.iter().flatten();
+        let usual = card.origin_server_id.as_deref();
+        if files.any(|s| pool.get(s.origin_server_id.as_deref().or(usual)).is_some()) {
+            return Ok(card);
+        }
+        let Some((tag, session, item_id)) = pool.copies(&card).into_iter().next() else {
+            return Ok(card);
+        };
+        let title = TitleAt {
+            server_id: tag.server_id.clone(),
+            item_id,
+            start_secs: 0.0,
+            source_id: None,
+            audio: None,
+            subtitle: None,
+        };
+        let copy = title.fetch(&self.0.jf, &tag, &session).await?.item;
+        Ok(MediaItem {
+            // It goes on where the title was left, on whichever server that was.
+            playback_position_seconds: card.playback_position_seconds,
+            ..copy
+        })
+    }
+
     pub(super) fn choose_file(
         &self,
         card: MediaItem,
@@ -279,7 +311,7 @@ impl LibraryStore {
     }
 
     /// Ask one server again for the rows that change with watching.
-    async fn reload_watching(&self, server_id: &str, at: Epoch) {
+    pub(super) async fn reload_watching(&self, server_id: &str, at: Epoch) {
         let target = {
             let st = self.lock();
             st.member(server_id).map(|m| st.target(m))
