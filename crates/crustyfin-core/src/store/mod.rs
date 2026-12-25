@@ -158,6 +158,8 @@ struct State {
     snapshots: HashMap<String, MemberSnapshot>,
     /// What each server picked at random for the spotlight.
     picks: HashMap<String, Vec<MediaItem>>,
+    /// The spotlight is to be another one as soon as there is something to pick from.
+    new_spotlight: bool,
     /// The address chosen for a server, by its id. Without one the first that answers is used.
     addresses: HashMap<String, String>,
     lib: MergedLibrary,

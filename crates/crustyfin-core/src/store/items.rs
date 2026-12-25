@@ -298,8 +298,7 @@ impl LibraryStore {
             };
             let known = {
                 let st = self.lock();
-                !st.member_is_online(&item.server_id)
-                    || st.page(item).is_some_and(|p| p.is_fresh())
+                !st.member_is_online(&item.server_id) || st.page(item).is_some_and(|p| p.is_fresh())
             };
             if !known && let Err(err) = self.details(item, None, false).await {
                 log::debug!("A page wasn't loaded ahead: {err:#}");
@@ -429,7 +428,6 @@ impl LibraryStore {
             });
         });
     }
-
 }
 
 /// The copy to play among the servers in `pool`: the version picked, else the first.
@@ -592,7 +590,9 @@ impl State {
     fn remember_page(&mut self, page: DetailsPage) {
         self.pages.retain(|p| !p.item.same_card(&page.item));
         if self.pages.len() >= PAGES_KEPT {
-            self.pages.remove(0);
+            // The pages of its episodes, loaded ahead, don't push out the show's that is open.
+            let oldest = self.pages.iter().position(|p| p.seasons.is_empty());
+            self.pages.remove(oldest.unwrap_or(0));
         }
         self.pages.push(page);
     }
@@ -645,14 +645,22 @@ impl State {
         if let Some(snap) = self.snapshots.get_mut(server) {
             snap.apply_change(id, change);
         }
-        for episode in self.seasons.iter_mut().flat_map(|s| &mut s.episodes) {
-            change.apply_to(episode, server, id);
+        let seasons = self.seasons.iter_mut().flat_map(|s| &mut s.episodes);
+        for episode in seasons.chain(self.pages.iter_mut().flat_map(|p| &mut p.episodes)) {
+            let of = [&episode.series_id, &episode.season_id];
+            if matches!(change, UserChange::Watched(_))
+                && episode.origin_server_id.as_deref() == Some(server)
+                && of.iter().any(|of| of.as_deref() == Some(id))
+            {
+                // A show or a season is marked with all of its episodes.
+                let id = episode.id.clone();
+                change.apply_to(episode, server, &id);
+            } else {
+                change.apply_to(episode, server, id);
+            }
         }
         for page in &mut self.pages {
             change.apply_to(&mut page.item, server, id);
-            for episode in &mut page.episodes {
-                change.apply_to(episode, server, id);
-            }
             if let UserChange::Watched(watched) = change {
                 for season in &mut page.seasons {
                     if season.id == id && season.origin_server_id.as_deref() == Some(server) {

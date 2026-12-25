@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -228,8 +229,10 @@ private fun SpotlightBanner(titles: List<Spotlight>, focus: FocusKeeper, inSight
     // It doesn't change under someone about to press a button, nor where nobody sees it.
     val held = focused || dragged || !inSight || count < 2
     var passed by remember { mutableFloatStateOf(1f) }
+    // Longer for those who asked Android for more time.
+    val stays = LocalAccessibilityManager.current?.calculateRecommendedTimeoutMillis(SPOTLIGHT_MILLIS, containsText = true) ?: SPOTLIGHT_MILLIS
     suspend fun next() = pager.animateScrollToPage(pager.currentPage + 1, animationSpec = tween(650, easing = FastOutSlowInEasing))
-    LaunchedEffect(pager, pager.settledPage, held) {
+    LaunchedEffect(pager, pager.settledPage, held, stays) {
         passed = if (held) 1f else 0f
         if (held) return@LaunchedEffect
         launch {
@@ -237,10 +240,10 @@ private fun SpotlightBanner(titles: List<Spotlight>, focus: FocusKeeper, inSight
             while (passed < 1f) {
                 // As often as the line grows by about a pixel.
                 delay(80)
-                withInfiniteAnimationFrameMillis { passed = ((it - start).toFloat() / SPOTLIGHT_MILLIS).coerceAtMost(1f) }
+                withInfiniteAnimationFrameMillis { passed = ((it - start).toFloat() / stays).coerceAtMost(1f) }
             }
         }
-        delay(SPOTLIGHT_MILLIS)
+        delay(stays)
         next()
     }
     val window = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }

@@ -143,7 +143,12 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
     }
 
     private suspend fun refresh() {
-        core.events.attempt { core.ask { knownDetails(key) }?.let { page = it } }
+        core.events.attempt {
+            val known = core.ask { knownDetails(key) } ?: return@attempt
+            // While the page loads, a season that was just left can still arrive.
+            val wanted = saved.get<String>(SEASON)
+            if (isWhole || known.season == null || wanted == null || known.season == wanted) page = known
+        }
     }
 
     fun select(season: String) {

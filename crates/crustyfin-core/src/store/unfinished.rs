@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::LibraryStore;
 use crate::cache::CacheManager;
 use crate::jellyfin::{ItemMarks, JellyfinService, never_arrived};
-use crate::library::{TICKS_PER_SECOND, ValidatedMember};
+use crate::library::TICKS_PER_SECOND;
 use crate::models::JellyfinSession;
 use crate::reporter::{PlaybackReportMeta, stopped_earlier};
 
@@ -106,13 +106,6 @@ impl Unfinished {
             saving: Mutex::default(),
         }
     }
-
-    /// Whether `server_id` still has to hear of something.
-    pub(super) fn waits_for(&self, server_id: &str) -> bool {
-        let list = locked(&self.list);
-        list.iter()
-            .any(|l| l.stage == Stage::Waiting && l.server_id == server_id)
-    }
 }
 
 impl LibraryStore {
@@ -174,10 +167,7 @@ impl LibraryStore {
                 log::warn!("Where the title was left is sent later: {err:#}");
                 // The server is looked at again soon, also after an error of its own.
                 crate::http::note_network_trouble();
-                let mut list = locked(&self.0.unfinished.list);
-                for l in list.iter_mut().filter(|l| is_over(l, &left)) {
-                    l.stage = Stage::Waiting;
-                }
+                self.set_stage(&left, Stage::Waiting);
             }
             done => {
                 if let Err(err) = done {
@@ -188,30 +178,57 @@ impl LibraryStore {
         }
     }
 
+    fn set_stage(&self, left: &Left, stage: Stage) {
+        let mut list = locked(&self.0.unfinished.list);
+        for l in list.iter_mut().filter(|l| is_over(l, left)) {
+            l.stage = stage;
+        }
+    }
+
     /// Tell a server that was just reached what it hasn't heard of. Returns whether there was
     /// something.
-    pub(super) async fn catch_up(&self, member: &ValidatedMember) -> bool {
-        let waiting = || {
-            let mut mine = locked(&self.0.unfinished.list).clone();
-            let (server, user) = (&member.tag.server_id, &member.session.user_id);
-            mine.retain(|l| &l.server_id == server && &l.user_id == user);
-            // The server would take what is said about one title for the one that plays.
-            let plays = mine.iter().any(|l| l.stage != Stage::Waiting);
-            if plays { Vec::new() } else { mine }
-        };
+    pub(super) async fn catch_up(&self, server_id: &str, session: &JellyfinSession) -> bool {
+        let of_user = |l: &&Left| l.server_id == server_id && l.user_id == session.user_id;
         let mut told = false;
-        for left in waiting() {
-            if !waiting().iter().any(|l| is_over(l, &left)) {
-                break;
-            }
-            match tell(&self.0.jf, &member.session, &left).await {
-                Err(err) if never_arrived(&err) => return told,
+        loop {
+            let left = {
+                let mut list = locked(&self.0.unfinished.list);
+                if list
+                    .iter()
+                    .filter(of_user)
+                    .any(|l| l.stage != Stage::Waiting)
+                {
+                    // The server would take what is said about one title for the one that plays.
+                    return told;
+                }
+                let Some(i) = list.iter().position(|l| of_user(&l)) else {
+                    return told;
+                };
+                // Nor is it told twice at the same time.
+                list[i].stage = Stage::Stopping;
+                list[i].clone()
+            };
+            let plays = || {
+                let list = locked(&self.0.unfinished.list);
+                list.iter()
+                    .filter(of_user)
+                    .any(|l| l.stage == Stage::Playing)
+            };
+            match tell(&self.0.jf, session, &left, plays).await {
+                Ok(Told::Later) => {
+                    self.set_stage(&left, Stage::Waiting);
+                    return told;
+                }
+                Err(err) if never_arrived(&err) => {
+                    self.set_stage(&left, Stage::Waiting);
+                    return told;
+                }
                 Err(err) => log::warn!("The server didn't take where a title was left: {err:#}"),
-                Ok(()) => told = true,
+                Ok(Told::Now) => told = true,
+                Ok(Told::Known) => {}
             }
             self.drop_left(|l| is_over(l, &left));
         }
-        told
     }
 }
 
@@ -220,11 +237,27 @@ fn is_over(l: &Left, left: &Left) -> bool {
     l.stage != Stage::Playing && l.play_session_id == left.play_session_id && l.same_title(left)
 }
 
-async fn tell(jf: &JellyfinService, session: &JellyfinSession, left: &Left) -> anyhow::Result<()> {
+enum Told {
+    Now,
+    /// The server knows better.
+    Known,
+    /// Something else began to play.
+    Later,
+}
+
+async fn tell(
+    jf: &JellyfinService,
+    session: &JellyfinSession,
+    left: &Left,
+    plays: impl Fn() -> bool,
+) -> anyhow::Result<Told> {
     let (url, user, token) = (&session.server_url, &session.user_id, &session.token);
     let marks = jf.item_marks(url, user, &left.item_id, token).await?;
     if !left.is_news(&marks) {
-        return Ok(());
+        return Ok(Told::Known);
+    }
+    if plays() {
+        return Ok(Told::Later);
     }
     // Without this the server ends the playback itself a few minutes later, with the position it
     // heard last.
@@ -233,7 +266,8 @@ async fn tell(jf: &JellyfinService, session: &JellyfinSession, left: &Left) -> a
         ..PlaybackReportMeta::new(&left.item_id, Some(left.source_id.clone()))
     };
     stopped_earlier(jf, url, token, &meta, left.position_secs).await?;
-    keep_point(jf, session, left).await
+    keep_point(jf, session, left).await?;
+    Ok(Told::Now)
 }
 
 /// Set the point to go on from when the server dropped it for being so near the beginning.
@@ -250,7 +284,8 @@ async fn keep_point(
     }
     let (url, user, token) = (&session.server_url, &session.user_id, &session.token);
     let marks = jf.item_marks(url, user, &left.item_id, token).await?;
-    if marks.playback_position_ticks > 0 {
+    if marks.playback_position_ticks > 0 || (marks.played && !left.was_played) {
+        // It has a place, or has just been seen to the end by the server's count.
         return Ok(());
     }
     let ticks = (left.position_secs * TICKS_PER_SECOND as f64) as i64;

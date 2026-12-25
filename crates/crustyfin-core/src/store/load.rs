@@ -13,8 +13,8 @@ use crate::i18n::trf;
 use crate::jellyfin::{JellyfinService, is_unauthorized, user_facing_error};
 use crate::library::{
     CatalogLists, HomeLists, MemberErrorSink, MemberSnapshot, MemberTarget, MemberUnavailable,
-    MergeInputs, RESUME_LIMIT, ValidatedMember, endpoints_for_session, linked_profile,
-    build_hero_spotlight, load_catalogs, load_home_snapshot, load_spotlight, merge_library,
+    MergeInputs, RESUME_LIMIT, ValidatedMember, build_hero_spotlight, endpoints_for_session,
+    linked_profile, load_catalogs, load_home_snapshot, load_spotlight, merge_library,
     origin_tag_for_session, server_display_label, validate_member,
 };
 use crate::models::{LibraryView, MediaItem, release_watched_on};
@@ -44,8 +44,8 @@ impl LibraryStore {
     ) -> Vec<(MemberTarget, Epoch)> {
         st.load_epoch += 1;
         self.rebuild_members(st);
-        // A refresh picks a new spotlight; a stage of one doesn't.
-        st.lib.hero.clear();
+        // A refresh picks a new spotlight; a stage of one doesn't. Until then the last one stays.
+        st.new_spotlight = true;
         st.tabs.clear();
         st.seasons.clear();
         for page in &mut st.pages {
@@ -86,8 +86,8 @@ impl LibraryStore {
         };
         // First, so that Continue Watching already lists it.
         let mut telling = tokio::spawn({
-            let (store, member) = (self.clone(), member.clone());
-            async move { store.catch_up(&member).await }
+            let (store, server, session) = (self.clone(), id.clone(), member.session.clone());
+            async move { store.catch_up(&server, &session).await }
         });
         let told = tokio::time::timeout(CATCH_UP_WAIT, &mut telling).await;
         let picking = tokio::spawn({
@@ -191,6 +191,9 @@ impl LibraryStore {
         if !was_online {
             // Tabs loaded without this server lack its titles.
             st.tabs.clear();
+        }
+        if std::mem::take(&mut st.new_spotlight) {
+            st.lib.hero.clear();
         }
         self.rebuild(st, events);
         events.push(StoreEvent::MemberStatus);
@@ -461,9 +464,7 @@ impl LibraryStore {
                 .map(|i| {
                     let target = st.target(&st.members[i]);
                     let m = &mut st.members[i];
-                    let just_ask = m.health == Health::Online
-                        && !m.incomplete
-                        && !self.0.unfinished.waits_for(&m.tag.server_id);
+                    let just_ask = m.health == Health::Online && !m.incomplete;
                     m.busy = true;
                     m.last_probe = Some(Instant::now());
                     (target, at, just_ask)
@@ -475,6 +476,9 @@ impl LibraryStore {
             crate::tokio_rt::runtime().spawn(async move {
                 if just_ask && store.still_answers(&target).await {
                     let id = target.tag.server_id;
+                    if store.catch_up(&id, &target.session).await {
+                        store.reload_watching(&id, at).await;
+                    }
                     store.update_at(at, |st, _| {
                         if let Some(m) = st.member_mut(&id) {
                             m.busy = false;

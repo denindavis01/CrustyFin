@@ -298,7 +298,7 @@ pub fn is_unauthorized(err: &anyhow::Error) -> bool {
 pub(crate) fn never_arrived(err: &anyhow::Error) -> bool {
     let request = err.chain().find_map(|e| e.downcast_ref::<reqwest::Error>());
     let status = err.downcast_ref::<HttpStatusError>().map(|e| e.status);
-    request.is_some_and(|e| !e.is_decode()) || status.is_some_and(|s| s.is_server_error())
+    request.is_some_and(|e| !e.is_decode()) || status.is_some_and(|s| crate::http::is_transient_status(s.as_u16()))
 }
 
 /// Short, user-facing description of a network failure (the full chain goes to the log).

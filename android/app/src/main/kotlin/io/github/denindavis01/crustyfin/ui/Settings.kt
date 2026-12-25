@@ -137,7 +137,7 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
         panel(tr("Servers")) {
             accounts.servers.forEach {
                 key(it.id) {
-                    val address = it.addressInUse ?: it.address
+                    val address = it.chosenAddress ?: it.addressInUse ?: it.address
                     Line(
                         it.label, if (it.chosenAddress == null) address else "$address • ${tr("Only this address")}", Modifier.keepsFocus(focus, "server/${it.id}"), R.drawable.ic_server,
                         end = { it.health?.let { health -> HealthDot(health) } },

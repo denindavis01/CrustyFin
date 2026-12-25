@@ -956,6 +956,7 @@ async fn the_spotlight_is_another_one_after_a_refresh() {
     let before = hero();
     assert_eq!(before.len(), 1, "{before:?}");
     store.refresh();
+    assert_eq!(hero(), before, "it stays until there is another");
     until_store(&store, &mut events, |s| loaded(s) && hero() != before).await;
     assert_eq!(hero().len(), 1);
 }
