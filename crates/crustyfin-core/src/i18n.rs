@@ -10,22 +10,26 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 mod fr;
 mod pt_br;
+mod uk;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     English,
     French,
     BrazilianPortuguese,
+    Ukrainian,
 }
 
 impl Language {
-    pub const ALL: [Language; 3] = [Language::English, Language::French, Language::BrazilianPortuguese];
+    pub const ALL: [Language; 4] =
+        [Language::English, Language::French, Language::BrazilianPortuguese, Language::Ukrainian];
 
     pub fn code(self) -> &'static str {
         match self {
             Self::English => "en",
             Self::French => "fr",
             Self::BrazilianPortuguese => "pt-BR",
+            Self::Ukrainian => "uk",
         }
     }
 
@@ -48,6 +52,7 @@ impl Language {
             "en" => Some(Self::English),
             "fr" => Some(Self::French),
             "pt" => Some(Self::BrazilianPortuguese),
+            "uk" => Some(Self::Ukrainian),
             _ => None,
         }
     }
@@ -58,6 +63,7 @@ impl Language {
             Self::English => "English",
             Self::French => "Français",
             Self::BrazilianPortuguese => "Português (Brasil)",
+            Self::Ukrainian => "Українська",
         }
     }
 }
@@ -76,6 +82,7 @@ pub fn language() -> Language {
     match CURRENT.load(Ordering::Relaxed) {
         1 => Language::French,
         2 => Language::BrazilianPortuguese,
+        3 => Language::Ukrainian,
         _ => Language::English,
     }
 }
@@ -98,11 +105,15 @@ static FRENCH: LazyLock<HashMap<&'static str, &'static str>> =
 static BRAZILIAN_PORTUGUESE: LazyLock<HashMap<&'static str, &'static str>> =
     LazyLock::new(|| pt_br::STRINGS.iter().copied().collect());
 
+static UKRAINIAN: LazyLock<HashMap<&'static str, &'static str>> =
+    LazyLock::new(|| uk::STRINGS.iter().copied().collect());
+
 fn translate(lang: Language, en: &'static str) -> &'static str {
     match lang {
         Language::English => en,
         Language::French => FRENCH.get(en).copied().unwrap_or(en),
         Language::BrazilianPortuguese => BRAZILIAN_PORTUGUESE.get(en).copied().unwrap_or(en),
+        Language::Ukrainian => UKRAINIAN.get(en).copied().unwrap_or(en),
     }
 }
 
@@ -113,6 +124,7 @@ pub fn strings() -> &'static [(&'static str, &'static str)] {
         Language::English => &[],
         Language::French => fr::STRINGS,
         Language::BrazilianPortuguese => pt_br::STRINGS,
+        Language::Ukrainian => uk::STRINGS,
     }
 }
 
@@ -159,6 +171,7 @@ mod tests {
         assert_eq!(translate(Language::French, "Home"), "Accueil");
         assert_eq!(translate(Language::French, "zz not a ui string"), "zz not a ui string");
         assert_eq!(translate(Language::BrazilianPortuguese, "Home"), "Início");
+        assert_eq!(translate(Language::Ukrainian, "Home"), "Головна");
         for lang in Language::ALL {
             assert_eq!(Language::from_code(lang.code()), Some(lang));
         }
@@ -166,12 +179,18 @@ mod tests {
         assert_eq!(Language::from_locale("pt_BR.UTF-8"), Some(Language::BrazilianPortuguese));
         assert_eq!(Language::from_locale("pt"), Some(Language::BrazilianPortuguese));
         assert_eq!(Language::from_locale("fr"), Some(Language::French));
+        assert_eq!(Language::from_locale("uk"), Some(Language::Ukrainian));
+        assert_eq!(Language::from_locale("uk_UA.UTF-8"), Some(Language::Ukrainian));
         assert_eq!(Language::from_locale("C.UTF-8"), None);
     }
 
     #[test]
     fn languages_have_one_entry_per_text_with_the_same_slots() {
-        for (file, strings) in [("fr.rs", fr::STRINGS), ("pt_br.rs", pt_br::STRINGS)] {
+        for (file, strings) in [
+            ("fr.rs", fr::STRINGS),
+            ("pt_br.rs", pt_br::STRINGS),
+            ("uk.rs", uk::STRINGS),
+        ] {
             let mut seen = HashSet::new();
             for (en, text) in strings {
                 assert!(seen.insert(*en), "twice in {file}: {en:?}");
