@@ -7,7 +7,7 @@ use crustyfin_core::i18n::{tr, trf};
 use crustyfin_core::languages::{canonical_code, is_unknown, language_name};
 use crustyfin_core::models::{
     AUDIO_LANGS, MediaItem, MediaStreamTrack, SUB_LANGS, SubtitleBgStyle, SubtitleColorPreset,
-    SubtitleSizePreset, SubtitleStyleSettings, TrickplayInfo,
+    SubtitleSizePreset, SubtitleStyleSettings, TrickplayInfo, UserMediaPreferences,
 };
 use crustyfin_core::playback;
 use crustyfin_core::player_prefs::{self, PlayerPreferences};
@@ -547,6 +547,10 @@ fn look(style: SubtitleStyleSettings) -> SubtitleLook {
 pub struct Choice {
     pub options: Vec<String>,
     pub chosen: u32,
+    /// A saved code that none of the usual options has, as a language saved by another version.
+    /// It is the last option, and stays saved until another one is chosen.
+    #[uniffi(default = None)]
+    pub kept: Option<String>,
 }
 
 impl Choice {
@@ -554,11 +558,36 @@ impl Choice {
         Self {
             options: all.iter().map(|o| name(o).to_owned()).collect(),
             chosen: all.iter().position(|o| o == chosen).unwrap_or(0) as u32,
+            kept: None,
+        }
+    }
+
+    /// One of `all`'s codes, offered by their names. A `code` that isn't among them is kept, and
+    /// offered last as `name` calls it.
+    fn by_code(all: &[(&str, &'static str)], code: &str, name: impl Fn(&str) -> String) -> Self {
+        let mut options: Vec<String> = all.iter().map(|(_, name)| tr(name).to_owned()).collect();
+        let found = all.iter().position(|(c, _)| *c == code);
+        let kept = found.is_none().then(|| {
+            options.push(name(code));
+            code.to_owned()
+        });
+        Self {
+            options,
+            chosen: found.unwrap_or(all.len()) as u32,
+            kept,
         }
     }
 
     fn of<T: Copy>(&self, all: &[T]) -> Option<T> {
         all.get(self.chosen as usize).copied()
+    }
+
+    /// The code chosen from `all`, or else the one kept.
+    fn code(&self, all: &[(&str, &str)]) -> Option<String> {
+        match self.of(all) {
+            Some((code, _)) => Some(code.to_owned()),
+            None => self.kept.clone(),
+        }
     }
 }
 
@@ -713,35 +742,77 @@ fn subtitle_modes() -> [(&'static str, &'static str); 3] {
     ]
 }
 
+impl PlaybackSettings {
+    fn of(prefs: &UserMediaPreferences, style: &SubtitleStyleSettings) -> Self {
+        let language = |all, code| Choice::by_code(all, code, language_name);
+        Self {
+            audio_language: language(AUDIO_LANGS, &prefs.preferred_audio_language),
+            subtitle_mode: Choice::by_code(
+                &subtitle_modes(),
+                &prefs.default_subtitle_mode,
+                str::to_owned,
+            ),
+            subtitle_language: language(SUB_LANGS, &prefs.preferred_subtitle_language),
+            skip_intros: prefs.auto_skip_intros,
+            play_next: prefs.auto_play_next,
+            subtitle_size: Choice::new(&SubtitleSizePreset::all(), |s| s.label(), &style.size),
+            subtitle_background: Choice::new(
+                &SubtitleBgStyle::all(),
+                |s| s.label(),
+                &style.background,
+            ),
+            subtitle_color: Choice::new(&SubtitleColorPreset::all(), |s| s.label(), &style.color),
+        }
+    }
+
+    /// Put what was chosen into `prefs`, and give the look of subtitles.
+    fn save_into(&self, prefs: &mut UserMediaPreferences) -> SubtitleStyleSettings {
+        let code = |choice: &Choice, all: &[(&str, &str)], to: &mut String| {
+            if let Some(code) = choice.code(all) {
+                *to = code;
+            }
+        };
+        code(
+            &self.audio_language,
+            AUDIO_LANGS,
+            &mut prefs.preferred_audio_language,
+        );
+        code(
+            &self.subtitle_mode,
+            &subtitle_modes(),
+            &mut prefs.default_subtitle_mode,
+        );
+        code(
+            &self.subtitle_language,
+            SUB_LANGS,
+            &mut prefs.preferred_subtitle_language,
+        );
+        prefs.auto_skip_intros = self.skip_intros;
+        prefs.auto_play_next = self.play_next;
+        SubtitleStyleSettings {
+            size: self
+                .subtitle_size
+                .of(&SubtitleSizePreset::all())
+                .unwrap_or_default(),
+            background: self
+                .subtitle_background
+                .of(&SubtitleBgStyle::all())
+                .unwrap_or_default(),
+            color: self
+                .subtitle_color
+                .of(&SubtitleColorPreset::all())
+                .unwrap_or_default(),
+        }
+    }
+}
+
 #[uniffi::export]
 impl CrustyCore {
     pub async fn playback_settings(&self) -> Result<PlaybackSettings> {
         let store = self.store.clone();
         blocking(move || {
-            let prefs = store.media_prefs();
             let style = store.cache().get_subtitle_settings();
-            let by_code = |all: &[(&str, &'static str)], code: &str| Choice {
-                options: all.iter().map(|(_, name)| tr(name).to_owned()).collect(),
-                chosen: all.iter().position(|(c, _)| *c == code).unwrap_or(0) as u32,
-            };
-            Ok(PlaybackSettings {
-                audio_language: by_code(AUDIO_LANGS, &prefs.preferred_audio_language),
-                subtitle_mode: by_code(&subtitle_modes(), &prefs.default_subtitle_mode),
-                subtitle_language: by_code(SUB_LANGS, &prefs.preferred_subtitle_language),
-                skip_intros: prefs.auto_skip_intros,
-                play_next: prefs.auto_play_next,
-                subtitle_size: Choice::new(&SubtitleSizePreset::all(), |s| s.label(), &style.size),
-                subtitle_background: Choice::new(
-                    &SubtitleBgStyle::all(),
-                    |s| s.label(),
-                    &style.background,
-                ),
-                subtitle_color: Choice::new(
-                    &SubtitleColorPreset::all(),
-                    |s| s.label(),
-                    &style.color,
-                ),
-            })
+            Ok(PlaybackSettings::of(&store.media_prefs(), &style))
         })
         .await
     }
@@ -751,43 +822,8 @@ impl CrustyCore {
         let store = self.store.clone();
         blocking(move || {
             let mut prefs = store.media_prefs();
-            let code = |choice: &Choice, all: &[(&str, &str)], to: &mut String| {
-                if let Some((code, _)) = choice.of(all) {
-                    *to = code.to_owned();
-                }
-            };
-            code(
-                &settings.audio_language,
-                AUDIO_LANGS,
-                &mut prefs.preferred_audio_language,
-            );
-            code(
-                &settings.subtitle_mode,
-                &subtitle_modes(),
-                &mut prefs.default_subtitle_mode,
-            );
-            code(
-                &settings.subtitle_language,
-                SUB_LANGS,
-                &mut prefs.preferred_subtitle_language,
-            );
-            prefs.auto_skip_intros = settings.skip_intros;
-            prefs.auto_play_next = settings.play_next;
+            let style = settings.save_into(&mut prefs);
             store.set_media_prefs(&prefs)?;
-            let style = SubtitleStyleSettings {
-                size: settings
-                    .subtitle_size
-                    .of(&SubtitleSizePreset::all())
-                    .unwrap_or_default(),
-                background: settings
-                    .subtitle_background
-                    .of(&SubtitleBgStyle::all())
-                    .unwrap_or_default(),
-                color: settings
-                    .subtitle_color
-                    .of(&SubtitleColorPreset::all())
-                    .unwrap_or_default(),
-            };
             store.cache().set_subtitle_settings(&style)
         })
         .await
@@ -907,5 +943,63 @@ mod tests {
             named("Subtitle", "eng", "SDH", "SDH - English - SUBRIP"),
             "English | SDH • SUBRIP"
         );
+    }
+
+    #[test]
+    fn a_saved_language_the_list_doesnt_have_survives_other_settings() {
+        // Saved by another version: no list has these.
+        let mut prefs = UserMediaPreferences {
+            preferred_audio_language: "lat".into(),
+            default_subtitle_mode: "smart".into(),
+            preferred_subtitle_language: "xyz".into(),
+            ..Default::default()
+        };
+        let shown = PlaybackSettings::of(&prefs, &Default::default());
+
+        // Another setting changes, and the app sends all of them back.
+        let next = PlaybackSettings {
+            play_next: !shown.play_next,
+            ..shown.clone()
+        };
+        next.save_into(&mut prefs);
+        let saved = |p: &UserMediaPreferences| {
+            (
+                p.preferred_audio_language.clone(),
+                p.default_subtitle_mode.clone(),
+                p.preferred_subtitle_language.clone(),
+            )
+        };
+        assert_eq!(saved(&prefs), ("lat".into(), "smart".into(), "xyz".into()));
+        assert_eq!(prefs.auto_play_next, next.play_next);
+
+        // The picker shows it after the others, by its name if CrustyFin knows the language.
+        let name = |c: &Choice| c.options[c.chosen as usize].clone();
+        assert_eq!(name(&shown.audio_language), language_name("lat"));
+        assert_eq!(name(&shown.subtitle_language), "XYZ");
+        assert_eq!(name(&shown.subtitle_mode), "smart");
+        assert_eq!(shown.audio_language.options.len(), AUDIO_LANGS.len() + 1);
+
+        // One from the list is saved. Picking the kept one again, before the page is read
+        // anew, brings it back.
+        let english = Choice {
+            chosen: AUDIO_LANGS.iter().position(|(c, _)| *c == "eng").unwrap() as u32,
+            ..next.audio_language.clone()
+        };
+        let mut picked = PlaybackSettings {
+            audio_language: english,
+            ..next.clone()
+        };
+        picked.save_into(&mut prefs);
+        assert_eq!(prefs.preferred_audio_language, "eng");
+        picked.audio_language = next.audio_language.clone();
+        picked.save_into(&mut prefs);
+        assert_eq!(prefs.preferred_audio_language, "lat");
+
+        // A language from the list has no extra line.
+        prefs.preferred_audio_language = "eng".into();
+        let shown = PlaybackSettings::of(&prefs, &Default::default());
+        assert_eq!(shown.audio_language.options.len(), AUDIO_LANGS.len());
+        assert_eq!(shown.audio_language.kept, None);
+        assert_eq!(name(&shown.audio_language), "English");
     }
 }
