@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The preferred sound or subtitle language could be reset** (Android): when the language saved for a profile wasn't one the app lists, for example one saved by another version of the app, changing any other playback setting replaced it with the first language in the list. It is now kept, and shown at the end of the list until you choose another. The same goes for **Show subtitles**.
+
 ## [0.9.9] - 2026-12-26
 
 ### Added
