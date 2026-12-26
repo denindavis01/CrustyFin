@@ -2398,6 +2398,7 @@ impl Render for InbuiltPlayerView {
                                                         .text_size(px(metrics.t(12.)))
                                                         .font_weight(gpui::FontWeight::BOLD)
                                                         .text_color(colors::white())
+                                                        .whitespace_nowrap()
                                                         .child(format_hms(hover_sec)),
                                                 ),
                                         ),
@@ -4312,6 +4313,8 @@ fn render_paused_showcase(
                         div()
                             .max_w(px(metrics.s(560.)))
                             .h(px(logo_box_h))
+                            // Or a synopsis one line longer than measured cuts off the logo's top.
+                            .flex_shrink_0()
                             .flex()
                             .items_end()
                             .justify_start()
@@ -4340,11 +4343,12 @@ fn render_paused_showcase(
                             .child(item.title.clone()),
                     )
                 })
-                // Metadata row (Year · ★ Rating · [OfficialRating] · S1 E8)
+                // Metadata row (Year · ★ Rating · [OfficialRating] · S1 E8), on one line like the
+                // Home banner's, for the same reason.
                 .child(
                     div()
                         .flex()
-                        .flex_wrap()
+                        .whitespace_nowrap()
                         .items_center()
                         .gap(px(metrics.s(10.)))
                         .text_size(px(metrics.t(16.)))

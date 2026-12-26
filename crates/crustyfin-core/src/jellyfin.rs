@@ -2966,7 +2966,7 @@ impl JellyfinService {
     ) -> Result<Option<crate::models::TrickplayInfo>> {
         let clean = normalize_server_url(server_url);
         let url = format!(
-            "{}/Items?ids={}&userId={}&Fields=Trickplay&enableImages=false&enableUserData=false",
+            "{}/Items?ids={}&userId={}&Fields=Trickplay,MediaSources&enableImages=false&enableUserData=false",
             clean,
             urlencoding::encode(item_id),
             urlencoding::encode(user_id)
