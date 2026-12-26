@@ -216,7 +216,7 @@ pub fn detect_system_players() -> Vec<DetectedSystemPlayer> {
 
     #[cfg(target_os = "windows")]
     {
-        let extra: [(&str, &str, &[&str]); 3] = [
+        let extra: [(&str, &str, &[&str]); 4] = [
             (
                 "vlc",
                 "VLC Media Player",
@@ -240,6 +240,16 @@ pub fn detect_system_players() -> Vec<DetectedSystemPlayer> {
                 &[
                     r"C:\Program Files\DAUM\PotPlayer\PotPlayerMini64.exe",
                     r"C:\Program Files (x86)\DAUM\PotPlayer\PotPlayerMini.exe",
+                ],
+            ),
+            // After PotPlayer, which Auto picked before MPC-BE was found.
+            (
+                "mpc-be",
+                "MPC-BE",
+                &[
+                    r"C:\Program Files\MPC-BE\mpc-be64.exe",
+                    r"C:\Program Files\MPC-BE x64\mpc-be64.exe",
+                    r"C:\Program Files (x86)\MPC-BE\mpc-be.exe",
                 ],
             ),
         ];
@@ -1062,7 +1072,8 @@ fn install_macos_mpv_zip(zip_path: &Path, tmp_dir: &Path) -> Result<()> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalPlayerMonitor {
-    /// MPV JSON IPC over Windows named pipe or Unix domain socket (`mpv`, `iina-cli`, `celluloid`).
+    /// MPV JSON IPC over Windows named pipe or Unix domain socket (`mpv`, `iina-cli`, `celluloid`,
+    /// and custom executables CrustyFin doesn't recognise).
     MpvIpc {
         ipc_path: String,
         #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1072,7 +1083,7 @@ pub enum ExternalPlayerMonitor {
     },
     /// VLC Lua HTTP interface (`GET /requests/status.json` on 127.0.0.1 with HTTP Basic auth).
     VlcHttp { port: u16, password: String },
-    /// Windows MPC-HC built-in Web Interface (`GET /variables.html`).
+    /// Windows MPC-HC or MPC-BE built-in Web Interface (`GET /variables.html`).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     MpcHcHttp { port: u16 },
     /// Windows PotPlayer `WM_USER` `SendMessageTimeoutW` polling against child window.
@@ -1739,7 +1750,8 @@ fn query_mpris_state(child_pid: u32, player_hint: &str) -> std::io::Result<Exter
     result
 }
 
-/// Finds the MPRIS2 bus name owned by `child_pid`, falling back to a name containing `player_hint`.
+/// Finds the MPRIS2 bus name owned by `child_pid`, falling back to a name containing `player_hint`
+/// (an empty hint matches by `child_pid` only).
 #[cfg(target_os = "linux")]
 fn find_mpris_service(
     conn: &zbus::blocking::Connection,
@@ -1875,27 +1887,60 @@ struct MpcHcWebConfig {
     port: u16,
 }
 
-fn parse_mpc_hc_ini_str(contents: &str) -> MpcHcWebConfig {
-    let mut in_settings = false;
+/// MPC-HC and MPC-BE take the same `/start` switch and serve the same `variables.html`, but keep
+/// their Web Interface settings in different places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MpcFlavor {
+    Hc,
+    Be,
+}
+
+impl MpcFlavor {
+    fn player_id(self) -> &'static str {
+        match self {
+            Self::Hc => "mpc-hc",
+            Self::Be => "mpc-be",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Hc => "MPC-HC",
+            Self::Be => "MPC-BE",
+        }
+    }
+
+    /// The ini section and the keys that turn the Web Interface on and set its port.
+    fn ini_keys(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Hc => ("Settings", "EnableWebServer", "WebServerPort"),
+            Self::Be => ("WebServer", "EnableWebServer", "Port"),
+        }
+    }
+}
+
+fn parse_mpc_ini_str(flavor: MpcFlavor, contents: &str) -> MpcHcWebConfig {
+    let (section, enabled_key, port_key) = flavor.ini_keys();
+    let mut in_section = false;
     let mut enabled = None;
     let mut port = 13579u16;
     for raw_line in contents.lines() {
         let line = raw_line.trim();
         if line.starts_with('[') && line.ends_with(']') {
-            in_settings = line.eq_ignore_ascii_case("[Settings]");
+            in_section = line[1..line.len() - 1].trim().eq_ignore_ascii_case(section);
             continue;
         }
-        if !in_settings {
+        if !in_section {
             continue;
         }
         if let Some((k, v)) = line.split_once('=') {
             let key = k.trim();
             let val = v.trim();
-            if key.eq_ignore_ascii_case("EnableWebServer")
+            if key.eq_ignore_ascii_case(enabled_key)
                 && let Ok(n) = val.parse::<u32>()
             {
                 enabled = Some(n != 0);
-            } else if key.eq_ignore_ascii_case("WebServerPort")
+            } else if key.eq_ignore_ascii_case(port_key)
                 && let Ok(p) = val.parse::<u16>()
                 && p > 0
             {
@@ -1952,23 +1997,78 @@ fn read_mpc_hc_registry_dword(subkey: &str, name: &str) -> Option<u32> {
     }
 }
 
-fn read_mpc_hc_web_config(exe_path: &str) -> MpcHcWebConfig {
-    if let Some(dir) = Path::new(exe_path).parent() {
-        for ini_name in ["mpc-hc64.ini", "mpc-hc.ini", "mplayerc64.ini", "mplayerc.ini"] {
-            let candidate = dir.join(ini_name);
-            if let Ok(text) = std::fs::read_to_string(&candidate) {
-                let parsed = parse_mpc_hc_ini_str(&text);
-                if parsed.enabled.is_some() {
-                    return parsed;
-                }
+/// Where an MPC player keeps its settings when it uses an ini file: next to the executable,
+/// and for MPC-BE also in its folder under the roaming AppData.
+fn mpc_ini_candidates(flavor: MpcFlavor, exe_path: &str) -> Vec<PathBuf> {
+    let exe = Path::new(exe_path);
+    let Some(dir) = exe.parent() else {
+        return Vec::new();
+    };
+    match flavor {
+        MpcFlavor::Hc => ["mpc-hc64.ini", "mpc-hc.ini", "mplayerc64.ini", "mplayerc.ini"]
+            .into_iter()
+            .map(|name| dir.join(name))
+            .collect(),
+        MpcFlavor::Be => {
+            // MPC-BE names its ini after the executable: mpc-be64.exe reads mpc-be64.ini.
+            let Some(ini_name) = exe.file_stem().map(|s| {
+                let mut n = s.to_os_string();
+                n.push(".ini");
+                n
+            }) else {
+                return Vec::new();
+            };
+            let mut out = vec![dir.join(&ini_name)];
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                out.push(PathBuf::from(appdata).join("MPC-BE").join(&ini_name));
+            }
+            out
+        }
+    }
+}
+
+/// An ini file as text: UTF-16 when it starts with that byte-order mark, otherwise UTF-8 (with
+/// or without one), keeping what can be read of a file in another code page.
+fn read_ini_text(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    Some(String::from_utf8_lossy(rest).into_owned())
+}
+
+fn read_mpc_hc_web_config(flavor: MpcFlavor, exe_path: &str) -> MpcHcWebConfig {
+    for candidate in mpc_ini_candidates(flavor, exe_path) {
+        if let Some(text) = read_ini_text(&candidate) {
+            let parsed = parse_mpc_ini_str(flavor, &text);
+            if parsed.enabled.is_some() {
+                return parsed;
+            }
+            // MPC-BE uses the first ini it finds and then ignores the registry, so a missing
+            // key there means the Web Interface is off, as it is by default.
+            if matches!(flavor, MpcFlavor::Be) {
+                return MpcHcWebConfig {
+                    enabled: Some(false),
+                    ..parsed
+                };
             }
         }
     }
     #[cfg(target_os = "windows")]
     {
-        const SUBKEY: &str = r"Software\MPC-HC\MPC-HC\Settings";
-        let enabled = read_mpc_hc_registry_dword(SUBKEY, "EnableWebServer");
-        let port = read_mpc_hc_registry_dword(SUBKEY, "WebServerPort")
+        let (subkey, enabled_name, port_name) = match flavor {
+            MpcFlavor::Hc => (r"Software\MPC-HC\MPC-HC\Settings", "EnableWebServer", "WebServerPort"),
+            MpcFlavor::Be => (r"Software\MPC-BE\WebServer", "EnableWebServer", "Port"),
+        };
+        let enabled = read_mpc_hc_registry_dword(subkey, enabled_name);
+        let port = read_mpc_hc_registry_dword(subkey, port_name)
             .and_then(|p| u16::try_from(p).ok())
             .filter(|&p| p > 0);
         if enabled.is_some() || port.is_some() {
@@ -1999,36 +2099,48 @@ fn legacy_url_for_player(parsed_stream_url: &url::Url, token: Option<&str>) -> S
     }
 }
 
+/// The player a custom executable is recognised as by its name, if any. Those are started with
+/// their own options, whatever the "takes mpv options" setting says.
+pub fn recognised_player_name(bin_path: &str) -> Option<&'static str> {
+    let clean = bin_path.trim().trim_matches('"').trim_matches('\'');
+    Some(match infer_player_id_from_path(clean)? {
+        "mpv" => "MPV",
+        "vlc" => "VLC",
+        "iina" => "IINA",
+        "celluloid" => "Celluloid",
+        "mpc-hc" => "MPC-HC",
+        "mpc-be" => "MPC-BE",
+        "potplayer" => "PotPlayer",
+        "smplayer" => "SMPlayer",
+        other => other,
+    })
+}
+
 /// Picks the launch/monitoring strategy for a custom player from its executable path.
 /// Settings only accepts existing files, so bare names and `.app` bundles never reach here.
+/// Only the file's own name counts, so a script kept in a folder named after a player is still a
+/// script. Either separator works, since a path typed on Windows may use `/`.
 fn infer_player_id_from_path(bin_path: &str) -> Option<&'static str> {
     let lower = bin_path.trim().to_ascii_lowercase();
-    if lower.ends_with("/vlc") || lower.ends_with(r"\vlc.exe") {
-        return Some("vlc");
-    }
-    if lower.ends_with("iina-cli") || lower.ends_with("/iina") {
-        return Some("iina");
-    }
-    if lower.ends_with("/celluloid") {
-        return Some("celluloid");
-    }
-    if lower.ends_with(r"\mpc-hc64.exe")
-        || lower.ends_with(r"\mpc-hc.exe")
-        || lower.ends_with("mpc-hc64")
-        || lower.ends_with("mpc-hc")
-    {
-        return Some("mpc-hc");
-    }
-    if lower.contains("potplayer") {
-        return Some("potplayer");
-    }
-    if lower.ends_with("/smplayer") || lower.ends_with(r"\smplayer.exe") {
-        return Some("smplayer");
-    }
-    if lower.ends_with("mpv.exe") || lower.ends_with("/mpv") {
-        return Some("mpv");
-    }
-    None
+    let file_name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    let name = file_name.strip_suffix(".exe").unwrap_or(file_name);
+    Some(match name {
+        "mpv" => "mpv",
+        "vlc" => "vlc",
+        "iina" | "iina-cli" => "iina",
+        "celluloid" => "celluloid",
+        "mpc-hc" | "mpc-hc64" => "mpc-hc",
+        "mpc-be" | "mpc-be64" => "mpc-be",
+        "smplayer" => "smplayer",
+        _ if matches!(
+            file_name,
+            "potplayer.exe" | "potplayer64.exe" | "potplayermini.exe" | "potplayermini64.exe"
+        ) =>
+        {
+            "potplayer"
+        }
+        _ => return None,
+    })
 }
 
 fn spawn_vlc_at(
@@ -2166,39 +2278,64 @@ fn spawn_celluloid_at(
     })
 }
 
-fn spawn_mpc_hc_at(
+/// The resume point, when there is one to pass on.
+fn resume_from(start_seconds: Option<u64>) -> Option<u64> {
+    start_seconds.filter(|&s| s > 0)
+}
+
+/// MPC-HC and MPC-BE both take `/start <milliseconds>`.
+fn mpc_command(bin_path: &str, start_seconds: Option<u64>, legacy_url: &str) -> Command {
+    let mut cmd = Command::new(bin_path);
+    cmd.arg(legacy_url);
+    if let Some(sec) = resume_from(start_seconds) {
+        cmd.arg("/start");
+        cmd.arg((sec * 1000).to_string());
+    }
+    cmd
+}
+
+fn spawn_mpc_at(
+    flavor: MpcFlavor,
     bin_path: &str,
     start_seconds: Option<u64>,
     legacy_url: &str,
 ) -> std::result::Result<ExternalPlayerLaunch, String> {
-    let web_cfg = read_mpc_hc_web_config(bin_path);
-    let mut cmd = Command::new(bin_path);
-    cmd.arg(legacy_url);
-    if let Some(sec) = start_seconds
-        && sec > 0
-    {
-        cmd.arg("/start");
-        cmd.arg((sec * 1000).to_string());
-    }
-    let child = cmd
+    let web_cfg = read_mpc_hc_web_config(flavor, bin_path);
+    let child = mpc_command(bin_path, start_seconds, legacy_url)
         .spawn()
-        .map_err(|e| format!("Failed launching MPC-HC: {:#}", e))?;
-    let notice = if web_cfg.enabled != Some(true) {
-        Some(
-            "MPC-HC Web Interface is disabled; enable View -> Options -> Web Interface to sync progress."
-                .to_string(),
+        .map_err(|e| format!("Failed launching {}: {:#}", flavor.name(), e))?;
+    let notice = (web_cfg.enabled != Some(true)).then(|| {
+        format!(
+            "{} Web Interface is disabled; enable View -> Options -> Web Interface, then play again to sync progress.",
+            flavor.name()
         )
-    } else {
-        None
-    };
+    });
+    // With the Web Interface known to be off, whatever answers on the port is another player.
+    let monitor = (web_cfg.enabled != Some(false))
+        .then_some(ExternalPlayerMonitor::MpcHcHttp { port: web_cfg.port });
     Ok(ExternalPlayerLaunch {
-        player_id: "mpc-hc".to_string(),
-        message: format!("MPC-HC launched via {}", bin_path),
+        player_id: flavor.player_id().to_string(),
+        message: format!("{} launched via {}", flavor.name(), bin_path),
         child: Some(child),
-        monitor: Some(ExternalPlayerMonitor::MpcHcHttp { port: web_cfg.port }),
+        monitor,
         start_seconds: start_seconds.unwrap_or(0),
         notice,
     })
+}
+
+/// PotPlayer takes `/seek=` after the file, as hh:mm:ss.
+fn potplayer_command(bin_path: &str, start_seconds: Option<u64>, legacy_url: &str) -> Command {
+    let mut cmd = Command::new(bin_path);
+    cmd.arg(legacy_url);
+    if let Some(sec) = resume_from(start_seconds) {
+        cmd.arg(format!(
+            "/seek={:02}:{:02}:{:02}",
+            sec / 3600,
+            sec / 60 % 60,
+            sec % 60
+        ));
+    }
+    cmd
 }
 
 fn spawn_potplayer_at(
@@ -2206,9 +2343,7 @@ fn spawn_potplayer_at(
     start_seconds: Option<u64>,
     legacy_url: &str,
 ) -> std::result::Result<ExternalPlayerLaunch, String> {
-    let mut cmd = Command::new(bin_path);
-    cmd.arg(legacy_url);
-    let child = cmd
+    let child = potplayer_command(bin_path, start_seconds, legacy_url)
         .spawn()
         .map_err(|e| format!("Failed launching PotPlayer: {:#}", e))?;
     Ok(ExternalPlayerLaunch {
@@ -2217,6 +2352,154 @@ fn spawn_potplayer_at(
         child: Some(child),
         monitor: Some(ExternalPlayerMonitor::PotPlayerWm),
         start_seconds: start_seconds.unwrap_or(0),
+        notice: None,
+    })
+}
+
+/// SMPlayer takes `-start <seconds>` (since 19.5) before the file.
+fn smplayer_command(bin_path: &str, start_seconds: Option<u64>, legacy_url: &str) -> Command {
+    let mut cmd = Command::new(bin_path);
+    if let Some(sec) = resume_from(start_seconds) {
+        cmd.arg("-start");
+        cmd.arg(sec.to_string());
+    }
+    cmd.arg(legacy_url);
+    cmd
+}
+
+fn spawn_smplayer_at(
+    bin_path: &str,
+    start_seconds: Option<u64>,
+    legacy_url: &str,
+) -> std::result::Result<ExternalPlayerLaunch, String> {
+    let child = smplayer_command(bin_path, start_seconds, legacy_url)
+        .spawn()
+        .map_err(|e| format!("Failed launching SMPlayer: {:#}", e))?;
+    // SMPlayer offers MPRIS2 on Linux; elsewhere there is nothing to follow.
+    let monitor = cfg!(target_os = "linux").then(|| ExternalPlayerMonitor::Mpris {
+        player_hint: "smplayer".to_string(),
+    });
+    Ok(ExternalPlayerLaunch {
+        player_id: "smplayer".to_string(),
+        message: format!("SMPlayer launched via {}", bin_path),
+        child: Some(child),
+        monitor,
+        start_seconds: start_seconds.unwrap_or(0),
+        notice: None,
+    })
+}
+
+/// Environment variables every custom executable CrustyFin doesn't recognise gets, so a script
+/// around any player can resume it and let CrustyFin follow it: the resume point in whole
+/// seconds (0 to start at the beginning), and the mpv IPC socket (a named pipe on Windows) that
+/// CrustyFin watches for the position.
+pub const CUSTOM_PLAYER_START_ENV: &str = "CRUSTYFIN_START_SECONDS";
+pub const CUSTOM_PLAYER_IPC_ENV: &str = "CRUSTYFIN_IPC_SERVER";
+
+/// Windows runs `.bat` and `.cmd` files through cmd.exe, and a script hands its arguments on as
+/// they were written (`%*`). A quote mark inside an argument is written `""` for cmd.exe, which
+/// mpv reads as the end of the argument, so the rest spills into the next options (a title with
+/// quote marks took the IPC path with it). Batch files therefore get no quote marks at all.
+fn is_batch_file(bin_path: &str) -> bool {
+    cfg!(target_os = "windows")
+        && Path::new(bin_path)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
+}
+
+/// The command for a custom executable CrustyFin doesn't recognise by name. If it takes mpv's
+/// options it gets the same ones as the MPV preset; otherwise only the stream's URL. Either way
+/// it is told the resume point and the IPC path in its environment, and the returned monitor
+/// watches that path.
+fn unrecognised_custom_command(
+    bin_path: &str,
+    takes_mpv_options: bool,
+    ipc_path: &str,
+    mpv: &MpvOptions<'_>,
+    legacy_url: &str,
+) -> std::result::Result<(Command, ExternalPlayerMonitor), String> {
+    // With mpv's options its subtitles can start loaded but hidden, as for the MPV preset; the
+    // URL alone loads none.
+    let (mut cmd, subtitle_hidden) = if takes_mpv_options && is_batch_file(bin_path) {
+        // Rust also refuses to start a batch file with a line break in an argument.
+        let title: String = mpv
+            .title
+            .chars()
+            .map(|c| match c {
+                '"' => '\'',
+                c if c.is_control() => ' ',
+                c => c,
+            })
+            .collect();
+        // Without the header, subtitle files from the same server need the sign-in too.
+        let subtitles: Vec<_> = mpv
+            .external_subtitles
+            .iter()
+            .map(|s| crate::backend::inbuilt_player::ExternalSubtitle {
+                url: signed_url_on_same_server(&s.url, mpv.stream_url, mpv.token),
+                ..s.clone()
+            })
+            .collect();
+        let quoteless = MpvOptions {
+            stream_url: legacy_url,
+            title: &title,
+            token: None,
+            external_subtitles: &subtitles,
+            ..*mpv
+        };
+        mpv_command(bin_path, ipc_path, &quoteless)?
+    } else if takes_mpv_options {
+        mpv_command(bin_path, ipc_path, mpv)?
+    } else {
+        let mut cmd = Command::new(bin_path);
+        cmd.arg(legacy_url);
+        (cmd, false)
+    };
+    cmd.env(
+        CUSTOM_PLAYER_START_ENV,
+        resume_from(mpv.start_seconds).unwrap_or(0).to_string(),
+    );
+    cmd.env(CUSTOM_PLAYER_IPC_ENV, ipc_path);
+    let monitor = ExternalPlayerMonitor::MpvIpc {
+        ipc_path: ipc_path.to_string(),
+        // On Linux a player that offers MPRIS2 itself can still be followed, found by the id of
+        // the process CrustyFin started. An empty hint matches no other player by name.
+        mpris_fallback_hint: Some(String::new()),
+        subtitle_hidden,
+    };
+    Ok((cmd, monitor))
+}
+
+/// `url` with the sign-in added when it goes to the same server as the stream.
+fn signed_url_on_same_server(url: &str, stream_url: &str, token: Option<&str>) -> String {
+    match (url::Url::parse(url), url::Url::parse(stream_url)) {
+        (Ok(u), Ok(stream)) if u.origin() == stream.origin() => legacy_url_for_player(&u, token),
+        _ => url.to_string(),
+    }
+}
+
+fn spawn_unrecognised_custom_at(
+    bin_path: &str,
+    takes_mpv_options: bool,
+    mpv: &MpvOptions<'_>,
+    legacy_url: &str,
+) -> std::result::Result<ExternalPlayerLaunch, String> {
+    let ipc_path = next_mpv_ipc_path("custom");
+    let (mut cmd, monitor) =
+        unrecognised_custom_command(bin_path, takes_mpv_options, &ipc_path, mpv, legacy_url)?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed launching {}: {:#}", bin_path, e))?;
+    Ok(ExternalPlayerLaunch {
+        player_id: "custom".to_string(),
+        message: format!(
+            "{} launched ({})",
+            bin_path,
+            if takes_mpv_options { "mpv options" } else { "URL only" }
+        ),
+        child: Some(child),
+        monitor: Some(monitor),
+        start_seconds: mpv.start_seconds.unwrap_or(0),
         notice: None,
     })
 }
@@ -2243,23 +2526,25 @@ fn spawn_player_by_id(
     match player_id {
         "mpv" => spawn_mpv_at(
             player_path,
-            safe_url,
-            title,
-            start_seconds,
-            Some(&settings.hwdec),
-            token,
-            audio_id,
-            subtitle_id,
-            subtitle_hidden,
-            audio_lang,
-            subtitle_lang,
-            Some(&settings.cache_size),
-            Some(settings.audio_passthrough),
-            external_subtitles,
+            &MpvOptions::new(
+                settings,
+                safe_url,
+                title,
+                start_seconds,
+                token,
+                audio_id,
+                subtitle_id,
+                subtitle_hidden,
+                audio_lang,
+                subtitle_lang,
+                external_subtitles,
+            ),
         ),
         "vlc" => spawn_vlc_at(player_path, title, start_seconds, legacy_url),
-        "mpc-hc" => spawn_mpc_hc_at(player_path, start_seconds, legacy_url),
+        "mpc-hc" => spawn_mpc_at(MpcFlavor::Hc, player_path, start_seconds, legacy_url),
+        "mpc-be" => spawn_mpc_at(MpcFlavor::Be, player_path, start_seconds, legacy_url),
         "potplayer" => spawn_potplayer_at(player_path, start_seconds, legacy_url),
+        "smplayer" => spawn_smplayer_at(player_path, start_seconds, legacy_url),
         "iina" => spawn_iina_at(player_path, start_seconds, legacy_url),
         "celluloid" => spawn_celluloid_at(player_path, start_seconds, legacy_url),
         "quicktime" => {
@@ -2276,27 +2561,8 @@ fn spawn_player_by_id(
                 notice: None,
             })
         }
-        _ => {
-            let child = Command::new(player_path)
-                .arg(legacy_url)
-                .spawn()
-                .map_err(|e| format!("Failed launching {}: {:#}", player_name, e))?;
-            let monitor = if cfg!(target_os = "linux") {
-                Some(ExternalPlayerMonitor::Mpris {
-                    player_hint: player_id.to_string(),
-                })
-            } else {
-                None
-            };
-            Ok(ExternalPlayerLaunch {
-                player_id: player_id.to_string(),
-                message: format!("{} launched", player_name),
-                child: Some(child),
-                monitor,
-                start_seconds: base_start,
-                notice: None,
-            })
-        }
+        // Detection and name recognition only give the ids above.
+        _ => Err(format!("{} isn't a player CrustyFin can start", player_name)),
     }
 }
 
@@ -2337,11 +2603,29 @@ pub fn spawn_external_player(
                 clean
             ));
         }
-        let inferred_id = infer_player_id_from_path(clean).unwrap_or("custom");
-        let name = if inferred_id == "custom" { clean } else { inferred_id };
+        let Some(inferred_id) = infer_player_id_from_path(clean) else {
+            return spawn_unrecognised_custom_at(
+                clean,
+                settings.custom_player_takes_mpv_options,
+                &MpvOptions::new(
+                    settings,
+                    safe_url,
+                    title,
+                    start_seconds,
+                    token,
+                    audio_id,
+                    subtitle_id,
+                    subtitle_hidden,
+                    audio_lang,
+                    subtitle_lang,
+                    external_subtitles,
+                ),
+                &legacy_url,
+            );
+        };
         return spawn_player_by_id(
             inferred_id,
-            name,
+            inferred_id,
             clean,
             settings,
             safe_url,
@@ -2371,7 +2655,7 @@ pub fn spawn_external_player(
 
     let Some(player) = chosen else {
         return Err(
-            "No system media player found (checked MPV, VLC, MPC-HC, PotPlayer, IINA). Install MPV/VLC or switch to Inbuilt Player in Settings.".to_string()
+            "No system media player found (checked MPV, VLC, MPC-HC, MPC-BE, PotPlayer, SMPlayer, Celluloid, IINA). Install MPV/VLC or switch to Inbuilt Player in Settings.".to_string()
         );
     };
 
@@ -2394,23 +2678,105 @@ pub fn spawn_external_player(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What the MPV preset passes to mpv besides the executable and its IPC path. A custom
+/// executable that takes mpv's options gets the same.
+#[derive(Clone, Copy)]
+struct MpvOptions<'a> {
+    stream_url: &'a str,
+    title: &'a str,
+    start_seconds: Option<u64>,
+    hwdec: Option<&'a str>,
+    token: Option<&'a str>,
+    audio_id: Option<&'a str>,
+    subtitle_id: Option<&'a str>,
+    /// Load the subtitle track without showing it, as [`mpv_track_args`] says.
+    subtitle_hidden: bool,
+    audio_lang: Option<&'a str>,
+    subtitle_lang: Option<&'a str>,
+    cache_size: Option<&'a str>,
+    passthrough: Option<bool>,
+    external_subtitles: &'a [crate::backend::inbuilt_player::ExternalSubtitle],
+}
+
+impl<'a> MpvOptions<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        settings: &'a MpvEngineSettings,
+        stream_url: &'a str,
+        title: &'a str,
+        start_seconds: Option<u64>,
+        token: Option<&'a str>,
+        audio_id: Option<&'a str>,
+        subtitle_id: Option<&'a str>,
+        subtitle_hidden: bool,
+        audio_lang: Option<&'a str>,
+        subtitle_lang: Option<&'a str>,
+        external_subtitles: &'a [crate::backend::inbuilt_player::ExternalSubtitle],
+    ) -> Self {
+        Self {
+            stream_url,
+            title,
+            start_seconds,
+            hwdec: Some(&settings.hwdec),
+            token,
+            audio_id,
+            subtitle_id,
+            subtitle_hidden,
+            audio_lang,
+            subtitle_lang,
+            cache_size: Some(&settings.cache_size),
+            passthrough: Some(settings.audio_passthrough),
+            external_subtitles,
+        }
+    }
+}
+
 fn spawn_mpv_at(
     mpv_path: &str,
-    stream_url: &str,
-    title: &str,
-    start_seconds: Option<u64>,
-    hwdec: Option<&str>,
-    token: Option<&str>,
-    audio_id: Option<&str>,
-    subtitle_id: Option<&str>,
-    subtitle_hidden: bool,
-    audio_lang: Option<&str>,
-    subtitle_lang: Option<&str>,
-    cache_size: Option<&str>,
-    passthrough: Option<bool>,
-    external_subtitles: &[crate::backend::inbuilt_player::ExternalSubtitle],
+    opts: &MpvOptions<'_>,
 ) -> std::result::Result<ExternalPlayerLaunch, String> {
+    let ipc_path = next_mpv_ipc_path("mpv");
+    let (mut cmd, subtitle_hidden) = mpv_command(mpv_path, &ipc_path, opts)?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn MPV: {:#}", e))?;
+
+    Ok(ExternalPlayerLaunch {
+        player_id: "mpv".to_string(),
+        message: format!("MPV spawned successfully using {}", mpv_path),
+        child: Some(child),
+        monitor: Some(ExternalPlayerMonitor::MpvIpc {
+            ipc_path,
+            mpris_fallback_hint: None,
+            subtitle_hidden,
+        }),
+        start_seconds: opts.start_seconds.unwrap_or(0),
+        notice: None,
+    })
+}
+
+/// mpv's command line for a stream, with its JSON IPC server at `ipc_path`, and whether its
+/// subtitles start loaded but hidden (for [`HiddenSubtitleWatch`]).
+fn mpv_command(
+    mpv_path: &str,
+    ipc_path: &str,
+    opts: &MpvOptions<'_>,
+) -> std::result::Result<(Command, bool), String> {
+    let MpvOptions {
+        stream_url,
+        title,
+        start_seconds,
+        hwdec,
+        token,
+        audio_id,
+        subtitle_id,
+        subtitle_hidden,
+        audio_lang,
+        subtitle_lang,
+        cache_size,
+        passthrough,
+        external_subtitles,
+    } = *opts;
     let parsed_url = url::Url::parse(stream_url.trim())
         .map_err(|_| "Invalid playback stream URL".to_string())?;
     if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
@@ -2422,8 +2788,6 @@ fn spawn_mpv_at(
     } else {
         parsed_url.to_string()
     };
-
-    let ipc_path = next_mpv_ipc_path("mpv");
 
     let mut cmd = Command::new(mpv_path);
     cmd.arg(format!("--title=CrustyFin - {}", title));
@@ -2468,23 +2832,7 @@ fn spawn_mpv_at(
 
     cmd.arg("--");
     cmd.arg(&safe_stream_url);
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn MPV: {:#}", e))?;
-
-    Ok(ExternalPlayerLaunch {
-        player_id: "mpv".to_string(),
-        message: format!("MPV spawned successfully using {}", mpv_path),
-        child: Some(child),
-        monitor: Some(ExternalPlayerMonitor::MpvIpc {
-            ipc_path,
-            mpris_fallback_hint: None,
-            subtitle_hidden,
-        }),
-        start_seconds: start_seconds.unwrap_or(0),
-        notice: None,
-    })
+    Ok((cmd, subtitle_hidden))
 }
 
 /// mpv's options for which audio and subtitle tracks play. With `subtitle_hidden`, the subtitle
@@ -2944,7 +3292,7 @@ mod tests {
         assert!(parse_mpc_hc_variables_html(stopped_html).unwrap().stopped);
 
         let ini = "[Settings]\nEnableWebServer=1\nWebServerPort=14580\n";
-        let cfg = parse_mpc_hc_ini_str(ini);
+        let cfg = parse_mpc_ini_str(MpcFlavor::Hc, ini);
         assert_eq!(cfg.enabled, Some(true));
         assert_eq!(cfg.port, 14580);
 
@@ -2965,7 +3313,437 @@ mod tests {
         assert_eq!(infer_player_id_from_path("/usr/bin/celluloid"), Some("celluloid"));
         assert_eq!(infer_player_id_from_path(r"C:\Program Files\MPC-HC\mpc-hc64.exe"), Some("mpc-hc"));
         assert_eq!(infer_player_id_from_path(r"C:\Program Files\DAUM\PotPlayer\PotPlayerMini64.exe"), Some("potplayer"));
+        assert_eq!(infer_player_id_from_path(r"C:\Program Files\MPC-BE\mpc-be64.exe"), Some("mpc-be"));
+        assert_eq!(infer_player_id_from_path(r"C:\Program Files (x86)\MPC-BE\mpc-be.exe"), Some("mpc-be"));
+        assert_eq!(infer_player_id_from_path("/usr/bin/smplayer"), Some("smplayer"));
+        assert_eq!(infer_player_id_from_path("C:/Program Files/MPC-BE/mpc-be64.exe"), Some("mpc-be"));
         assert_eq!(infer_player_id_from_path("/usr/bin/custom-player"), None);
+        assert_eq!(infer_player_id_from_path("/home/me/bin/play-with-mpv.sh"), None);
+        // Only the file's own name counts.
+        assert_eq!(infer_player_id_from_path(r"C:\Tools\PotPlayer\play-mpv.cmd"), None);
+        assert_eq!(infer_player_id_from_path("/home/me/bin/test-mpc-be"), None);
+        assert_eq!(infer_player_id_from_path(r"C:\Tools\my-mpv.exe"), None);
+        assert_eq!(infer_player_id_from_path(r"C:\Tools\PotPlayerResume.bat"), None);
+        assert_eq!(infer_player_id_from_path(r"C:\Program Files\DAUM\PotPlayer\PotPlayer64.exe"), Some("potplayer"));
+
+        assert_eq!(recognised_player_name(r#""C:\Program Files\VideoLAN\VLC\vlc.exe""#), Some("VLC"));
+        assert_eq!(recognised_player_name(r"C:\Program Files\MPC-BE\mpc-be64.exe"), Some("MPC-BE"));
+        assert_eq!(recognised_player_name("/usr/bin/mpv"), Some("MPV"));
+        assert_eq!(recognised_player_name("/home/me/bin/play-with-mpv.sh"), None);
+        assert_eq!(recognised_player_name(""), None);
+    }
+
+    fn args_of(cmd: &Command) -> Vec<String> {
+        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    fn env_of(cmd: &Command, name: &str) -> Option<String> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new(name))
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    fn engine_settings() -> MpvEngineSettings {
+        MpvEngineSettings {
+            hwdec: "auto-safe".to_string(),
+            cache_size: "512".to_string(),
+            playback_mode: crate::backend::models::PlaybackEngineMode::External,
+            external_player_id: "custom".to_string(),
+            custom_player_path: "/home/me/bin/play-with-mpv.sh".to_string(),
+            custom_player_takes_mpv_options: true,
+            ..MpvEngineSettings::default()
+        }
+    }
+
+    const STREAM: &str = "http://192.168.10.50:8096/Videos/abc/stream?Static=true&MediaSourceId=abc";
+
+    #[test]
+    fn a_custom_executable_that_takes_mpv_options_resumes_and_is_followed_like_mpv() {
+        let settings = engine_settings();
+        let opts = MpvOptions::new(
+            &settings,
+            STREAM,
+            "Film",
+            Some(1432),
+            Some("tok123"),
+            Some("2"),
+            Some("3"),
+            // Subtitles set to Off: loaded but hidden, as for the MPV preset.
+            true,
+            Some("eng"),
+            Some("fre"),
+            &[],
+        );
+        let (cmd, monitor) = unrecognised_custom_command(
+            "/home/me/bin/play-with-mpv.sh",
+            true,
+            "/tmp/crustyfin-custom-1-1.sock",
+            &opts,
+            "http://legacy",
+        )
+        .unwrap();
+        assert_eq!(cmd.get_program(), "/home/me/bin/play-with-mpv.sh");
+        let args = args_of(&cmd);
+        for expected in [
+            "--title=CrustyFin - Film",
+            "--input-ipc-server=/tmp/crustyfin-custom-1-1.sock",
+            "--start=1432",
+            "--aid=2",
+            "--sid=3",
+            "--sub-visibility=no",
+            "--alang=eng",
+            "--slang=fre",
+            "--ytdl=no",
+            "--demuxer-max-bytes=512M",
+            r#"--http-header-fields=Authorization: MediaBrowser Token="tok123""#,
+        ] {
+            assert!(args.iter().any(|a| a == expected), "missing {expected} in {args:?}");
+        }
+        // The stream comes last, after `--`, with the token in the header instead of the URL.
+        assert_eq!(args[args.len() - 2], "--");
+        assert_eq!(args[args.len() - 1], STREAM);
+        assert_eq!(env_of(&cmd, CUSTOM_PLAYER_START_ENV).as_deref(), Some("1432"));
+        assert_eq!(
+            env_of(&cmd, CUSTOM_PLAYER_IPC_ENV).as_deref(),
+            Some("/tmp/crustyfin-custom-1-1.sock")
+        );
+        assert_eq!(
+            monitor,
+            ExternalPlayerMonitor::MpvIpc {
+                ipc_path: "/tmp/crustyfin-custom-1-1.sock".to_string(),
+                mpris_fallback_hint: Some(String::new()),
+                subtitle_hidden: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_batch_file_that_takes_mpv_options_gets_no_quote_marks() {
+        let settings = engine_settings();
+        let legacy = format!("{STREAM}&ApiKey=tok123");
+        let sub = |url: &str| crate::backend::inbuilt_player::ExternalSubtitle {
+            url: url.to_string(),
+            title: "English".to_string(),
+            lang: None,
+            mpv_track_id: 2,
+            select: false,
+        };
+        let subs = [
+            sub("http://192.168.10.50:8096/Videos/abc/abc/Subtitles/3/Stream.srt"),
+            sub("https://subs.example.org/film.srt"),
+        ];
+        let opts = MpvOptions::new(
+            &settings, STREAM, "Film & \"Friends\" 100%\r\nPart 2", Some(42), Some("tok123"), None,
+            None, false, None, None, &subs,
+        );
+        for script in [r"C:\Tools\play.bat", r"C:\Tools\PLAY.CMD"] {
+            let (cmd, _) =
+                unrecognised_custom_command(script, true, r"\\.\pipe\x", &opts, &legacy).unwrap();
+            let args = args_of(&cmd);
+            assert!(args.iter().any(|a| a == "--start=42"));
+            if cfg!(target_os = "windows") {
+                assert!(args.iter().all(|a| !a.contains('"')), "quote mark in {args:?}");
+                // A line break would stop the batch file from starting at all.
+                assert!(args.iter().any(|a| a == "--title=CrustyFin - Film & 'Friends' 100%  Part 2"));
+                assert_eq!(args.last(), Some(&legacy), "the sign-in goes in the URL");
+                // So do subtitle files from the same server, and only those.
+                assert!(args.iter().any(|a| a
+                    == "--sub-files-append=http://192.168.10.50:8096/Videos/abc/abc/Subtitles/3/Stream.srt?ApiKey=tok123"));
+                assert!(args.iter().any(|a| a == "--sub-files-append=https://subs.example.org/film.srt"));
+            } else {
+                // Elsewhere a script gets its arguments as they are.
+                assert!(args.iter().any(|a| a.starts_with(r#"--title=CrustyFin - Film & "Friends""#)));
+                assert!(args.iter().any(|a| a.starts_with("--http-header-fields=")));
+            }
+        }
+        // An executable is quoted the usual way and keeps the header.
+        let (cmd, _) =
+            unrecognised_custom_command(r"C:\Tools\mpvnet.exe", true, r"\\.\pipe\x", &opts, &legacy).unwrap();
+        assert!(args_of(&cmd).iter().any(|a| a.starts_with("--http-header-fields=")));
+        assert_eq!(args_of(&cmd).last().map(String::as_str), Some(STREAM));
+    }
+
+    #[test]
+    fn any_other_custom_executable_gets_only_the_url_and_the_resume_point_in_its_environment() {
+        let settings = MpvEngineSettings {
+            custom_player_takes_mpv_options: false,
+            ..engine_settings()
+        };
+        let legacy = format!("{STREAM}&ApiKey=tok123");
+        for (start, env_start) in [(Some(5025), "5025"), (Some(0), "0"), (None, "0")] {
+            let opts = MpvOptions::new(
+                &settings, STREAM, "Film", start, Some("tok123"), None, Some("3"), true, None, None,
+                &[],
+            );
+            let (cmd, monitor) = unrecognised_custom_command(
+                r"C:\Tools\player.cmd",
+                false,
+                r"\\.\pipe\crustyfin-custom-1-2",
+                &opts,
+                &legacy,
+            )
+            .unwrap();
+            assert_eq!(args_of(&cmd), vec![legacy.clone()]);
+            assert_eq!(env_of(&cmd, CUSTOM_PLAYER_START_ENV).as_deref(), Some(env_start));
+            assert_eq!(
+                env_of(&cmd, CUSTOM_PLAYER_IPC_ENV).as_deref(),
+                Some(r"\\.\pipe\crustyfin-custom-1-2")
+            );
+            // A script that hands the path to mpv is followed; anything else isn't, harmlessly.
+            // The URL alone loads no subtitles, so none are waiting hidden.
+            assert!(matches!(
+                monitor,
+                ExternalPlayerMonitor::MpvIpc { ref ipc_path, subtitle_hidden: false, .. }
+                    if ipc_path == r"\\.\pipe\crustyfin-custom-1-2"
+            ));
+        }
+    }
+
+    #[test]
+    fn potplayer_smplayer_and_mpc_players_are_told_where_to_resume() {
+        let url = "http://h/stream?ApiKey=t";
+        assert_eq!(
+            args_of(&potplayer_command("PotPlayerMini64.exe", Some(5025), url)),
+            vec![url.to_string(), "/seek=01:23:45".to_string()]
+        );
+        assert_eq!(
+            args_of(&potplayer_command("PotPlayerMini64.exe", Some(59), url)),
+            vec![url.to_string(), "/seek=00:00:59".to_string()]
+        );
+        assert_eq!(
+            args_of(&smplayer_command("smplayer", Some(95), url)),
+            vec!["-start".to_string(), "95".to_string(), url.to_string()]
+        );
+        assert_eq!(
+            args_of(&mpc_command("mpc-be64.exe", Some(95), url)),
+            vec![url.to_string(), "/start".to_string(), "95000".to_string()]
+        );
+        for start in [None, Some(0)] {
+            assert_eq!(args_of(&potplayer_command("p", start, url)), vec![url.to_string()]);
+            assert_eq!(args_of(&smplayer_command("s", start, url)), vec![url.to_string()]);
+            assert_eq!(args_of(&mpc_command("m", start, url)), vec![url.to_string()]);
+        }
+    }
+
+    /// Runs a real wrapper script around mpv through `spawn_external_player`, both ways the
+    /// custom setting can be. Only with `CRUSTYFIN_TEST_MPV` set to an mpv binary, since it starts
+    /// mpv (without a window). On Windows the wrapper is a `.bat`, whose arguments go through
+    /// cmd.exe, so it gets no quote marks: the sign-in goes in the URL and the title's quote
+    /// marks become apostrophes. Elsewhere the sign-in header must reach the server whole.
+    #[test]
+    fn live_custom_wrapper_script_resumes_and_is_followed() {
+        let Some(mpv) = std::env::var_os("CRUSTYFIN_TEST_MPV") else {
+            eprintln!("skipped: set CRUSTYFIN_TEST_MPV to an mpv binary to run this test");
+            return;
+        };
+        let mpv = mpv.to_string_lossy().into_owned();
+        let dir = std::env::temp_dir().join(format!("crustyfin-wrapper-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        /// Ends the wrapper and the mpv it started, even when an assertion fails first.
+        struct EndPlayer(std::process::Child, String);
+        impl Drop for EndPlayer {
+            fn drop(&mut self) {
+                let _ = mpv_ipc_get(&self.1, "quit");
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                #[cfg(target_os = "windows")]
+                {
+                    // The child is cmd.exe; mpv is its child.
+                    let _ = Command::new("taskkill")
+                        .args(["/T", "/F", "/PID", &self.0.id().to_string()])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                #[cfg(not(target_os = "windows"))]
+                let _ = std::fs::remove_file(&self.1);
+            }
+        }
+
+        for takes_mpv_options in [true, false] {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let server = std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                let mut conn = loop {
+                    match listener.accept() {
+                        Ok((conn, _)) => break conn,
+                        Err(_) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        Err(_) => return String::new(),
+                    }
+                };
+                conn.set_nonblocking(false).unwrap();
+                conn.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut buf) {
+                        Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let _ = conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                String::from_utf8_lossy(&req).into_owned()
+            });
+
+            // Without mpv options, the script hands mpv the IPC path and the start itself.
+            let common = "--no-config --idle=yes --vo=null --ao=null --really-quiet";
+            #[cfg(target_os = "windows")]
+            let wrapper = {
+                let extra = if takes_mpv_options {
+                    ""
+                } else {
+                    " --input-ipc-server=%CRUSTYFIN_IPC_SERVER% --start=%CRUSTYFIN_START_SECONDS%"
+                };
+                let path = dir.join(format!("play {takes_mpv_options}.bat"));
+                std::fs::write(&path, format!("@echo off\r\n\"{mpv}\" {common}{extra} %*\r\n")).unwrap();
+                path
+            };
+            #[cfg(not(target_os = "windows"))]
+            let wrapper = {
+                use std::os::unix::fs::PermissionsExt;
+                let extra = if takes_mpv_options {
+                    ""
+                } else {
+                    r#" --input-ipc-server="$CRUSTYFIN_IPC_SERVER" --start="$CRUSTYFIN_START_SECONDS""#
+                };
+                let path = dir.join(format!("play {takes_mpv_options}.sh"));
+                std::fs::write(&path, format!("#!/bin/sh\nexec \"{mpv}\" {common}{extra} \"$@\"\n")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path
+            };
+
+            let settings = MpvEngineSettings {
+                custom_player_path: wrapper.to_string_lossy().into_owned(),
+                custom_player_takes_mpv_options: takes_mpv_options,
+                ..engine_settings()
+            };
+            let stream = format!("http://127.0.0.1:{port}/Videos/abc/stream?Static=true&MediaSourceId=abc");
+            // Quote marks broke a batch file's options, and a line break stopped it starting.
+            let title = "Film & \"Friends\" 100%\nPart 2";
+            let mut launch = spawn_external_player(
+                &settings, &stream, title, Some(42), Some("tok123"), None, None, false, None, None,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(launch.player_id, "custom");
+            assert_eq!(launch.start_seconds, 42);
+            let Some(ExternalPlayerMonitor::MpvIpc { ipc_path, .. }) = launch.monitor.clone() else {
+                panic!("custom executables are watched over mpv IPC");
+            };
+            let _end = EndPlayer(launch.child.take().unwrap(), ipc_path.clone());
+
+            // The IPC path reached mpv: through mpv's options, or through the environment.
+            let mut state = None;
+            for _ in 0..80 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if let Ok(s) = query_mpv_ipc_state(&ipc_path) {
+                    state = Some(s);
+                    break;
+                }
+            }
+            assert!(state.is_some(), "mpv never answered on {ipc_path}");
+            assert_eq!(mpv_ipc_get(&ipc_path, "options/start").as_deref(), Some("\"42\""));
+
+            let request = server.join().unwrap();
+            let lower = request.to_ascii_lowercase();
+            if !takes_mpv_options || cfg!(target_os = "windows") {
+                // The URL alone, or a batch file, which gets no quote marks: the token is in the URL.
+                assert!(lower.contains("apikey=tok123"), "no token in the URL: {request}");
+            } else {
+                assert!(
+                    lower.contains("authorization: mediabrowser token=\"tok123\""),
+                    "header missing or mangled: {request}"
+                );
+                assert!(!lower.contains("apikey="), "token left in the URL: {request}");
+            }
+            if takes_mpv_options {
+                let expected = if cfg!(target_os = "windows") {
+                    "CrustyFin - Film & 'Friends' 100% Part 2"
+                } else {
+                    "CrustyFin - Film & \"Friends\" 100%\nPart 2"
+                };
+                let got = mpv_ipc_get(&ipc_path, "options/title")
+                    .and_then(|json| serde_json::from_str::<String>(&json).ok());
+                assert_eq!(got.as_deref(), Some(expected));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sends one mpv IPC command (`quit`) or reads one property, returning its JSON value.
+    fn mpv_ipc_get(ipc_path: &str, what: &str) -> Option<String> {
+        use std::io::{BufRead, Write};
+        let command = if what == "quit" {
+            r#"{"command":["quit"],"request_id":9}"#.to_string()
+        } else {
+            format!(r#"{{"command":["get_property","{what}"],"request_id":9}}"#)
+        };
+        #[cfg(target_os = "windows")]
+        let (mut writer, reader) = {
+            let pipe = std::fs::OpenOptions::new().read(true).write(true).open(ipc_path).ok()?;
+            (pipe.try_clone().ok()?, pipe)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (mut writer, reader) = {
+            let s = std::os::unix::net::UnixStream::connect(ipc_path).ok()?;
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            (s.try_clone().ok()?, s)
+        };
+        writer.write_all(format!("{command}\n").as_bytes()).ok()?;
+        let mut lines = std::io::BufReader::new(reader).lines();
+        for _ in 0..32 {
+            let line = lines.next()?.ok()?;
+            let v: serde_json::Value = serde_json::from_str(&line).ok()?;
+            if v.get("request_id").and_then(|r| r.as_u64()) == Some(9) {
+                return v.get("data").map(|d| d.to_string());
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn reads_mpc_be_web_interface_settings_from_its_own_section() {
+        let ini = "[Settings]\nWebServerPort=1\n[WebServer]\nEnableWebServer=1\nPort=14000\n";
+        let cfg = parse_mpc_ini_str(MpcFlavor::Be, ini);
+        assert_eq!(cfg.enabled, Some(true));
+        assert_eq!(cfg.port, 14000);
+        // MPC-HC's keys mean nothing to MPC-BE, and the other way round.
+        let hc_ini = "[Settings]\nEnableWebServer=1\nWebServerPort=14580\n";
+        assert_eq!(parse_mpc_ini_str(MpcFlavor::Be, hc_ini).enabled, None);
+        assert_eq!(parse_mpc_ini_str(MpcFlavor::Hc, ini).enabled, None);
+
+        let exe = PathBuf::from("players").join("mpc-be64.exe");
+        let candidates = mpc_ini_candidates(MpcFlavor::Be, &exe.to_string_lossy());
+        assert_eq!(candidates[0], PathBuf::from("players").join("mpc-be64.ini"));
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            assert_eq!(
+                candidates[1],
+                PathBuf::from(appdata).join("MPC-BE").join("mpc-be64.ini")
+            );
+        }
+
+        // Windows programs write ini files as UTF-16 or with a UTF-8 byte-order mark.
+        let dir = std::env::temp_dir().join(format!("crustyfin-ini-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let utf16 = dir.join("utf16.ini");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(ini.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&utf16, bytes).unwrap();
+        let utf8_bom = dir.join("utf8.ini");
+        std::fs::write(&utf8_bom, [&[0xEF, 0xBB, 0xBF][..], b"[WebServer]\nEnableWebServer=1\n"].concat())
+            .unwrap();
+        for path in [&utf16, &utf8_bom] {
+            let text = read_ini_text(path).unwrap();
+            assert_eq!(parse_mpc_ini_str(MpcFlavor::Be, &text).enabled, Some(true), "{path:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
