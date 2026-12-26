@@ -2,9 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
+use crustyfin_core::audio_ranker::normalize_language_code;
 use crustyfin_core::cues::Cue;
 use crustyfin_core::i18n::{tr, trf};
-use crustyfin_core::languages::{canonical_code, is_unknown, language_name};
+use crustyfin_core::languages::{is_unknown, language_name};
 use crustyfin_core::models::{
     AUDIO_LANGS, MediaItem, MediaStreamTrack, SUB_LANGS, SubtitleBgStyle, SubtitleColorPreset,
     SubtitleSizePreset, SubtitleStyleSettings, TrickplayInfo,
@@ -448,7 +449,7 @@ fn filled(text: &Option<String>) -> Option<String> {
 /// titles are often only "DD 5.1" or "Forced". `number` is the track's place in the list, from 1.
 /// It tells those apart that have neither, as in raw Blu-ray files.
 fn track_name(track: &MediaStreamTrack, number: usize) -> (String, String) {
-    let language = filled(&track.language).filter(|l| !is_unknown(&canonical_code(l)));
+    let language = filled(&track.language).filter(|l| !is_unknown(&normalize_language_code(l)));
     let title = filled(&track.title);
     // The server writes "Commentary - English - Dolby Digital - Stereo - Default".
     let known = filled(&track.display_title).unwrap_or_else(|| {

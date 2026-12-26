@@ -11,6 +11,9 @@ pub struct RankedAudioTrack {
     pub is_original: bool,
 }
 
+/// One spelling per language: Jellyfin reports ISO 639-2 codes, in either the B or T form, and
+/// sometimes two-letter ones. Each language comes back as the code a preference keeps; anything
+/// else comes back lower-cased.
 pub fn normalize_language_code(raw: &str) -> String {
     let lower = raw.trim().to_lowercase();
     match lower.as_str() {
@@ -23,22 +26,32 @@ pub fn normalize_language_code(raw: &str) -> String {
         "ko" | "kor" | "korean" => "kor".to_string(),
         "zh" | "zho" | "chi" | "chinese" => "chi".to_string(),
         "ru" | "rus" | "russian" => "rus".to_string(),
+        "uk" | "ukr" | "ukrainian" => "ukr".to_string(),
         "ml" | "mal" | "malayalam" => "mal".to_string(),
         "hi" | "hin" | "hindi" => "hin".to_string(),
         "ta" | "tam" | "tamil" => "tam".to_string(),
         "te" | "tel" | "telugu" => "tel".to_string(),
         "fa" | "fas" | "per" | "persian" => "per".to_string(),
         "ar" | "ara" | "arabic" => "ara".to_string(),
+        "pt" | "por" | "portuguese" => "por".to_string(),
+        "nl" | "nld" | "dut" | "dutch" => "dut".to_string(),
+        "sv" | "swe" | "swedish" => "swe".to_string(),
+        "no" | "nb" | "nn" | "nor" | "nob" | "nno" | "norwegian" => "nor".to_string(),
+        "da" | "dan" | "danish" => "dan".to_string(),
+        "fi" | "fin" | "finnish" => "fin".to_string(),
+        "pl" | "pol" | "polish" => "pol".to_string(),
+        "tr" | "tur" | "turkish" => "tur".to_string(),
+        "he" | "heb" | "hebrew" => "heb".to_string(),
+        "th" | "tha" | "thai" => "tha".to_string(),
+        "vi" | "vie" | "vietnamese" => "vie".to_string(),
+        "id" | "ind" | "indonesian" => "ind".to_string(),
+        "cs" | "ces" | "cze" | "czech" => "cze".to_string(),
+        "hu" | "hun" | "hungarian" => "hun".to_string(),
+        "el" | "ell" | "gre" | "greek" => "gre".to_string(),
+        "ro" | "ron" | "rum" | "romanian" => "rum".to_string(),
+        "ms" | "msa" | "may" | "malay" => "may".to_string(),
         _ => lower,
     }
-}
-
-pub fn detect_native_language_codes(item: &MediaItem) -> Vec<String> {
-    let mut codes = known_native_language_codes(item);
-    if codes.is_empty() {
-        codes.push("eng".to_string());
-    }
-    codes
 }
 
 /// The title's original languages as far as its countries and original title tell, or nothing
@@ -132,9 +145,9 @@ pub fn score_and_rank_audio_tracks(
     tracks: &[MediaStreamTrack],
     preferred_lang: &str,
 ) -> Vec<RankedAudioTrack> {
-    let native_codes = detect_native_language_codes(item);
     let pref_norm = normalize_language_code(preferred_lang);
-    let mut ranked: Vec<RankedAudioTrack> = tracks
+    // Each sound track with its language, and whether its title marks it as a dub or a commentary.
+    let audio: Vec<(&MediaStreamTrack, String, bool, bool)> = tracks
         .iter()
         .filter(|t| t.stream_type.eq_ignore_ascii_case("Audio"))
         .map(|track| {
@@ -149,11 +162,43 @@ pub fn score_and_rank_audio_tracks(
                 track.display_title.as_deref().unwrap_or("")
             );
             let title_l = title_text.to_lowercase();
-
-            let is_dub = is_dub_indicator(&title_text);
             let is_commentary = title_l.contains("commentary") || title_l.contains("description");
+            (track, track_lang, is_dub_indicator(&title_text), is_commentary)
+        })
+        .collect();
+
+    // A language was chosen, the file has none of it, and nothing tells the title's own language:
+    // the file's first default track wins, as in Jellyfin, unless it is marked as a dub or a
+    // commentary, and so do the other tracks in its language, so the best of them plays.
+    // Otherwise a title of unknown origin is taken to be in English.
+    let mut native_codes = known_native_language_codes(item);
+    let picks_a_language = !matches!(pref_norm.as_str(), "" | "original" | "auto" | "any");
+    let stand_in = if picks_a_language
+        && native_codes.is_empty()
+        && !audio.iter().any(|(_, lang, _, commentary)| !commentary && *lang == pref_norm)
+    {
+        audio
+            .iter()
+            .find(|(t, _, dub, commentary)| t.is_default.unwrap_or(false) && !dub && !commentary)
+            .map(|(t, lang, ..)| (t.index, lang.clone()))
+    } else {
+        None
+    };
+    if native_codes.is_empty() && stand_in.is_none() {
+        native_codes.push("eng".to_string());
+    }
+
+    let mut ranked: Vec<RankedAudioTrack> = audio
+        .into_iter()
+        .map(|(track, track_lang, is_dub, is_commentary)| {
             let is_native = !track_lang.is_empty() && native_codes.iter().any(|c| c == &track_lang);
             let is_original = is_native && !is_dub && !is_commentary;
+            let stands_in = !is_dub
+                && !is_commentary
+                && stand_in.as_ref().is_some_and(|(index, lang)| {
+                    *index == track.index
+                        || (*lang == track_lang && !crate::languages::is_unknown(lang))
+                });
 
             let mut score = 0;
             let mut reasons = Vec::new();
@@ -185,6 +230,9 @@ pub fn score_and_rank_audio_tracks(
             } else if is_original {
                 score += 900;
                 reasons.push("Original Audio");
+            } else if stands_in {
+                score += 900;
+                reasons.push("Default Track");
             }
 
             let channels = track.channels.unwrap_or(2);
@@ -244,12 +292,30 @@ pub fn get_mpv_audio_lang_arg(pref_lang: &str) -> &'static str {
         "kor" => "kor,ko,eng,en",
         "chi" => "chi,zho,zh,eng,en",
         "rus" => "rus,ru,eng,en",
+        "ukr" => "ukr,uk,eng,en",
         "mal" => "mal,ml,eng,en",
         "hin" => "hin,hi,eng,en",
         "tam" => "tam,ta,eng,en",
         "tel" => "tel,te,eng,en",
         "per" => "per,fas,fa,eng,en",
         "ara" => "ara,ar,eng,en",
+        "por" => "por,pt,eng,en",
+        "dut" => "dut,nld,nl,eng,en",
+        "swe" => "swe,sv,eng,en",
+        "nor" => "nor,nob,nno,no,nb,nn,eng,en",
+        "dan" => "dan,da,eng,en",
+        "fin" => "fin,fi,eng,en",
+        "pol" => "pol,pl,eng,en",
+        "tur" => "tur,tr,eng,en",
+        "heb" => "heb,he,eng,en",
+        "tha" => "tha,th,eng,en",
+        "vie" => "vie,vi,eng,en",
+        "ind" => "ind,id,eng,en",
+        "cze" => "cze,ces,cs,eng,en",
+        "hun" => "hun,hu,eng,en",
+        "gre" => "gre,ell,el,eng,en",
+        "rum" => "rum,ron,ro,eng,en",
+        "may" => "may,msa,ms,eng,en",
         _ => "",
     }
 }
@@ -455,6 +521,110 @@ mod tests {
             height: None,
             is_external: external,
         }
+    }
+
+    fn audio(index: i32, lang: &str, codec: &str, channels: i32, title: &str) -> MediaStreamTrack {
+        MediaStreamTrack {
+            stream_type: "Audio".into(),
+            codec: codec.into(),
+            title: Some(title.into()).filter(|t: &String| !t.is_empty()),
+            channels: Some(channels),
+            ..sub(index, Some(lang), false, false)
+        }
+    }
+
+    fn film(countries: &[&str]) -> MediaItem {
+        crate::normalizer::normalize_jellyfin_item(
+            &serde_json::json!({
+                "Id": "m1", "Name": "A Film", "Type": "Movie", "ProductionLocations": countries,
+            }),
+            "http://server",
+        )
+    }
+
+    #[test]
+    fn every_language_offered_is_one_the_ranker_knows() {
+        for &(code, name) in crate::models::AUDIO_LANGS.iter().filter(|(c, _)| *c != "original") {
+            assert_eq!(normalize_language_code(name), code, "{name} by name");
+            assert_eq!(crate::languages::language_name(code), name, "cards call {code} {name}");
+            assert!(!get_mpv_audio_lang_arg(code).is_empty(), "mpv has a fallback for {name}");
+        }
+        for &(code, name) in crate::models::SUB_LANGS {
+            assert_eq!(normalize_language_code(name), code, "{name} by name");
+            assert_eq!(crate::languages::language_name(code), name, "cards call {code} {name}");
+        }
+        // Both forms of a three-letter code, and the two-letter one.
+        for raw in ["nld", "dut", "nl"] {
+            assert_eq!(normalize_language_code(raw), "dut", "{raw}");
+        }
+        for raw in ["ces", "cze", "cs"] {
+            assert_eq!(normalize_language_code(raw), "cze", "{raw}");
+        }
+    }
+
+    #[test]
+    fn without_the_chosen_language_or_a_known_origin_the_default_track_plays() {
+        let unknown = film(&[]);
+        let default = |t: MediaStreamTrack| MediaStreamTrack { is_default: Some(true), ..t };
+        let tracks = vec![audio(1, "eng", "ac3", 6, ""), default(audio(2, "spa", "aac", 2, ""))];
+        assert_eq!(score_and_rank_audio_tracks(&unknown, &tracks, "ger")[0].track.index, 2);
+        // A commentary in the chosen language doesn't count as having it.
+        let mut with_commentary = tracks.clone();
+        with_commentary.push(audio(3, "ger", "aac", 2, "Commentary"));
+        assert_eq!(score_and_rank_audio_tracks(&unknown, &with_commentary, "ger")[0].track.index, 2);
+        // With several default tracks the first wins, and a better track in its language beats it.
+        let two = vec![default(audio(1, "eng", "aac", 2, "")), default(audio(2, "fre", "dts", 6, ""))];
+        assert_eq!(score_and_rank_audio_tracks(&unknown, &two, "ger")[0].track.index, 1);
+        let better = vec![audio(1, "eng", "truehd", 8, ""), default(audio(2, "eng", "ac3", 6, ""))];
+        assert_eq!(score_and_rank_audio_tracks(&unknown, &better, "ger")[0].track.index, 1);
+        // Not a default track marked as a dub: English is taken for the original then.
+        let dubbed = vec![audio(1, "eng", "ac3", 6, ""), default(audio(2, "spa", "aac", 2, "Dub"))];
+        assert_eq!(score_and_rank_audio_tracks(&unknown, &dubbed, "ger")[0].track.index, 1);
+        // Not when the countries tell the original language.
+        let american = film(&["United States of America"]);
+        assert_eq!(score_and_rank_audio_tracks(&american, &tracks, "ger")[0].track.index, 1);
+        // Nor with Original chosen.
+        assert_eq!(score_and_rank_audio_tracks(&unknown, &tracks, "original")[0].track.index, 1);
+    }
+
+    // The file from issue #21: an American film with a Ukrainian dub and English sound.
+    fn issue_21_tracks(lang: &str) -> Vec<MediaStreamTrack> {
+        vec![
+            audio(1, "eng", "truehd", 8, ""),
+            audio(2, lang, "eac3", 6, "DUB"),
+            audio(3, lang, "aac", 2, ""),
+            audio(4, "eng", "ac3", 6, ""),
+            sub(5, Some("eng"), false, false),
+            sub(6, Some(lang), true, false),
+            sub(7, Some(lang), false, false),
+            sub(8, Some(lang), false, false),
+            sub(9, Some(lang), false, false),
+        ]
+    }
+
+    #[test]
+    fn ukrainian_preferred_wins_over_the_original_english() {
+        let item = film(&["United States of America"]);
+        // Without a chosen track, mpv looks for both forms too.
+        assert_eq!(get_mpv_audio_lang_arg("ukr"), "ukr,uk,eng,en");
+        assert_eq!(crate::languages::language_name("uk"), "Ukrainian");
+        for lang in ["ukr", "uk"] {
+            let tracks = issue_21_tracks(lang);
+            let ranked = score_and_rank_audio_tracks(&item, &tracks, "ukr");
+            assert_eq!(ranked[0].track.index, 2, "the 5.1 dub, for tracks tagged {lang:?}");
+            assert_eq!(ranked[1].track.index, 3);
+            assert_eq!(
+                select_preferred_subtitle_track(&tracks, "always", "ukr", Some(lang)),
+                Some(7),
+                "the first full Ukrainian subtitle, for tracks tagged {lang:?}"
+            );
+            assert_eq!(select_preferred_subtitle_track(&tracks, "forced", "ukr", Some(lang)), Some(6));
+            assert_eq!(select_hidden_subtitle_track(&tracks, "ukr"), Some(7));
+        }
+        // English still wins for someone who prefers it, or the original.
+        let tracks = issue_21_tracks("ukr");
+        assert_eq!(score_and_rank_audio_tracks(&item, &tracks, "eng")[0].track.index, 1);
+        assert_eq!(score_and_rank_audio_tracks(&item, &tracks, "original")[0].track.index, 1);
     }
 
     #[test]
