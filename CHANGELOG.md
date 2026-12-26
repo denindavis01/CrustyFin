@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **CrustyFin closed when a video was replaced from elsewhere** (desktop): in 1.0.0, sending a title from a phone with **Play on** while a video played in the built-in player closed the app. So did leaving the server with a video open, for example by switching profiles. ([#19](https://github.com/denindavis01/CrustyFin/issues/19))
+
 ## [1.0.0] - 2026-12-26
 
 ### Added
@@ -30,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Each frame was copied once more than needed on its way to the screen: 8 MB a frame at 1080p, 33 MB at 4K on Windows.
   - On Linux, the log no longer gets two lines for every frame.
   - On Linux, a frame's picture is freed only once the graphics card is done with it. It could be freed while still in use, also when the player closed.
-  - On Windows, when the player can't draw with Direct3D 11, the graphics card can still decode the video. Before, the processor always had to.
+  - On Windows, when the player can't draw with Direct3D 11 and **D3D11VA** is the chosen decoding, the graphics card still decodes the video. Before, the processor had to.
 - **Dubs saved as their own file play** (desktop): a sound track stored next to the video, such as a dub in an `.mka` file, could be picked on a film's page or by your preferred sound language, but the film then played with the first track inside the video, often English. Jellyfin streams such a file only on its own, so CrustyFin now asks for that stream, in the built-in player and in mpv as an external player, and the server stops it when you stop watching. Jellyfin does this only for accounts allowed to have videos converted. For other accounts, the best track inside the video plays and a message says why.
 - **Films with a dub in its own file start** (Android): for accounts the server doesn't allow to have videos converted, such a film stopped with "This device can't play this file". It now plays with the best sound track inside the video.
 
