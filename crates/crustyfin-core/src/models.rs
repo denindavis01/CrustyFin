@@ -1623,6 +1623,11 @@ pub struct MpvEngineSettings {
     pub external_player_id: String,
     #[serde(default)]
     pub custom_player_path: String,
+    /// The custom executable takes mpv's options (mpv itself, a player built on it, or a script
+    /// that passes them on), so it gets the same ones as the MPV preset and is followed over
+    /// mpv's IPC. Only for executables not recognised by name, which get their own options.
+    #[serde(default)]
+    pub custom_player_takes_mpv_options: bool,
 }
 
 impl Default for MpvEngineSettings {
@@ -1635,6 +1640,7 @@ impl Default for MpvEngineSettings {
             playback_mode: PlaybackEngineMode::Inbuilt,
             external_player_id: default_external_player_id(),
             custom_player_path: String::new(),
+            custom_player_takes_mpv_options: false,
         }
     }
 }
@@ -3307,6 +3313,7 @@ mod tests {
         assert_eq!(parsed.playback_mode, PlaybackEngineMode::Inbuilt);
         assert_eq!(parsed.external_player_id, "auto");
         assert!(parsed.custom_player_path.is_empty());
+        assert!(!parsed.custom_player_takes_mpv_options);
     }
 
     #[test]
