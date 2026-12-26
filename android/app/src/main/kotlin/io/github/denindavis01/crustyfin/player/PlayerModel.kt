@@ -246,6 +246,9 @@ class PlayerModel(
         duration = ready.playing.durationSecs.millis()
         toldSound = null
         tellSound()
+        if (ready.playing.withoutAudioFile) {
+            core.events.say(tr("The chosen sound track is a separate file the server won't stream to your account, so another one plays"), isError = true)
+        }
         if (ready.playing.withoutSubtitle) {
             core.events.say(tr("This device can't show these subtitles, and the server can't draw them"), isError = true)
         }

@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - On Linux, the log no longer gets two lines for every frame.
   - On Linux, a frame's picture is freed only once the graphics card is done with it. It could be freed while still in use, also when the player closed.
   - On Windows, when the player can't draw with Direct3D 11, the graphics card can still decode the video. Before, the processor always had to.
+- **Dubs saved as their own file play** (desktop): a sound track stored next to the video, such as a dub in an `.mka` file, could be picked on a film's page or by your preferred sound language, but the film then played with the first track inside the video, often English. Jellyfin streams such a file only on its own, so CrustyFin now asks for that stream, in the built-in player and in mpv as an external player, and the server stops it when you stop watching. Jellyfin does this only for accounts allowed to have videos converted. For other accounts, the best track inside the video plays and a message says why. On Android, those accounts couldn't start such a film at all ("This device can't play this file"); it now plays the same way.
 
 ## [0.9.9] - 2026-12-26
 

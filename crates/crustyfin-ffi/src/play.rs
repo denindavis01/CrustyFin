@@ -94,6 +94,9 @@ pub struct NowPlaying {
     pub look: SubtitleLook,
     /// The subtitles the settings ask for can't be shown, so it plays without them.
     pub without_subtitle: bool,
+    /// The sound track the settings ask for is a file next to the video that the server doesn't
+    /// stream to this account, so another one plays.
+    pub without_audio_file: bool,
 }
 
 /// How the player gets a subtitle track.
@@ -270,6 +273,7 @@ impl Playback {
             subtitles: tracks("Subtitle"),
             look: look(self.store.cache().get_subtitle_settings()),
             without_subtitle: self.playing.without_subtitle(),
+            without_audio_file: self.playing.without_audio_file(),
         }
     }
 

@@ -64,18 +64,24 @@ pub struct PlaybackReportMeta {
     pub policy: ReporterPolicy,
 }
 
+/// A play session id no other playback of this app has. The server ties what it streams for a
+/// playback, and what it is told about it, by this id.
+pub fn new_play_session_id() -> String {
+    static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    format!("cf-{:x}-{:x}", ts, seq)
+}
+
 impl PlaybackReportMeta {
     pub fn new(item_id: impl Into<String>, media_source_id: Option<String>) -> Self {
-        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
-        let seq = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
         Self {
             item_id: item_id.into(),
             media_source_id: media_source_id.filter(|s| !s.trim().is_empty()),
-            play_session_id: format!("cf-{:x}-{:x}", ts, seq),
+            play_session_id: new_play_session_id(),
             live: false,
             channel: ChannelHold::default(),
             play_method: PlayMethod::default(),

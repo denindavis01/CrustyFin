@@ -42,6 +42,10 @@ struct Fake {
     convert: AtomicBool,
     /// It would have to draw every subtitle, and never does.
     no_drawing: AtomicBool,
+    /// Films have a Ukrainian dub in a file beside them, track 5, which never plays as it is.
+    dub: AtomicBool,
+    /// The account may have nothing converted.
+    no_converting: AtomicBool,
     /// The first rule whose text a request's "METHOD path" contains applies.
     rules: Mutex<Vec<(String, Rule)>>,
     /// The devices it lists.
@@ -87,6 +91,20 @@ fn episode(key: &str, season: i32, number: i32) -> Value {
     episode
 }
 
+/// Adds the dub file to every list of tracks in `value`.
+fn with_dub(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            if let Some(Value::Array(tracks)) = fields.get_mut("MediaStreams") {
+                tracks.push(json!({ "Type": "Audio", "Index": 5, "Codec": "ac3", "Language": "ukr", "IsExternal": true }));
+            }
+            fields.values_mut().for_each(with_dub);
+        }
+        Value::Array(values) => values.iter_mut().for_each(with_dub),
+        _ => {}
+    }
+}
+
 /// Whether the headers and the whole body are in: closing earlier resets the connection.
 fn whole_request(buf: &[u8]) -> bool {
     let text = String::from_utf8_lossy(buf).to_ascii_lowercase();
@@ -115,6 +133,8 @@ impl Fake {
             bodies: Mutex::default(),
             convert: AtomicBool::new(false),
             no_drawing: AtomicBool::new(false),
+            dub: AtomicBool::new(false),
+            no_converting: AtomicBool::new(false),
             rules: Mutex::default(),
             sessions: Mutex::new(json!([])),
             reacts: Mutex::default(),
@@ -147,6 +167,9 @@ impl Fake {
                     server.seen.lock().unwrap().push(line.clone());
                     let rule = server.rule_for(&line);
                     let (mut status, mut body) = server.answer(&request, path);
+                    if server.dub.load(Ordering::Relaxed) {
+                        with_dub(&mut body);
+                    }
                     match rule {
                         Some(Rule::Drop) => return,
                         Some(Rule::Status(s)) => (status, body) = (s, Value::Null),
@@ -339,8 +362,11 @@ impl Fake {
             .trim_start_matches("/Items/")
             .trim_end_matches("/PlaybackInfo");
         let burn = asked["DeviceProfile"]["SubtitleProfiles"] == json!([]);
-        let direct =
-            asked["EnableDirectPlay"] == true && !burn && !self.convert.load(Ordering::Relaxed);
+        let dub = self.dub.load(Ordering::Relaxed) && asked["AudioStreamIndex"] == 5;
+        let direct = asked["EnableDirectPlay"] == true
+            && !burn
+            && !dub
+            && !self.convert.load(Ordering::Relaxed);
         let inside = match (burn, direct) {
             (true, _) => json!({ "Type": "Subtitle", "Index": 3, "DeliveryMethod": "Encode" }),
             (_, true) => json!({ "Type": "Subtitle", "Index": 3, "DeliveryMethod": "Embed" }),
@@ -351,6 +377,11 @@ impl Fake {
         let nth = self.saw("/PlaybackInfo");
         if self.no_drawing.load(Ordering::Relaxed) && asked["SubtitleStreamIndex"] != -1 {
             return json!({ "PlaySessionId": format!("session-{nth}"), "MediaSources": [{ "Id": asked["MediaSourceId"] }] });
+        }
+        if !direct && self.no_converting.load(Ordering::Relaxed) {
+            return json!({ "PlaySessionId": format!("session-{nth}"), "MediaSources": [{
+                "Id": asked["MediaSourceId"], "SupportsDirectPlay": false, "SupportsTranscoding": false, "MediaStreams": [],
+            }] });
         }
         json!({ "PlaySessionId": format!("session-{nth}"), "MediaSources": [{
             "Id": asked["MediaSourceId"], "SupportsDirectPlay": direct,

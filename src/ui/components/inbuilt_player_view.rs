@@ -529,6 +529,9 @@ impl InbuiltPlayerView {
                         || (snap.volume - this.snapshot.volume).abs() >= 0.5;
 
                     this.snapshot = snap.clone();
+                    if let Some(notice) = sess.player.take_notice() {
+                        this.app_state.update(cx, |state, cx| state.show_toast(notice, true, cx));
+                    }
                     let auto_skip = this.auto_skip_intros_enabled(cx);
                     let prompt_changed = this.refresh_skip_prompt(auto_skip);
                     throttle.tick(&sess, &snap, &this.app_state, cx);
@@ -743,6 +746,7 @@ impl InbuiltPlayerView {
             &played,
             source_id.clone(),
             req.start_seconds.unwrap_or(0) as f64,
+            req.play_session_id.clone(),
         );
 
         match InbuiltMpvPlayer::start(req) {

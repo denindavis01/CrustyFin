@@ -302,6 +302,38 @@ async fn a_film_plays_without_subtitles_that_nobody_can_draw() {
 }
 
 #[tokio::test]
+async fn a_dub_file_plays_joined_by_the_server_or_else_the_sound_inside() {
+    let a = Fake::start("a", "", 1).await;
+    a.dub.store(true, Ordering::Relaxed);
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let mut prefs = store.media_prefs();
+    prefs.preferred_audio_language = "ukr".into();
+    store.set_media_prefs(&prefs).unwrap();
+    let film = ItemRef::of(&shared(&store));
+
+    let playing = play(&store, film.clone()).await;
+    assert_eq!(playing.stream().method, PlayMethod::Transcode);
+    assert_eq!(playing.stream().audio, Some(5));
+    assert!(!playing.without_audio_file());
+
+    // The server won't for this account, which still gets the film.
+    a.no_converting.store(true, Ordering::Relaxed);
+    let asked = a.saw("/PlaybackInfo");
+    let playing = play(&store, film).await;
+    assert_eq!(playing.stream().method, PlayMethod::DirectPlay);
+    assert_eq!(playing.stream().audio, Some(1));
+    assert!(playing.without_audio_file());
+    assert!(!playing.without_subtitle());
+    let tried: Vec<_> = a.sent("/PlaybackInfo")[asked..]
+        .iter()
+        .map(|body| body["AudioStreamIndex"].clone())
+        .collect();
+    assert_eq!(tried, [json!(5), json!(1)]);
+}
+
+#[tokio::test]
 async fn an_episode_leads_to_the_next_one_across_seasons() {
     let a = Fake::start("a", "", 0).await;
     let (store, mut events) = new_store();

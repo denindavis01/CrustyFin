@@ -2521,6 +2521,7 @@ fn spawn_player_by_id(
     audio_lang: Option<&str>,
     subtitle_lang: Option<&str>,
     external_subtitles: &[crate::backend::inbuilt_player::ExternalSubtitle],
+    audio_files: &[String],
 ) -> std::result::Result<ExternalPlayerLaunch, String> {
     let base_start = start_seconds.unwrap_or(0);
     match player_id {
@@ -2538,6 +2539,7 @@ fn spawn_player_by_id(
                 audio_lang,
                 subtitle_lang,
                 external_subtitles,
+                audio_files,
             ),
         ),
         "vlc" => spawn_vlc_at(player_path, title, start_seconds, legacy_url),
@@ -2579,6 +2581,7 @@ pub fn spawn_external_player(
     audio_lang: Option<&str>,
     subtitle_lang: Option<&str>,
     external_subtitles: &[crate::backend::inbuilt_player::ExternalSubtitle],
+    audio_files: &[String],
 ) -> std::result::Result<ExternalPlayerLaunch, String> {
     let parsed_stream_url = url::Url::parse(stream_url.trim())
         .map_err(|_| "Invalid playback stream URL".to_string())?;
@@ -2619,6 +2622,7 @@ pub fn spawn_external_player(
                     audio_lang,
                     subtitle_lang,
                     external_subtitles,
+                    audio_files,
                 ),
                 &legacy_url,
             );
@@ -2639,6 +2643,7 @@ pub fn spawn_external_player(
             audio_lang,
             subtitle_lang,
             external_subtitles,
+            audio_files,
         );
     }
 
@@ -2675,6 +2680,7 @@ pub fn spawn_external_player(
         audio_lang,
         subtitle_lang,
         external_subtitles,
+        audio_files,
     )
 }
 
@@ -2696,6 +2702,8 @@ struct MpvOptions<'a> {
     cache_size: Option<&'a str>,
     passthrough: Option<bool>,
     external_subtitles: &'a [crate::backend::inbuilt_player::ExternalSubtitle],
+    /// Sound files the server streams apart from the video, as [`mpv_track_args`] says.
+    audio_files: &'a [String],
 }
 
 impl<'a> MpvOptions<'a> {
@@ -2712,6 +2720,7 @@ impl<'a> MpvOptions<'a> {
         audio_lang: Option<&'a str>,
         subtitle_lang: Option<&'a str>,
         external_subtitles: &'a [crate::backend::inbuilt_player::ExternalSubtitle],
+        audio_files: &'a [String],
     ) -> Self {
         Self {
             stream_url,
@@ -2727,6 +2736,7 @@ impl<'a> MpvOptions<'a> {
             cache_size: Some(&settings.cache_size),
             passthrough: Some(settings.audio_passthrough),
             external_subtitles,
+            audio_files,
         }
     }
 }
@@ -2776,6 +2786,7 @@ fn mpv_command(
         cache_size,
         passthrough,
         external_subtitles,
+        audio_files,
     } = *opts;
     let parsed_url = url::Url::parse(stream_url.trim())
         .map_err(|_| "Invalid playback stream URL".to_string())?;
@@ -2823,6 +2834,7 @@ fn mpv_command(
         audio_lang,
         subtitle_lang,
         external_subtitles,
+        audio_files,
     );
     cmd.args(track_args);
 
@@ -2835,7 +2847,8 @@ fn mpv_command(
     Ok((cmd, subtitle_hidden))
 }
 
-/// mpv's options for which audio and subtitle tracks play. With `subtitle_hidden`, the subtitle
+/// mpv's options for which audio and subtitle tracks play, and the sound files the server streams
+/// apart from the video (`audio_files`). With `subtitle_hidden`, the subtitle
 /// track loads but doesn't show (`--sub-visibility=no`), so turning subtitles on is instant: the
 /// second value says whether that applies, since it needs a track to load.
 fn mpv_track_args(
@@ -2845,12 +2858,22 @@ fn mpv_track_args(
     audio_lang: Option<&str>,
     subtitle_lang: Option<&str>,
     external_subtitles: &[crate::backend::inbuilt_player::ExternalSubtitle],
+    audio_files: &[String],
 ) -> (Vec<String>, bool) {
     let mut args = Vec::new();
     if let Some(aid) = audio_id
         && !aid.trim().is_empty() {
             args.push(format!("--aid={}", aid.trim()));
         }
+
+    // A sound file the server streams apart from the video, such as a dub stored next to it. mpv
+    // numbers it after the stream's own sound tracks, which is the id the request computed.
+    for file in audio_files {
+        let Ok(u) = url::Url::parse(file) else { continue };
+        if matches!(u.scheme(), "http" | "https") {
+            args.push(format!("--audio-files-append={}", u));
+        }
+    }
 
     // Subtitle files stored next to the video come from the server separately; mpv numbers them
     // after the stream's own subtitle tracks, which is the id the request computed.
@@ -3360,6 +3383,8 @@ mod tests {
     #[test]
     fn a_custom_executable_that_takes_mpv_options_resumes_and_is_followed_like_mpv() {
         let settings = engine_settings();
+        // A dub stored next to the video, which the server streams apart.
+        let dub = ["http://192.168.10.50:8096/Audio/abc/master.m3u8?AudioStreamIndex=0".to_string()];
         let opts = MpvOptions::new(
             &settings,
             STREAM,
@@ -3373,6 +3398,7 @@ mod tests {
             Some("eng"),
             Some("fre"),
             &[],
+            &dub,
         );
         let (cmd, monitor) = unrecognised_custom_command(
             "/home/me/bin/play-with-mpv.sh",
@@ -3389,6 +3415,7 @@ mod tests {
             "--input-ipc-server=/tmp/crustyfin-custom-1-1.sock",
             "--start=1432",
             "--aid=2",
+            "--audio-files-append=http://192.168.10.50:8096/Audio/abc/master.m3u8?AudioStreamIndex=0",
             "--sid=3",
             "--sub-visibility=no",
             "--alang=eng",
@@ -3434,7 +3461,7 @@ mod tests {
         ];
         let opts = MpvOptions::new(
             &settings, STREAM, "Film & \"Friends\" 100%\r\nPart 2", Some(42), Some("tok123"), None,
-            None, false, None, None, &subs,
+            None, false, None, None, &subs, &[],
         );
         for script in [r"C:\Tools\play.bat", r"C:\Tools\PLAY.CMD"] {
             let (cmd, _) =
@@ -3473,7 +3500,7 @@ mod tests {
         for (start, env_start) in [(Some(5025), "5025"), (Some(0), "0"), (None, "0")] {
             let opts = MpvOptions::new(
                 &settings, STREAM, "Film", start, Some("tok123"), None, Some("3"), true, None, None,
-                &[],
+                &[], &[],
             );
             let (cmd, monitor) = unrecognised_custom_command(
                 r"C:\Tools\player.cmd",
@@ -3629,7 +3656,7 @@ mod tests {
             let title = "Film & \"Friends\" 100%\nPart 2";
             let mut launch = spawn_external_player(
                 &settings, &stream, title, Some(42), Some("tok123"), None, None, false, None, None,
-                &[],
+                &[], &[],
             )
             .unwrap();
             assert_eq!(launch.player_id, "custom");
@@ -3757,7 +3784,7 @@ mod tests {
         };
         // Subtitles off: the request loads track 2 to show later, and mpv must not show it now.
         let (args, hidden) =
-            mpv_track_args(Some("1"), Some("2"), true, None, Some("eng"), std::slice::from_ref(&file));
+            mpv_track_args(Some("1"), Some("2"), true, None, Some("eng"), std::slice::from_ref(&file), &[]);
         assert_eq!(
             args,
             [
@@ -3771,19 +3798,45 @@ mod tests {
         assert!(hidden);
 
         // Subtitles off with no track to load: nothing to hide.
-        let (args, hidden) = mpv_track_args(None, Some("no"), true, None, None, &[]);
+        let (args, hidden) = mpv_track_args(None, Some("no"), true, None, None, &[], &[]);
         assert_eq!(args, ["--sid=no"]);
         assert!(!hidden);
 
         // Subtitles on, from the stream or from a file next to the video: they show.
-        let (args, hidden) = mpv_track_args(None, Some("1"), false, None, None, &[]);
+        let (args, hidden) = mpv_track_args(None, Some("1"), false, None, None, &[], &[]);
         assert_eq!(args, ["--sid=1"]);
         assert!(!hidden);
         let picked = crate::backend::inbuilt_player::ExternalSubtitle { select: true, ..file };
-        let (args, hidden) = mpv_track_args(None, Some("no"), false, None, None, &[picked]);
+        let (args, hidden) = mpv_track_args(None, Some("no"), false, None, None, &[picked], &[]);
         assert_eq!(args.last().map(String::as_str), Some("--sid=3"));
         assert!(!args.iter().any(|a| a.starts_with("--sub-visibility")));
         assert!(!hidden);
+    }
+
+    #[test]
+    fn external_mpv_plays_a_dub_the_server_streams_apart() {
+        let dub = "https://jf.example/Audio/1/master.m3u8?AudioStreamIndex=0&PlaySessionId=p".to_string();
+        // The stream has one sound track, so the dub is mpv's second.
+        let (args, hidden) = mpv_track_args(
+            Some("2"),
+            Some("2"),
+            true,
+            None,
+            Some("eng"),
+            &[],
+            &[dub.clone(), "file:///C:/elsewhere.mka".to_string()],
+        );
+        assert_eq!(
+            args,
+            [
+                "--aid=2",
+                &format!("--audio-files-append={dub}"),
+                "--sid=2",
+                "--sub-visibility=no",
+                "--slang=eng",
+            ]
+        );
+        assert!(hidden);
     }
 
     fn hidden_subtitle_watch() -> HiddenSubtitleWatch {
