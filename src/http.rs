@@ -1,20 +1,25 @@
 use anyhow::Result;
 use futures::{FutureExt, future::BoxFuture};
 use gpui::http_client::{self, AsyncBody, HttpClient, RedirectPolicy, Response};
+use std::collections::HashMap;
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
 pub use crustyfin_core::http::*;
 
+use crate::image_cache::{self, ImageCache};
+
+/// For each server address, so that one that doesn't answer holds up only its own pictures.
 const MAX_CONCURRENT_IMAGE_HTTP: usize = 16;
 
 pub struct ReqwestHttpClient {
     client: reqwest::Client,
     no_redirect_client: reqwest::Client,
     user_agent: http_client::http::HeaderValue,
-    semaphore: Arc<Semaphore>,
+    turns: Mutex<HashMap<String, Arc<Semaphore>>>,
+    images: ImageCache,
 }
 
 impl ReqwestHttpClient {
@@ -28,8 +33,18 @@ impl ReqwestHttpClient {
                 "CrustyFin/",
                 env!("CARGO_PKG_VERSION")
             )),
-            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_HTTP)),
+            turns: Mutex::default(),
+            images: ImageCache::open(crustyfin_core::cache::default_cache_dir().join("images")),
         })
+    }
+
+    fn turns_at(&self, uri: &http_client::http::Uri) -> Arc<Semaphore> {
+        let address = uri.authority().map(|a| a.to_string()).unwrap_or_default();
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        turns
+            .entry(address)
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_HTTP)))
+            .clone()
     }
 }
 
@@ -46,7 +61,10 @@ impl HttpClient for ReqwestHttpClient {
         &self,
         mut req: http_client::http::Request<AsyncBody>,
     ) -> BoxFuture<'static, Result<Response<AsyncBody>>> {
-        let semaphore = self.semaphore.clone();
+        let semaphore = self.turns_at(req.uri());
+        let kept = (req.method() == http_client::http::Method::GET)
+            .then(|| self.images.file_for(&req.uri().to_string()))
+            .flatten();
         let follow_redirects = req
             .extensions()
             .get::<RedirectPolicy>()
@@ -60,6 +78,12 @@ impl HttpClient for ReqwestHttpClient {
         };
 
         crate::tokio_rt::run_tokio(async move {
+            if let Some(file) = kept.clone()
+                && let Ok(Some(bytes)) =
+                    tokio::task::spawn_blocking(move || image_cache::read(&file)).await
+            {
+                return Ok(Response::builder().body(AsyncBody::from_bytes(bytes.into()))?);
+            }
             let _permit = semaphore.acquire_owned().await?;
             let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes())?;
             let uri = req.uri().to_string();
@@ -101,11 +125,20 @@ impl HttpClient for ReqwestHttpClient {
                 note_server_reachable();
             }
             let status = http_client::StatusCode::from_u16(resp.status().as_u16())?;
+            let is_picture = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|kind| kind.to_str().ok())
+                .is_some_and(|kind| kind.starts_with("image/"));
             let mut resp_builder = Response::builder().status(status);
             for (k, v) in resp.headers() {
                 resp_builder = resp_builder.header(k.as_str(), v.as_bytes());
             }
             let bytes = resp.bytes().await?;
+            if let Some(file) = kept.filter(|_| is_picture && status == http_client::StatusCode::OK) {
+                let bytes = bytes.clone();
+                tokio::task::spawn_blocking(move || image_cache::write(&file, &bytes));
+            }
             let out = resp_builder.body(AsyncBody::from_bytes(bytes))?;
             Ok(out)
         })

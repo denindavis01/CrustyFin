@@ -3,6 +3,7 @@
 mod assets;
 mod backend;
 mod http;
+mod image_cache;
 mod perf;
 mod platform;
 mod ui;

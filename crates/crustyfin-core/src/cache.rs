@@ -3,6 +3,7 @@
 use crate::i18n::tr;
 use anyhow::Result;
 use rusqlite::{Connection, params};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -128,6 +129,23 @@ pub struct CacheManager {
     db: Arc<Mutex<Connection>>,
     secrets: Arc<dyn SecretStore>,
     pub cache_dir: PathBuf,
+    home_turns: Arc<Mutex<HomeTurns>>,
+}
+
+/// Home is saved in the background, so an older save may come after a newer one or after the
+/// account was turned away. Each gets a turn when it is taken, and only a later turn counts.
+#[derive(Default)]
+struct HomeTurns {
+    last: u64,
+    /// The latest turn that counted, by server and user.
+    done: HashMap<(String, String), u64>,
+}
+
+impl HomeTurns {
+    fn next(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
 }
 
 impl CacheManager {
@@ -232,6 +250,13 @@ impl CacheManager {
              CREATE TABLE IF NOT EXISTS app_settings (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS saved_home (
+                 server_id TEXT NOT NULL,
+                 user_id TEXT NOT NULL,
+                 data TEXT NOT NULL,
+                 PRIMARY KEY (server_id, user_id)
              );"
         ))?;
 
@@ -250,6 +275,7 @@ impl CacheManager {
             db: Arc::new(Mutex::new(conn)),
             secrets,
             cache_dir: dir,
+            home_turns: Arc::default(),
         })
     }
 
@@ -526,6 +552,7 @@ impl CacheManager {
             [],
         )?;
         conn.execute("DELETE FROM server_profiles", [])?;
+        conn.execute("DELETE FROM saved_home", [])?;
         conn.commit()?;
         Ok(())
     }
@@ -1277,6 +1304,75 @@ impl CacheManager {
         self.set_setting(HIDDEN_NEXT_UP_KEY, &serde_json::to_string(&hidden[keep..])?)
     }
 
+    /// What Home showed of a server when it was last loaded for this account.
+    pub fn saved_home(&self, server_id: &str, user_id: &str) -> Option<crate::library::SavedHome> {
+        let data: String = self
+            .db_lock()
+            .query_row(
+                "SELECT data FROM saved_home WHERE server_id = ?1 AND user_id = ?2",
+                [server_id, user_id],
+                |row| row.get(0),
+            )
+            .ok()?;
+        serde_json::from_str(&data).ok()
+    }
+
+    fn home_turns(&self) -> MutexGuard<'_, HomeTurns> {
+        self.home_turns.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// For [`Self::save_home`], taken together with what it saves.
+    pub fn home_turn(&self) -> u64 {
+        self.home_turns().next()
+    }
+
+    /// Keep Home for the next launch, unless a later `turn` came first. Nothing is kept for an
+    /// account that isn't saved, so that a save still on its way when someone signs out leaves
+    /// nothing behind.
+    pub fn save_home(
+        &self,
+        server_id: &str,
+        user_id: &str,
+        home: &crate::library::SavedHome,
+        turn: u64,
+    ) -> Result<()> {
+        let data = serde_json::to_string(home)?;
+        let conn = self.db_lock();
+        let mut turns = self.home_turns();
+        let account = (server_id.to_owned(), user_id.to_owned());
+        let done = turns.done.entry(account).or_default();
+        if *done > turn {
+            return Ok(());
+        }
+        *done = turn;
+        drop(turns);
+        conn.execute(
+            "INSERT OR REPLACE INTO saved_home (server_id, user_id, data)
+             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM server_profiles WHERE user_id = ?2)",
+            [server_id, user_id, &data],
+        )?;
+        Ok(())
+    }
+
+    /// For an account that the server turned away.
+    pub fn forget_home(&self, server_id: &str, user_id: &str) -> Result<()> {
+        let conn = self.db_lock();
+        let mut turns = self.home_turns();
+        let turn = turns.next();
+        turns
+            .done
+            .insert((server_id.to_owned(), user_id.to_owned()), turn);
+        Self::forget_saved_home(&conn, server_id, Some(user_id))
+    }
+
+    fn forget_saved_home(conn: &Connection, server_id: &str, user_id: Option<&str>) -> Result<()> {
+        conn.execute(
+            "DELETE FROM saved_home WHERE server_id = ?1 AND (?2 IS NULL OR user_id = ?2)",
+            params![server_id, user_id],
+        )?;
+        Ok(())
+    }
+
     // The old global "federation" value has no owner. Never assign it to whoever signs in next.
     fn federation_key(server_id: &str, user_id: &str) -> String {
         format!("federation.v2::{}", serde_json::json!([server_id, user_id]))
@@ -1309,6 +1405,7 @@ impl CacheManager {
     // Forget both this profile's library and links to it from other profiles.
     fn forget_links(conn: &Connection, server_id: &str, user_id: Option<&str>) -> Result<()> {
         Self::forget_hidden_next_up(conn, server_id, user_id)?;
+        Self::forget_saved_home(conn, server_id, user_id)?;
         let mut stmt =
             conn.prepare("SELECT key, value FROM app_settings WHERE key GLOB 'federation.v2::*'")?;
         let rows = stmt

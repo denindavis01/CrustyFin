@@ -5,11 +5,13 @@
 //! from a slow server and keep the last good list.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use super::catalog::{ViewCategory, classify_library};
-use super::pool::MemberTarget;
+use super::pool::{MemberSnapshot, MemberTarget};
 use crate::federation::{self, OriginTag};
-use crate::jellyfin::{JellyfinService, PublicServerInfo};
+use crate::i18n::tr;
+use crate::jellyfin::{JellyfinService, PublicServerInfo, user_facing_error};
 use crate::models::{JellyfinSession, LibraryView, MediaItem};
 
 /// A server whose address and sign-in were just checked. `session.server_url` is the address that
@@ -162,15 +164,74 @@ pub async fn load_catalogs(
     member: &ValidatedMember,
     youtube: &[MediaItem],
 ) -> CatalogLists {
+    fetch_catalogs(jf, member).await.without_videos(youtube)
+}
+
+/// The full libraries as the server lists them, YouTube videos among the movies.
+async fn fetch_catalogs(jf: &JellyfinService, member: &ValidatedMember) -> CatalogLists {
     let (url, uid, tok) = member.credentials();
     let (movies, shows) = tokio::join!(
         jf.fetch_library_media(url, uid, tok, None, Some("movies"), None),
         jf.fetch_library_media(url, uid, tok, None, Some("tvshows"), None),
     );
-    let youtube_ids = youtube.iter().map(|m| m.id.clone()).collect();
     CatalogLists {
-        movies: member.tagged(without(movies, &youtube_ids)),
+        movies: member.tagged(movies),
         shows: member.tagged(shows),
+    }
+}
+
+/// Load one server whole, both stages at once. `home` is told of the first one when it is there
+/// before the libraries, which come with what is returned.
+pub async fn load_member_telling(
+    jf: Arc<JellyfinService>,
+    target: MemberTarget,
+    home: impl FnOnce(MemberSnapshot),
+) -> MemberSnapshot {
+    let tag = target.tag.clone();
+    let failed = |reason: String, auth_unauthorized| MemberSnapshot {
+        auth_unauthorized,
+        views_err: Some(reason.clone()),
+        ping: Err(reason),
+        ..MemberSnapshot::empty(&tag)
+    };
+    let unverified = target
+        .session
+        .server_id
+        .as_deref()
+        .is_none_or(str::is_empty);
+    let member = match validate_member(&jf, target).await {
+        Ok(member) => member,
+        Err(MemberUnavailable::NeedsSignIn) => {
+            let reason = if unverified {
+                tr("Sign in again to verify this server")
+            } else {
+                tr("Sign in again from Profiles")
+            };
+            return failed(reason.into(), true);
+        }
+        Err(MemberUnavailable::Unreachable(err)) => return failed(user_facing_error(&err), false),
+    };
+    let first = async {
+        let snapshot = member.snapshot(load_home_snapshot(&jf, &member).await);
+        if snapshot.views_err.is_none() {
+            home(snapshot.clone());
+        }
+        snapshot
+    };
+    let (mut snapshot, catalogs) = tokio::join!(first, fetch_catalogs(&jf, &member));
+    let catalogs = catalogs.without_videos(&snapshot.youtube);
+    snapshot.movies = catalogs.movies.unwrap_or_default();
+    snapshot.shows = catalogs.shows.unwrap_or_default();
+    snapshot
+}
+
+impl CatalogLists {
+    fn without_videos(self, youtube: &[MediaItem]) -> Self {
+        let ids = youtube.iter().map(|m| m.id.clone()).collect();
+        Self {
+            movies: without(self.movies, &ids),
+            shows: self.shows,
+        }
     }
 }
 
@@ -178,6 +239,24 @@ impl ValidatedMember {
     fn credentials(&self) -> (&str, &str, &str) {
         let s = &self.session;
         (&s.server_url, &s.user_id, &s.token)
+    }
+
+    /// What the first stage returned. A list that failed is empty.
+    fn snapshot(&self, home: HomeLists) -> MemberSnapshot {
+        MemberSnapshot {
+            loaded_url: self.session.server_url.clone(),
+            is_admin: self.is_admin,
+            views_err: home.views.as_ref().err().map(user_facing_error),
+            views: home.views.unwrap_or_default(),
+            continue_watching: home.continue_watching.unwrap_or_default(),
+            next_up: home.next_up.unwrap_or_default(),
+            recent: home.recent.unwrap_or_default(),
+            recent_movies: home.recent_movies.unwrap_or_default(),
+            recent_shows: home.recent_shows.unwrap_or_default(),
+            youtube: home.youtube.unwrap_or_default(),
+            ping: Ok((self.info.clone(), self.ping_ms)),
+            ..MemberSnapshot::empty(&self.tag)
+        }
     }
 
     fn tagged(&self, list: Loaded<MediaItem>) -> Loaded<MediaItem> {
@@ -198,14 +277,14 @@ fn without(list: Loaded<MediaItem>, ids: &HashSet<String>) -> Loaded<MediaItem> 
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use serde_json::{Value, json};
 
+    use super::super::load_member_snapshot;
     use super::super::pool::tests::{member, serve, target};
-    use super::super::{MemberSnapshot, load_member_snapshot};
     use super::*;
-    use crate::jellyfin::{is_unauthorized, user_facing_error};
+    use crate::jellyfin::is_unauthorized;
 
     /// Library ids are only sent on when they look like Jellyfin's.
     const YOUTUBE_VIEW: &str = "0123456789abcdef0123456789abcdef";

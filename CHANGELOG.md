@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Home is there as soon as the app opens**: CrustyFin keeps Home as it was last time and shows it at once, then brings it up to date when your servers answer. Before, the app showed nothing until then. What you open, play or mark in the meantime waits for the server. When a server can't be reached, its part of Home stays on screen.
+- **Pictures are kept on the computer** (desktop), about 300 MB of them, so they no longer load from the server at every start.
+- **Away from home, the app connects sooner**: a server's local and remote addresses are now tried at the same time. The local one is still preferred.
+- **Home no longer waits for your whole library** (desktop) the first time you open a server.
+
 ### Fixed
 - **CrustyFin closed when a video was replaced from elsewhere** (desktop): in 1.0.0, sending a title from a phone with **Play on** while a video played in the built-in player closed the app. So did leaving the server with a video open, for example by switching profiles. ([#19](https://github.com/denindavis01/CrustyFin/issues/19))
 

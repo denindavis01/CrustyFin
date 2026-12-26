@@ -5,6 +5,9 @@ use std::collections::{HashMap, HashSet};
 use crate::i18n::tr;
 use crate::models::{LibraryView, MediaItem};
 
+/// How many titles the spotlight goes through.
+pub const SPOTLIGHT_TITLES: usize = 10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogFilterMode {
     All,
@@ -99,7 +102,8 @@ pub fn build_hero_spotlight(
     seed: u64,
 ) -> Vec<MediaItem> {
     let mut seen: HashSet<(String, String)> = HashSet::new();
-    let mut pool = Vec::new();
+    // The whole libraries go through here, so only the few that are picked are copied.
+    let mut pool: Vec<&MediaItem> = Vec::new();
     for item in recent.iter().chain(movies.iter()).chain(shows.iter()) {
         if item.is_played.unwrap_or(false) {
             continue;
@@ -115,7 +119,7 @@ pub fn build_hero_spotlight(
             continue;
         }
         seen.extend(origins);
-        pool.push(item.clone());
+        pool.push(item);
     }
 
     // Prefer items whose backdrop differs from poster (genuine wide art)
@@ -126,7 +130,43 @@ pub fn build_hero_spotlight(
     shuffle_slice_deterministic(&mut pool[..split_idx], seed);
     shuffle_slice_deterministic(&mut pool[split_idx..], seed ^ 0x9E3779B97F4A7C15);
 
-    pool.into_iter().take(10).collect()
+    pool.into_iter().take(SPOTLIGHT_TITLES).cloned().collect()
+}
+
+/// The spotlight the next launch starts with, in its order: other titles than this launch, whose
+/// seed is given. Knowing them now lets their pictures be fetched ahead.
+pub fn next_spotlight(
+    recent: &[MediaItem],
+    movies: &[MediaItem],
+    shows: &[MediaItem],
+    launch_seed: u64,
+) -> Vec<MediaItem> {
+    build_hero_spotlight(recent, movies, shows, launch_seed.rotate_left(17))
+}
+
+/// Bring a spotlight from an earlier launch up to date with the libraries, in place: titles that
+/// were removed or watched since go, and the others show what the server says now. A title whose
+/// server hasn't `loaded` its library stays as it is.
+pub fn renew_spotlight(
+    hero: &mut Vec<MediaItem>,
+    movies: &[MediaItem],
+    shows: &[MediaItem],
+    loaded: impl Fn(&str) -> bool,
+) {
+    hero.retain_mut(|card| {
+        let origins = crate::federation::item_origins(card);
+        if !origins.iter().all(|o| loaded(&o.server_id)) {
+            return true;
+        }
+        let now = movies.iter().chain(shows).find(|m| m.same_card(card));
+        match now.filter(|m| !m.is_played.unwrap_or(false)) {
+            Some(now) => {
+                *card = now.clone();
+                true
+            }
+            None => false,
+        }
+    });
 }
 
 fn shuffle_slice_deterministic<T>(slice: &mut [T], seed: u64) {
@@ -280,6 +320,19 @@ mod tests {
         let hero = build_hero_spotlight(&list, &[], &[], 42);
         assert_eq!(hero.len(), 10);
         assert!(hero.iter().all(|m| !m.is_played.unwrap_or(false)));
+    }
+
+    #[test]
+    fn an_old_spotlight_loses_what_was_watched_or_removed_once_the_library_is_there() {
+        let mut hero = vec![movie(1, false), movie(2, false), movie(3, false)];
+        let mut renamed = movie(3, false);
+        renamed.title = "New name".into();
+        let library = [renamed, movie(1, true)];
+        renew_spotlight(&mut hero, &library, &[], |_| false);
+        assert_eq!(hero.len(), 3);
+        renew_spotlight(&mut hero, &library, &[], |_| true);
+        let titles: Vec<_> = hero.iter().map(|m| &*m.title).collect();
+        assert_eq!(titles, ["New name"]);
     }
 
     #[test]
