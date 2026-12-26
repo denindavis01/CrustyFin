@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **Seek previews over the whole video**: for some films and episodes, the pictures above the seek bar stopped after the first minute or two. Jellyfin gives a wrong number of pictures when it finds them already on disk instead of making them itself, and CrustyFin now works out the right one. This also fixes the Android app.
 - **Home banner on one line** (desktop): at display scales such as 110%, 120% or 220%, the last label under the title, for example "4K HDR", could slip onto the description. The time above the seek bar could break in two the same way.
+- **Whole logo on the pause screen** (desktop): with some descriptions, the top of the film's logo was cut off.
 
 ## [0.9.8] - 2026-12-25
 

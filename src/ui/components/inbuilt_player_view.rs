@@ -4313,6 +4313,8 @@ fn render_paused_showcase(
                         div()
                             .max_w(px(metrics.s(560.)))
                             .h(px(logo_box_h))
+                            // Or a synopsis one line longer than measured cuts off the logo's top.
+                            .flex_shrink_0()
                             .flex()
                             .items_end()
                             .justify_start()
