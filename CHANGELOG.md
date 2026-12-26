@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Decode video on the processor** (desktop): **Settings → MPV Engine & Hardware → Hardware video decoding** now offers **Software (CPU)**. On Linux and macOS, the built-in player has each decoded picture copied back from the graphics chip, and with a weak one that can cost more than decoding on the processor. It is never picked for you. mpv as the external player uses the choice too. ([#19](https://github.com/denindavis01/CrustyFin/issues/19))
+
+### Fixed
+- **Video frames in the built-in player** (desktop, [#19](https://github.com/denindavis01/CrustyFin/issues/19)):
+  - Each frame was copied once more than needed on its way to the screen: 8 MB a frame at 1080p, 33 MB at 4K on Windows.
+  - On Linux, the log no longer gets two lines for every frame.
+  - On Linux, a frame's picture is freed only once the graphics card is done with it. It could be freed while still in use, also when the player closed.
+  - On Windows, when the player can't draw with Direct3D 11, the graphics card can still decode the video. Before, the processor always had to.
+
 ## [0.9.9] - 2026-12-26
 
 ### Added

@@ -795,6 +795,7 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("No GitHub releases found yet.", "Aucune version sur GitHub pour l'instant."),
     ("Checks {} on GitHub for new releases.", "Vérifie {} sur GitHub pour les nouvelles versions."),
     ("HARDWARE VIDEO DECODING (--hwdec)", "DÉCODAGE VIDÉO MATÉRIEL (--hwdec)"),
+    ("Software (CPU)", "Logiciel (CPU)"),
     ("DEMUXER RAM CACHE BUFFER", "CACHE MÉMOIRE DU DÉMULTIPLEXEUR"),
     ("512 MB", "512 Mo"),
     ("1024 MB", "1024 Mo"),

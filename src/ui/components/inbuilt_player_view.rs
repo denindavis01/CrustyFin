@@ -761,9 +761,7 @@ impl InbuiltPlayerView {
                 self.snapshot = next_sess.player.snapshot();
                 self.session = Some(next_sess);
                 self.last_frame_seq = 0;
-                if let Some(prev_img) = self.current_frame.take() {
-                    cx.drop_image(prev_img, window.as_deref_mut());
-                }
+                self.release_current_frame(window.as_deref_mut(), cx);
                 self.release_trickplay(window.as_deref_mut(), cx);
                 self.paused_since = None;
                 self.episodes_drawer_open = false;
@@ -883,7 +881,7 @@ impl InbuiltPlayerView {
     fn release_trickplay(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
         if let Some(tp) = self.trickplay.take() {
             for (_, sheet) in tp.sheets {
-                cx.drop_image(sheet, window.as_deref_mut());
+                release_frame(sheet, window.as_deref_mut(), cx);
             }
         }
     }
@@ -1445,9 +1443,7 @@ impl InbuiltPlayerView {
         }
         self.transferred_to_pip = true;
         self.is_closed = true;
-        if let Some(img) = self.current_frame.take() {
-            cx.drop_image(img, Some(window));
-        }
+        self.release_current_frame(Some(&mut *window), cx);
         self.release_trickplay(Some(&mut *window), cx);
 
         let state_entity = self.app_state.clone();
@@ -1503,9 +1499,7 @@ impl InbuiltPlayerView {
         } else {
             None
         };
-        if let Some(img) = self.current_frame.take() {
-            cx.drop_image(img, None);
-        }
+        self.release_current_frame(None, cx);
         self.release_trickplay(None, cx);
         cx.notify();
         stopped
@@ -1526,17 +1520,13 @@ impl InbuiltPlayerView {
             None
         };
         if let Some(window) = window {
-            if let Some(img) = self.current_frame.take() {
-                cx.drop_image(img, Some(window));
-            }
+            self.release_current_frame(Some(&mut *window), cx);
             self.release_trickplay(Some(&mut *window), cx);
             if window.is_fullscreen() {
                 window.toggle_fullscreen();
             }
         } else {
-            if let Some(img) = self.current_frame.take() {
-                cx.drop_image(img, None);
-            }
+            self.release_current_frame(None, cx);
             self.release_trickplay(None, cx);
             cx.defer(|app| {
                 for handle in app.windows() {
@@ -1568,6 +1558,22 @@ impl InbuiltPlayerView {
         self.audio_menu_open = false;
         self.info_panel_open = false;
         self.season_dropdown_open = false;
+    }
+
+    /// Frees the video frame on screen. Without the window at hand, this waits for the current
+    /// update to end and goes through the main window, where the player draws: `App::drop_image`
+    /// can't reach a window during its own update, and on Linux the frame has to wait for the GPU.
+    fn release_current_frame(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(img) = self.current_frame.take() else {
+            return;
+        };
+        match (window, self.app_state.read(cx).main_window_handle) {
+            (Some(window), _) => release_frame(img, Some(window), cx),
+            (None, Some(main)) => cx.defer(move |cx| {
+                let _ = main.update(cx, |_, window, cx| release_frame(img, Some(window), cx));
+            }),
+            (None, None) => cx.drop_image(img, None),
+        }
     }
 
     fn pull_pending_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5074,7 +5080,7 @@ impl InbuiltPipView {
         self.transferred_back = true;
         self.is_closed = true;
         if let Some(img) = self.current_frame.take() {
-            cx.drop_image(img, Some(window));
+            release_frame(img, Some(&mut *window), cx);
         }
         self.app_state.update(cx, |state, cx| {
             state.activate_inbuilt_session(sess, cx);
@@ -5102,7 +5108,7 @@ impl InbuiltPipView {
         self.is_closed = true;
         let has_win = window.is_some();
         if let Some(img) = self.current_frame.take() {
-            cx.drop_image(img, window);
+            release_frame(img, window, cx);
         }
         let mut stale_win = self.app_state.read(cx).active_pip_window;
         if !self.transferred_back
@@ -6674,10 +6680,7 @@ fn decode_trickplay_sheet(bytes: &[u8]) -> anyhow::Result<Arc<RenderImage>> {
     for px in sheet.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
-    Ok(Arc::new(RenderImage::new(SmallVec::from_elem(
-        Frame::new(sheet),
-        1,
-    ))))
+    Ok(Arc::new(RenderImage::new(SmallVec::from_buf([Frame::new(sheet)]))))
 }
 
 /// One trickplay frame: its whole sheet, scaled so the frame fills the bounds and clipped to
@@ -6856,13 +6859,42 @@ fn pull_frame_for_session(
             height,
             bgra,
         }) = sess.player.take_latest_frame()
-        && let Some(buf) = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, bgra)
+        && let Some(next_img) = render_image_from_bgra(width, height, bgra)
     {
-        let next_img = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
         if let Some(prev) = current_frame.replace(next_img) {
-            cx.drop_image(prev, Some(window));
+            release_frame(prev, Some(window), cx);
         }
         *last_frame_seq = seq;
+    }
+}
+
+/// Wraps BGRA pixels for GPUI without copying them. `SmallVec::from_elem` clones its element
+/// even for one copy, which cost a second copy of every video frame.
+fn render_image_from_bgra(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, bgra)?;
+    Some(Arc::new(RenderImage::new(SmallVec::from_buf([Frame::new(buf)]))))
+}
+
+/// Frees the texture of a video frame or seek-preview sheet once the GPU can no longer be using it.
+///
+/// On Linux, GPUI destroys a texture at once, and a present only waits for the GPU to finish the
+/// present before it. A frame drawn on a key press reaches the GPU with the next present, so its
+/// texture can be in use until the present after that has waited. Frame callbacks run before
+/// their present, so the texture is freed at the start of the third one. That is late enough: a
+/// frame replaced while a frame callback draws is presented in that same callback, and a key press
+/// only draws in the active window, which GPUI keeps presenting for a second after any input. A
+/// window that closes first frees its textures itself.
+///
+/// Direct3D and Metal keep a texture alive while the GPU uses it, and on macOS two frames alive at
+/// once can share an atlas texture that GPUI then doesn't fully free, so there it goes at once.
+fn release_frame(img: Arc<RenderImage>, window: Option<&mut Window>, cx: &mut App) {
+    match window {
+        Some(window) if cfg!(target_os = "linux") => window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |window, cx| cx.drop_image(img, Some(window)));
+            });
+        }),
+        window => cx.drop_image(img, window),
     }
 }
 
@@ -7001,9 +7033,18 @@ impl Element for BoundsTracker {
 mod tests {
     use super::{
         PlaybackKey, compute_seek_fractions, fit_image_contain_bounds, next_speed,
-        pointer_really_moved, seek_message, subtitle_pos_above, video_scroll_step, volume_message,
+        pointer_really_moved, render_image_from_bgra, seek_message, subtitle_pos_above,
+        video_scroll_step, volume_message,
     };
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn a_video_frame_reaches_the_renderer_without_a_copy() {
+        let bgra = vec![7u8; 2 * 2 * 4];
+        let pixels = bgra.as_ptr();
+        let img = render_image_from_bgra(2, 2, bgra).unwrap();
+        assert_eq!(img.as_bytes(0).unwrap().as_ptr(), pixels);
+    }
 
     /// Where the bottom of a subtitle lands for a given `sub-pos`, by mpv's placement rule.
     fn subtitle_bottom(viewport_h: f32, sub_pos: i64) -> f32 {

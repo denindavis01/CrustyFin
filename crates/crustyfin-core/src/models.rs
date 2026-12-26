@@ -1508,6 +1508,12 @@ impl HwdecCapabilities {
             id: "auto-safe",
             label: "Auto Safe",
         });
+        // Never the default. On some machines, copying each decoded frame back from a weak GPU
+        // can cost more than decoding on the CPU (#19).
+        opts.push(HwdecOption {
+            id: "no",
+            label: "Software (CPU)",
+        });
         opts
     }
 
@@ -3276,7 +3282,7 @@ mod tests {
             .into_iter()
             .map(|o| o.id)
             .collect();
-        assert_eq!(ids_with_nv, vec!["nvdec", "d3d11va", "vulkan", "auto-safe"]);
+        assert_eq!(ids_with_nv, vec!["nvdec", "d3d11va", "vulkan", "auto-safe", "no"]);
         assert_eq!(with_nv.default_hwdec_for(HwdecPlatform::Windows), "nvdec");
         assert_eq!(
             with_nv.resolve_hwdec_for(HwdecPlatform::Windows, "nvdec"),
@@ -3295,7 +3301,7 @@ mod tests {
             .into_iter()
             .map(|o| o.id)
             .collect();
-        assert_eq!(ids_no_nv, vec!["d3d11va", "vulkan", "auto-safe"]);
+        assert_eq!(ids_no_nv, vec!["d3d11va", "vulkan", "auto-safe", "no"]);
         assert!(!ids_no_nv.contains(&"nvdec"));
         assert_eq!(
             amd_or_intel.default_hwdec_for(HwdecPlatform::Windows),
@@ -3322,7 +3328,7 @@ mod tests {
             .into_iter()
             .map(|o| o.id)
             .collect();
-        assert_eq!(ids_sw, vec!["auto-safe"]);
+        assert_eq!(ids_sw, vec!["auto-safe", "no"]);
         assert_eq!(
             software_only.default_hwdec_for(HwdecPlatform::Windows),
             "auto-safe"
@@ -3347,7 +3353,7 @@ mod tests {
             .into_iter()
             .map(|o| o.id)
             .collect();
-        assert_eq!(mac_ids, vec!["videotoolbox", "auto-safe"]);
+        assert_eq!(mac_ids, vec!["videotoolbox", "auto-safe", "no"]);
         assert_eq!(mac.default_hwdec_for(HwdecPlatform::MacOs), "videotoolbox");
         assert_eq!(
             mac.resolve_hwdec_for(HwdecPlatform::MacOs, "nvdec"),
@@ -3366,12 +3372,14 @@ mod tests {
             .into_iter()
             .map(|o| o.id)
             .collect();
-        assert_eq!(linux_amd_ids, vec!["vaapi", "vulkan", "auto-safe"]);
+        assert_eq!(linux_amd_ids, vec!["vaapi", "vulkan", "auto-safe", "no"]);
         assert_eq!(linux_amd.default_hwdec_for(HwdecPlatform::Linux), "vaapi");
         assert_eq!(
             linux_amd.resolve_hwdec_for(HwdecPlatform::Linux, "nvdec"),
             "vaapi"
         );
+        // Software decoding stays chosen, though it's never the default.
+        assert_eq!(linux_amd.resolve_hwdec_for(HwdecPlatform::Linux, "no"), "no");
 
         let linux_headless = HwdecCapabilities {
             has_nvdec: false,
