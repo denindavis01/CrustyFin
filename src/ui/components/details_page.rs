@@ -117,7 +117,6 @@ pub fn render_details_page(
     let credits = crate::backend::credits::credits(item.people.as_deref().unwrap_or(&[]));
     let credit_block = credit_lines(&credits, item, &entity, metrics);
 
-    let item_play = item.clone();
     let item_watch = item.clone();
     let item_fav = item.clone();
     let item_meta = item.clone();
@@ -143,11 +142,7 @@ pub fn render_details_page(
     let show_server_badges = state.show_server_badges();
     let version_labels =
         crate::backend::models::federated_source_labels(sources, show_server_badges, &item.title);
-    let active_source = state
-        .selected_source
-        .as_ref()
-        .and_then(|sid| sources.iter().find(|s| s.matches(sid)))
-        .or_else(|| sources.first());
+    let active_source = state.details_source(item);
 
     let tracks = active_source
         .map(|s| s.media_streams.as_slice())
@@ -164,26 +159,10 @@ pub fn render_details_page(
         .filter(|t| t.stream_type.eq_ignore_ascii_case("Subtitle"))
         .collect();
 
-    let active_audio_idx = state
-        .selected_audio_stream_index
-        .or_else(|| ranked_audio.first().map(|r| r.track.index));
-    let active_sub_idx: Option<i32> = match state.selected_subtitle_stream_index {
-        Some(explicit) => explicit,
-        None => {
-            let aud_lang = active_audio_idx.and_then(|idx| {
-                tracks
-                    .iter()
-                    .find(|t| t.index == idx)
-                    .and_then(|t| t.language.as_deref())
-            });
-            audio_ranker::select_preferred_subtitle_track(
-                tracks,
-                &state.media_prefs.default_subtitle_mode,
-                &state.media_prefs.preferred_subtitle_language,
-                aud_lang,
-            )
-        }
-    };
+    // Tracks picked by hand here, the rest as the settings choose them now.
+    let shown_tracks = state.details_tracks(item);
+    let active_audio_idx = shown_tracks.audio;
+    let active_sub_idx = shown_tracks.subtitle;
 
     let total_secs = item
         .total_duration_seconds
@@ -246,10 +225,6 @@ pub fn render_details_page(
     let st_more_ref = entity.clone();
     let st_hero_ctx = entity.clone();
     let item_hero_ctx = item.clone();
-
-    let play_source_id = active_source.map(|s| s.key());
-    let play_audio = active_audio_idx;
-    let play_sub = Some(active_sub_idx);
 
     div()
         .w_full()
@@ -551,15 +526,10 @@ pub fn render_details_page(
                                             );
                                         })
                                         .on_click(move |_, _, cx| {
+                                            // The version and tracks as the page shows them
+                                            // now, with the settings of this moment.
                                             st_play.update(cx, |s, cx| {
-                                                s.play_item(
-                                                    item_play.clone(),
-                                                    play_source_id.clone(),
-                                                    play_audio,
-                                                    play_sub,
-                                                    true,
-                                                    cx,
-                                                );
+                                                s.play_from_details(cx);
                                             });
                                         })
                                         .child(hover_pill_layer(
