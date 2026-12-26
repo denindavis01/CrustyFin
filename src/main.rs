@@ -63,7 +63,12 @@ fn install_panic_hook() {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // GPUI's Linux renderer logs every texture it creates or frees at `info`, which is two lines
+    // per video frame in the inbuilt player.
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,blade_graphics::hal::resource=warn"),
+    )
+    .init();
     install_panic_hook();
     platform::init_core();
     backend::app_updater::cleanup_old_updater_files();

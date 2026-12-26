@@ -4101,12 +4101,27 @@ impl Render for SettingsModal {
                                                     .child(if is_inbuilt_mode {
                                                         tr("Streams video directly inside the CrustyFin window using libmpv with integrated seek, audio, and subtitle controls.")
                                                     } else {
-                                                        tr("Launches an external player installed on your machine (MPV, VLC, MPC-HC, PotPlayer, IINA, or a custom binary).")
+                                                        tr("Launches an external player installed on your machine (MPV, VLC, MPC-HC, MPC-BE, PotPlayer, IINA, or a custom binary).")
                                                     }),
                                             )
                                             .when(!is_inbuilt_mode, |card| {
                                                 let ext_id = mpv.external_player_id.clone();
                                                 let custom_selected = ext_id.eq_ignore_ascii_case("custom");
+                                                let takes_mpv_options = mpv.custom_player_takes_mpv_options;
+                                                let recognised_custom =
+                                                    mpv_runner::recognised_player_name(&mpv.custom_player_path);
+                                                // A player recognised by name starts with its own options.
+                                                let switch_used = recognised_custom.is_none();
+                                                let mpv_options_on = takes_mpv_options && switch_used;
+                                                let mpv_options_note: SharedString = match recognised_custom {
+                                                    Some(name) => trf(
+                                                        "CrustyFin recognises this as {} and starts it with that player's own options, so this switch isn't used.",
+                                                        &[&name],
+                                                    )
+                                                    .into(),
+                                                    None if takes_mpv_options => tr("On: CrustyFin starts it like MPV, where you left off and with your audio and subtitle choices, and follows how far you watch. For mpv, players built on mpv, and scripts that pass mpv's options on.").into(),
+                                                    None => tr("Off: it only gets the stream's address, so it starts at the beginning and where you left off stays as it was. A script can still start mpv at CRUSTYFIN_START_SECONDS with CRUSTYFIN_IPC_SERVER as its IPC path, and CrustyFin then follows it.").into(),
+                                                };
                                                 card.child(
                                                     div()
                                                         .pt(px(metrics.s(4.)))
@@ -4245,6 +4260,81 @@ impl Render for SettingsModal {
                                                                                 this.save_custom_player_path(cx);
                                                                             }))
                                                                             .child(tr("Save Path")),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("st-ext-custom-mpv-options")
+                                                                    .when(switch_used, |row| row.cursor(CursorStyle::PointingHand))
+                                                                    .p(px(metrics.s(12.)))
+                                                                    .rounded(radii::control())
+                                                                    .bg(colors::surface())
+                                                                    .border_1()
+                                                                    .border_color(if mpv_options_on {
+                                                                        colors::emerald_border()
+                                                                    } else {
+                                                                        colors::border_subtle()
+                                                                    })
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(metrics.s(12.)))
+                                                                    .when(switch_used, |row| {
+                                                                        row.on_click(cx.listener(|this, _, _, cx| {
+                                                                            this.app_state.update(cx, |s, cx| {
+                                                                                s.mpv_settings.custom_player_takes_mpv_options =
+                                                                                    !s.mpv_settings.custom_player_takes_mpv_options;
+                                                                                let _ = s.cache.set_mpv_settings(&s.mpv_settings);
+                                                                                cx.notify();
+                                                                            });
+                                                                            this.flash_saved(cx);
+                                                                        }))
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .flex()
+                                                                            .flex_col()
+                                                                            .gap(px(metrics.s(3.)))
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_size(px(metrics.t(12.)))
+                                                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                                                    .text_color(colors::text_primary())
+                                                                                    .child(tr("Takes mpv options")),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_size(px(metrics.t(11.)))
+                                                                                    .text_color(colors::text_muted())
+                                                                                    .child(mpv_options_note),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_none()
+                                                                            .px(px(metrics.s(12.)))
+                                                                            .py(px(metrics.s(5.)))
+                                                                            .rounded(radii::pill())
+                                                                            .bg(if mpv_options_on {
+                                                                                colors::emerald_tint()
+                                                                            } else {
+                                                                                colors::pill_surface()
+                                                                            })
+                                                                            .text_size(px(metrics.t(11.)))
+                                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                                            .text_color(if mpv_options_on {
+                                                                                colors::emerald_light()
+                                                                            } else {
+                                                                                colors::text_muted()
+                                                                            })
+                                                                            .child(if !switch_used {
+                                                                                tr("NOT USED")
+                                                                            } else if takes_mpv_options {
+                                                                                tr("ENABLED")
+                                                                            } else {
+                                                                                tr("DISABLED")
+                                                                            }),
                                                                     ),
                                                             )
                                                         }),
@@ -5128,7 +5218,7 @@ impl Render for SettingsModal {
                                                                 let v = opt.id.to_string();
                                                                 option_pill(
                                                                     SharedString::from(format!("st-hw-{}", opt.id)),
-                                                                    opt.label,
+                                                                    tr(opt.label),
                                                                     active,
                                                                     ui_scale,
                                                                     cx.listener(move |this, _, _, cx| {

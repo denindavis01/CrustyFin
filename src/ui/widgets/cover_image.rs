@@ -101,7 +101,7 @@ fn crop_cover_image(src: &Arc<RenderImage>, target_aspect: f32) -> Arc<RenderIma
     let Some(buf) = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(crop_w, crop_h, out) else {
         return src.clone();
     };
-    let cropped = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buf), 1)));
+    let cropped = Arc::new(RenderImage::new(SmallVec::from_buf([Frame::new(buf)])));
 
     let mut cache = CROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= 512 {
