@@ -33,7 +33,7 @@ Most desktop media clients either wrap a heavy browser engine that wastes memory
 
 - **Inbuilt Player & External Player Choice**
   - **Inbuilt Player**: Stream directly inside CrustyFin with hardware decoding (up to 4K `D3D11` on Windows; software `libmpv` up to 1080p on macOS/Linux), HDR tone mapping on Windows, a subtle pause showcase overlay, buffered cache progress and **seek-bar trickplay previews** (Jellyfin 10.9+), **Skip Intro / Credits / Recap** (manual or automatic with per-show rules and Undo, and by the episode's chapters when the server has no marks), **Up Next** auto-play countdown, an interactive Episodes drawer, external subtitle loading (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sup`), customizable subtitle appearance (positioned cleanly above the seek bar while controls show), a stream & file technical info inspector, display/system wake locks, and automatic Jellyfin progress and resume syncing.
-  - **External Player Support**: Switch anytime between **MPV**, **VLC**, **MPC-HC**, **PotPlayer**, **IINA**, **Celluloid**, **SMPlayer**, **QuickTime**, or a **custom player executable**, with live playback progress and completion syncing (`MPV` IPC, `VLC` HTTP, `MPC-HC` web UI, `PotPlayer` `WM_USER`, and Linux `MPRIS2`) plus managed MPV installation and updates right inside Settings.
+  - **External Player Support**: Switch anytime between **MPV**, **VLC**, **MPC-HC**, **MPC-BE**, **PotPlayer**, **IINA**, **Celluloid**, **SMPlayer**, **QuickTime**, or a **custom player executable or script**. CrustyFin starts each where you left off and syncs live playback progress and completion, wherever the player allows it (`MPV` IPC, `VLC` HTTP, `MPC-HC`/`MPC-BE` web UI, `PotPlayer` `WM_USER`, and Linux `MPRIS2`). MPV can be installed and kept up to date right inside Settings. See [External Players](#external-players).
 - **Live TV**: Dedicated **Live TV** channel grid with channel numbers, logos, `LIVE` badges, current programme metadata and progress bars, automatic guide refresh, and direct/HLS channel tuning with proper Jellyfin tuner release on stop.
 - **Picture-in-Picture Mode**: Pop video out from the inbuilt player (`P` or the player HUD button) into a floating mini window while browsing the rest of your library or working across other apps. Drag it from anywhere but its buttons and scrub bar. It opens where you last left it, at the size you left it. On Windows and macOS it keeps the video's shape as you resize it, and its pin button (or **Settings → Audio & Subtitles**) chooses whether it stays on top; on top on macOS, it follows you across Spaces and sits alongside fullscreen windows. Drags and edge-resizes on Linux/GNOME, includes hover playback controls (play/pause, ±10s skip, mute, scrub bar with cache progress, elapsed/total duration), continuous Jellyfin resume tracking, and one-click return via **Expand** or **Resume Full Player** in the top navigation bar.
 - **Smart Playback & Track Intelligence**: Configurable hardware video decoding (`NVDEC`, `D3D11VA`, `VAAPI`, `Vulkan`, `VideoToolbox`, `Auto Safe`, or decoding on the CPU), tunable demuxer RAM cache sizes (`512` / `1024` / `2048 MB`), optional audio passthrough, and automatic language/track ranking for audio and subtitles.
@@ -185,6 +185,61 @@ CrustyFin shows what is playing in the player, picture-in-picture or the music p
 - **Linux**: GNOME's and KDE Plasma's media controls, through MPRIS. `playerctl` works too.
 
 The play/pause, next and previous keys on keyboards and headsets control it, as do remotes such as KDE Connect on a phone. Next plays the next episode or track; Previous goes back to the start (for music, to the track before when near the start already); Stop closes the player or picture-in-picture, or stops the music. Dragging the position seeks. On Linux, the volume can be set from the media controls too, and clicking CrustyFin there brings its window to the front.
+
+## External Players
+
+**Settings → MPV Engine & Hardware → System / External Player** plays videos in a player of your own, in its own window. CrustyFin tells it where you left off and follows how far you watch, so Jellyfin keeps your place:
+
+| Player | Starts where you left off with | Follows progress through |
+|---|---|---|
+| MPV | `--start` | mpv's IPC |
+| VLC | `--start-time` | VLC's web interface, which CrustyFin turns on for that playback with a password of its own |
+| MPC-HC, MPC-BE (Windows) | `/start` | the player's Web Interface: turn it on in **View → Options → Web Interface** (CrustyFin says so when it is off) |
+| PotPlayer (Windows) | `/seek` | messages to PotPlayer's window |
+| IINA (macOS) | `--mpv-start` | mpv's IPC, through `iina-cli` |
+| Celluloid (Linux) | `--mpv-start` | mpv's IPC, or MPRIS |
+| SMPlayer | `-start` (SMPlayer 19.5 or later) | MPRIS, on Linux only |
+| QuickTime (macOS) | — | — |
+
+### Custom executable
+
+Choose **Custom Executable** and give the path to a program file. A program CrustyFin recognises by its file name, such as `vlc.exe`, `mpc-be64.exe` or `mpv`, is started as that player. Any other program, such as a script, depends on **Takes mpv options**:
+
+- **On**: for mpv under another name, players built on mpv that accept its options, and scripts that pass mpv's options on. It gets the same options as MPV, including `--start` and `--input-ipc-server`, so it starts where you left off and its progress syncs.
+- **Off** (the default): it gets the stream's address as its only argument. It starts at the beginning and CrustyFin can't tell how far you watched, so your place in Jellyfin stays where it was. On Linux, CrustyFin still follows the program it started if it shows up in the system's media controls (MPRIS) itself, so a script has to `exec` the player.
+
+Either way, the program gets two environment variables:
+
+- `CRUSTYFIN_START_SECONDS`: where to start, in whole seconds (`0` for the beginning).
+- `CRUSTYFIN_IPC_SERVER`: an mpv IPC path that CrustyFin watches, a named pipe on Windows and a socket in the temporary folder elsewhere. Hand it to mpv as `--input-ipc-server` and CrustyFin follows the playback.
+
+A script around mpv, with **Takes mpv options** on:
+
+```sh
+#!/bin/sh
+exec mpv --profile=my-profile "$@"
+```
+
+The same with it off, using the environment instead:
+
+```sh
+#!/bin/sh
+exec mpv --input-ipc-server="$CRUSTYFIN_IPC_SERVER" --start="$CRUSTYFIN_START_SECONDS" "$1"
+```
+
+On Windows, a `.bat` file with **Takes mpv options** on:
+
+```bat
+@echo off
+"C:\Program Files\mpv\mpv.exe" --profile=my-profile %*
+```
+
+- The script has to wait for the player and end when it closes (`exec`, and no `&` at the end): CrustyFin takes the playback as stopped when the program it started exits.
+- On Windows, a script has to be a `.bat` or `.cmd` file: a `.ps1` or `.py` file can't be started directly.
+- On Linux and macOS, a script needs a `#!` line and permission to run (`chmod +x`). On macOS, choose the program inside an app (`Something.app/Contents/MacOS/…`), not the `.app` itself.
+- A `.bat` or `.cmd` file can't hand quote marks on to mpv intact, so CrustyFin sends it none: the sign-in goes in the stream's address instead of a header, and quote marks in titles become apostrophes. A console window shows while it runs.
+- The stream's address carries your sign-in whenever it isn't sent as a header: with **Takes mpv options** off, and from a `.bat` or `.cmd` file. Keep a script's arguments out of logs.
+- An mpv run as a Flatpak (`flatpak run io.mpv.Mpv`) has a temporary folder of its own, where CrustyFin can't reach the IPC socket, so its progress isn't followed.
 
 ## Android and Android TV
 
