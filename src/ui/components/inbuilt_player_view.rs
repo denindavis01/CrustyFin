@@ -1567,17 +1567,25 @@ impl InbuiltPlayerView {
     /// Frees the video frame on screen. Without the window at hand, this waits for the current
     /// update to end and goes through the main window, where the player draws: `App::drop_image`
     /// can't reach a window during its own update, and on Linux the frame has to wait for the GPU.
+    /// `app_state` is only read then too, because `close_from_state` runs while it is updated.
     fn release_current_frame(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let Some(img) = self.current_frame.take() else {
             return;
         };
-        match (window, self.app_state.read(cx).main_window_handle) {
-            (Some(window), _) => release_frame(img, Some(window), cx),
-            (None, Some(main)) => cx.defer(move |cx| {
-                let _ = main.update(cx, |_, window, cx| release_frame(img, Some(window), cx));
-            }),
-            (None, None) => cx.drop_image(img, None),
+        if let Some(window) = window {
+            release_frame(img, Some(window), cx);
+            return;
         }
+        let app_state = self.app_state.clone();
+        cx.defer(move |cx| {
+            let main = app_state.read(cx).main_window_handle;
+            match main {
+                Some(main) => {
+                    let _ = main.update(cx, |_, window, cx| release_frame(img, Some(window), cx));
+                }
+                None => cx.drop_image(img, None),
+            }
+        });
     }
 
     fn pull_pending_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
