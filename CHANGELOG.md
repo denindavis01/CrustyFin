@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.9] - 2026-12-26
+
 ### Added
 - **Zoom in the player** (Android): pinch to make the picture larger, to where the black bars are gone, or back. It sticks to the size that fits and to the one that fills the screen. Subtitles stay where they can be read.
 - **Settings for the player** (Android), under **Settings → Playback → Player**: turn each gesture on or off, choose how far a step back or forward goes, start videos without black bars, keep the brightness for the next video, and choose for which parts the skip button shows and for how long. Credits can be skipped without asking, like intros. Chapter marks and preview pictures can be turned off.
@@ -17,13 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **The spotlight shows titles from the whole library** (Android), picked anew each time the app starts, refreshes or comes back after half an hour. It was built from the newest titles only, so it hardly ever changed. It now slides on by itself every 6.5 seconds, follows your finger, and a line shows when the next one comes.
 - **Show pages open faster** (Android): the seasons and episodes no longer wait for the rest of the page, shows on screen are loaded before you open them, and so are the other seasons of the show you are looking at.
-- **Tapping a server in Settings** opens its name and addresses at once (Android), and all about subtitles is in one place.
+- **A server's name and addresses are one tap away in Settings** (Android), and all about subtitles is in one place.
 - **Less data from your servers**: lists and pages are now sent compressed when the server can do that, which makes them several times smaller.
 
 ### Fixed
 - **Films left in their first minutes were forgotten** (Android): Jellyfin drops the place in the first 5 % of a video, which is up to nine minutes of a long film. It is now kept from one minute on.
 - **The place in a video was lost when the app was closed while it played** (Android), or when the server couldn't be reached at that moment. The app keeps it, and tells the server when it is there again.
-- **Swiping back** (Android) let the page behind show through the one that was leaving.
+- **Pages no longer mix when you swipe back** (Android): the page behind showed through the one that was leaving.
 - **Marking a show or a season as watched** (Android) ticks its episodes at once.
 - **Seek previews over the whole video**: for some films and episodes, the pictures above the seek bar stopped after the first minute or two. Jellyfin gives a wrong number of pictures when it finds them already on disk instead of making them itself, and CrustyFin now works out the right one. This also fixes the Android app.
 - **Home banner on one line** (desktop): at display scales such as 110%, 120% or 220%, the last label under the title, for example "4K HDR", could slip onto the description. The time above the seek bar could break in two the same way.
@@ -293,7 +295,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Inbuilt `libmpv` player, redesigned series layout, Picture-in-Picture mode, and UI polish.
 
-[Unreleased]: https://github.com/denindavis01/CrustyFin/compare/v0.9.8...HEAD
+[Unreleased]: https://github.com/denindavis01/CrustyFin/compare/v0.9.9...HEAD
+[0.9.9]: https://github.com/denindavis01/CrustyFin/compare/v0.9.8...v0.9.9
 [0.9.8]: https://github.com/denindavis01/CrustyFin/compare/v0.9.7...v0.9.8
 [0.9.7]: https://github.com/denindavis01/CrustyFin/compare/v0.9.6...v0.9.7
 [0.9.6]: https://github.com/denindavis01/CrustyFin/compare/v0.9.5...v0.9.6

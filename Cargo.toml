@@ -1,6 +1,6 @@
 [package]
 name = "crustyfin"
-version = "0.9.8"
+version = "0.9.9"
 description = "CrustyFin — Fast Native Jellyfin Desktop Client with GPUI & MPV Engine"
 edition = "2024"
 
