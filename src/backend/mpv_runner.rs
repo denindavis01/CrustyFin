@@ -1067,6 +1067,8 @@ pub enum ExternalPlayerMonitor {
         ipc_path: String,
         #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         mpris_fallback_hint: Option<String>,
+        /// Subtitles started loaded but hidden: watch with [`HiddenSubtitleWatch`].
+        subtitle_hidden: bool,
     },
     /// VLC Lua HTTP interface (`GET /requests/status.json` on 127.0.0.1 with HTTP Basic auth).
     VlcHttp { port: u16, password: String },
@@ -1175,7 +1177,12 @@ where
     Ok(state)
 }
 
-pub fn query_mpv_ipc_state(ipc_path: &str) -> std::io::Result<ExternalMpvIpcState> {
+#[cfg(target_os = "windows")]
+type MpvIpcConnection = std::fs::File;
+#[cfg(not(target_os = "windows"))]
+type MpvIpcConnection = std::os::unix::net::UnixStream;
+
+fn connect_mpv_ipc(ipc_path: &str) -> std::io::Result<MpvIpcConnection> {
     #[cfg(target_os = "windows")]
     {
         const ERROR_PIPE_BUSY: i32 = 231;
@@ -1186,7 +1193,7 @@ pub fn query_mpv_ipc_state(ipc_path: &str) -> std::io::Result<ExternalMpvIpcStat
                 .write(true)
                 .open(ipc_path)
             {
-                Ok(pipe) => return query_mpv_ipc_over_rw(&pipe, &pipe),
+                Ok(pipe) => return Ok(pipe),
                 Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                     last_err = Some(err);
                     std::thread::sleep(std::time::Duration::from_millis(15));
@@ -1203,7 +1210,182 @@ pub fn query_mpv_ipc_state(ipc_path: &str) -> std::io::Result<ExternalMpvIpcStat
         let stream = std::os::unix::net::UnixStream::connect(ipc_path)?;
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(250)));
         let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(250)));
-        query_mpv_ipc_over_rw(&stream, &stream)
+        Ok(stream)
+    }
+}
+
+pub fn query_mpv_ipc_state(ipc_path: &str) -> std::io::Result<ExternalMpvIpcState> {
+    let conn = connect_mpv_ipc(ipc_path)?;
+    query_mpv_ipc_over_rw(&conn, &conn)
+}
+
+/// Sends mpv one JSON IPC request per command, numbered from `first_id`, and returns what each
+/// one answered: `None` for an error such as "property unavailable", or no answer at all.
+fn mpv_ipc_exchange<W, R>(
+    writer: &mut W,
+    reader: &mut R,
+    first_id: u64,
+    commands: &[serde_json::Value],
+) -> std::io::Result<Vec<Option<serde_json::Value>>>
+where
+    W: std::io::Write,
+    R: std::io::BufRead,
+{
+    let mut batch = String::new();
+    for (id, command) in (first_id..).zip(commands) {
+        batch.push_str(&serde_json::json!({ "command": command, "request_id": id }).to_string());
+        batch.push('\n');
+    }
+    writer.write_all(batch.as_bytes())?;
+    writer.flush()?;
+
+    let mut answers = vec![None; commands.len()];
+    let mut unanswered = commands.len();
+    let mut line = String::new();
+    // mpv sends events on the same connection, so skip what isn't a reply.
+    for _ in 0..64 {
+        if unanswered == 0 {
+            break;
+        }
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let Ok(reply) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        let Some(slot) = reply
+            .get("request_id")
+            .and_then(|id| id.as_u64())
+            .and_then(|id| id.checked_sub(first_id))
+            .and_then(|i| answers.get_mut(usize::try_from(i).ok()?))
+        else {
+            continue;
+        };
+        unanswered -= 1;
+        if reply.get("error").and_then(|e| e.as_str()) == Some("success") {
+            *slot = Some(reply.get("data").cloned().unwrap_or(serde_json::Value::Null));
+        }
+    }
+    Ok(answers)
+}
+
+/// What [`HiddenSubtitleWatch`] does after looking at mpv.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubtitleWatchStep {
+    Wait,
+    /// Subtitles show, so there is nothing more to do.
+    Stop,
+    /// The user picked a track: show it.
+    ShowPicked,
+    /// The user switched the hidden track off (mpv's track menu lists it as on, so picking it
+    /// there does that): select it again and show it.
+    ShowAgain(i64),
+}
+
+/// Watches an external mpv that started with subtitles loaded but hidden
+/// (`--sub-visibility=no`), so that `v` shows them at once. mpv's other ways to turn subtitles on
+/// (`j`, the on-screen controls and the track menu) only change the track and would leave it
+/// hidden, so once the user does that, this shows the subtitles. It leaves mpv alone after that,
+/// or once subtitles show by any other way, such as `v`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenSubtitleWatch {
+    ipc_path: String,
+    /// The track mpv had once the file loaded (`None` inside: subtitles off). A track the app
+    /// asked for that the file doesn't have makes mpv choose another one itself as it loads.
+    loaded_with: Option<Option<i64>>,
+}
+
+impl HiddenSubtitleWatch {
+    pub fn for_monitor(monitor: &ExternalPlayerMonitor) -> Option<Self> {
+        match monitor {
+            ExternalPlayerMonitor::MpvIpc {
+                ipc_path,
+                subtitle_hidden: true,
+                ..
+            } => Some(Self {
+                ipc_path: ipc_path.clone(),
+                loaded_with: None,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Looks at mpv once. `false` when there is nothing more to watch.
+    pub fn check(&mut self) -> bool {
+        match connect_mpv_ipc(&self.ipc_path) {
+            Ok(conn) => self
+                .check_over_rw(&conn, std::io::BufReader::new(&conn))
+                .unwrap_or(true),
+            // mpv may not have opened its pipe yet.
+            Err(_) => true,
+        }
+    }
+
+    fn check_over_rw<W, R>(&mut self, mut writer: W, mut reader: R) -> std::io::Result<bool>
+    where
+        W: std::io::Write,
+        R: std::io::BufRead,
+    {
+        use serde_json::json;
+        let answers = mpv_ipc_exchange(
+            &mut writer,
+            &mut reader,
+            1,
+            &[
+                json!(["get_property", "time-pos"]),
+                json!(["get_property", "sid"]),
+                json!(["get_property", "sub-visibility"]),
+            ],
+        )?;
+        let loaded = answers[0].is_some();
+        // A track's id, or `false` when subtitles are off.
+        let sid = answers[1].as_ref().and_then(|v| match v {
+            serde_json::Value::Bool(false) => Some(None),
+            v => v.as_i64().map(Some),
+        });
+        let visible = answers[2].as_ref().and_then(|v| v.as_bool());
+        let mut commands = Vec::new();
+        match self.next_step(loaded, sid, visible) {
+            SubtitleWatchStep::Wait => return Ok(true),
+            SubtitleWatchStep::Stop => return Ok(false),
+            SubtitleWatchStep::ShowPicked => {}
+            SubtitleWatchStep::ShowAgain(track) => {
+                commands.push(json!(["set_property", "sid", track]));
+            }
+        }
+        commands.push(json!(["set_property", "sub-visibility", true]));
+        // Waits for mpv's replies, so the connection stays open until mpv has read the commands.
+        // Anything mpv didn't do is tried again on the next look.
+        let replies = mpv_ipc_exchange(&mut writer, &mut reader, 4, &commands)?;
+        Ok(replies.iter().any(Option::is_none))
+    }
+
+    fn next_step(
+        &mut self,
+        loaded: bool,
+        sid: Option<Option<i64>>,
+        visible: Option<bool>,
+    ) -> SubtitleWatchStep {
+        if visible == Some(true) {
+            return SubtitleWatchStep::Stop;
+        }
+        let Some(sid) = sid else {
+            return SubtitleWatchStep::Wait;
+        };
+        let Some(loaded_with) = self.loaded_with else {
+            // mpv settles on its tracks as the file loads, and reports a position only after.
+            if loaded {
+                self.loaded_with = Some(sid);
+            }
+            return SubtitleWatchStep::Wait;
+        };
+        match (sid, loaded_with) {
+            _ if sid == loaded_with => SubtitleWatchStep::Wait,
+            (Some(_), _) => SubtitleWatchStep::ShowPicked,
+            (None, Some(track)) => SubtitleWatchStep::ShowAgain(track),
+            (None, None) => SubtitleWatchStep::Wait,
+        }
     }
 }
 
@@ -1665,6 +1847,7 @@ pub fn poll_external_player_state(
         ExternalPlayerMonitor::MpvIpc {
             ipc_path,
             mpris_fallback_hint,
+            ..
         } => {
             let res = query_mpv_ipc_state(ipc_path);
             #[cfg(target_os = "linux")]
@@ -1932,6 +2115,7 @@ fn spawn_iina_at(
             monitor: Some(ExternalPlayerMonitor::MpvIpc {
                 ipc_path,
                 mpris_fallback_hint: None,
+                subtitle_hidden: false,
             }),
             start_seconds: start_seconds.unwrap_or(0),
             notice: None,
@@ -1975,6 +2159,7 @@ fn spawn_celluloid_at(
         monitor: Some(ExternalPlayerMonitor::MpvIpc {
             ipc_path,
             mpris_fallback_hint: Some("celluloid".to_string()),
+            subtitle_hidden: false,
         }),
         start_seconds: start_seconds.unwrap_or(0),
         notice: None,
@@ -2049,6 +2234,7 @@ fn spawn_player_by_id(
     token: Option<&str>,
     audio_id: Option<&str>,
     subtitle_id: Option<&str>,
+    subtitle_hidden: bool,
     audio_lang: Option<&str>,
     subtitle_lang: Option<&str>,
     external_subtitles: &[crate::backend::inbuilt_player::ExternalSubtitle],
@@ -2064,6 +2250,7 @@ fn spawn_player_by_id(
             token,
             audio_id,
             subtitle_id,
+            subtitle_hidden,
             audio_lang,
             subtitle_lang,
             Some(&settings.cache_size),
@@ -2122,6 +2309,7 @@ pub fn spawn_external_player(
     token: Option<&str>,
     audio_id: Option<&str>,
     subtitle_id: Option<&str>,
+    subtitle_hidden: bool,
     audio_lang: Option<&str>,
     subtitle_lang: Option<&str>,
     external_subtitles: &[crate::backend::inbuilt_player::ExternalSubtitle],
@@ -2163,6 +2351,7 @@ pub fn spawn_external_player(
             token,
             audio_id,
             subtitle_id,
+            subtitle_hidden,
             audio_lang,
             subtitle_lang,
             external_subtitles,
@@ -2198,6 +2387,7 @@ pub fn spawn_external_player(
         token,
         audio_id,
         subtitle_id,
+        subtitle_hidden,
         audio_lang,
         subtitle_lang,
         external_subtitles,
@@ -2214,6 +2404,7 @@ fn spawn_mpv_at(
     token: Option<&str>,
     audio_id: Option<&str>,
     subtitle_id: Option<&str>,
+    subtitle_hidden: bool,
     audio_lang: Option<&str>,
     subtitle_lang: Option<&str>,
     cache_size: Option<&str>,
@@ -2261,39 +2452,15 @@ fn spawn_mpv_at(
             cmd.arg(format!("--start={}", sec));
         }
 
-    if let Some(aid) = audio_id
-        && !aid.trim().is_empty() {
-            cmd.arg(format!("--aid={}", aid.trim()));
-        }
-
-    // Subtitle files stored next to the video come from the server separately; mpv numbers them
-    // after the stream's own subtitle tracks, which is the id the request computed.
-    let mut subtitle_id = subtitle_id.map(str::to_string);
-    for sub in external_subtitles {
-        let Ok(u) = url::Url::parse(&sub.url) else { continue };
-        if !matches!(u.scheme(), "http" | "https") {
-            continue;
-        }
-        cmd.arg(format!("--sub-files-append={}", u));
-        if sub.select {
-            subtitle_id = Some(sub.mpv_track_id.to_string());
-        }
-    }
-
-    if let Some(sid) = subtitle_id.as_deref()
-        && !sid.trim().is_empty() {
-            cmd.arg(format!("--sid={}", sid.trim()));
-        }
-
-    if let Some(alang) = audio_lang
-        && !alang.trim().is_empty() {
-            cmd.arg(format!("--alang={}", alang.trim()));
-        }
-
-    if let Some(slang) = subtitle_lang
-        && !slang.trim().is_empty() {
-            cmd.arg(format!("--slang={}", slang.trim()));
-        }
+    let (track_args, subtitle_hidden) = mpv_track_args(
+        audio_id,
+        subtitle_id,
+        subtitle_hidden,
+        audio_lang,
+        subtitle_lang,
+        external_subtitles,
+    );
+    cmd.args(track_args);
 
     if let Some(hdr) = header_field {
         cmd.arg(format!("--http-header-fields={}", hdr));
@@ -2313,10 +2480,63 @@ fn spawn_mpv_at(
         monitor: Some(ExternalPlayerMonitor::MpvIpc {
             ipc_path,
             mpris_fallback_hint: None,
+            subtitle_hidden,
         }),
         start_seconds: start_seconds.unwrap_or(0),
         notice: None,
     })
+}
+
+/// mpv's options for which audio and subtitle tracks play. With `subtitle_hidden`, the subtitle
+/// track loads but doesn't show (`--sub-visibility=no`), so turning subtitles on is instant: the
+/// second value says whether that applies, since it needs a track to load.
+fn mpv_track_args(
+    audio_id: Option<&str>,
+    subtitle_id: Option<&str>,
+    subtitle_hidden: bool,
+    audio_lang: Option<&str>,
+    subtitle_lang: Option<&str>,
+    external_subtitles: &[crate::backend::inbuilt_player::ExternalSubtitle],
+) -> (Vec<String>, bool) {
+    let mut args = Vec::new();
+    if let Some(aid) = audio_id
+        && !aid.trim().is_empty() {
+            args.push(format!("--aid={}", aid.trim()));
+        }
+
+    // Subtitle files stored next to the video come from the server separately; mpv numbers them
+    // after the stream's own subtitle tracks, which is the id the request computed.
+    let mut subtitle_id = subtitle_id.map(str::to_string);
+    for sub in external_subtitles {
+        let Ok(u) = url::Url::parse(&sub.url) else { continue };
+        if !matches!(u.scheme(), "http" | "https") {
+            continue;
+        }
+        args.push(format!("--sub-files-append={}", u));
+        if sub.select {
+            subtitle_id = Some(sub.mpv_track_id.to_string());
+        }
+    }
+
+    let sid = subtitle_id.as_deref().map(str::trim).filter(|sid| !sid.is_empty());
+    if let Some(sid) = sid {
+        args.push(format!("--sid={}", sid));
+    }
+    let subtitle_hidden = subtitle_hidden && sid.is_some_and(|sid| sid != "no");
+    if subtitle_hidden {
+        args.push("--sub-visibility=no".to_string());
+    }
+
+    if let Some(alang) = audio_lang
+        && !alang.trim().is_empty() {
+            args.push(format!("--alang={}", alang.trim()));
+        }
+
+    if let Some(slang) = subtitle_lang
+        && !slang.trim().is_empty() {
+            args.push(format!("--slang={}", slang.trim()));
+        }
+    (args, subtitle_hidden)
 }
 
 #[cfg(test)]
@@ -2747,4 +2967,129 @@ mod tests {
         assert_eq!(infer_player_id_from_path(r"C:\Program Files\DAUM\PotPlayer\PotPlayerMini64.exe"), Some("potplayer"));
         assert_eq!(infer_player_id_from_path("/usr/bin/custom-player"), None);
     }
+
+    #[test]
+    fn external_mpv_with_subtitles_off_loads_the_track_hidden() {
+        let file = crate::backend::inbuilt_player::ExternalSubtitle {
+            url: "https://jf.example/Videos/1/1/Subtitles/3/0/Stream.srt".to_string(),
+            title: "English".to_string(),
+            lang: Some("eng".to_string()),
+            mpv_track_id: 3,
+            select: false,
+        };
+        // Subtitles off: the request loads track 2 to show later, and mpv must not show it now.
+        let (args, hidden) =
+            mpv_track_args(Some("1"), Some("2"), true, None, Some("eng"), std::slice::from_ref(&file));
+        assert_eq!(
+            args,
+            [
+                "--aid=1",
+                "--sub-files-append=https://jf.example/Videos/1/1/Subtitles/3/0/Stream.srt",
+                "--sid=2",
+                "--sub-visibility=no",
+                "--slang=eng",
+            ]
+        );
+        assert!(hidden);
+
+        // Subtitles off with no track to load: nothing to hide.
+        let (args, hidden) = mpv_track_args(None, Some("no"), true, None, None, &[]);
+        assert_eq!(args, ["--sid=no"]);
+        assert!(!hidden);
+
+        // Subtitles on, from the stream or from a file next to the video: they show.
+        let (args, hidden) = mpv_track_args(None, Some("1"), false, None, None, &[]);
+        assert_eq!(args, ["--sid=1"]);
+        assert!(!hidden);
+        let picked = crate::backend::inbuilt_player::ExternalSubtitle { select: true, ..file };
+        let (args, hidden) = mpv_track_args(None, Some("no"), false, None, None, &[picked]);
+        assert_eq!(args.last().map(String::as_str), Some("--sid=3"));
+        assert!(!args.iter().any(|a| a.starts_with("--sub-visibility")));
+        assert!(!hidden);
+    }
+
+    fn hidden_subtitle_watch() -> HiddenSubtitleWatch {
+        HiddenSubtitleWatch::for_monitor(&ExternalPlayerMonitor::MpvIpc {
+            ipc_path: "unused".to_string(),
+            mpris_fallback_hint: None,
+            subtitle_hidden: true,
+        })
+        .expect("a watch for subtitles that start hidden")
+    }
+
+    #[test]
+    fn hidden_subtitles_show_when_the_user_picks_a_track_in_mpv() {
+        use SubtitleWatchStep::*;
+        let not_hidden = ExternalPlayerMonitor::MpvIpc {
+            ipc_path: "unused".to_string(),
+            mpris_fallback_hint: None,
+            subtitle_hidden: false,
+        };
+        assert!(HiddenSubtitleWatch::for_monitor(&not_hidden).is_none());
+
+        // `j` or the on-screen button picks the next track.
+        let mut w = hidden_subtitle_watch();
+        assert_eq!(w.next_step(false, Some(Some(2)), Some(false)), Wait);
+        assert_eq!(w.next_step(true, Some(Some(2)), Some(false)), Wait);
+        assert_eq!(w.next_step(true, None, None), Wait);
+        assert_eq!(w.next_step(true, Some(Some(3)), Some(false)), ShowPicked);
+
+        // The track menu lists the hidden track as on, so picking it there switches it off.
+        let mut w = hidden_subtitle_watch();
+        w.next_step(true, Some(Some(2)), Some(false));
+        assert_eq!(w.next_step(true, Some(None), Some(false)), ShowAgain(2));
+
+        // `v` shows them by itself: from then on, mpv's controls are the user's own.
+        let mut w = hidden_subtitle_watch();
+        w.next_step(true, Some(Some(2)), Some(false));
+        assert_eq!(w.next_step(true, Some(Some(2)), Some(true)), Stop);
+
+        // The file lacks the asked-for track, so mpv chose another as it loaded: not the user.
+        let mut w = hidden_subtitle_watch();
+        assert_eq!(w.next_step(false, Some(Some(5)), Some(false)), Wait);
+        assert_eq!(w.next_step(true, Some(Some(1)), Some(false)), Wait);
+        assert_eq!(w.next_step(true, Some(Some(1)), Some(false)), Wait);
+        assert_eq!(w.next_step(true, Some(None), Some(false)), ShowAgain(1));
+    }
+
+    #[test]
+    fn hidden_subtitle_watch_talks_to_mpv_over_ipc() {
+        let reply = |id: u64, data: serde_json::Value| {
+            format!("{}\n", serde_json::json!({ "data": data, "request_id": id, "error": "success" }))
+        };
+        let mut w = hidden_subtitle_watch();
+
+        // First look, once the file has loaded: only reads.
+        let stream = format!(
+            "{}{}{}{}",
+            r#"{"event":"file-loaded"}"#.to_string() + "\n",
+            reply(1, 12.5.into()),
+            reply(2, 2.into()),
+            reply(3, false.into()),
+        );
+        let mut written = Vec::new();
+        assert!(w.check_over_rw(&mut written, stream.as_bytes()).unwrap());
+        let written = String::from_utf8(written).unwrap();
+        assert!(written.contains(r#"["get_property","sid"]"#), "{written}");
+        assert!(!written.contains("set_property"), "{written}");
+
+        // The user switched the hidden track off from mpv's menu: select it again and show it.
+        let stream = [
+            reply(1, 14.0.into()),
+            reply(2, false.into()),
+            reply(3, false.into()),
+            reply(4, serde_json::Value::Null),
+            reply(5, serde_json::Value::Null),
+        ]
+        .concat();
+        let mut written = Vec::new();
+        assert!(!w.check_over_rw(&mut written, stream.as_bytes()).unwrap());
+        let written = String::from_utf8(written).unwrap();
+        assert!(written.contains(r#"{"command":["set_property","sid",2],"request_id":4}"#), "{written}");
+        assert!(
+            written.contains(r#"{"command":["set_property","sub-visibility",true],"request_id":5}"#),
+            "{written}"
+        );
+    }
 }
+

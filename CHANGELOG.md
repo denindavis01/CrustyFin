@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **The preferred sound or subtitle language could be reset** (Android): when the language saved for a profile wasn't one the app lists, for example one saved by another version of the app, changing any other playback setting replaced it with the first language in the list. It is now kept, and shown at the end of the list until you choose another. The same goes for **Show subtitles**.
+- **Subtitles set to Off stay off in mpv as the external player** (desktop): since 0.9.6, videos played in mpv showed subtitles even with subtitles set to Off. mpv now starts with a track ready but hidden, so `v` shows it at once. Picking a track with `j`, mpv's on-screen controls or its track menu shows the subtitles too.
 
 ## [0.9.9] - 2026-12-26
 
