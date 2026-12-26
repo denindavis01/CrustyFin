@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Subtitles set to Off stay off in mpv as the external player** (desktop): since 0.9.6, videos played in mpv showed subtitles even with subtitles set to Off. mpv now starts with a track ready but hidden, so `v` shows it at once. Picking a track with `j`, mpv's on-screen controls or its track menu shows the subtitles too.
+
 ## [0.9.9] - 2026-12-26
 
 ### Added
