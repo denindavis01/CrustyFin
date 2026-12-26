@@ -1272,7 +1272,8 @@ pub struct MusicArtist {
     pub merged_origins: Vec<FederatedItemRef>,
 }
 
-/// The languages offered for sound, by the code a preference keeps, and their names.
+/// The languages offered for sound, by the code a preference keeps, and their names: the most
+/// asked for first, then the others in alphabetical order.
 pub const AUDIO_LANGS: &[(&str, &str)] = &[
     ("original", "Original (Native)"),
     ("eng", "English"),
@@ -1286,6 +1287,28 @@ pub const AUDIO_LANGS: &[(&str, &str)] = &[
     ("mal", "Malayalam"),
     ("tam", "Tamil"),
     ("rus", "Russian"),
+    ("ukr", "Ukrainian"),
+    ("ara", "Arabic"),
+    ("cze", "Czech"),
+    ("dan", "Danish"),
+    ("dut", "Dutch"),
+    ("fin", "Finnish"),
+    ("gre", "Greek"),
+    ("heb", "Hebrew"),
+    ("hun", "Hungarian"),
+    ("ind", "Indonesian"),
+    ("ita", "Italian"),
+    ("may", "Malay"),
+    ("nor", "Norwegian"),
+    ("per", "Persian"),
+    ("pol", "Polish"),
+    ("por", "Portuguese"),
+    ("rum", "Romanian"),
+    ("swe", "Swedish"),
+    ("tel", "Telugu"),
+    ("tha", "Thai"),
+    ("tur", "Turkish"),
+    ("vie", "Vietnamese"),
 ];
 
 /// The same for subtitles.
@@ -1299,6 +1322,30 @@ pub const SUB_LANGS: &[(&str, &str)] = &[
     ("chi", "Chinese"),
     ("ara", "Arabic"),
     ("rus", "Russian"),
+    ("ukr", "Ukrainian"),
+    ("cze", "Czech"),
+    ("dan", "Danish"),
+    ("dut", "Dutch"),
+    ("fin", "Finnish"),
+    ("gre", "Greek"),
+    ("heb", "Hebrew"),
+    ("hin", "Hindi"),
+    ("hun", "Hungarian"),
+    ("ind", "Indonesian"),
+    ("ita", "Italian"),
+    ("may", "Malay"),
+    ("mal", "Malayalam"),
+    ("nor", "Norwegian"),
+    ("per", "Persian"),
+    ("pol", "Polish"),
+    ("por", "Portuguese"),
+    ("rum", "Romanian"),
+    ("swe", "Swedish"),
+    ("tam", "Tamil"),
+    ("tel", "Telugu"),
+    ("tha", "Thai"),
+    ("tur", "Turkish"),
+    ("vie", "Vietnamese"),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

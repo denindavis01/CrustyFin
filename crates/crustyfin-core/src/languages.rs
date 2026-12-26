@@ -35,20 +35,20 @@ impl LanguageTag {
         // subtitles).
         if language() == Language::French {
             match self {
-                Self::Original { subtitles: Some(lang) } if canonical_code(lang) == "fre" => {
+                Self::Original { subtitles: Some(lang) } if normalize_language_code(lang) == "fre" => {
                     return "VOSTFR".to_string();
                 }
-                Self::Dub(lang) if canonical_code(lang) == "fre" => return "VF".to_string(),
+                Self::Dub(lang) if normalize_language_code(lang) == "fre" => return "VF".to_string(),
                 _ => {}
             }
         }
         // Brazilian viewers know these as "legendado" and "dublado".
         if language() == Language::BrazilianPortuguese {
             match self {
-                Self::Original { subtitles: Some(lang) } if canonical_code(lang) == "por" => {
+                Self::Original { subtitles: Some(lang) } if normalize_language_code(lang) == "por" => {
                     return "Legendado".to_string();
                 }
-                Self::Dub(lang) if canonical_code(lang) == "por" => return "Dublado".to_string(),
+                Self::Dub(lang) if normalize_language_code(lang) == "por" => return "Dublado".to_string(),
                 _ => {}
             }
         }
@@ -80,37 +80,9 @@ pub fn is_unknown(code: &str) -> bool {
     matches!(code, "" | "und" | "unk" | "mis" | "zxx" | "mul" | "qaa" | "none")
 }
 
-/// One spelling per language: Jellyfin reports ISO 639-2 codes, in either the B or T form, and
-/// sometimes two-letter ones.
-pub fn canonical_code(raw: &str) -> String {
-    let code = normalize_language_code(raw);
-    match code.as_str() {
-        "pt" | "por" | "portuguese" => "por",
-        "nl" | "nld" | "dut" | "dutch" => "dut",
-        "sv" | "swe" | "swedish" => "swe",
-        "no" | "nb" | "nn" | "nor" | "nob" | "nno" | "norwegian" => "nor",
-        "da" | "dan" | "danish" => "dan",
-        "fi" | "fin" | "finnish" => "fin",
-        "pl" | "pol" | "polish" => "pol",
-        "tr" | "tur" | "turkish" => "tur",
-        "he" | "heb" | "hebrew" => "heb",
-        "th" | "tha" | "thai" => "tha",
-        "vi" | "vie" | "vietnamese" => "vie",
-        "id" | "ind" | "indonesian" => "ind",
-        "uk" | "ukr" | "ukrainian" => "ukr",
-        "cs" | "ces" | "cze" | "czech" => "cze",
-        "hu" | "hun" | "hungarian" => "hun",
-        "el" | "ell" | "gre" | "greek" => "gre",
-        "ro" | "ron" | "rum" | "romanian" => "rum",
-        "ms" | "msa" | "may" | "malay" => "may",
-        _ => return code,
-    }
-    .to_string()
-}
-
 /// "French" for "fre"; the code itself, upper-cased, for a language not listed.
 pub fn language_name(code: &str) -> String {
-    let code = canonical_code(code);
+    let code = normalize_language_code(code);
     let name = match code.as_str() {
         "eng" => tr("English"),
         "fre" => tr("French"),
@@ -153,7 +125,7 @@ pub fn language_name(code: &str) -> String {
 fn langs_of<'a>(tracks: impl Iterator<Item = &'a MediaStreamTrack>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for t in tracks {
-        let code = canonical_code(t.language.as_deref().unwrap_or_default());
+        let code = normalize_language_code(t.language.as_deref().unwrap_or_default());
         if !is_unknown(&code) && !out.contains(&code) {
             out.push(code);
         }
@@ -207,12 +179,12 @@ pub fn summarize(item: &MediaItem, subtitle_pref: &str) -> Option<LanguageSummar
             });
             let native: Vec<String> = known_native_language_codes(item)
                 .iter()
-                .map(|c| canonical_code(c))
+                .map(|c| normalize_language_code(c))
                 .collect();
             if marked_dub || (!native.is_empty() && !native.contains(one)) {
                 Some(LanguageTag::Dub(one.clone()))
             } else if native.contains(one) {
-                let pref = canonical_code(subtitle_pref);
+                let pref = normalize_language_code(subtitle_pref);
                 let subs = (!is_unknown(&pref) && pref != *one && subtitles.contains(&pref))
                     .then_some(pref);
                 Some(LanguageTag::Original { subtitles: subs })
