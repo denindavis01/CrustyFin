@@ -735,10 +735,7 @@ impl CrustyFinApp {
                 cx.stop_propagation();
             }
             "p" => {
-                if let Some(it) = self.state.read(cx).current_details_or_hero_item() {
-                    self.state.update(cx, |s, cx| {
-                        s.play_item(it, None, None, None, true, cx);
-                    });
+                if self.state.update(cx, |s, cx| s.play_current_title(cx)) {
                     cx.stop_propagation();
                 }
             }
@@ -748,10 +745,7 @@ impl CrustyFinApp {
                     || (active_cat == ViewCategory::Home
                         && st_read.current_details_or_hero_item().is_some());
                 if in_hero_or_details {
-                    if let Some(it) = st_read.current_details_or_hero_item() {
-                        self.state.update(cx, |s, cx| {
-                            s.play_item(it, None, None, None, true, cx);
-                        });
+                    if self.state.update(cx, |s, cx| s.play_current_title(cx)) {
                         cx.stop_propagation();
                     }
                 } else if st_read.music_player.is_some() {

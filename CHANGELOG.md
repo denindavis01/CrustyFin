@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **An open page follows new sound and subtitle settings** (desktop): after a change to the preferred audio or subtitle language, or to when subtitles show, a movie's or episode's page that was already open kept the tracks it had picked with the old settings, and played them, until it was opened again. It now picks them anew at once. A track you chose by hand on the page stays chosen. `P` and Space on the page now play the version and tracks it shows, as its Play button does.
+
 ## [0.9.9] - 2026-12-26
 
 ### Added
