@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **33 languages to choose for sound and subtitles**, up from 11 and 9: Ukrainian, Italian, Portuguese, Polish, Dutch, Turkish, Swedish, Czech and the others CrustyFin names on its cards are now offered in **Settings → Audio & Subtitles**, and on Android in **Settings → Playback** and **Settings → Subtitles**. A track is found whichever code its file uses, such as `ukr` or `uk`, `nld` or `nl`, so a Ukrainian dub plays instead of English. ([#21](https://github.com/denindavis01/CrustyFin/issues/21))
+
+### Changed
+- **When a file has no track in your sound language** and CrustyFin can't tell the title's original language, the track the file marks as default plays, as Jellyfin itself does. If the file has a better track in that language, that one plays. Before, English was taken to be the original. A default track marked as a dub or a commentary doesn't count, and nothing changes with **Original (Native)** chosen. ([#21](https://github.com/denindavis01/CrustyFin/issues/21))
+
 ### Fixed
 - **The preferred sound or subtitle language could be reset** (Android): when the language saved for a profile wasn't one the app lists, for example one saved by another version of the app, changing any other playback setting replaced it with the first language in the list. It is now kept, and shown at the end of the list until you choose another. The same goes for **Show subtitles**.
 
