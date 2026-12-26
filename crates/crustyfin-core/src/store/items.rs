@@ -1,19 +1,28 @@
 //! What the screens ask about titles: a library tab, a title's page, search, marking a title
 //! watched or favourite, and which copy to play.
 
+use std::time::{Duration, Instant};
+
 use anyhow::Context as _;
 
 use super::{Events, Health, ItemRef, LibraryStore, PlaybackCopy, State, StoreEvent};
 use crate::federation;
 use crate::i18n::{tr, trf};
 use crate::library::{
-    PoolView, UserChange, ViewCategory, classify_library, combine, search_items, send_changes,
+    PoolView, ShowEpisodes, UserChange, ViewCategory, classify_library, combine, search_items,
+    send_changes,
 };
 use crate::models::{FederatedItemRef, LibraryView, MediaItem, SeasonItem, SourceKey};
 use crate::normalizer::normalize_jellyfin_item;
 
-/// How many details pages are kept for going back to.
-const PAGES_KEPT: usize = 8;
+/// How many details pages are kept, for going back to and as those that were loaded ahead.
+const PAGES_KEPT: usize = 40;
+/// How many seasons' episodes are kept.
+const SEASONS_KEPT: usize = 40;
+/// What was loaded less than this ago isn't loaded ahead again.
+const FRESH: Duration = Duration::from_secs(5 * 60);
+/// How many of a show's seasons are loaded ahead, those nearest to the one shown.
+const SEASONS_AHEAD: usize = 6;
 
 /// A title's page.
 #[derive(Debug, Clone)]
@@ -28,6 +37,15 @@ pub struct DetailsPage {
     /// Other servers have this title too, and [`LibraryStore::details`] with `merged` adds what
     /// they know.
     pub more_copies: bool,
+    /// When all of it was loaded, unless something may have changed since.
+    pub loaded: Option<Instant>,
+}
+
+/// A season's episodes, by its key.
+pub(super) struct SeasonKept {
+    key: String,
+    at: Instant,
+    episodes: Vec<MediaItem>,
 }
 
 /// A library tab's titles, in the server's order.
@@ -151,12 +169,14 @@ impl LibraryStore {
             seasons: Vec::new(),
             season: None,
             episodes: Vec::new(),
+            loaded: None,
         })
     }
 
     /// Load a title's page, with the episodes of `season` (a season's key) for a show. Without
     /// `merged` only the copy that was opened is asked, so a slow server doesn't hold the page
-    /// up; ask again with it when the page says there are more copies.
+    /// up; ask again with it when the page says there are more copies. What a show has so far is
+    /// told of with [`StoreEvent::PageArrived`].
     pub async fn details(
         &self,
         item: &ItemRef,
@@ -176,9 +196,12 @@ impl LibraryStore {
             }
         };
         let copies = federation::item_origins(&card);
-        for copy in &copies {
-            // A page restored at launch comes before the servers have answered.
-            self.settled(&copy.server_id).await;
+        // A page restored at launch comes before the servers have answered.
+        self.settled(&item.server_id).await;
+        if merged || !self.is_online(&item.server_id) {
+            for copy in &copies {
+                self.settled(&copy.server_id).await;
+            }
         }
         let (pool, _) = self.pool();
         let mut asked = card.clone();
@@ -198,10 +221,18 @@ impl LibraryStore {
             asked.origin_user_id = copy.user_id.clone();
             asked.merged_origins.clear();
         }
+        let early = |show: &ShowEpisodes| {
+            self.update_for(generation, |st, events| {
+                st.page_arrived(item, &card, show, events)
+            });
+        };
         let (details, seasons, season, episodes) = pool
-            .fetch_details_bundle(&self.0.jf, &asked, season)
+            .fetch_details_telling(&self.0.jf, &asked, season, &early)
             .await?;
         self.update_for(generation, |st, _| {
+            if let Some(season) = &season {
+                st.remember_season(season, &episodes);
+            }
             let page = DetailsPage {
                 source: st.first_source(&details, item),
                 more_copies: !merged && copies.iter().any(|c| c.server_id != item.server_id),
@@ -209,6 +240,7 @@ impl LibraryStore {
                 seasons,
                 season,
                 episodes,
+                loaded: Some(Instant::now()),
             };
             st.remember_page(page.clone());
             page
@@ -229,18 +261,84 @@ impl LibraryStore {
             .iter()
             .find(|s| s.key() == season)
             .context(tr("This season isn't listed any more"))?;
-        let (pool, _) = self.pool();
-        page.episodes = pool
-            .fetch_merged_episodes(
-                &self.0.jf,
-                &federation::season_origins(chosen),
-                &federation::item_origins(&page.item),
-            )
-            .await?;
+        let kept = self.lock().fresh_season(season).map(<[_]>::to_vec);
+        let known = kept.is_some();
+        page.episodes = match kept {
+            Some(episodes) => episodes,
+            None => self.fetch_season(&page.item, chosen).await?,
+        };
         page.season = Some(season.to_owned());
-        self.update_for(generation, |st, _| st.remember_page(page.clone()))
-            .context(super::another_profile())?;
+        self.update_for(generation, |st, _| {
+            if !known {
+                st.remember_season(season, &page.episodes);
+            }
+            st.remember_page(page.clone());
+        })
+        .context(super::another_profile())?;
         Ok(page)
+    }
+
+    async fn fetch_season(
+        &self,
+        show: &MediaItem,
+        season: &SeasonItem,
+    ) -> anyhow::Result<Vec<MediaItem>> {
+        let (pool, _) = self.pool();
+        let show = federation::item_origins(show);
+        pool.fetch_merged_episodes(&self.0.jf, &federation::season_origins(season), &show)
+            .await
+    }
+
+    /// Load the pages of `items` that may be opened next, so that they are there at once. It goes
+    /// on until the future is dropped.
+    pub async fn load_ahead(&self, items: &[ItemRef]) {
+        for item in items {
+            let Ok(_turn) = self.0.ahead.acquire().await else {
+                return;
+            };
+            let known = {
+                let st = self.lock();
+                !st.member_is_online(&item.server_id) || st.page(item).is_some_and(|p| p.is_fresh())
+            };
+            if !known && let Err(err) = self.details(item, None, false).await {
+                log::debug!("A page wasn't loaded ahead: {err:#}");
+            }
+        }
+    }
+
+    /// Load the episodes of the seasons next to the one a show's page is on.
+    pub async fn load_seasons_ahead(&self, item: &ItemRef) {
+        let generation = self.generation();
+        let Some(page) = self.lock().page(item).cloned() else {
+            return;
+        };
+        let shown = page
+            .seasons
+            .iter()
+            .position(|s| Some(s.key()) == page.season)
+            .unwrap_or(0);
+        let mut seasons: Vec<_> = page.seasons.iter().enumerate().collect();
+        // The next one goes before the one before.
+        seasons.sort_by_key(|(i, _)| (i.abs_diff(shown), *i < shown));
+        for (_, season) in seasons.into_iter().skip(1).take(SEASONS_AHEAD) {
+            let key = season.key();
+            if self.lock().fresh_season(&key).is_some() {
+                continue;
+            }
+            let Ok(_turn) = self.0.ahead.acquire().await else {
+                return;
+            };
+            match self.fetch_season(&page.item, season).await {
+                Ok(episodes) => {
+                    self.update_for(generation, |st, _| st.remember_season(&key, &episodes));
+                }
+                Err(err) => log::debug!("A season wasn't loaded ahead: {err:#}"),
+            }
+        }
+    }
+
+    fn is_online(&self, server_id: &str) -> bool {
+        self.lock().member_is_online(server_id)
     }
 
     /// A title nothing is known about but its ids, as after the app was restarted on its page.
@@ -297,6 +395,14 @@ impl LibraryStore {
         }
         let sink = self.sink(generation);
         let results = send_changes(self.0.jf.clone(), targets, change, Some(&sink)).await;
+        if let UserChange::Watched(_) = change {
+            // Where it was left doesn't count any more, even if the server hasn't heard of it.
+            for (server, id, _) in results.iter().filter(|(_, _, ok)| *ok) {
+                if let Some((_, session)) = pool.get(Some(server)) {
+                    self.drop_left(|l| l.is_about(server, &session.user_id, id));
+                }
+            }
+        }
         self.update_for(generation, |st, events| {
             let total = results.len();
             let mut saved = 0;
@@ -322,7 +428,6 @@ impl LibraryStore {
             });
         });
     }
-
 }
 
 /// The copy to play among the servers in `pool`: the version picked, else the first.
@@ -367,7 +472,75 @@ pub(super) fn source_to_offer(
         .map(|s| s.key())
 }
 
+impl DetailsPage {
+    fn is_fresh(&self) -> bool {
+        self.loaded.is_some_and(|at| at.elapsed() < FRESH)
+    }
+}
+
 impl State {
+    fn member_is_online(&self, server_id: &str) -> bool {
+        self.member(server_id)
+            .is_some_and(|m| m.health == Health::Online)
+    }
+
+    /// The seasons of a show whose page is still being loaded, and maybe the episodes.
+    fn page_arrived(
+        &mut self,
+        opened: &ItemRef,
+        card: &MediaItem,
+        show: &ShowEpisodes,
+        events: &mut Events,
+    ) {
+        let ShowEpisodes {
+            seasons,
+            season,
+            episodes,
+        } = show.clone();
+        let known = self.page(opened).cloned();
+        // Episodes shown already stay until the new ones are there.
+        let shown = known
+            .as_ref()
+            .filter(|p| episodes.is_empty() && p.season == season)
+            .map(|p| p.episodes.clone());
+        self.remember_page(DetailsPage {
+            source: known
+                .as_ref()
+                .and_then(|p| p.source.clone())
+                .or_else(|| self.first_source(card, opened)),
+            more_copies: card.server_count() > 1,
+            item: known.map_or_else(|| card.clone(), |p| p.item),
+            seasons,
+            season,
+            episodes: shown.unwrap_or(episodes),
+            loaded: None,
+        });
+        events.push(StoreEvent::PageArrived {
+            server_id: opened.server_id.clone(),
+            item_id: opened.item_id.clone(),
+        });
+    }
+
+    fn fresh_season(&self, key: &str) -> Option<&[MediaItem]> {
+        let kept = self.seasons.iter().find(|s| s.key == key)?;
+        (kept.at.elapsed() < FRESH).then_some(&kept.episodes)
+    }
+
+    fn remember_season(&mut self, key: &str, episodes: &[MediaItem]) {
+        if episodes.is_empty() {
+            return;
+        }
+        self.seasons.retain(|s| s.key != key);
+        if self.seasons.len() >= SEASONS_KEPT {
+            self.seasons.remove(0);
+        }
+        self.seasons.push(SeasonKept {
+            key: key.to_owned(),
+            at: Instant::now(),
+            episodes: episodes.to_vec(),
+        });
+    }
+
     fn view(&self, id: &str) -> Option<&LibraryView> {
         self.lib.views.iter().find(|v| v.id == id)
     }
@@ -417,7 +590,9 @@ impl State {
     fn remember_page(&mut self, page: DetailsPage) {
         self.pages.retain(|p| !p.item.same_card(&page.item));
         if self.pages.len() >= PAGES_KEPT {
-            self.pages.remove(0);
+            // The pages of its episodes, loaded ahead, don't push out the show's that is open.
+            let oldest = self.pages.iter().position(|p| p.seasons.is_empty());
+            self.pages.remove(oldest.unwrap_or(0));
         }
         self.pages.push(page);
     }
@@ -470,11 +645,23 @@ impl State {
         if let Some(snap) = self.snapshots.get_mut(server) {
             snap.apply_change(id, change);
         }
-        for page in &mut self.pages {
-            change.apply_to(&mut page.item, server, id);
-            for episode in &mut page.episodes {
-                change.apply_to(episode, server, id);
+        let kept = self.seasons.iter_mut().flat_map(|s| &mut s.episodes);
+        let pages = self.pages.iter_mut();
+        let shown = pages.flat_map(|p| p.episodes.iter_mut().chain([&mut p.item]));
+        for item in kept.chain(shown) {
+            let of = [&item.series_id, &item.season_id];
+            if matches!(change, UserChange::Watched(_))
+                && item.origin_server_id.as_deref() == Some(server)
+                && of.iter().any(|of| of.as_deref() == Some(id))
+            {
+                // A show or a season is marked with all of its episodes.
+                let id = item.id.clone();
+                change.apply_to(item, server, &id);
+            } else {
+                change.apply_to(item, server, id);
             }
+        }
+        for page in &mut self.pages {
             if let UserChange::Watched(watched) = change {
                 for season in &mut page.seasons {
                     if season.id == id && season.origin_server_id.as_deref() == Some(server) {

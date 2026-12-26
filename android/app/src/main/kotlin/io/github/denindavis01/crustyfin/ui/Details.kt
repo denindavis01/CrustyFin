@@ -50,6 +50,7 @@ import io.github.denindavis01.crustyfin.core.CoreEvent
 import io.github.denindavis01.crustyfin.core.Details
 import io.github.denindavis01.crustyfin.core.Episode
 import io.github.denindavis01.crustyfin.core.ItemKey
+import io.github.denindavis01.crustyfin.core.ItemKind
 import io.github.denindavis01.crustyfin.core.Person
 import io.github.denindavis01.crustyfin.core.RemoteDevice
 import io.github.denindavis01.crustyfin.core.VersionKey
@@ -82,22 +83,38 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
     private val stillThere get() = picked?.takeIf { pick -> page?.versions?.any { it.key == pick } == true }
     val version get() = stillThere ?: page?.version
     private var loading: Job? = null
+    private var ahead: Job? = null
+
+    /** Something of the page is on its way. */
+    var busy by mutableStateOf(false)
+        private set
+    private var isWhole = false
 
     init {
         load()
         viewModelScope.launch {
-            // A mark made here or elsewhere shows on the page.
             core.events.changes.collect { event ->
-                if (event is CoreEvent.ItemChanged && loading?.isActive != true) refresh()
+                when (event) {
+                    // The seasons are there before the rest, and then the episodes.
+                    is CoreEvent.PageArrived -> if (!isWhole && event.serverId == key.serverId && event.itemId == key.itemId) refresh()
+                    // A mark made here or elsewhere shows on the page.
+                    is CoreEvent.ItemChanged -> if (loading?.isActive != true) refresh()
+                    else -> {}
+                }
             }
         }
     }
 
-    fun load() {
+    fun load() = load(known = true)
+
+    /** With [known], what is known already shows meanwhile. */
+    private fun load(known: Boolean) {
         problem = null
         loading?.cancel()
+        busy = true
+        isWhole = false
         loading = viewModelScope.launch {
-            refresh()
+            if (known) refresh()
             try {
                 val season = saved.get<String>(SEASON)
                 var loaded = core.ask { details(key, season, false) }
@@ -107,29 +124,55 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
                     loaded = core.ask { details(key, loaded.season, true) }
                     page = loaded
                 }
+                isWhole = true
+                loadOtherSeasons()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (page?.versions.isNullOrEmpty()) problem = e.forPeople() else core.events.say(e.forPeople(), isError = true)
+                // Without a title the page is nothing but the problem.
+                if (page?.card?.title.isNullOrEmpty()) problem = e.forPeople() else core.events.say(e.forPeople(), isError = true)
             }
+            busy = false
         }
     }
 
+    /** So that they are there at once when they are chosen. */
+    private fun loadOtherSeasons() {
+        ahead?.cancel()
+        if ((page?.seasons?.size ?: 0) > 1) ahead = viewModelScope.launch { core.ask { loadSeasonsAhead(key) } }
+    }
+
     private suspend fun refresh() {
-        core.events.attempt { core.ask { knownDetails(key) }?.let { page = it } }
+        core.events.attempt {
+            val known = core.ask { knownDetails(key) } ?: return@attempt
+            // While the page loads, a season that was just left can still arrive.
+            val wanted = saved.get<String>(SEASON)
+            when {
+                known.season == null || wanted == null || known.season == wanted -> page = known
+                // Another page of this show chose another season.
+                isWhole -> load(known = false)
+            }
+        }
     }
 
     fun select(season: String) {
         val before = page ?: return
         if (before.season == season) return
         page = before.copy(season = season, episodes = emptyList())
+        if (!isWhole) {
+            // The rest of the page isn't there yet. It is asked for again, with this season.
+            saved[SEASON] = season
+            return load(known = false)
+        }
         loading?.cancel()
+        busy = true
         loading = viewModelScope.launch {
             val worked = core.events.attempt {
                 page = core.ask { selectSeason(key, season) }
                 saved[SEASON] = season
             }
-            if (!worked) page = before
+            if (worked) loadOtherSeasons() else page = before
+            busy = false
         }
     }
 
@@ -174,7 +217,11 @@ fun DetailsScreen(model: DetailsModel) {
                 }
             }
             if (page.versions.size > 1) item("versions") { Versions(model, page, focus) }
-            if (page.seasons.isNotEmpty()) seasons(model, page, focus, navigator)
+            if (page.seasons.isNotEmpty()) {
+                seasons(model, page, focus, navigator)
+            } else if (page.card.kind == ItemKind.SHOW && model.busy) {
+                item("episodes") { Loading(Modifier.height(160.dp)) }
+            }
             if (page.cast.isNotEmpty()) item("cast") { Cast(page.cast, focus) }
         }
         if (!sizes.isTv) {
@@ -305,7 +352,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.seasons(model: Detail
         }
     }
     if (page.episodes.isEmpty()) {
-        item("episodes") { Loading(Modifier.height(160.dp)) }
+        item("episodes") {
+            if (model.busy) {
+                Loading(Modifier.height(160.dp))
+            } else {
+                PillButton(tr("Try again"), model::load, Modifier.padding(horizontal = sizes.buttonMargin), R.drawable.ic_refresh_cw)
+            }
+        }
         return
     }
     item("strip") {

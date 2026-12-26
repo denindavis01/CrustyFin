@@ -63,6 +63,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.painter.BitmapPainter
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -73,6 +74,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -120,7 +122,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
-internal const val STEP = 10_000L
 private const val CONTROLS_STAY = 3_000L
 
 /** A seek mostly takes less, and then nothing needs to turn. */
@@ -240,32 +241,36 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
             .focusable(),
     ) {
         val swipes = if (isTv) null else rememberSwipes(model, locked)
+        val zoom = rememberZoom(model)
+        val holds = remember(model) { ChapterHolds(model) }
+        val settings = model.settings
         val jumps = remember(model) { Jumps(model) }
         val seeking = swipes?.takeIf { it.active && it.kind == Swipes.Kind.SEEK }
         // Double taps say themselves how far they go.
         val bar = controls || seeking != null || model.aim != null && !jumps.active
-        model.Picture(Modifier.fillMaxSize(), raised = bar)
+        model.Picture(Modifier.fillMaxSize().onSizeChanged { zoom.room = it }, raised = bar) { if (floating) 1f else zoom.times }
         if (floating) {
             problem?.let { Label(it.text, Modifier.align(Alignment.Center).padding(12.dp), fonts.small, lines = 3, align = TextAlign.Center) }
             return@Box
         }
         if (swipes != null && problem == null) {
             val visible by rememberUpdatedState(controls)
+            val feel = LocalHapticFeedback.current
             Box(
                 // The same for those who can't see where to tap.
                 Modifier.fillMaxSize().semantics {
                     contentDescription = model.playing?.title.orEmpty()
                     onClick(tr("Show the controls")) { touched++; controls = true; true }
                     customActions = listOf(
-                        CustomAccessibilityAction(tr("Back 10 seconds")) { model.aimBy(-STEP); true },
-                        CustomAccessibilityAction(tr("Forward 10 seconds")) { model.aimBy(STEP); true },
+                        CustomAccessibilityAction(trf("Back {} seconds", settings.backSecs)) { model.aimBy(model.stepTo(-1)); true },
+                        CustomAccessibilityAction(trf("Forward {} seconds", settings.forwardSecs)) { model.aimBy(model.stepTo(1)); true },
+                        CustomAccessibilityAction(if (zoom.fills) tr("Show the whole picture") else tr("Fill the screen")) {
+                            zoom.fill(!zoom.fills)
+                            true
+                        },
                     )
                 }.pointerInput(jumps) {
-                    fun side(at: Offset) = when {
-                        at.x < size.width / 3f -> -1
-                        at.x > size.width * 2 / 3f -> 1
-                        else -> 0
-                    }
+                    fun side(at: Offset) = sideOf(at.x, size.width)
                     var counted = false
                     detectTapGestures(
                         onPress = {
@@ -282,7 +287,7 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
                             }
                         },
                     )
-                }.swipes(swipes),
+                }.swipes(swipes, zoom, settings) { if (holds.go(it)) feel.performHapticFeedback(HapticFeedbackType.LongPress) },
             )
         }
         if (problem != null) {
@@ -346,7 +351,10 @@ fun PlayerScreen(model: PlayerModel, core: AppCore, floating: Boolean = false) {
             }
         }
         PlayerMenu(model, core, menu, Modifier.focusRequester(at(Place.MENU)))
-        swipes?.let { SwipeSays(it, Modifier.padding(top = 20.dp)) }
+        val top = Modifier.padding(top = 20.dp)
+        swipes?.let { SwipeSays(it, top) }
+        ZoomSays(zoom, top)
+        ChapterHoldsSay(holds, top)
         JumpsSay(jumps)
         SheetsAhead(model)
         if (shut) Locked(tries, Modifier.focusRequester(at(Place.LOCK)), onTry = { tries++ }, onUnlock = { locked = false; controls = true })
@@ -387,12 +395,12 @@ private inline fun once(held: Int, act: () -> Unit): Boolean {
 
 /** Seeks by one step. Holding the button takes longer and longer steps. */
 private fun PlayerModel.step(direction: Int, held: Int): Boolean {
-    val step = when {
-        held < 15 -> STEP
-        held < 40 -> 3 * STEP
-        else -> 6 * STEP
+    val times = when {
+        held < 15 -> 1
+        held < 40 -> 3
+        else -> 6
     }
-    if (held % 3 == 0) aimBy(direction * step)
+    if (held % 3 == 0) aimBy(stepTo(direction) * times)
     return true
 }
 
@@ -511,10 +519,11 @@ private fun SeekBar(model: PlayerModel, way: Long?) {
     var width by remember { mutableIntStateOf(0) }
     var focused by remember { mutableStateOf(false) }
     val keys = remember { Keys() }
-    val parts = remember(model.chapters, duration) { barParts(model.chapters.map { it.startSecs }, duration) }
+    val marks = model.chapters.takeIf { model.settings.chapterMarks }.orEmpty()
+    val parts = remember(marks, duration) { barParts(marks.map { it.startSecs }, duration) }
     Column {
         model.aim?.let { aim ->
-            val picture = remember(aim) { model.pictureAt(aim) }
+            val picture = remember(aim) { if (way == null || model.settings.swipePictures) model.pictureAt(aim) else null }
             val shown = if (isTv) 224.dp else 168.dp
             Column(
                 Modifier.offset {

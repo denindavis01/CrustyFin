@@ -38,13 +38,16 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -72,12 +75,31 @@ import io.github.denindavis01.crustyfin.core.Card
 import io.github.denindavis01.crustyfin.core.ItemKind
 import io.github.denindavis01.crustyfin.tr
 import io.github.denindavis01.crustyfin.trf
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 
 val CardShape = RoundedCornerShape(12.dp)
 
 /** Lists make ready one screenful more than they show, so its pictures are there when it is scrolled to. */
 @OptIn(ExperimentalFoundationApi::class)
 val Ahead = LazyLayoutCacheWindow(aheadFraction = 1f, behindFraction = 0.5f)
+
+/**
+ * Loads the pages of titles that are likely to be opened next, once they have been there for a moment. With a remote that is
+ * the one with the focus. With a finger it can be any on screen, so only shows, whose pages take the longest.
+ */
+@Composable
+fun MakesReady(focused: () -> Card?, onScreen: () -> List<Card>) {
+    val isTv = sizes.isTv
+    val navigator = LocalNavigator.current
+    val likely by rememberUpdatedState { if (isTv) listOfNotNull(focused()) else onScreen().filter { it.kind == ItemKind.SHOW } }
+    LaunchedEffect(navigator) {
+        snapshotFlow { likely().map { it.key } }.collectLatest { keys ->
+            delay(400)
+            if (keys.isNotEmpty()) navigator.makeReady(keys)
+        }
+    }
+}
 
 @Composable
 fun Label(

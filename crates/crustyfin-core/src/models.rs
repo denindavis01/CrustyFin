@@ -457,9 +457,28 @@ impl TrickplayInfo {
             .then_some(info)
     }
 
+    /// Corrects a frame count that is really the number of sheets. When Jellyfin finds sheets
+    /// already on disk instead of generating them, it stores how many files there are as
+    /// `ThumbnailCount`, which ends the previews of a two-hour film after 80 seconds. The frames
+    /// themselves are complete, so the runtime tells how many there are.
+    fn with_counted_sheets_as_frames(mut self, runtime_secs: f64) -> Self {
+        let expected = (runtime_secs * 1000.0 / f64::from(self.interval_ms)).floor();
+        if !(expected >= 1.0 && expected < f64::from(u32::MAX)) {
+            return self;
+        }
+        let expected = expected as u32;
+        let per_sheet = self.tile_width * self.tile_height;
+        // Every file in the folder is counted, so one that isn't a sheet can add one.
+        let most_files = expected.div_ceil(per_sheet) + 1;
+        if self.thumbnail_count <= most_files && self.thumbnail_count < expected / 2 {
+            self.thumbnail_count = expected.min(self.thumbnail_count.saturating_mul(per_sheet));
+        }
+        self
+    }
+
     /// The frame shown for `secs` into the item. The last frame also covers one interval past
-    /// its own, where the runtime rounds up. Later times have no frame: a server can stop
-    /// generating partway through an item.
+    /// its own, where the runtime rounds up. Later times have no frame: the frames of some items
+    /// end a little early.
     pub fn cell_at(&self, secs: f64) -> Option<TrickplayCell> {
         if !secs.is_finite() {
             return None;
@@ -509,11 +528,25 @@ pub fn parse_trickplay(
         .filter_map(|(w, v)| TrickplayInfo::from_api(w, v))
         .collect();
     infos.sort_by_key(|i| i.width);
-    infos
+    let info = infos
         .iter()
         .find(|i| i.width >= target_width)
         .or_else(|| infos.last())
-        .copied()
+        .copied()?;
+    // Versions can differ in length, so the played one's own runtime comes first.
+    let ticks = item["MediaSources"]
+        .as_array()
+        .and_then(|versions| {
+            versions
+                .iter()
+                .find(|v| v["Id"].as_str().is_some_and(|id| same_guid(id, wanted)))
+        })
+        .and_then(|version| version["RunTimeTicks"].as_f64())
+        .or_else(|| item["RunTimeTicks"].as_f64());
+    Some(match ticks {
+        Some(ticks) => info.with_counted_sheets_as_frames(ticks / TICKS_PER_SECOND),
+        None => info,
+    })
 }
 
 /// Whether the playhead reached a segment by playing into it (or by the item starting inside it)
@@ -2648,13 +2681,6 @@ mod tests {
         assert_eq!(cell(7829.0), Some((7, 1, 8)), "the runtime rounds up");
         assert_eq!(cell(7830.0), None, "beyond the generated frames");
         assert_eq!(cell(1.0e9), None);
-        // A 2-hour film whose server stopped after 8 frames (seen on a 12.4 server).
-        let partial = TrickplayInfo {
-            thumbnail_count: 8,
-            ..info
-        };
-        assert_eq!(partial.cell_at(75.0).map(|c| c.col), Some(7));
-        assert_eq!(partial.cell_at(4581.0), None);
         assert_eq!(cell(-5.0), Some((0, 0, 0)));
         assert_eq!(cell(f64::NAN), None);
         let narrow = TrickplayInfo {
@@ -2666,6 +2692,43 @@ mod tests {
             narrow.cell_at(130.0).map(|c| (c.sheet, c.col, c.row)),
             Some((1, 1, 1))
         );
+    }
+
+    /// Jellyfin stores the number of sheets as the number of frames when it finds the sheets
+    /// already on disk (194 of 933 items on a 12.4 server, all with complete sheets).
+    #[test]
+    fn trickplay_counted_in_sheets_still_covers_the_whole_item() {
+        let parsed = |count: u32, item_secs: f64, version_secs: Option<f64>| {
+            let ticks = |secs: f64| (secs * TICKS_PER_SECOND) as u64;
+            let mut item = serde_json::json!({
+                "Id": "a", "RunTimeTicks": ticks(item_secs),
+                "Trickplay": { "b-1": { "320": { "Width": 320, "Height": 172, "TileWidth": 10,
+                    "TileHeight": 10, "ThumbnailCount": count, "Interval": 10000 } } }
+            });
+            if let Some(secs) = version_secs {
+                item["MediaSources"] = serde_json::json!([
+                    { "Id": "a", "RunTimeTicks": ticks(item_secs) },
+                    { "Id": "B1", "RunTimeTicks": ticks(secs) },
+                ]);
+            }
+            parse_trickplay(&item, Some("b1"), 320).unwrap()
+        };
+        let count = |c, secs| parsed(c, secs, None).thumbnail_count;
+        // Shoplifters: 2:00:53 in 8 sheets.
+        let film = parsed(8, 7253.8, None);
+        assert_eq!(film.thumbnail_count, 725);
+        let cell = film.cell_at(4581.0).map(|c| (c.sheet, c.col, c.row));
+        assert_eq!(cell, Some((4, 8, 5)));
+        assert!(film.cell_at(7253.0).is_some(), "previews up to the end");
+        assert_eq!(count(9, 7253.8), 725, "a stray file next to the sheets");
+        assert_eq!(count(3, 7253.8), 300, "no more frames than the sheets hold");
+        assert_eq!(count(1, 600.0), 60, "a short episode in one sheet");
+        assert_eq!(parsed(8, 60.0, Some(7253.8)).thumbnail_count, 725);
+        // Real counts stay, also those that end early and those of very short clips.
+        for (right, secs) in [(726, 7253.8), (283, 3300.0), (60, 600.0), (3, 32.0), (1, 14.0)] {
+            assert_eq!(count(right, secs), right);
+        }
+        assert_eq!(count(8, 0.0), 8, "no runtime to go by");
     }
 
     #[test]

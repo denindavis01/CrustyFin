@@ -22,7 +22,8 @@ use crustyfin_core::jellyfin::{
 };
 use crustyfin_core::library::{collect_sorted_genres_uncached, filter_and_sort_catalog_uncached};
 use crustyfin_core::models::{
-    HOME_CARD_PCT_DEFAULT, HOME_CARD_PCT_MAX, HomeSectionConfig, HomeSectionKind, built_in_theme_presets,
+    HOME_CARD_PCT_DEFAULT, HOME_CARD_PCT_MAX, HomeSectionConfig, HomeSectionKind,
+    built_in_theme_presets,
 };
 use crustyfin_core::normalizer::{build_user_avatar_url, set_client_device_id, strip_url_api_key};
 use crustyfin_core::secrets::SecretStore;
@@ -390,6 +391,12 @@ impl CrustyCore {
         .await
     }
 
+    /// Use only this address of a server, or with `None` the first that answers.
+    pub async fn choose_address(&self, server_id: String, address: Option<String>) -> Result<()> {
+        let store = self.store.clone();
+        blocking(move || store.choose_address(&server_id, address.as_deref())).await
+    }
+
     pub async fn remove_server(&self, server_id: String) -> Result<()> {
         let store = self.store.clone();
         blocking(move || store.remove_server(&server_id)).await
@@ -615,6 +622,28 @@ impl CrustyCore {
         .await
     }
 
+    /// Load the pages of `items`, which may be opened next. It goes on while Kotlin waits.
+    pub async fn load_ahead(&self, items: Vec<ItemKey>) -> Result<()> {
+        let store = self.store.clone();
+        run(async move {
+            let items: Vec<_> = items.into_iter().map(Into::into).collect();
+            store.load_ahead(&items).await;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The same for the other seasons of a show whose page is open.
+    pub async fn load_seasons_ahead(&self, item: ItemKey) -> Result<()> {
+        let store = self.store.clone();
+        run(async move {
+            store.load_seasons_ahead(&item.into()).await;
+            Ok(())
+        })
+        .await
+    }
+
+    /// What was loaded ahead is there at once.
     pub async fn select_season(&self, item: ItemKey, season: String) -> Result<Details> {
         let store = self.store.clone();
         run(async move {
@@ -725,12 +754,14 @@ impl CrustyCore {
         blocking(move || Ok(home_settings(&store))).await
     }
 
-    /// Save which parts Home has, their order and how big its cards are.
+    /// Save which parts Home has, their order, and how big its cards and the spotlight are.
     pub async fn set_home_settings(&self, settings: HomeSettings) -> Result<()> {
         let store = self.store.clone();
         blocking(move || {
             let mut prefs = store.home_prefs();
-            prefs.home_card_size_pct = settings.card_percent.min(u8::MAX.into()) as u8;
+            let percent = |p: u32| p.min(u8::MAX.into()) as u8;
+            prefs.home_card_size_pct = percent(settings.card_percent);
+            prefs.home_hero_height_pct = percent(settings.spotlight_percent);
             prefs.sections = settings
                 .sections
                 .into_iter()
@@ -762,6 +793,7 @@ fn home_settings(store: &LibraryStore) -> HomeSettings {
     HomeSettings {
         sections: prefs.sections.into_iter().map(section).collect(),
         card_percent: prefs.home_card_size_pct.into(),
+        spotlight_percent: prefs.home_hero_height_pct.into(),
     }
 }
 

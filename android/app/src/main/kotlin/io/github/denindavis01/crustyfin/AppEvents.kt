@@ -34,12 +34,12 @@ class AppEvents : CoreEvents {
 
     /**
      * Runs [load] now, and again after each change [matters] picks. Changes that arrive while it runs
-     * lead to one more run, not one each.
+     * lead to one more run, not one each. A page that is being loaded changes nothing elsewhere.
      */
     suspend fun keepLoaded(matters: (CoreEvent) -> Boolean, load: suspend () -> Unit) {
         val start = CoreEvent.ItemChanged("", "")
         changed.onSubscription { emit(start) }
-            .filter { it === start || matters(it) }
+            .filter { it === start || it !is CoreEvent.PageArrived && matters(it) }
             .conflate()
             .collect { load() }
     }

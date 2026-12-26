@@ -15,6 +15,7 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.swipe
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.denindavis01.crustyfin.core.DeviceCaps
@@ -25,6 +26,7 @@ import io.github.denindavis01.crustyfin.player.PlayerScreen
 import io.github.denindavis01.crustyfin.ui.Look
 import io.github.denindavis01.crustyfin.ui.Palette
 import io.github.denindavis01.crustyfin.ui.StartColors
+import kotlin.math.roundToInt
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import org.junit.After
@@ -136,6 +138,43 @@ class TouchTest {
         rule.waitForIdle()
         assertEquals("${engine.told}", "seek 1010000", engine.told.first())
         assertTrue("${engine.told}", engine.told.last().removePrefix("seek ").toLong() in 1_011_000L..1_040_000L)
+    }
+
+    /** Two fingers that go from one distance to another, as parts of the screen's height. */
+    private fun pinch(from: Float, to: Float) {
+        rule.onAllNodes(isRoot()).onFirst().performTouchInput {
+            fun off(by: Float) = Offset(0f, height * by / 2)
+            pinch(center - off(from), center - off(to), center + off(from), center + off(to), 400)
+        }
+        rule.waitForIdle()
+    }
+
+    @Test fun aPinchMakesThePictureLargerAndBackAgain() {
+        assertEquals(1f, engine.larger, 0f)
+        pinch(0.2f, 0.36f)
+        assertTrue("${engine.larger}", engine.larger in 1.3f..2f)
+        assertTrue("it says so", there("${(engine.larger * 100).roundToInt()}%"))
+        pinch(0.5f, 0.1f)
+        assertEquals(1f, engine.larger, 0f)
+        assertTrue("it is no swipe: ${engine.told}", engine.told.isEmpty())
+        assertEquals(-1f, brightness, 0f)
+    }
+
+    @Test fun aFingerHeldOnOneSideChangesTheChapter() {
+        fun hold(x: Float) = rule.onAllNodes(isRoot()).onFirst().performTouchInput {
+            down(Offset(width * x, height * 0.5f))
+            advanceEventTime(1_000)
+            up()
+        }
+        hold(0.85f)
+        rule.waitUntil(5_000) { there("Three") }
+        assertEquals(listOf("seek 2000000"), engine.told)
+        assertFalse("it is no tap", there("Pause") || there("Play"))
+        engine.told.clear()
+        // In the middle it does nothing.
+        hold(0.5f)
+        rule.waitForIdle()
+        assertTrue(engine.told.isEmpty())
     }
 
     @Test fun aChapterIsChosenFromTheList() {

@@ -151,6 +151,21 @@ fn stop_asked(token: &str) -> watch::Sender<()> {
     over
 }
 
+/// Tell the server where a playback was left that this app didn't get to end.
+pub(crate) async fn stopped_earlier(
+    jf: &JellyfinService,
+    server_url: &str,
+    token: &str,
+    meta: &PlaybackReportMeta,
+    pos_secs: f64,
+) -> anyhow::Result<()> {
+    // What is played next waits for it.
+    let _over = stop_asked(token);
+    let ticks = PlaybackSessionReporter::secs_to_ticks(pos_secs);
+    jf.report_playback_stopped(server_url, meta, ticks, false, token)
+        .await
+}
+
 /// Before signing out: give the stops asked for with this sign-in time to arrive.
 pub async fn wait_for_stops(token: &str) {
     let _ = tokio::time::timeout(STOP_FIRST, stops_over(token)).await;
@@ -196,7 +211,8 @@ enum Command {
     Stop {
         ticks: i64,
         failed: bool,
-        ack: oneshot::Sender<()>,
+        /// Told whether the server got it.
+        ack: oneshot::Sender<bool>,
         over: watch::Sender<()>,
     },
 }
@@ -294,13 +310,14 @@ impl Worker {
                     ack,
                     over,
                 } => {
+                    let mut arrived = false;
                     if !self.stopped {
                         let channel = self.meta.channel.clone();
-                        tokio::join!(self.stop(ticks, failed), channel.close());
+                        (arrived, _) = tokio::join!(self.stop(ticks, failed), channel.close());
                         self.stopped = true;
                     }
                     drop(over);
-                    let _ = ack.send(());
+                    let _ = ack.send(arrived);
                 }
             }
         }
@@ -327,10 +344,11 @@ impl Worker {
         self.started = self.check(sent);
     }
 
-    async fn stop(&mut self, ticks: i64, failed: bool) {
+    /// Returns whether the server got the stop.
+    async fn stop(&mut self, ticks: i64, failed: bool) -> bool {
         if !self.may_report() {
             self.end_encoding().await;
-            return;
+            return false;
         }
         if !self.started {
             self.start(ticks, false).await;
@@ -340,7 +358,7 @@ impl Worker {
             tokio::time::sleep(Duration::from_millis(200)).await;
             sent = self.send_stopped(ticks, failed).await;
         }
-        self.check(sent);
+        self.check(sent)
     }
 
     async fn send_stopped(&self, ticks: i64, failed: bool) -> anyhow::Result<()> {
@@ -562,15 +580,19 @@ impl PlaybackSessionReporter {
         &self,
         pos_secs: f64,
     ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
-        self.stop_with(pos_secs, false)
+        let stopped = self.stop_with(pos_secs, false)?;
+        Some(async move {
+            stopped.await;
+        })
     }
 
-    /// Like [`Self::stop_future`]; `failed` says playback broke off with an error.
+    /// Like [`Self::stop_future`]; `failed` says playback broke off with an error. The answer is
+    /// whether the server got it.
     pub fn stop_with(
         &self,
         pos_secs: f64,
         failed: bool,
-    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+    ) -> Option<impl std::future::Future<Output = bool> + Send + 'static> {
         let should_stop = self
             .status
             .lock()
@@ -599,7 +621,8 @@ impl PlaybackSessionReporter {
             .ok()?;
         self.stop_now.notify_one();
         Some(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(4), acked).await;
+            let answer = tokio::time::timeout(Duration::from_secs(4), acked).await;
+            matches!(answer, Ok(Ok(true)))
         })
     }
 

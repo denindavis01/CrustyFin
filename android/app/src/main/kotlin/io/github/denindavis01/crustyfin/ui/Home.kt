@@ -2,11 +2,14 @@ package io.github.denindavis01.crustyfin.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.ReportDrawn
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.withInfiniteAnimationFrameMillis
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,26 +27,34 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Dp
@@ -54,7 +65,6 @@ import androidx.lifecycle.compose.dropUnlessResumed
 import androidx.lifecycle.viewModelScope
 import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.R
-import io.github.denindavis01.crustyfin.atWidth
 import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.Card
 import io.github.denindavis01.crustyfin.core.Facts
@@ -62,16 +72,19 @@ import io.github.denindavis01.crustyfin.core.Home
 import io.github.denindavis01.crustyfin.core.HomeSection
 import io.github.denindavis01.crustyfin.core.ServerHealth
 import io.github.denindavis01.crustyfin.core.Spotlight
-import io.github.denindavis01.crustyfin.fetchAhead
 import io.github.denindavis01.crustyfin.tr
 import io.github.denindavis01.crustyfin.trf
-import kotlin.math.absoluteValue
+import kotlin.math.abs
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
-private const val SPOTLIGHT_MILLIS = 9_000L
+/** As long as on the desktop. */
+private const val SPOTLIGHT_MILLIS = 6_500L
+
+/** The banner has no end: it begins in the middle of so many rounds. */
+private const val ROUNDS = 1_000
 
 class HomeModel(private val core: AppCore) : ViewModel() {
     private val now = MutableStateFlow<Home?>(null)
@@ -110,6 +123,7 @@ fun HomeScreen(model: HomeModel, accounts: Accounts) {
     val focus = rememberFocusKeeper(home)
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val atTop by remember { derivedStateOf { list.firstVisibleItemIndex == 0 } }
     val rows: @Composable () -> Unit = {
         LazyColumn(
             Modifier.fillMaxSize(), list,
@@ -120,7 +134,7 @@ fun HomeScreen(model: HomeModel, accounts: Accounts) {
             if (spotlight.isNotEmpty()) {
                 item("spotlight") {
                     SpotlightBanner(
-                        spotlight, focus,
+                        spotlight, focus, atTop,
                         // Shows all of the banner, not just its buttons.
                         Modifier.onFocusChanged { if (it.hasFocus) scope.launch { list.animateScrollToItem(0) } },
                     )
@@ -166,6 +180,7 @@ fun CardStrip(
     val scope = rememberCoroutineScope()
     var focused by remember { mutableIntStateOf(-1) }
     focus.StaysIn(remember(cards) { cards.map { "$id/${it.id}" } })
+    MakesReady({ cards.getOrNull(focused) }) { list.layoutInfo.visibleItemsInfo.mapNotNull { cards.getOrNull(it.index) } }
     val margin = sizes.sideMargin
     val row: @Composable () -> Unit = {
         LazyRow(
@@ -203,53 +218,62 @@ fun CardStrip(
 }
 
 @Composable
-private fun SpotlightBanner(titles: List<Spotlight>, focus: FocusKeeper, modifier: Modifier = Modifier) {
+private fun SpotlightBanner(titles: List<Spotlight>, focus: FocusKeeper, inSight: Boolean, modifier: Modifier = Modifier) {
     val navigator = LocalNavigator.current
-    var index by rememberSaveable { mutableIntStateOf(0) }
-    var held by remember { mutableStateOf(false) }
-    val at = index.mod(titles.size)
-    LaunchedEffect(at, held, titles.size) {
-        // It doesn't change under someone about to press a button.
-        while (!held && titles.size > 1) {
-            delay(SPOTLIGHT_MILLIS)
-            index = at + 1
+    val scope = rememberCoroutineScope()
+    val count = titles.size
+    val pager = key(count) { rememberPagerState(count * (ROUNDS / 2)) { if (count > 1) count * ROUNDS else 1 } }
+    val at = pager.currentPage.mod(count)
+    var focused by remember { mutableStateOf(false) }
+    val dragged by pager.interactionSource.collectIsDraggedAsState()
+    // It doesn't change under someone about to press a button, nor where nobody sees it.
+    val held = focused || dragged || !inSight || count < 2
+    var passed by remember { mutableFloatStateOf(1f) }
+    // Longer for those who asked Android for more time.
+    val stays = LocalAccessibilityManager.current?.calculateRecommendedTimeoutMillis(SPOTLIGHT_MILLIS, containsText = true) ?: SPOTLIGHT_MILLIS
+    suspend fun next() = pager.animateScrollToPage(pager.currentPage + 1, animationSpec = tween(650, easing = FastOutSlowInEasing))
+    LaunchedEffect(pager, pager.settledPage, held, stays) {
+        passed = if (held) 1f else 0f
+        if (held) return@LaunchedEffect
+        launch {
+            val start = withInfiniteAnimationFrameMillis { it }
+            while (passed < 1f) {
+                // As often as the line grows by about a pixel.
+                delay(80)
+                withInfiniteAnimationFrameMillis { passed = ((it - start).toFloat() / stays).coerceAtMost(1f) }
+            }
         }
+        delay(stays)
+        next()
     }
-    val context = LocalContext.current
-    val screen = LocalWindowInfo.current.containerSize
-    val following = titles[(at + 1) % titles.size]
-    val soon = if (titles.size < 2) emptyList() else listOfNotNull(
-        (following.facts.backdrop ?: following.card.wide)?.atWidth(screen.width),
-        // In light mode the title is in letters.
-        following.facts.logo.takeUnless { colors.isLight },
-    )
-    LaunchedEffect(soon) {
-        // By then the one on screen has been loaded.
-        delay(SPOTLIGHT_MILLIS / 4)
-        context.fetchAhead(*soon.toTypedArray())
-    }
-    val window = with(LocalDensity.current) { screen.height.toDp() }
+    val window = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
     val portrait = LocalConfiguration.current.let { it.screenHeightDp > it.screenWidthDp }
-    val height = if (portrait) window * 0.58f else maxOf(window * 0.72f, 260.dp)
+    val whole = if (portrait) window * 0.58f else maxOf(window * 0.72f, 260.dp)
     Box(
         modifier
             .fillMaxWidth()
-            .height(height)
-            .onFocusChanged { held = it.hasFocus }
-            .pointerInput(titles.size) {
-                var dragged = 0f
-                detectHorizontalDragGestures(
-                    onDragStart = { dragged = 0f },
-                    onDragEnd = { if (dragged.absoluteValue > 48.dp.toPx()) index += if (dragged < 0) 1 else -1 },
-                ) { _, by -> dragged += by }
-            },
+            // Always with room for the text and the buttons.
+            .height(maxOf(whole * sizes.spotlight, 260.dp))
+            .onFocusChanged { focused = it.hasFocus },
     ) {
-        Crossfade(titles[at], Modifier.fillMaxSize(), label = "spotlight") { title ->
+        // One more on each side, so that its picture is there when it comes.
+        HorizontalPager(pager, Modifier.fillMaxSize(), beyondViewportPageCount = if (count > 1) 1 else 0, userScrollEnabled = !sizes.isTv) { page ->
+            val title = titles[page.mod(count)]
+            fun PagerState.away() = currentPage - page + currentPageOffsetFraction
             Box(Modifier.fillMaxSize()) {
-                Backdrop(title.facts.backdrop ?: title.card.wide, Modifier.fillMaxSize())
+                Backdrop(
+                    title.facts.backdrop ?: title.card.wide,
+                    // The pictures stay in place and the next one fades in over the last. Only the texts move.
+                    Modifier.fillMaxSize().graphicsLayer {
+                        val away = pager.away()
+                        translationX = away * size.width
+                        alpha = if (away >= 1) 0f else (1 + away).coerceIn(0f, 1f)
+                    },
+                )
                 Column(
                     Modifier.align(Alignment.BottomStart).padding(horizontal = sizes.sideMargin)
-                        .padding(bottom = sizes.button + 28.dp).widthIn(max = 520.dp),
+                        .padding(bottom = sizes.button + 28.dp).widthIn(max = 520.dp)
+                        .graphicsLayer { alpha = (1 - 1.5f * abs(pager.away())).coerceAtLeast(0f) },
                     Arrangement.spacedBy(8.dp),
                 ) {
                     TitleArt(title.facts, title.card.title)
@@ -270,19 +294,27 @@ private fun SpotlightBanner(titles: List<Spotlight>, focus: FocusKeeper, modifie
                 R.drawable.ic_info, filled = true,
             )
             if (sizes.isTv && titles.size > 1) {
-                RoundButton(R.drawable.ic_chevron_right, tr("Next title"), { index = at + 1 }, Modifier.keepsFocus(focus, "spotlight-next"))
+                RoundButton(R.drawable.ic_chevron_right, tr("Next title"), { scope.launch { next() } }, Modifier.keepsFocus(focus, "spotlight-next"))
             }
         }
-        Dots(titles.size, at, Modifier.align(Alignment.BottomEnd).padding(horizontal = sizes.sideMargin, vertical = 28.dp))
+        // Halfway to the next title the line is that one's, which has only begun.
+        val filled = { if (held || pager.currentPage == pager.settledPage) passed else 0f }
+        Dots(count, at, filled, Modifier.align(Alignment.BottomEnd).padding(horizontal = sizes.sideMargin, vertical = 28.dp))
     }
 }
 
+/** The one for the title on screen is a line, which fills until the next title comes. */
 @Composable
-private fun Dots(count: Int, at: Int, modifier: Modifier) = Row(modifier, Arrangement.spacedBy(5.dp)) {
+private fun Dots(count: Int, at: Int, passed: () -> Float, modifier: Modifier) = Row(modifier, Arrangement.spacedBy(5.dp)) {
     if (count > 1) {
         repeat(count) {
-            val here = it == at
-            Box(Modifier.size(if (here) 16.dp else 5.dp, 5.dp).background(if (here) colors.text else colors.textFaint, CircleShape))
+            val width by animateDpAsState(if (it == at) 28.dp else 5.dp, tween(260), label = "dot")
+            val ink = colors.text
+            Box(
+                Modifier.size(width, 5.dp).clip(CircleShape).background(colors.textFaint).drawBehind {
+                    if (it == at) drawRoundRect(ink, size = size.copy(width = size.width * passed()), cornerRadius = CornerRadius(size.height / 2))
+                },
+            )
         }
     }
 }

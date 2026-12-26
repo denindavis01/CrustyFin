@@ -220,6 +220,23 @@ pub struct UserData {
     pub is_favorite: bool,
 }
 
+/// See [`JellyfinService::item_marks`].
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ItemMarks {
+    pub playback_position_ticks: i64,
+    pub played: bool,
+    pub last_played_date: Option<String>,
+}
+
+impl ItemMarks {
+    /// In Unix seconds.
+    pub fn last_played(&self) -> Option<i64> {
+        let at = chrono::DateTime::parse_from_rfc3339(self.last_played_date.as_deref()?);
+        Some(at.ok()?.timestamp())
+    }
+}
+
 /// `RequestBuilder::send` that also tells the UI's connectivity monitor about transport failures
 /// (refused, timed out, DNS...), so an unreachable server is noticed even when only cached data
 /// is on screen.
@@ -275,6 +292,13 @@ fn status_error(status: reqwest::StatusCode, message: String) -> anyhow::Error {
 pub fn is_unauthorized(err: &anyhow::Error) -> bool {
     err.downcast_ref::<HttpStatusError>()
         .is_some_and(|e| e.status == reqwest::StatusCode::UNAUTHORIZED)
+}
+
+/// Whether the server gave no answer, or was in trouble, so that asking again later may help.
+pub(crate) fn never_arrived(err: &anyhow::Error) -> bool {
+    let request = err.chain().find_map(|e| e.downcast_ref::<reqwest::Error>());
+    let status = err.downcast_ref::<HttpStatusError>().map(|e| e.status);
+    request.is_some_and(|e| !e.is_decode()) || status.is_some_and(|s| crate::http::is_transient_status(s.as_u16()))
 }
 
 /// Short, user-facing description of a network failure (the full chain goes to the log).
@@ -1038,6 +1062,30 @@ impl JellyfinService {
             ));
         }
         Ok(())
+    }
+
+    /// What the server remembers about an item for this user. Like [`Self::set_resume_position`]
+    /// it needs Jellyfin 10.9.
+    pub async fn item_marks(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        item_id: &str,
+        token: &str,
+    ) -> Result<ItemMarks> {
+        let url = format!(
+            "{}/UserItems/{}/UserData?userId={}",
+            normalize_server_url(server_url),
+            crate::normalizer::encode_path_segment(item_id),
+            urlencoding::encode(user_id)
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(server_url, Some(token)))
+            .send_tracked()
+            .await?;
+        Self::send_json(resp, "Fetch an item's marks").await
     }
 
     /// Set where an item resumes for this user; 0 takes it off Continue Watching. Only the
@@ -2121,6 +2169,12 @@ impl JellyfinService {
                 query_params.push(("SortBy", "DateCreated".to_string()));
                 query_params.push(("SortOrder", "Descending".to_string()));
             }
+            Some("spotlight") => {
+                query_params.push(("IncludeItemTypes", "Movie,Series".to_string()));
+                query_params.push(("SortBy", "Random".to_string()));
+                query_params.push(("IsPlayed", "false".to_string()));
+                query_params.push(("ImageTypes", "Backdrop".to_string()));
+            }
             Some("tvshows") => {
                 query_params.push(("IncludeItemTypes", "Series".to_string()));
                 query_params.push(("SortBy", "SortName".to_string()));
@@ -2912,7 +2966,7 @@ impl JellyfinService {
     ) -> Result<Option<crate::models::TrickplayInfo>> {
         let clean = normalize_server_url(server_url);
         let url = format!(
-            "{}/Items?ids={}&userId={}&Fields=Trickplay&enableImages=false&enableUserData=false",
+            "{}/Items?ids={}&userId={}&Fields=Trickplay,MediaSources&enableImages=false&enableUserData=false",
             clean,
             urlencoding::encode(item_id),
             urlencoding::encode(user_id)

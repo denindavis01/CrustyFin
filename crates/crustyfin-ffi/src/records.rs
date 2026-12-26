@@ -282,6 +282,8 @@ pub struct HomeSettings {
     pub sections: Vec<HomeSectionChoice>,
     /// The size of the cards, from 50 to 130.
     pub card_percent: u32,
+    /// How high the spotlight is, from 50 to 100.
+    pub spotlight_percent: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -653,6 +655,10 @@ pub struct Server {
     pub address: String,
     /// The second address, when it has both a local and a remote one.
     pub other_address: Option<String>,
+    /// The one of them in use, once the server answered there.
+    pub address_in_use: Option<String>,
+    /// The one of them it was told to use. `None`: the first that answers.
+    pub chosen_address: Option<String>,
     /// The signed-in profile is on it.
     pub is_primary: bool,
     /// Whose library it adds to the Unified Library.
@@ -670,6 +676,8 @@ impl From<ServerRow> for Server {
                 .into_iter()
                 .flatten()
                 .find(|url| *url != address),
+            address_in_use: row.address,
+            chosen_address: row.chosen_address,
             id: row.server.id,
             name: row.server.name,
             label: row.label,
@@ -737,6 +745,8 @@ pub enum CoreEvent {
     LibraryChanged,
     /// One copy of a title was marked, or its position moved.
     ItemChanged { server_id: String, item_id: String },
+    /// Part of a page that is being loaded is there: `known_details` has it.
+    PageArrived { server_id: String, item_id: String },
     /// A server came, went, or finished loading.
     ServersChanged,
     /// Another profile is signed in, or none.
@@ -757,6 +767,9 @@ impl From<StoreEvent> for CoreEvent {
             StoreEvent::LibraryUpdated { .. } => Self::LibraryChanged,
             StoreEvent::ItemUpdated { server_id, item_id } => {
                 Self::ItemChanged { server_id, item_id }
+            }
+            StoreEvent::PageArrived { server_id, item_id } => {
+                Self::PageArrived { server_id, item_id }
             }
             StoreEvent::MemberStatus => Self::ServersChanged,
             StoreEvent::AccountChanged => Self::AccountChanged,

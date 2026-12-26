@@ -70,6 +70,9 @@ pub async fn validate_member(
 
 type Loaded<T> = anyhow::Result<Vec<T>>;
 
+/// Some may be left out, as those without wide art and videos of a YouTube library.
+const SPOTLIGHT_PICKS: u32 = 40;
+
 /// One server's Home rows and library tabs.
 #[derive(Debug)]
 pub struct HomeLists {
@@ -138,6 +141,19 @@ pub async fn load_home_snapshot(jf: &JellyfinService, member: &ValidatedMember) 
         recent_shows: member.tagged(recent_shows),
         youtube: member.tagged(youtube),
     }
+}
+
+/// Titles for the spotlight, picked at random from the whole library, so that it isn't always the
+/// newest ones.
+pub async fn load_spotlight(
+    jf: &JellyfinService,
+    member: &ValidatedMember,
+) -> anyhow::Result<Vec<MediaItem>> {
+    let (url, uid, tok) = member.credentials();
+    let picks = jf
+        .fetch_library_media(url, uid, tok, None, Some("spotlight"), Some(SPOTLIGHT_PICKS))
+        .await;
+    member.tagged(picks)
 }
 
 /// The second stage: the full libraries, leaving out the YouTube videos the first one found.

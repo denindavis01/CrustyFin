@@ -21,10 +21,12 @@ import io.github.denindavis01.crustyfin.core.PlayCue
 import io.github.denindavis01.crustyfin.core.PlayStream
 import io.github.denindavis01.crustyfin.core.PlayTrack
 import io.github.denindavis01.crustyfin.core.PlaybackInterface
+import io.github.denindavis01.crustyfin.core.PlayerSettings
 import io.github.denindavis01.crustyfin.core.RemoteCommand
 import io.github.denindavis01.crustyfin.core.RemoteDevice
 import io.github.denindavis01.crustyfin.core.RemoteOrder
 import io.github.denindavis01.crustyfin.core.SeekPicture
+import io.github.denindavis01.crustyfin.core.SkipOffer
 import io.github.denindavis01.crustyfin.core.VersionKey
 import io.github.denindavis01.crustyfin.forPeople
 import io.github.denindavis01.crustyfin.tr
@@ -63,6 +65,14 @@ private const val ANSWER = 300L
 
 /** Seeking stops this long before the end, so holding the button doesn't finish the video. */
 private const val END_MARGIN = 5_000L
+private const val WELL_INTO = 3_000L
+
+/** Until those the viewer chose are read. */
+private val UsualSettings = PlayerSettings(
+    swipeLevels = true, swipeSeek = true, pinchZoom = true, holdChapters = true, rememberBrightness = false, brightness = null,
+    startFilled = false, backSecs = 10u, forwardSecs = 10u, chapterMarks = true, skipOffer = SkipOffer.ALL, skipOfferSecs = 10u,
+    skipCredits = false, seekPictures = true, swipePictures = true,
+)
 
 private fun Long.secs() = this / 1000.0
 private fun Double.millis() = (this * 1000).toLong()
@@ -174,6 +184,17 @@ class PlayerModel(
 
     val shape get() = engine.shape
 
+    /** How the viewer wants the player to behave. They are there before the video is. */
+    var settings by mutableStateOf(UsualSettings)
+        private set
+
+    /** One step back, for -1, or ahead, in milliseconds. */
+    fun stepTo(side: Int) = if (side < 0) -settings.backSecs.toLong() * 1_000 else settings.forwardSecs.toLong() * 1_000
+
+    fun keepBrightness(level: Float) {
+        if (settings.rememberBrightness) core.act { keepBrightness(level) }
+    }
+
     /** Where the title comes from. */
     val serverId get() = (playing?.item ?: order.item).serverId
 
@@ -181,7 +202,7 @@ class PlayerModel(
     val playsNow get() = seen && !paused && problem == null && !closed
 
     @Composable
-    fun Picture(modifier: Modifier, raised: Boolean) = engine.Picture(modifier, raised)
+    fun Picture(modifier: Modifier, raised: Boolean, zoom: () -> Float) = engine.Picture(modifier, raised, zoom)
 
     private suspend inline fun trying(work: () -> Unit, failed: (String) -> Unit) = try {
         work()
@@ -196,6 +217,7 @@ class PlayerModel(
         waiting = true
         scope.launch {
             trying({
+                settings = core.ask { playerSettings() }
                 val ready = core.ask {
                     val playback = when {
                         order.sent != null -> playSent(order.sent, device())
@@ -423,8 +445,20 @@ class PlayerModel(
 
     fun chapterAt(position: Long): PlayChapter? = chapters.lastOrNull { it.startSecs.millis() <= position }
 
-    /** What the video shows at [position], if the server has pictures of it. */
-    fun pictureAt(position: Long): SeekPicture? = playback?.pictureAt(position.secs())
+    /** Goes to the chapter before or after this one, and returns it if there is one. Well into this one, before is its start. */
+    fun toChapter(side: Int): PlayChapter? {
+        if (!seen || leaving != null) return null
+        val at = engine.position
+        val chapter = if (side > 0) {
+            chapters.firstOrNull { it.startSecs.millis() > at }
+        } else {
+            chapters.lastOrNull { it.startSecs.millis() < at - WELL_INTO }
+        }
+        return chapter?.also { goTo(it.startSecs) }
+    }
+
+    /** What the video shows at [position], if the server has pictures of it and they are wanted. */
+    fun pictureAt(position: Long): SeekPicture? = if (settings.seekPictures) playback?.pictureAt(position.secs()) else null
 
     /** Changes the sound. The subtitles stay as they are by the time it happens. */
     fun pickSound(track: Int) = change { playback, now, at -> playback.pick(track, now.subtitle, now.drawn, at) }
@@ -494,8 +528,8 @@ class PlayerModel(
             RemoteCommand.PlayPause -> if (paused) togglePause() else pauseFromAfar()
             RemoteCommand.Next -> if (next != null) playNext()
             RemoteCommand.Previous -> jump(0)
-            RemoteCommand.SkipBack -> jump(engine.position - STEP)
-            RemoteCommand.SkipForward -> jump(engine.position + STEP)
+            RemoteCommand.SkipBack -> jump(engine.position + stepTo(-1))
+            RemoteCommand.SkipForward -> jump(engine.position + stepTo(1))
             is RemoteCommand.SeekTo -> jump(command.secs.millis())
             is RemoteCommand.Volume -> loudness?.set(command.percent)
             is RemoteCommand.VolumeBy -> loudness?.run { set(percent + command.percent) }

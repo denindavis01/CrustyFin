@@ -15,6 +15,7 @@ import io.github.denindavis01.crustyfin.core.PersonKey
 import io.github.denindavis01.crustyfin.core.PublicUser
 import io.github.denindavis01.crustyfin.core.QuickConnect
 import io.github.denindavis01.crustyfin.core.SearchResults
+import io.github.denindavis01.crustyfin.core.Season
 import io.github.denindavis01.crustyfin.core.SortBy
 import io.github.denindavis01.crustyfin.core.WatchFilter
 import io.github.denindavis01.crustyfin.ui.AppModel
@@ -218,6 +219,38 @@ class ModelTest {
         runCurrent()
         assertNull(model.page)
         assertEquals("Offline", model.problem)
+    }
+
+    @Test fun `a show's episodes are there before the rest, and its other seasons are made ready`() = check {
+        val rest = CompletableDeferred<Unit>()
+        val seasons = listOf(Season("s1", "Season 1", false), Season("s2", "Season 2", false))
+        val core = object : FakeCore() {
+            var known = details("show").copy(seasons = emptyList())
+            override suspend fun knownDetails(item: ItemKey) = known
+            override suspend fun details(item: ItemKey, season: String?, merged: Boolean): Details {
+                rest.await()
+                return known.copy(season = season ?: "s1")
+            }
+        }
+        val model = DetailsModel(app(core), key("show"), SavedStateHandle()).used()
+        runCurrent()
+        assertTrue(model.busy)
+        core.known = core.known.copy(seasons = seasons, season = "s1")
+        core.events.onEvent(CoreEvent.PageArrived("server", "another"))
+        runCurrent()
+        assertEquals(0, model.page?.seasons?.size)
+        core.events.onEvent(CoreEvent.PageArrived("server", "show"))
+        runCurrent()
+        assertEquals(2, model.page?.seasons?.size)
+        // Chosen meanwhile, a season doesn't take the rest of the page away.
+        model.select("s2")
+        runCurrent()
+        assertTrue(model.busy)
+        rest.complete(Unit)
+        runCurrent()
+        assertFalse(model.busy)
+        assertEquals("s2", model.page?.season)
+        assertEquals(listOf("seasons of show"), core.ready)
     }
 
     @Test fun `a season that fails to load goes back, one that loads is kept`() = check {

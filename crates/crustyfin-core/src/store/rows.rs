@@ -114,6 +114,10 @@ impl LibraryStore {
             }
             for (write, outcome) in &results {
                 if outcome.is_ok() {
+                    if let Some(session) = &write.session {
+                        let (server, item) = (&write.server_id, &write.item_id);
+                        self.drop_left(|l| l.is_about(server, &session.user_id, item));
+                    }
                     let cleared = UserChange::Progress(0);
                     st.apply(&write.server_id, &write.item_id, cleared, events);
                 }

@@ -4,9 +4,10 @@ use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context as _, ensure};
 
+use super::unfinished::{Left, Stage};
 use super::{Epoch, ItemRef, LibraryStore, State, TitleAt};
 use crate::chapters::{self, Chapter};
-use crate::cues::{Cues, Moment};
+use crate::cues::{Cues, Moment, Offer};
 use crate::federation;
 use crate::i18n::tr;
 use crate::library::{PoolView, TrackOverrides, UserChange, playback_selection, send_changes};
@@ -18,6 +19,7 @@ use crate::playback::{
     DeviceCaps, NotConverted, StreamRequest, SubtitleDelivery, VideoStream, choose_stream,
     playback_info_body,
 };
+use crate::player_prefs::PlayerPreferences;
 use crate::reporter::{
     PlayMethod, PlaybackReportMeta, PlaybackSessionReporter, Rebind, ReporterPolicy,
     effective_playback_stop_secs,
@@ -268,6 +270,12 @@ impl LibraryStore {
         let mut cues = Cues::default();
         cues.auto_skip = prefs.auto_skip_intros_for(item.series_id.as_deref());
         cues.auto_play = prefs.auto_play_next;
+        let player = PlayerPreferences::load(&self.0.cache);
+        cues.auto_skip_credits = player.skip_credits;
+        cues.offer = Offer {
+            parts: player.skip_offer,
+            secs: player.skip_offer_secs.into(),
+        };
         Ok(Playback {
             store: self.clone(),
             generation,
@@ -486,10 +494,31 @@ impl Playback {
     /// The first picture is on screen.
     pub fn started(&self, position_secs: f64, paused: bool) {
         self.reporter.report_start(position_secs, paused);
+        self.store
+            .note_left(self.left(position_secs, Stage::Playing));
     }
 
     pub fn progress(&self, position_secs: f64, paused: bool, event: &'static str) {
         self.reporter.report_progress(position_secs, paused, event);
+        if self.reporter.is_started() && !self.reporter.is_stopped() {
+            self.store
+                .note_left(self.left(position_secs, Stage::Playing));
+        }
+    }
+
+    fn left(&self, position_secs: f64, stage: Stage) -> Left {
+        Left {
+            server_id: self.server_id.clone(),
+            user_id: self.session.user_id.clone(),
+            item_id: self.item.id.clone(),
+            source_id: self.source.id.clone(),
+            play_session_id: self.stream().play_session_id,
+            position_secs,
+            duration_secs: self.item.total_duration_seconds.unwrap_or(0) as f64,
+            was_played: self.item.is_played.unwrap_or(false),
+            noted: chrono::Utc::now().timestamp(),
+            stage,
+        }
     }
 
     /// How loud it is, 0 to 100, when known. The next report says so.
@@ -514,6 +543,11 @@ impl Playback {
             stopped.await;
             return;
         }
+        let left = Left {
+            duration_secs: duration,
+            ..self.left(pos, Stage::Stopping)
+        };
+        self.store.note_left(left.clone());
         let completed = ended || (duration > 60.0 && pos >= duration * 0.90);
         let (server, id) = (&self.server_id, &self.item.id);
         let at = self.store.update_for(self.generation, |st, events| {
@@ -523,7 +557,11 @@ impl Playback {
             }
             st.epoch()
         });
-        stopped.await;
+        let heard = stopped.await;
+        if self.store.finish_left(left, &self.session, heard).await {
+            // What waited because this one played.
+            self.store.catch_up(server, &self.session).await;
+        }
         let Some(at) = at else {
             return;
         };
@@ -574,8 +612,7 @@ impl Playback {
         let (chapters, duration) = noted(chapters, "the chapters").unwrap_or_default();
         if self.item.series_id.is_some() {
             // Another copy of the episode can be longer or shorter.
-            let duration =
-                duration.unwrap_or(self.item.total_duration_seconds.unwrap_or(0) as f64);
+            let duration = duration.unwrap_or(self.item.total_duration_seconds.unwrap_or(0) as f64);
             chapters::add_skips(&mut segments, &chapters, duration);
         }
         *locked(&self.chapters) = chapters;

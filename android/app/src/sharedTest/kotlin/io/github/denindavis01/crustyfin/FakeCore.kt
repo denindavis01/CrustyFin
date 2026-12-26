@@ -30,6 +30,7 @@ import io.github.denindavis01.crustyfin.core.PersonKey
 import io.github.denindavis01.crustyfin.core.PersonPage
 import io.github.denindavis01.crustyfin.core.Playback
 import io.github.denindavis01.crustyfin.core.PlaybackSettings
+import io.github.denindavis01.crustyfin.core.PlayerSettings
 import io.github.denindavis01.crustyfin.core.Profile
 import io.github.denindavis01.crustyfin.core.RemoteCommand
 import io.github.denindavis01.crustyfin.core.RemoteDevice
@@ -42,6 +43,7 @@ import io.github.denindavis01.crustyfin.core.RemoteTracks
 import io.github.denindavis01.crustyfin.core.SearchResults
 import io.github.denindavis01.crustyfin.core.Server
 import io.github.denindavis01.crustyfin.core.ServerHealth
+import io.github.denindavis01.crustyfin.core.SkipOffer
 import io.github.denindavis01.crustyfin.core.Spotlight
 import io.github.denindavis01.crustyfin.core.VersionKey
 import io.github.denindavis01.crustyfin.core.WatchFilter
@@ -107,9 +109,28 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
 
     override suspend fun accounts() = Accounts(
         profile, false,
-        listOf(Server("server", "Server", "Server", "http://10.0.2.2:1", null, true, null, ServerHealth.ONLINE)),
+        listOf(Server("server", "Server", "Server", "http://10.0.2.2:1", otherAddress, null, chosenAddress, true, null, ServerHealth.ONLINE)),
         listOf(profile), unified = false, syncWatched = false, syncFavorites = false, combineByKind = false, bestCopyOnly = false,
     )
+
+    var otherAddress: String? = null
+    var chosenAddress: String? = null
+
+    override suspend fun chooseAddress(serverId: String, address: String?) {
+        chosenAddress = address
+        change(CoreEvent.ServersChanged)
+    }
+
+    /** The titles whose pages were made ready. */
+    val ready = mutableListOf<String>()
+
+    override suspend fun loadAhead(items: List<ItemKey>) {
+        ready += items.map { it.itemId }
+    }
+
+    override suspend fun loadSeasonsAhead(item: ItemKey) {
+        ready += "seasons of ${item.itemId}"
+    }
 
     override suspend fun libraries() = listOf(MediaLibrary("movies", "Movies", LibraryKind.MOVIES))
 
@@ -175,7 +196,23 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
 
     override suspend fun downloadUpdate(update: AppUpdate, progress: DownloadProgress) = downloads(progress)
 
-    override suspend fun homeSettings() = HomeSettings(emptyList(), 100u)
+    override suspend fun homeSettings() = HomeSettings(emptyList(), 100u, 100u)
+
+    var player = PlayerSettings(
+        swipeLevels = true, swipeSeek = true, pinchZoom = true, holdChapters = true, rememberBrightness = false, brightness = null,
+        startFilled = false, backSecs = 10u, forwardSecs = 10u, chapterMarks = true, skipOffer = SkipOffer.ALL, skipOfferSecs = 10u,
+        skipCredits = false, seekPictures = true, swipePictures = true,
+    )
+
+    override suspend fun playerSettings() = player
+
+    override suspend fun setPlayerSettings(settings: PlayerSettings) {
+        player = settings
+    }
+
+    override suspend fun keepBrightness(brightness: Float?) {
+        player = player.copy(brightness = brightness)
+    }
 
     override suspend fun playbackSettings(): PlaybackSettings {
         val one = Choice(listOf("One", "Two"), 0u)

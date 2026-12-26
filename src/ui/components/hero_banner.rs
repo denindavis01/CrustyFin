@@ -502,11 +502,13 @@ pub fn render_hero_foreground_sized(
                                         title_elem()
                                     }
                                 })
-                                // Single clean inline metadata line (matches Apple TV / reference layout)
+                                // Single clean inline metadata line (matches Apple TV / reference layout).
+                                // Never wrapping: at display scales like 110% or 220% the layout engine's
+                                // rounding moved the last label onto a second line, over the overview.
                                 .child(
                                     div()
                                         .flex()
-                                        .flex_wrap()
+                                        .whitespace_nowrap()
                                         .items_center()
                                         .gap(px(metrics.s(8.)))
                                         .text_size(px(metrics.t(13.)))

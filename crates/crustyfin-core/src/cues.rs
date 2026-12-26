@@ -4,9 +4,10 @@
 use crate::models::{
     CHOSEN_LEAD_SECS, MediaSegment, MediaSegmentKind, active_skip_segment, up_next_window,
 };
+use crate::player_prefs::SkipOffer;
 
-/// How long after reaching a segment its button shows by itself. Later it comes with the controls.
-const PROMPT_SECS: f64 = 10.0;
+/// Credits that leave less than this are the end: skipping them starts the next episode.
+const NOTHING_FOLLOWS_SECS: f64 = 5.0;
 /// How long after an automatic skip it can be taken back.
 const NOTICE_SECS: f64 = 6.0;
 
@@ -38,11 +39,31 @@ pub struct Moment {
     pub play_next: bool,
 }
 
+/// Which parts get a button, and how long after reaching one it shows by itself. Later it comes with
+/// the controls.
+#[derive(Debug, Clone, Copy)]
+pub struct Offer {
+    pub parts: SkipOffer,
+    pub secs: f64,
+}
+
+impl Default for Offer {
+    fn default() -> Self {
+        Self {
+            parts: SkipOffer::All,
+            secs: 10.0,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Cues {
     segments: Vec<MediaSegment>,
+    pub offer: Offer,
     /// Skip intros without asking.
     pub auto_skip: bool,
+    /// Skip the credits without asking.
+    pub auto_skip_credits: bool,
     /// Start the next episode without asking.
     pub auto_play: bool,
     pub has_next: bool,
@@ -80,15 +101,24 @@ impl Cues {
         self.notice.take_if(|i| Some(*i) == active);
         if let Some(i) = active
             && let Some(segment) = self.segments.get(i).copied()
-            && self.auto_skip
             && may_move
-            && segment.kind == MediaSegmentKind::Intro
+            && self.skips_itself(segment, duration)
             && !self.auto_skipped.contains(&i)
             && !self.chosen.is_some_and(|at| {
                 at >= segment.start_secs - CHOSEN_LEAD_SECS && at < segment.end_secs
             })
         {
             self.auto_skipped.push(i);
+            if self.goes_on() && is_the_end(segment, duration) {
+                return Moment {
+                    play_next: true,
+                    ..Default::default()
+                };
+            }
+            if segment.kind == MediaSegmentKind::Outro {
+                // The next episode waits for the scene that follows.
+                self.chosen = Some(segment.end_secs);
+            }
             self.notice = Some(i);
             self.entered = None;
             return Moment {
@@ -105,17 +135,35 @@ impl Cues {
             .map(|i| self.segments[i])
             .filter(|s| pos >= s.end_secs - 0.5 && pos < s.end_secs + NOTICE_SECS);
         let cue = match (self.entered, just_skipped) {
-            (Some((i, since)), _) => Some(Cue::Skip {
-                kind: self.segments[i].kind,
-                to_secs: self.segments[i].end_secs,
-                fresh: pos - since < PROMPT_SECS,
-            }),
-            (None, Some(segment)) => Some(skipped(segment)),
-            (None, None) => None,
+            (Some((i, since)), _) if self.offer.parts.covers(self.segments[i].kind) => {
+                Some(Cue::Skip {
+                    kind: self.segments[i].kind,
+                    to_secs: self.segments[i].end_secs,
+                    fresh: pos - since < self.offer.secs,
+                })
+            }
+            (_, Some(segment)) => Some(skipped(segment)),
+            (_, None) => None,
         };
         Moment {
             cue,
             ..Default::default()
+        }
+    }
+
+    fn skips_itself(&self, segment: MediaSegment, duration: f64) -> bool {
+        match segment.kind {
+            MediaSegmentKind::Intro => self.auto_skip,
+            // Something marked as credits in the first half isn't the end credits. And where the
+            // next episode waits to be asked for, the credits are the time to ask.
+            MediaSegmentKind::Outro => {
+                self.auto_skip_credits
+                    && duration > 0.0
+                    && segment.start_secs >= duration * 0.5
+                    && !self.stay
+                    && (!self.has_next || self.auto_play || !is_the_end(segment, duration))
+            }
+            _ => false,
         }
     }
 
@@ -151,6 +199,10 @@ impl Cues {
     pub fn goes_on(&self) -> bool {
         self.has_next && self.auto_play && !self.stay
     }
+}
+
+fn is_the_end(segment: MediaSegment, duration: f64) -> bool {
+    duration > 0.0 && segment.end_secs > duration - NOTHING_FOLLOWS_SECS
 }
 
 fn skipped(segment: MediaSegment) -> Cue {
@@ -339,6 +391,60 @@ mod tests {
             skip(Outro, 1380.0, false)
         );
         assert!(!cues.goes_on());
+    }
+
+    #[test]
+    fn credits_skip_themselves_to_what_follows() {
+        let mut to_the_end = episode();
+        to_the_end.segments[2].end_secs = 1398.0;
+        let with = |cues: Cues, auto_play| Cues {
+            auto_skip_credits: true,
+            auto_play,
+            ..cues
+        };
+        // Only the next episode follows, so that starts at once.
+        let mut cues = with(to_the_end, true);
+        play(&mut cues, 1290.0, 1299.75);
+        let moment = cues.at(1300.0, 1400.0, true);
+        assert_eq!((moment.play_next, moment.seek_to), (true, None));
+        // Back in the credits, they play.
+        assert!(!cues.at(1301.0, 1400.0, true).play_next);
+
+        // A scene after the credits is shown.
+        let mut cues = with(episode(), true);
+        let moment = cues.at(1300.0, 1400.0, true);
+        assert_eq!((moment.play_next, moment.seek_to), (false, Some(1380.0)));
+        let moment = cues.at(1380.0, 1400.0, true);
+        let cue = Some(Cue::UpNext {
+            starts_in: Some(20.0),
+        });
+        assert_eq!((moment.cue, moment.play_next), (cue, false));
+
+        // The next episode has to be asked for, and this is when.
+        let mut last = episode();
+        last.segments[2].end_secs = 1400.0;
+        let mut cues = with(last, false);
+        let moment = cues.at(1300.0, 1400.0, true);
+        assert_eq!(moment.cue, Some(Cue::UpNext { starts_in: None }));
+        assert_eq!(moment.seek_to, None);
+        cues.has_next = false;
+        assert_eq!(cues.at(1301.0, 1400.0, true).seek_to, Some(1400.0));
+    }
+
+    #[test]
+    fn only_the_wanted_parts_are_offered_and_as_long_as_wanted() {
+        let mut cues = Cues {
+            offer: Offer {
+                parts: SkipOffer::IntrosAndCredits,
+                secs: 5.0,
+            },
+            has_next: false,
+            ..episode()
+        };
+        assert_eq!(play(&mut cues, 0.0, 5.0).cue, None, "a recap");
+        assert_eq!(play(&mut cues, 60.0, 64.0).cue, skip(Intro, 150.0, true));
+        assert_eq!(play(&mut cues, 64.25, 66.0).cue, skip(Intro, 150.0, false));
+        assert_eq!(cues.at(1300.0, 1400.0, true).cue, skip(Outro, 1380.0, true));
     }
 
     #[test]

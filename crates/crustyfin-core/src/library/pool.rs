@@ -64,6 +64,14 @@ impl std::fmt::Debug for MemberErrorSink {
     }
 }
 
+/// A show's seasons, and the episodes of `season` (its key). They are empty until they came.
+#[derive(Debug, Clone, Default)]
+pub struct ShowEpisodes {
+    pub seasons: Vec<SeasonItem>,
+    pub season: Option<String>,
+    pub episodes: Vec<MediaItem>,
+}
+
 /// The servers to ask, cloned out of the state for background tasks. The primary comes first.
 #[derive(Debug, Clone, Default)]
 pub struct PoolView {
@@ -184,17 +192,28 @@ impl PoolView {
         item: &MediaItem,
         preferred_season: Option<String>,
     ) -> anyhow::Result<(MediaItem, Vec<SeasonItem>, Option<String>, Vec<MediaItem>)> {
+        self.fetch_details_telling(jf, item, preferred_season, &|_| {})
+            .await
+    }
+
+    /// Like [`Self::fetch_details_bundle`]. `early` is told of a show's seasons, and then of its
+    /// episodes, as they come.
+    pub async fn fetch_details_telling(
+        &self,
+        jf: &JellyfinService,
+        item: &MediaItem,
+        preferred_season: Option<String>,
+        early: &(dyn Fn(&ShowEpisodes) + Send + Sync),
+    ) -> anyhow::Result<(MediaItem, Vec<SeasonItem>, Option<String>, Vec<MediaItem>)> {
         let targets = self.copies(item);
         if targets.is_empty() {
             anyhow::bail!(tr("The server this title is on isn't connected"));
         }
-        // A series card already identifies the show. Load its seasons while
-        // Jellyfin returns the details and episode preview for that same copy.
-        let known_series = item
-            .media_type
-            .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case("Series"));
-        let results = join_all(targets.iter().map(|(t, s, id)| async move {
+        let is_series = |item: &MediaItem| {
+            let kind = item.media_type.as_deref();
+            kind.is_some_and(|t| t.eq_ignore_ascii_case("Series"))
+        };
+        let details = join_all(targets.iter().map(|(t, s, id)| async move {
             let no_preview = |err: &anyhow::Error| self.report(&t.server_id, err);
             let details = jf.fetch_typed_item_details_noting(
                 &s.server_url,
@@ -203,26 +222,26 @@ impl PoolView {
                 &s.token,
                 &no_preview,
             );
-            let (mut d, seasons) = if known_series {
-                tokio::try_join!(details, async {
-                    anyhow::Ok(Self::tagged_seasons(jf, t, s, id, self.error_sink.as_ref()).await)
-                })?
-            } else {
-                (details.await?, Vec::new())
-            };
+            let mut d = details.await?;
             federation::tag_item(&mut d, t);
-            anyhow::Ok((d, seasons))
-        }))
-        .await;
+            anyhow::Ok(d)
+        }));
+        // A series card already identifies the show. Load its seasons and episodes while
+        // Jellyfin returns the details and episode preview.
+        let known = is_series(item).then(|| federation::item_origins(item));
+        let preferred = preferred_season.clone();
+        let show = async {
+            match &known {
+                Some(show) => Some(self.fetch_show(jf, show, preferred, early).await),
+                None => None,
+            }
+        };
+        let (results, show) = tokio::join!(details, show);
         let mut first_err = None;
         let mut copies = Vec::new();
-        let mut season_lists = Vec::new();
         for ((tag, _, _), r) in targets.iter().zip(results) {
             match r {
-                Ok((d, seasons)) => {
-                    copies.push(d);
-                    season_lists.push(seasons);
-                }
+                Ok(d) => copies.push(d),
                 Err(e) => {
                     self.report(&tag.server_id, &e);
                     first_err.get_or_insert(e);
@@ -234,20 +253,29 @@ impl PoolView {
         }
         let details = federation::merge_group(copies, MergeBase::First);
 
-        let is_series = details
-            .media_type
-            .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case("Series"));
-        if !is_series {
+        if !is_series(&details) {
             return Ok((details, Vec::new(), None, Vec::new()));
         }
-        let series_origins = federation::item_origins(&details);
-        let seasons = if known_series {
-            federation::merge_seasons(season_lists)
-        } else {
-            self.fetch_merged_seasons(jf, &series_origins).await
+        let show = match show {
+            Some(show) => show,
+            None => {
+                let origins = federation::item_origins(&details);
+                self.fetch_show(jf, &origins, preferred_season, early).await
+            }
         };
-        let chosen = preferred_season
+        Ok((details, show.seasons, show.season, show.episodes))
+    }
+
+    /// A show's seasons, and the episodes of `preferred_season` or else of the first one.
+    async fn fetch_show(
+        &self,
+        jf: &JellyfinService,
+        series_origins: &[FederatedItemRef],
+        preferred_season: Option<String>,
+        early: &(dyn Fn(&ShowEpisodes) + Send + Sync),
+    ) -> ShowEpisodes {
+        let seasons = self.fetch_merged_seasons(jf, series_origins).await;
+        let season = preferred_season
             .and_then(|want| {
                 seasons
                     .iter()
@@ -255,17 +283,24 @@ impl PoolView {
                     .map(SeasonItem::key)
             })
             .or_else(|| seasons.first().map(SeasonItem::key));
-        let episodes = match chosen
+        let origins = season
             .as_deref()
             .and_then(|id| seasons.iter().find(|s| s.key() == id))
-        {
-            Some(season) => self
-                .fetch_merged_episodes(jf, &federation::season_origins(season), &series_origins)
-                .await
-                .unwrap_or_default(),
-            None => Vec::new(),
+            .map(federation::season_origins);
+        let mut show = ShowEpisodes {
+            seasons,
+            season,
+            episodes: Vec::new(),
         };
-        Ok((details, seasons, chosen, episodes))
+        if let Some(origins) = origins {
+            early(&show);
+            show.episodes = self
+                .fetch_merged_episodes(jf, &origins, series_origins)
+                .await
+                .unwrap_or_default();
+            early(&show);
+        }
+        show
     }
 
     async fn tagged_seasons(

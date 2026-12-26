@@ -1,11 +1,21 @@
 package io.github.denindavis01.crustyfin.ui
 
+import androidx.activity.BackEventCompat
 import androidx.activity.compose.BackHandler
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterExitState
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.animateDp
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
@@ -13,6 +23,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -47,6 +58,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -54,6 +66,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.Lifecycle
@@ -61,7 +74,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -95,6 +110,8 @@ import kotlinx.serialization.Serializable
 
 @Serializable object SettingsRoute
 
+@Serializable object PlayerSettingsRoute
+
 /** Signing in to another profile, or with [link] adding a server to the Unified Library. */
 @Serializable data class SignInRoute(val serverId: String? = null, val link: Boolean = false)
 
@@ -124,8 +141,11 @@ private class MenuFor(val card: Card, val section: HomeSection?)
 
 /** Where cards lead. */
 @Stable
-class Navigator(private val nav: NavHostController, private val onPlay: (PlayOrder) -> Unit) {
+class Navigator(private val nav: NavHostController, private val core: AppCore, private val onPlay: (PlayOrder) -> Unit) {
     private var menu by mutableStateOf<Any?>(null)
+
+    /** Loads the pages of these, as one of them may be opened next. */
+    suspend fun makeReady(keys: List<ItemKey>) = core.ask { loadAhead(keys) }
 
     fun open(key: ItemKey) = nav.navigate(DetailsRoute(key))
     fun open(card: Card) = open(card.key)
@@ -146,6 +166,7 @@ class Navigator(private val nav: NavHostController, private val onPlay: (PlayOrd
     }
 
     fun signIn(serverId: String? = null, link: Boolean = false) = nav.navigate(SignInRoute(serverId, link))
+    fun playerSettings() = nav.navigate(PlayerSettingsRoute)
     fun back() = nav.popBackStack()
 
     /** Unless someone just left it. */
@@ -173,11 +194,11 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
     val core = app.core
     val devices = core.devices
     val nav = rememberNavController()
-    val navigator = remember(nav) { Navigator(nav, onPlay) }
+    val navigator = remember(nav) { Navigator(nav, core, onPlay) }
     val libraries by app.libraries.collectAsStateWithLifecycle()
     val entry by nav.currentBackStackEntryAsState()
     val here = entry?.destination
-    val isTop = here != null && listOf(DetailsRoute::class, PersonRoute::class, SignInRoute::class).none { here.hasRoute(it) }
+    val isTop = here != null && listOf(DetailsRoute::class, PersonRoute::class, SignInRoute::class, PlayerSettingsRoute::class).none { here.hasRoute(it) }
     val libraryHere = entry?.takeIf { here?.hasRoute<LibraryRoute>() == true }?.toRoute<LibraryRoute>()
 
     fun isHere(route: Any) = when (route) {
@@ -189,27 +210,38 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
     }
 
     val screens: @Composable (Modifier) -> Unit = { modifier ->
-        NavHost(nav, HomeRoute, modifier, enterTransition = { fadeIn() }, exitTransition = { fadeOut() }) {
-            composable<HomeRoute> { HomeScreen(viewModel { HomeModel(core) }, accounts) }
-            composable<LibraryRoute> { at ->
+        // A page never lets the one behind it show through. It fades in over it, and out again.
+        NavHost(
+            nav, HomeRoute, modifier,
+            enterTransition = { fadeIn(tween(PAGE_MILLIS)) },
+            exitTransition = { ExitTransition.KeepUntilTransitionsFinished },
+            popEnterTransition = { EnterTransition.None },
+            popExitTransition = { fadeOut(tween(PAGE_MILLIS)) },
+            // While a finger swipes back it follows the finger, and uncovers the page behind.
+            predictivePopEnterTransition = { edge -> slideInHorizontally(Followed) { if (edge == BackEventCompat.EDGE_RIGHT) it / 6 else -it / 6 } },
+            predictivePopExitTransition = { edge -> slideOutHorizontally(Followed) { if (edge == BackEventCompat.EDGE_RIGHT) -it else it } },
+        ) {
+            page<HomeRoute> { HomeScreen(viewModel { HomeModel(core) }, accounts) }
+            page<LibraryRoute> { at ->
                 val id = at.toRoute<LibraryRoute>().id
                 LibraryScreen(viewModel { LibraryModel(core, id) }, libraries)
             }
-            composable<SearchRoute> { SearchScreen(viewModel { SearchModel(core) }) }
-            composable<SettingsRoute> { SettingsScreen(app, accounts) }
-            composable<DetailsRoute> { at ->
+            page<SearchRoute> { SearchScreen(viewModel { SearchModel(core) }) }
+            page<SettingsRoute> { SettingsScreen(app, accounts) }
+            page<PlayerSettingsRoute> { PlayerSettingsScreen(core) }
+            page<DetailsRoute> { at ->
                 val key = at.toRoute<DetailsRoute>().key
                 DetailsScreen(viewModel { DetailsModel(core, key, at.savedStateHandle) })
             }
-            composable<PersonRoute> { at ->
+            page<PersonRoute> { at ->
                 val route = at.toRoute<PersonRoute>()
                 PersonScreen(viewModel { PersonModel(core, route.key, route.image) })
             }
-            composable<RemoteRoute> { at ->
+            page<RemoteRoute> { at ->
                 val route = at.toRoute<RemoteRoute>()
                 RemoteScreen(viewModel { RemoteModel(core, route.id, route.name) }, core)
             }
-            composable<SignInRoute> { at ->
+            page<SignInRoute> { at ->
                 val route = at.toRoute<SignInRoute>()
                 SignInScreen(core, accounts, serverId = route.serverId, link = route.link, onDone = navigator::back)
             }
@@ -266,6 +298,24 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
         }
         navigator.Menu(core)
     }
+}
+
+private const val PAGE_MILLIS = 220
+
+/** Evenly, so that the page stays under the finger. */
+private val Followed = tween<IntOffset>(300, easing = LinearEasing)
+
+private inline fun <reified T : Any> NavGraphBuilder.page(noinline content: @Composable (NavBackStackEntry) -> Unit) = composable<T> { at ->
+    // Like the corners of the screen it was, once it leaves.
+    val corner by transition.animateDp({ tween(PAGE_MILLIS, easing = LinearOutSlowInEasing) }, label = "corner") {
+        if (it == EnterExitState.PostExit) 24.dp else 0.dp
+    }
+    Box(
+        Modifier.fillMaxSize().graphicsLayer {
+            shape = RoundedCornerShape(corner)
+            clip = corner > 0.dp
+        }.background(colors.canvas),
+    ) { content(at) }
 }
 
 fun LibraryKind.icon() = when (this) {
@@ -382,7 +432,7 @@ fun Card.playName() = if (progress == null) tr("Play") else tr("Resume")
 
 /** A short list to choose from. The part given `first` starts with the focus. */
 @Composable
-fun MenuDialog(title: String, onClose: () -> Unit, scrolls: Boolean = true, lines: @Composable (first: Modifier) -> Unit) {
+fun MenuDialog(title: String, onClose: () -> Unit, scrolls: Boolean = true, lines: @Composable ColumnScope.(first: Modifier) -> Unit) {
     Dialog(onClose) {
         val first = remember { FocusRequester() }
         LaunchedEffect(Unit) { first.take() }

@@ -6,15 +6,16 @@ use std::time::{Duration, Instant};
 
 use reqwest::Url;
 
+use super::unfinished::CATCH_UP_WAIT;
 use super::{Epoch, Events, Health, LibraryStore, Member, State, StoreEvent};
-use crate::federation::OriginTag;
+use crate::federation::{self, OriginTag};
 use crate::i18n::trf;
 use crate::jellyfin::{JellyfinService, is_unauthorized, user_facing_error};
 use crate::library::{
     CatalogLists, HomeLists, MemberErrorSink, MemberSnapshot, MemberTarget, MemberUnavailable,
-    MergeInputs, RESUME_LIMIT, ValidatedMember, endpoints_for_session, linked_profile,
-    load_catalogs, load_home_snapshot, merge_library, origin_tag_for_session, server_display_label,
-    validate_member,
+    MergeInputs, RESUME_LIMIT, ValidatedMember, build_hero_spotlight, endpoints_for_session,
+    linked_profile, load_catalogs, load_home_snapshot, load_spotlight, merge_library,
+    origin_tag_for_session, server_display_label, validate_member,
 };
 use crate::models::{LibraryView, MediaItem, release_watched_on};
 
@@ -24,6 +25,8 @@ const TICK: Duration = Duration::from_secs(2);
 const OFFLINE_GAP: Duration = Duration::from_secs(10);
 const TROUBLE_GAP: Duration = Duration::from_secs(5);
 const INCOMPLETE_GAP: Duration = Duration::from_secs(30);
+/// How much longer than its other lists Home waits for the titles of the spotlight.
+const PICKS_GRACE: Duration = Duration::from_secs(2);
 
 impl LibraryStore {
     /// Load everything again, from every server being shown.
@@ -41,9 +44,13 @@ impl LibraryStore {
     ) -> Vec<(MemberTarget, Epoch)> {
         st.load_epoch += 1;
         self.rebuild_members(st);
-        // A refresh picks a new spotlight; a stage of one doesn't.
-        st.lib.hero.clear();
+        // A refresh picks a new spotlight; a stage of one doesn't. Until then the last one stays.
+        st.new_spotlight = true;
         st.tabs.clear();
+        st.seasons.clear();
+        for page in &mut st.pages {
+            page.loaded = None;
+        }
         let at = st.epoch();
         let targets = st.members.iter().map(|m| (st.target(m), at)).collect();
         for m in &mut st.members {
@@ -77,14 +84,45 @@ impl LibraryStore {
                 return;
             }
         };
+        // First, so that Continue Watching already lists it.
+        let mut telling = tokio::spawn({
+            let (store, server, session) = (self.clone(), id.clone(), member.session.clone());
+            async move { store.catch_up(&server, &session).await }
+        });
+        let told = tokio::time::timeout(CATCH_UP_WAIT, &mut telling).await;
+        let mut picking = tokio::spawn({
+            let (jf, member) = (jf.clone(), member.clone());
+            async move { load_spotlight(&jf, &member).await }
+        });
         let home = load_home_snapshot(jf, &member).await;
+        let picks = tokio::time::timeout(PICKS_GRACE, &mut picking).await;
         self.note_errors(&id, at.generation, home_errors(&home));
         let youtube = self.update_at(at, |st, events| {
+            if let Ok(Ok(Ok(picks))) = &picks {
+                st.keep_picks(&id, picks, home.youtube.as_deref().unwrap_or_default());
+            }
             self.home_arrived(st, &member, home, events)
         });
         let Some(Some(youtube)) = youtube else {
             return;
         };
+        if picks.is_err() {
+            // They come too late for this spotlight. The next one takes them.
+            let (store, id, youtube) = (self.clone(), id.clone(), youtube.clone());
+            tokio::spawn(async move {
+                if let Ok(Ok(picks)) = picking.await {
+                    store.update_at(at, |st, _| st.keep_picks(&id, &picks, &youtube));
+                }
+            });
+        }
+        if told.is_err() {
+            let (store, id) = (self.clone(), id.clone());
+            tokio::spawn(async move {
+                if telling.await.unwrap_or(false) {
+                    store.reload_watching(&id, at).await;
+                }
+            });
+        }
         let catalogs = load_catalogs(jf, &member, &youtube).await;
         self.note_errors(&id, at.generation, catalog_errors(&catalogs));
         self.update_at(at, |st, events| {
@@ -160,6 +198,9 @@ impl LibraryStore {
         if !was_online {
             // Tabs loaded without this server lack its titles.
             st.tabs.clear();
+        }
+        if std::mem::take(&mut st.new_spotlight) {
+            st.lib.hero.clear();
         }
         self.rebuild(st, events);
         events.push(StoreEvent::MemberStatus);
@@ -268,6 +309,14 @@ impl LibraryStore {
         // The spotlight doesn't reshuffle while someone is looking at it.
         if !hero.is_empty() {
             st.lib.hero = hero;
+        } else {
+            let picks = order.iter().filter_map(|id| st.picks.get(id).cloned());
+            let picks = federation::merge_catalog(picks.collect());
+            let seed = self.0.launch_seed ^ st.load_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let picked = build_hero_spotlight(&picks, &[], &[], seed);
+            if !picked.is_empty() {
+                st.lib.hero = picked;
+            }
         }
         st.revision += 1;
         events.push(StoreEvent::LibraryUpdated {
@@ -281,6 +330,7 @@ impl LibraryStore {
         let mut known = std::mem::take(&mut st.members);
         let Some(primary) = st.active.clone().filter(|_| !st.expired) else {
             st.snapshots.clear();
+            st.picks.clear();
             self.addresses_changed(st);
             return;
         };
@@ -321,8 +371,9 @@ impl LibraryStore {
                 m.session.server_id = self.0.cache.jellyfin_id(server).ok().flatten();
             }
         }
-        st.snapshots
-            .retain(|id, _| members.iter().any(|m| &m.tag.server_id == id));
+        let stays = |id: &String| members.iter().any(|m| &m.tag.server_id == id);
+        st.snapshots.retain(|id, _| stays(id));
+        st.picks.retain(|id, _| stays(id));
         st.members = members;
         self.addresses_changed(st);
     }
@@ -374,9 +425,11 @@ impl LibraryStore {
         st.load_epoch += 1;
         st.members.clear();
         st.snapshots.clear();
+        st.picks.clear();
         st.lib = Default::default();
         st.tabs.clear();
         st.pages.clear();
+        st.seasons.clear();
         st.people.clear();
         st.removal = None;
         st.confirming.clear();
@@ -430,6 +483,9 @@ impl LibraryStore {
             crate::tokio_rt::runtime().spawn(async move {
                 if just_ask && store.still_answers(&target).await {
                     let id = target.tag.server_id;
+                    if store.catch_up(&id, &target.session).await {
+                        store.reload_watching(&id, at).await;
+                    }
                     store.update_at(at, |st, _| {
                         if let Some(m) = st.member_mut(&id) {
                             m.busy = false;
@@ -528,20 +584,32 @@ impl State {
             .iter()
             .filter(|h| h.server_id == m.tag.server_id && h.user_id == m.session.user_id)
             .count();
+        let (local_url, remote_url) = self.addresses_to_try(
+            &m.tag.server_id,
+            (m.local_url.clone(), m.remote_url.clone()),
+        );
         MemberTarget {
             tag: m.tag.clone(),
             session: m.session.clone(),
-            local_url: m.local_url.clone(),
-            remote_url: m.remote_url.clone(),
+            local_url,
+            remote_url,
             next_up_limit: RESUME_LIMIT + hidden.min(RESUME_LIMIT * 2),
         }
+    }
+
+    fn keep_picks(&mut self, id: &str, picks: &[MediaItem], youtube: &[MediaItem]) {
+        let videos = |m: &&MediaItem| !youtube.iter().any(|v| v.id == m.id);
+        let picks = picks.iter().filter(videos).cloned().collect();
+        self.picks.insert(id.to_owned(), picks);
     }
 
     /// Drop what a server returned.
     fn forget_server(&mut self, id: &str) {
         self.snapshots.remove(id);
+        self.picks.remove(id);
         self.tabs.clear();
         self.pages.clear();
+        self.seasons.clear();
         // Its titles may be in the spotlight.
         self.lib.hero.clear();
     }

@@ -28,6 +28,7 @@ import io.github.denindavis01.crustyfin.Graph
 import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.ColorScheme
 import io.github.denindavis01.crustyfin.core.CoreEvent
+import io.github.denindavis01.crustyfin.core.HomeSettings
 import io.github.denindavis01.crustyfin.core.MediaLibrary
 import io.github.denindavis01.crustyfin.core.Theme
 import io.github.denindavis01.crustyfin.core.ThemeColors
@@ -60,10 +61,10 @@ class AppModel(val core: AppCore) : ViewModel() {
     private var systemIsLight = false
     private val languageNow = MutableStateFlow<Language?>(null)
     val language = languageNow.asStateFlow()
-    private val cardsNow = MutableStateFlow<Float?>(null)
+    private val homeNow = MutableStateFlow<HomeSettings?>(null)
 
-    /** How big the signed-in profile wants cards; 1 is the usual size. */
-    val cards = cardsNow.asStateFlow()
+    /** How the signed-in profile wants Home, with the size of cards everywhere. */
+    val home = homeNow.asStateFlow()
 
     init {
         val events = core.events
@@ -74,7 +75,7 @@ class AppModel(val core: AppCore) : ViewModel() {
         }
         viewModelScope.launch {
             events.keepLoaded({ it == CoreEvent.LibraryChanged || it == CoreEvent.AccountChanged }) {
-                events.attempt { cardsNow.value = core.ask { homeSettings() }.cardPercent.toFloat() / 100 }
+                events.attempt { homeNow.value = core.ask { homeSettings() } }
                 events.attempt { librariesNow.value = core.ask { libraries() } }
             }
         }
@@ -147,14 +148,15 @@ fun AppRoot(graph: Graph) {
         activity?.enableEdgeToEdge(bars, bars)
     }
     val accounts by app.accounts.collectAsStateWithLifecycle()
-    val cards by app.cards.collectAsStateWithLifecycle()
+    val home by app.home.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    Look(palette, graph.isTv, cards ?: 1f) {
+    fun UInt?.share() = (this ?: 100u).toFloat() / 100
+    Look(palette, graph.isTv, home?.cardPercent.share(), home?.spotlightPercent.share()) {
         Box(Modifier.fillMaxSize().background(colors.canvas)) {
             val now = accounts
             val active = now?.active
             when {
-                now == null || language == null || cards == null -> {}
+                now == null || language == null || home == null -> {}
                 active == null || now.expired -> SignInScreen(core, now, expired = active.takeIf { now.expired })
                 // Another profile starts over at its own Home.
                 else -> key(active.serverId, active.userId) { Main(app, now) { PlayerActivity.start(context, it) } }

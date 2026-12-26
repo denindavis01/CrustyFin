@@ -15,6 +15,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.getSystemService
 import androidx.core.content.res.ResourcesCompat
@@ -54,6 +56,7 @@ import io.github.denindavis01.crustyfin.core.SubtitleLook
 import io.github.denindavis01.crustyfin.core.SubtitleWay
 import java.io.IOException
 import java.util.UUID
+import kotlin.math.roundToInt
 import okhttp3.OkHttpClient
 
 private const val MB = 1024 * 1024
@@ -268,11 +271,11 @@ class ExoEngine(private val context: Context, http: OkHttpClient) : VideoEngine,
     }
 
     @Composable
-    override fun Picture(modifier: Modifier, raised: Boolean) = Box(modifier, Alignment.Center) {
+    override fun Picture(modifier: Modifier, raised: Boolean, zoom: () -> Float) = Box(modifier, Alignment.Center) {
         Box(Modifier.aspectRatio(shape)) {
             AndroidView(
                 { SurfaceView(it).also(player::setVideoSurfaceView) },
-                Modifier.matchParentSize(),
+                Modifier.matchParentSize().enlarged(zoom),
                 onRelease = player::clearVideoSurfaceView,
             )
             val sized = cues.map { it.scaled(playing?.look?.scale ?: 1f) }
@@ -283,6 +286,14 @@ class ExoEngine(private val context: Context, http: OkHttpClient) : VideoEngine,
                 view.setCues(shown)
             }
         }
+    }
+
+    /** Larger from its middle, beyond the edges of its place. */
+    private fun Modifier.enlarged(times: () -> Float) = layout { video, room ->
+        val (width, height) = room.maxWidth to room.maxHeight
+        val by = times()
+        val larger = video.measure(Constraints.fixed((width * by).roundToInt(), (height * by).roundToInt()))
+        layout(width, height) { larger.place((width - larger.width) / 2, (height - larger.height) / 2) }
     }
 
     private fun SubtitleView.dress(look: SubtitleLook) {

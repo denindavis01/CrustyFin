@@ -405,3 +405,66 @@ impl LibraryStore {
         });
     }
 }
+
+/// Where the server has the film, in seconds.
+fn left_at(server: &Fake) -> Option<i64> {
+    server.left_at.lock().unwrap().get("a-arrival").copied()
+}
+
+#[tokio::test]
+async fn a_film_left_in_its_first_minutes_goes_on_from_there() {
+    let a = Fake::start("a", "", 0).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let playing = play(&store, ItemRef::of(&shared(&store))).await;
+    playing.started(0.0, false);
+    playing.stop(300.0, 7200.0, false, false).await;
+    assert_eq!(left_at(&a), Some(300));
+
+    // Less than a minute isn't worth coming back to.
+    let playing = play(&store, ItemRef::of(&shared(&store))).await;
+    playing.started(0.0, false);
+    playing.stop(40.0, 7200.0, false, false).await;
+    assert_eq!(left_at(&a), Some(0));
+}
+
+#[tokio::test]
+async fn a_film_that_played_when_the_app_was_ended_is_not_lost() {
+    let a = Fake::start("a", "", 0).await;
+    let cache = Arc::new(memory_cache());
+    let saved = || {
+        let saved = cache.get_setting("unfinished_playbacks").unwrap();
+        saved.unwrap_or_default()
+    };
+    let wait_for = async |what: &str| {
+        for _ in 0..200 {
+            if saved().contains(what) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{what} isn't in {}", saved());
+    };
+    {
+        let (store, mut events) = store_with(cache.clone());
+        sign_in(&store, &a, false).await;
+        until_store(&store, &mut events, loaded).await;
+        let playing = play(&store, ItemRef::of(&shared(&store))).await;
+        playing.started(0.0, false);
+        playing.progress(300.0, false, "timeupdate");
+        wait_for("300").await;
+    }
+    assert_eq!(a.saw("Playing/Stopped"), 0);
+    let resumes = a.saw("/Items/Resume");
+    let (store, mut events) = store_with(cache.clone());
+    store.refresh();
+    until_store(&store, &mut events, loaded).await;
+    assert_eq!((left_at(&a), a.saw("Playing/Stopped")), (Some(300), 1));
+    assert_eq!(a.sent("/Stopped")[0]["PlaySessionId"], "session-1");
+    let seen = a.seen.lock().unwrap().clone();
+    let told = seen.iter().position(|l| l.contains("/Stopped")).unwrap();
+    let listed = seen.iter().rposition(|l| l.contains("/Items/Resume"));
+    assert!(a.saw("/Items/Resume") > resumes && listed.unwrap() > told);
+    wait_for("[]").await;
+}
