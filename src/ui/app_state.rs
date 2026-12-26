@@ -20,7 +20,7 @@ use crate::backend::{
         CastMember, ColorSchemeMode, CustomThemeSpec, FederationSettings, FontScaleMode, HERO_HEIGHT_PCT_MAX,
         HERO_HEIGHT_PCT_MIN, HiddenNextUp,
         HomeSectionKind, InterfaceFontMode, JellyfinPublicUser, JellyfinServer, JellyfinSession, LibraryView,
-        LiveTvChannel, MediaItem, MpvEngineSettings, MusicArtist, MusicGenreItem,
+        LiveTvChannel, MediaItem, MediaSourceItem, MpvEngineSettings, MusicArtist, MusicGenreItem,
         PipPlacement, PlaybackEngineMode, SeasonItem, SubtitleStyleSettings, ThemePreferences, UiScaleMode,
         UserHomePreferences, UserMediaPreferences,
     },
@@ -2122,6 +2122,50 @@ impl CrustyFinState {
         self.save_and_apply_theme(cx);
     }
 
+    /// The version the open details page shows of `item`: the one picked on it, else the first.
+    pub fn details_source<'a>(&self, item: &'a MediaItem) -> Option<&'a MediaSourceItem> {
+        shown_source(item, self.selected_source.as_ref())
+    }
+
+    /// The sound and subtitles the open details page shows for `item`, and plays: the tracks
+    /// picked by hand on it, the others as the settings choose them now.
+    pub fn details_tracks(&self, item: &MediaItem) -> TrackChoice {
+        let by_hand = TrackOverrides {
+            audio: self.selected_audio_stream_index,
+            subtitle: self.selected_subtitle_stream_index,
+            audio_only: false,
+        };
+        shown_tracks(item, self.selected_source.as_ref(), &self.media_prefs, by_hand)
+    }
+
+    /// Play the open details page's title with the version and tracks the page shows. `false`
+    /// when no page with something to play is open.
+    pub fn play_from_details(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = self.selected_media_for_details.clone() else {
+            return false;
+        };
+        if item.is_person() {
+            return false;
+        }
+        let source = self.details_source(&item).map(|s| s.key());
+        let tracks = self.details_tracks(&item);
+        self.play_item(item, source, tracks.audio, Some(tracks.subtitle), true, cx);
+        true
+    }
+
+    /// `P` and Space: the open details page's title as the page shows it, else the Home banner's.
+    /// `false` when there is nothing to play.
+    pub fn play_current_title(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.selected_media_for_details.is_some() {
+            return self.play_from_details(cx);
+        }
+        let Some(item) = self.current_details_or_hero_item() else {
+            return false;
+        };
+        self.play_item(item, None, None, None, true, cx);
+        true
+    }
+
     pub fn current_details_or_hero_item(&self) -> Option<MediaItem> {
         if let Some(item) = &self.selected_media_for_details {
             // A person's page has nothing to play, favourite or mark watched.
@@ -2475,41 +2519,18 @@ impl CrustyFinState {
                             .any(|s| s.matches(key))
                     }) {
                         state.selected_source = pick_source(&details);
+                        // Track numbers mean nothing in another file.
+                        state.selected_audio_stream_index = None;
+                        state.selected_subtitle_stream_index = None;
                     }
-                    state.selected_media_for_details = Some(details.clone());
+                    // The tracks are not chosen here: the page works out those not picked by
+                    // hand from the settings each time it is drawn (`details_tracks`), so a
+                    // change in Settings shows on it at once.
+                    state.selected_media_for_details = Some(details);
                     state.details_seasons = seasons;
                     state.selected_season_id = first_sid;
                     state.details_episode_chunk = Self::default_episode_chunk(&episodes);
                     state.details_episodes = episodes;
-                    // Preselect ranked audio/subtitle for details UI
-                    let tracks = details
-                        .media_sources
-                        .as_ref()
-                        .and_then(|srcs| {
-                            state
-                                .selected_source
-                                .as_ref()
-                                .and_then(|sid| srcs.iter().find(|s| s.matches(sid)))
-                                .or_else(|| srcs.first())
-                        })
-                        .map(|s| s.media_streams.as_slice())
-                        .or(details.media_streams.as_deref())
-                        .unwrap_or(&[]);
-
-                    let ranked = audio_ranker::score_and_rank_audio_tracks(
-                        &details,
-                        tracks,
-                        &state.media_prefs.preferred_audio_language,
-                    );
-                    state.selected_audio_stream_index = ranked.first().map(|r| r.track.index);
-                    let sel_audio_lang = ranked.first().and_then(|r| r.track.language.as_deref());
-                    let sub_idx = audio_ranker::select_preferred_subtitle_track(
-                        tracks,
-                        &state.media_prefs.default_subtitle_mode,
-                        &state.media_prefs.preferred_subtitle_language,
-                        sel_audio_lang,
-                    );
-                    state.selected_subtitle_stream_index = Some(sub_idx);
                 }
                 cx.notify();
             });
@@ -2937,8 +2958,6 @@ impl CrustyFinState {
                 return;
             }
             let jf = self.jellyfin.clone();
-            let prefs = self.media_prefs.clone();
-            let mpv_cfg = self.mpv_settings.clone();
 
             self.show_toast(
                 trf("Finding next episode for {}...", &[&item.title]),
@@ -2960,6 +2979,9 @@ impl CrustyFinState {
                     }
                     match target_ep {
                         Ok(ep) => {
+                            // The settings as they are now, not as when the episode was asked for.
+                            let prefs = state.media_prefs.clone();
+                            let mpv_cfg = state.mpv_settings.clone();
                             state.spawn_mpv_for_item(
                                 ep, None, None, None, true, prefs, mpv_cfg,
                                 PlayedAs::Chosen, cx,
@@ -4564,6 +4586,30 @@ pub fn compute_prev_music_index(
     }
 }
 
+/// The version of `item` a details page shows: `picked`, else the first.
+fn shown_source<'a>(item: &'a MediaItem, picked: Option<&SourceKey>) -> Option<&'a MediaSourceItem> {
+    let sources = item.media_sources.as_deref().unwrap_or(&[]);
+    picked
+        .and_then(|key| sources.iter().find(|s| s.matches(key)))
+        .or_else(|| sources.first())
+}
+
+/// The tracks a details page shows and plays: `by_hand` where the viewer picked one on the page,
+/// otherwise what `prefs` choose. Only the hand picks are kept between drawings, so new settings
+/// change the rest.
+fn shown_tracks(
+    item: &MediaItem,
+    picked_source: Option<&SourceKey>,
+    prefs: &UserMediaPreferences,
+    by_hand: TrackOverrides,
+) -> TrackChoice {
+    let tracks = shown_source(item, picked_source)
+        .map(|s| s.media_streams.as_slice())
+        .or(item.media_streams.as_deref())
+        .unwrap_or(&[]);
+    playback_selection(item, tracks, prefs, by_hand)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4889,5 +4935,78 @@ mod tests {
         assert_eq!(forward.len(), 1);
         nav_push_entry(&mut back, &mut forward, current);
         assert!(forward.is_empty());
+    }
+
+    /// A film in two versions with English and Japanese sound and English and French subtitles,
+    /// in a different order in each.
+    fn film_with_tracks() -> MediaItem {
+        let streams = |first: &str, second: &str| {
+            serde_json::json!([
+                { "Type": "Video", "Index": 0, "Codec": "h264" },
+                { "Type": "Audio", "Index": 1, "Codec": "aac", "Language": first, "Channels": 2 },
+                { "Type": "Audio", "Index": 2, "Codec": "aac", "Language": second, "Channels": 2 },
+                { "Type": "Subtitle", "Index": 3, "Codec": "subrip", "Language": "eng" },
+                { "Type": "Subtitle", "Index": 4, "Codec": "subrip", "Language": "fre" }
+            ])
+        };
+        normalize_jellyfin_item(
+            &serde_json::json!({
+                "Id": "film", "Name": "Film", "Type": "Movie",
+                "MediaSources": [
+                    { "Id": "a", "Name": "A", "MediaStreams": streams("eng", "jpn") },
+                    { "Id": "b", "Name": "B", "MediaStreams": streams("jpn", "eng") }
+                ]
+            }),
+            "http://a.example.test",
+        )
+    }
+
+    fn prefs(audio: &str, mode: &str, subtitles: &str) -> UserMediaPreferences {
+        UserMediaPreferences {
+            preferred_audio_language: audio.into(),
+            default_subtitle_mode: mode.into(),
+            preferred_subtitle_language: subtitles.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn details_page_tracks_follow_the_settings_unless_picked_by_hand() {
+        let film = film_with_tracks();
+        let before = prefs("eng", "off", "eng");
+        let after = prefs("jpn", "always", "fre");
+        let shown = |prefs: &UserMediaPreferences, by_hand: TrackOverrides| {
+            let c = shown_tracks(&film, None, prefs, by_hand);
+            (c.audio, c.subtitle)
+        };
+
+        // Nothing picked on the page: new settings pick anew.
+        let auto = TrackOverrides::default();
+        assert_eq!(shown(&before, auto), (Some(1), None));
+        assert_eq!(shown(&after, auto), (Some(2), Some(4)));
+
+        // Sound picked by hand stays; the subtitles still follow the settings.
+        let english = TrackOverrides { audio: Some(1), ..Default::default() };
+        assert_eq!(shown(&after, english), (Some(1), Some(4)));
+
+        // Subtitles picked by hand stay, off included; the sound still follows the settings.
+        let off = TrackOverrides { subtitle: Some(None), ..Default::default() };
+        assert_eq!(shown(&after, off), (Some(2), None));
+        let english_subs = TrackOverrides { subtitle: Some(Some(3)), ..Default::default() };
+        assert_eq!(shown(&after, english_subs), (Some(2), Some(3)));
+    }
+
+    #[test]
+    fn details_page_tracks_come_from_the_version_picked() {
+        let film = film_with_tracks();
+        let english = prefs("eng", "off", "eng");
+        let first = shown_source(&film, None).map(|s| s.id.as_str());
+        assert_eq!(first, Some("a"));
+        assert_eq!(shown_tracks(&film, None, &english, TrackOverrides::default()).audio, Some(1));
+
+        let b = film.media_sources.as_ref().unwrap()[1].key();
+        assert_eq!(shown_source(&film, Some(&b)).map(|s| s.id.as_str()), Some("b"));
+        let c = shown_tracks(&film, Some(&b), &english, TrackOverrides::default());
+        assert_eq!(c.audio, Some(2));
     }
 }
