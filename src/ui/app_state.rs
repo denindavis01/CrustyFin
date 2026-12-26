@@ -3947,6 +3947,7 @@ impl CrustyFinState {
         let start_secs = req.start_seconds;
         let aid_arg = req.audio_id;
         let sid_arg = req.subtitle_id;
+        let subtitle_hidden = req.subtitle_hidden;
         let alang_arg = req.audio_lang;
         let external_subtitles = req.external_subtitles;
 
@@ -3985,6 +3986,7 @@ impl CrustyFinState {
                             Some(&tok),
                             aid_arg.as_deref(),
                             sid_arg.as_deref(),
+                            subtitle_hidden,
                             alang_arg.as_deref(),
                             Some(&prefs.preferred_subtitle_language),
                             &external_subtitles,
@@ -4281,6 +4283,9 @@ fn run_external_player_monitor(
     let mut last_sent_paused: Option<bool> = None;
     let mut last_sent_pos = initial_pos;
     let mut last_ui_secs = initial_pos.round() as i64;
+    let mut hidden_subtitles = monitor
+        .as_ref()
+        .and_then(mpv_runner::HiddenSubtitleWatch::for_monitor);
 
     loop {
         std::thread::sleep(Duration::from_millis(450));
@@ -4288,6 +4293,12 @@ fn run_external_player_monitor(
             Ok(Some(_)) | Err(_) => true,
             Ok(None) => false,
         };
+        if !exited
+            && let Some(watch) = hidden_subtitles.as_mut()
+            && !watch.check()
+        {
+            hidden_subtitles = None;
+        }
         if let Some(ref mon) = monitor
             && let Ok(sample) =
                 mpv_runner::poll_external_player_state(mon, child_pid, started_at.elapsed().as_secs())
