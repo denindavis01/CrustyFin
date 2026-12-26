@@ -2052,6 +2052,7 @@ fn spawn_player_by_id(
     audio_lang: Option<&str>,
     subtitle_lang: Option<&str>,
     external_subtitles: &[crate::backend::inbuilt_player::ExternalSubtitle],
+    audio_files: &[String],
 ) -> std::result::Result<ExternalPlayerLaunch, String> {
     let base_start = start_seconds.unwrap_or(0);
     match player_id {
@@ -2069,6 +2070,7 @@ fn spawn_player_by_id(
             Some(&settings.cache_size),
             Some(settings.audio_passthrough),
             external_subtitles,
+            audio_files,
         ),
         "vlc" => spawn_vlc_at(player_path, title, start_seconds, legacy_url),
         "mpc-hc" => spawn_mpc_hc_at(player_path, start_seconds, legacy_url),
@@ -2125,6 +2127,7 @@ pub fn spawn_external_player(
     audio_lang: Option<&str>,
     subtitle_lang: Option<&str>,
     external_subtitles: &[crate::backend::inbuilt_player::ExternalSubtitle],
+    audio_files: &[String],
 ) -> std::result::Result<ExternalPlayerLaunch, String> {
     let parsed_stream_url = url::Url::parse(stream_url.trim())
         .map_err(|_| "Invalid playback stream URL".to_string())?;
@@ -2166,6 +2169,7 @@ pub fn spawn_external_player(
             audio_lang,
             subtitle_lang,
             external_subtitles,
+            audio_files,
         );
     }
 
@@ -2201,6 +2205,7 @@ pub fn spawn_external_player(
         audio_lang,
         subtitle_lang,
         external_subtitles,
+        audio_files,
     )
 }
 
@@ -2219,6 +2224,7 @@ fn spawn_mpv_at(
     cache_size: Option<&str>,
     passthrough: Option<bool>,
     external_subtitles: &[crate::backend::inbuilt_player::ExternalSubtitle],
+    audio_files: &[String],
 ) -> std::result::Result<ExternalPlayerLaunch, String> {
     let parsed_url = url::Url::parse(stream_url.trim())
         .map_err(|_| "Invalid playback stream URL".to_string())?;
@@ -2265,6 +2271,15 @@ fn spawn_mpv_at(
         && !aid.trim().is_empty() {
             cmd.arg(format!("--aid={}", aid.trim()));
         }
+
+    // A sound file the server streams apart from the video, such as a dub stored next to it. mpv
+    // numbers it after the stream's own sound tracks, which is the id the request computed.
+    for file in audio_files {
+        let Ok(u) = url::Url::parse(file) else { continue };
+        if matches!(u.scheme(), "http" | "https") {
+            cmd.arg(format!("--audio-files-append={}", u));
+        }
+    }
 
     // Subtitle files stored next to the video come from the server separately; mpv numbers them
     // after the stream's own subtitle tracks, which is the id the request computed.

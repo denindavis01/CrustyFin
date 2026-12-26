@@ -1237,4 +1237,7 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("Either address", "Qualquer um dos endereços"),
     ("The first that answers", "O primeiro que responder"),
     ("In use now", "Em uso agora"),
+    ("This sound track is a separate file, and the server won't stream it to your account", "Esta faixa de áudio é um arquivo separado, e o servidor não a transmite para a sua conta"),
+    ("The chosen sound track is a separate file the server won't stream to your account, so another one plays", "A faixa de áudio escolhida é um arquivo separado que o servidor não transmite para a sua conta, então outra é reproduzida"),
+    ("The chosen sound track didn't load, so another one plays", "Não foi possível carregar a faixa de áudio escolhida, então outra é reproduzida"),
 ];

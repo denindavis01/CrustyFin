@@ -11,7 +11,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::backend::{
     audio_ranker,
     cache::{CacheManager, default_cache_dir},
-    inbuilt_player::{ExternalSubtitle, InbuiltMpvPlayer, InbuiltPlaybackRequest, PlayerSnapshot},
+    inbuilt_player::{
+        AudioFile, ExternalSubtitle, InbuiltMpvPlayer, InbuiltPlaybackRequest, PlayerSnapshot,
+        audio_file_refused, play_instead,
+    },
     jellyfin::{
         JellyfinService, PlaybackReportMeta, PlaybackSessionReporter, ReporterPolicy,
         effective_playback_stop_secs,
@@ -32,7 +35,7 @@ use crate::backend::{
     },
 };
 use crate::library::{
-    MemberSnapshot, TrackChoice, TrackOverrides, UserChange, collect_sorted_genres_uncached,
+    MemberSnapshot, TrackOverrides, UserChange, collect_sorted_genres_uncached,
     filter_and_sort_catalog_uncached, playback_selection,
 };
 // The UI has always taken these from here.
@@ -44,6 +47,8 @@ use crate::ui::components::inbuilt_player_view::{
     AwaitedReport, InbuiltPlaybackSession, InbuiltPlayerView,
 };
 use crustyfin_core::live_channel::TunedChannel;
+use crustyfin_core::playback;
+use futures::FutureExt as _;
 use crate::ui::widgets::text_input::TextInputMenuRequest;
 
 mod federation;
@@ -3030,18 +3035,21 @@ impl CrustyFinState {
         cx.notify();
     }
 
-    /// Progress reporting for playing `item`, to the server it is streamed from.
+    /// Progress reporting for playing `item`, to the server it is streamed from, under
+    /// `play_session_id` when the request named one.
     pub fn create_playback_reporter(
         &self,
         item: &MediaItem,
         media_source_id: Option<String>,
         initial_pos_secs: f64,
+        play_session_id: Option<String>,
     ) -> PlaybackSessionReporter {
-        self.reporter_for(
-            self.session_for_item(item).as_ref(),
-            PlaybackReportMeta::new(&item.id, media_source_id),
-            initial_pos_secs,
-        )
+        let meta = PlaybackReportMeta::new(&item.id, media_source_id);
+        let meta = match play_session_id {
+            Some(play_session_id) => PlaybackReportMeta { play_session_id, ..meta },
+            None => meta,
+        };
+        self.reporter_for(self.session_for_item(item).as_ref(), meta, initial_pos_secs)
     }
 
     fn reporter_for(
@@ -3268,33 +3276,18 @@ impl CrustyFinState {
         let prefs = &self.media_prefs;
         let mpv_cfg = &self.mpv_settings;
 
-        let TrackChoice {
-            audio: chosen_audio_idx,
-            subtitle: chosen_sub_idx,
-            hidden_subtitle: hidden_sub_idx,
-        } = playback_selection(
-            item,
-            tracks,
-            prefs,
-            TrackOverrides {
-                audio: audio_override,
-                subtitle: subtitle_override,
-                audio_only,
-            },
-        );
+        let overrides = TrackOverrides {
+            audio: audio_override,
+            subtitle: subtitle_override,
+            audio_only,
+            // Only the sound of a video plays here, from inside it.
+            without_audio_files: audio_only,
+        };
+        let choice = playback_selection(item, tracks, prefs, overrides);
+        let chosen_sub_idx = choice.subtitle;
 
         // mpv numbers only the tracks inside the stream. Files stored next to the video (which
         // Jellyfin lists first) are not part of it, so they are left out of the numbering.
-        let aid_arg = chosen_audio_idx.map(|jf_idx| {
-            let pos = tracks
-                .iter()
-                .filter(|t| t.stream_type.eq_ignore_ascii_case("Audio") && !t.is_external)
-                .position(|t| t.index == jf_idx)
-                .map(|p| p + 1)
-                .unwrap_or(1);
-            pos.to_string()
-        });
-
         let is_sub = |t: &&crate::backend::models::MediaStreamTrack| t.stream_type.eq_ignore_ascii_case("Subtitle");
         let embedded_subs: Vec<_> = tracks.iter().filter(is_sub).filter(|t| !t.is_external).collect();
         let mut external_subtitles: Vec<ExternalSubtitle> = Vec::new();
@@ -3335,29 +3328,61 @@ impl CrustyFinState {
             }
         }
 
-        let sid_arg = match chosen_sub_idx {
-            // An external file is selected when it is added, after the stream has loaded.
-            Some(_) if external_subtitles.iter().any(|s| s.select) => Some("no".to_string()),
-            Some(jf_idx) => Some(
-                embedded_subs
-                    .iter()
-                    .position(|t| t.index == jf_idx)
-                    .map(|p| (p + 1).to_string())
-                    .unwrap_or_else(|| "1".to_string()),
-            ),
-            None => Some("no".to_string()),
-        };
-        // With subtitles off, load a track inside the stream anyway, hidden, so `V` or the
-        // subtitle menu can show it later without mpv reading the stream again (a rebuffer).
-        let subtitle_hidden = hidden_sub_idx.is_some();
-        let sid_arg = match hidden_sub_idx {
-            Some(jf_idx) => embedded_subs
-                .iter()
-                .position(|t| t.index == jf_idx)
-                .map(|p| (p + 1).to_string())
-                .or(sid_arg),
-            None => sid_arg,
-        };
+        // A dub saved next to the video as its own file never comes with the stream: the server
+        // streams it apart, but only to an account it converts for. It is asked before loading,
+        // and when it says no, the best tracks inside the stream play.
+        let play_session_id = crate::library::audio_file(tracks, choice.audio)
+            .map(|_| crustyfin_core::reporter::new_play_session_id());
+        let audio_file = crate::library::audio_file(tracks, choice.audio)
+            .zip(play_session_id.as_deref())
+            .map(|(track, play_session)| {
+                let source = resolved_source_id.clone().unwrap_or_else(|| item.id.clone());
+                let device = crate::backend::normalizer::client_device_id(&sess.server_url);
+                let url = playback::audio_file_url(
+                    &sess.server_url, &item.id, &source, track, play_session, &device,
+                );
+                track_map.files.push((url.clone(), track.index));
+                let ask = {
+                    let jf = self.jellyfin.clone();
+                    let (server, user, token) =
+                        (sess.server_url.clone(), sess.user_id.clone(), sess.token.clone());
+                    let (item_id, index) = (item.id.clone(), track.index);
+                    async move {
+                        let question = playback::audio_file_question(&user, &source, index);
+                        match jf.playback_info(&server, &item_id, &question, &token).await {
+                            Ok(answer) => playback::streams_audio_file(&answer, &source),
+                            Err(err) => {
+                                log::warn!("Asking whether the server streams a sound file: {err:#}");
+                                false
+                            }
+                        }
+                    }
+                    .boxed()
+                };
+                let without = TrackOverrides { without_audio_files: true, ..overrides };
+                AudioFile {
+                    url,
+                    title: track
+                        .display_title
+                        .clone()
+                        .or_else(|| track.title.clone())
+                        .or_else(|| track.language.clone())
+                        .unwrap_or_else(|| "External".to_string()),
+                    lang: track.language.clone(),
+                    ask,
+                    otherwise: track_map
+                        .start_tracks(&playback_selection(item, tracks, prefs, without)),
+                    command_line_id: track_map.audio.len() + 1,
+                }
+            });
+
+        let start = track_map.start_tracks(&choice);
+        for sub in &mut external_subtitles {
+            sub.select = start.subtitle_file.as_deref() == Some(sub.url.as_str());
+        }
+        let aid_arg = start.audio_id;
+        let sid_arg = start.subtitle_id;
+        let subtitle_hidden = start.subtitle_hidden;
 
         let alang_arg = if aid_arg.is_none() {
             let arg = audio_ranker::get_mpv_audio_lang_arg(&prefs.preferred_audio_language);
@@ -3413,6 +3438,8 @@ impl CrustyFinState {
             subtitle_lang: Some(prefs.preferred_subtitle_language.clone()),
             subtitle_style: self.subtitle_settings,
             external_subtitles,
+            audio_file,
+            play_session_id,
             track_map,
             audio_only,
             initial_volume: audio_only.then_some(self.music_volume),
@@ -3526,7 +3553,7 @@ impl CrustyFinState {
             self.show_toast(tr("The server this track is on isn't connected"), true, cx);
             return;
         };
-        let reporter = self.create_playback_reporter(&played, resolved_source_id, 0.0);
+        let reporter = self.create_playback_reporter(&played, resolved_source_id, 0.0, None);
 
         match InbuiltMpvPlayer::start(req) {
             Ok(player) => {
@@ -3815,6 +3842,8 @@ impl CrustyFinState {
                 req.stream_url = tuned.stream.url.clone();
                 req.start_seconds = None;
                 req.external_subtitles.clear();
+                req.audio_file = None;
+                req.play_session_id = None;
                 req.track_map = TrackMap::default();
             }
             PlayedAs::Remote { start_secs } => {
@@ -3823,8 +3852,11 @@ impl CrustyFinState {
         };
         // The reporter of a channel gives it back when playback ends. If nothing gets to play,
         // the last one to let go of it here does.
+        // A request that names its play session (a sound file is streamed under it) is reported
+        // under it too, so the server ends that stream when playback stops.
         let make_reporter =
-            |state: &Self, item: &MediaItem, source: Option<String>, start: f64| {
+            |state: &Self, item: &MediaItem, req: &InbuiltPlaybackRequest, source: Option<String>| {
+                let start = req.start_seconds.unwrap_or(0) as f64;
                 let (meta, start) = match &played_as {
                     PlayedAs::Chosen => (PlaybackReportMeta::new(&item.id, source), start),
                     PlayedAs::Channel(tuned) => {
@@ -3835,6 +3867,10 @@ impl CrustyFinState {
                         let meta = PlaybackReportMeta::new(&item.id, source);
                         (PlaybackReportMeta { policy, ..meta }, start)
                     }
+                };
+                let meta = match req.play_session_id.clone() {
+                    Some(play_session_id) => PlaybackReportMeta { play_session_id, ..meta },
+                    None => meta,
                 };
                 state.reporter_for(Some(&sess), meta, start)
             };
@@ -3873,12 +3909,7 @@ impl CrustyFinState {
             adapt(&mut req);
             let stream_url = req.stream_url.clone();
             let title = req.title.clone();
-            let reporter = make_reporter(
-                self,
-                &item,
-                resolved_source_id.clone(),
-                req.start_seconds.unwrap_or(0) as f64,
-            );
+            let reporter = make_reporter(self, &item, &req, resolved_source_id.clone());
             match InbuiltMpvPlayer::start(req) {
                 Ok(player) => {
                     let playback_sess = InbuiltPlaybackSession {
@@ -3920,22 +3951,15 @@ impl CrustyFinState {
             return;
         };
         adapt(&mut req);
-        let stream_url = req.stream_url;
-        let title = req.title;
+        let reporter = make_reporter(self, &item, &req, resolved_source_id);
+        let audio_file = req.audio_file.take();
+        let stream_url = req.stream_url.clone();
+        let title = req.title.clone();
         let start_secs = req.start_seconds;
-        let aid_arg = req.audio_id;
-        let sid_arg = req.subtitle_id;
-        let alang_arg = req.audio_lang;
-        let external_subtitles = req.external_subtitles;
+        let alang_arg = req.audio_lang.clone();
 
         let tok = sess.token.clone();
         let item_id = item.id.clone();
-        let reporter = make_reporter(
-            self,
-            &item,
-            resolved_source_id,
-            start_secs.unwrap_or(0) as f64,
-        );
         let played_item = item.clone();
         let server = item.origin_server_id.clone().unwrap_or_default();
 
@@ -3950,6 +3974,27 @@ impl CrustyFinState {
         self.sync_remote();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let _open = open;
+            // mpv takes a sound file the server streams on its command line, numbered after the
+            // stream's own sound tracks. When the server won't stream it, the best tracks inside
+            // the stream play.
+            let mut audio_files = Vec::new();
+            let mut refused = false;
+            if let Some(file) = audio_file {
+                if crate::tokio_rt::try_run_tokio(file.ask).await.unwrap_or(false) {
+                    req.audio_id = Some(file.command_line_id.to_string());
+                    audio_files.push(file.url);
+                } else {
+                    play_instead(&mut req, &file.otherwise);
+                    refused = true;
+                }
+            }
+            if refused {
+                let _ = this.update(cx, |state, cx| {
+                    if state.content_generation == generation {
+                        state.show_toast(audio_file_refused(), true, cx);
+                    }
+                });
+            }
             let spawn_res = cx
                 .background_executor()
                 .spawn({
@@ -3961,11 +4006,12 @@ impl CrustyFinState {
                             &title,
                             start_secs,
                             Some(&tok),
-                            aid_arg.as_deref(),
-                            sid_arg.as_deref(),
+                            req.audio_id.as_deref(),
+                            req.subtitle_id.as_deref(),
                             alang_arg.as_deref(),
                             Some(&prefs.preferred_subtitle_language),
-                            &external_subtitles,
+                            &req.external_subtitles,
+                            &audio_files,
                         )
                     }
                 })

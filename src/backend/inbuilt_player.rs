@@ -14,7 +14,8 @@ use libloading::{Library, Symbol};
 
 use super::models::SubtitleStyleSettings;
 use super::mpv_runner::libmpv_candidates;
-use super::track_map::TrackMap;
+use super::track_map::{StartTracks, TrackMap};
+use crate::i18n::tr;
 use super::wake_lock::{WakeLockGuard, wake_mode_for};
 
 // ── libmpv C ABI constants & structs (verified against libmpv v0.42.0 headers) ──
@@ -435,6 +436,8 @@ pub struct PlayerSnapshot {
     pub video_aspect: Option<f64>,
     /// Clockwise rotation from the file's metadata, in degrees. mpv applies it when drawing.
     pub video_rotate: i64,
+    /// Something to tell the viewer once, such as why another sound track plays than the one chosen.
+    pub notice: Option<String>,
 }
 
 impl Default for PlayerSnapshot {
@@ -461,6 +464,7 @@ impl Default for PlayerSnapshot {
             error: None,
             video_aspect: None,
             video_rotate: 0,
+            notice: None,
         }
     }
 }
@@ -498,6 +502,45 @@ pub struct ExternalSubtitle {
     pub select: bool,
 }
 
+/// A sound track stored next to the video as a file of its own, such as a dub saved as an `.mka`.
+/// The server never plays it as it is, only streams it apart from the video, and only to an
+/// account it may convert for, so it is asked first.
+pub struct AudioFile {
+    pub url: String,
+    pub title: String,
+    pub lang: Option<String>,
+    /// Whether the server streams it to this account. Runs before the stream is loaded.
+    pub ask: futures::future::BoxFuture<'static, bool>,
+    /// What plays when it doesn't: the best tracks inside the stream.
+    pub otherwise: StartTracks,
+    /// Its id when given to mpv on the command line: after the stream's own sound tracks.
+    pub command_line_id: usize,
+}
+
+/// The sound file to add once the stream is in, and the track to play should it not load.
+struct AddedAudio {
+    url: String,
+    title: String,
+    lang: Option<String>,
+    otherwise: Option<String>,
+}
+
+/// Told when the sound file that was to play doesn't, so that the viewer knows why another plays.
+pub fn audio_file_refused() -> String {
+    tr("The chosen sound track is a separate file the server won't stream to your account, so another one plays")
+        .to_string()
+}
+
+/// Has `req` play `tracks` instead of what it was going to.
+pub fn play_instead(req: &mut InbuiltPlaybackRequest, tracks: &StartTracks) {
+    req.audio_id = tracks.audio_id.clone();
+    req.subtitle_id = tracks.subtitle_id.clone();
+    req.subtitle_hidden = tracks.subtitle_hidden;
+    for sub in &mut req.external_subtitles {
+        sub.select = tracks.subtitle_file.as_deref() == Some(sub.url.as_str());
+    }
+}
+
 pub struct InbuiltPlaybackRequest {
     pub item_id: String,
     pub stream_url: String,
@@ -516,6 +559,11 @@ pub struct InbuiltPlaybackRequest {
     pub subtitle_lang: Option<String>,
     pub subtitle_style: SubtitleStyleSettings,
     pub external_subtitles: Vec<ExternalSubtitle>,
+    /// The sound file next to the video that plays, if the sound isn't one inside the stream.
+    pub audio_file: Option<AudioFile>,
+    /// The play session the server is to know this playback by, when the request had to name one
+    /// (the sound file is streamed under it). Reports then use it too.
+    pub play_session_id: Option<String>,
     pub track_map: TrackMap,
     pub audio_only: bool,
     pub initial_volume: Option<f64>,
@@ -823,6 +871,11 @@ impl InbuiltMpvPlayer {
     /// Which of the server's tracks its own are.
     pub fn track_map(&self) -> &TrackMap {
         &self.track_map
+    }
+
+    /// What there is to tell the viewer, once.
+    pub fn take_notice(&self) -> Option<String> {
+        self.snapshot.lock().ok().and_then(|mut s| s.notice.take())
     }
 
     fn send_cmd(&self, cmd: PlayerCmd) {
@@ -1188,6 +1241,11 @@ fn run_mpv_session(
     mpv_cell: Arc<MpvHandleCell>,
     cmd_rx: mpsc::Receiver<PlayerCmd>,
 ) -> Result<()> {
+    let mut req = req;
+    let mut added_audio = settle_audio_file(&mut req, &snapshot);
+    if stop_flag.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let mpv = unsafe { (api.create)() };
     if mpv.is_null() {
         bail!("mpv_create returned null");
@@ -1783,6 +1841,9 @@ fn run_mpv_session(
                     s.file_loaded = true;
                     s.buffering = false;
                 }
+                if let Some(audio) = added_audio.take() {
+                    add_audio_file(&api, mpv, &audio, &snapshot);
+                }
                 if !external_subs_added {
                     external_subs_added = true;
                     add_external_subtitles(&api, mpv, &req.external_subtitles);
@@ -1971,6 +2032,59 @@ fn run_mpv_session(
     Ok(())
 }
 
+/// Asks the server whether it streams the sound file `req` is to play. When it doesn't, the best
+/// tracks inside the stream play instead, and the viewer is told why.
+fn settle_audio_file(
+    req: &mut InbuiltPlaybackRequest,
+    snapshot: &Mutex<PlayerSnapshot>,
+) -> Option<AddedAudio> {
+    let AudioFile { url, title, lang, ask, otherwise, .. } = req.audio_file.take()?;
+    let streamed = futures::executor::block_on(crate::tokio_rt::try_run_tokio(ask));
+    if streamed.unwrap_or(false) {
+        return Some(AddedAudio { url, title, lang, otherwise: otherwise.audio_id });
+    }
+    log::info!("The server doesn't stream the sound file {title:?} to this account");
+    play_instead(req, &otherwise);
+    if let Ok(mut s) = snapshot.lock() {
+        s.aid = req.audio_id.clone().unwrap_or_else(|| "auto".into());
+        s.sid = req.subtitle_id.clone().unwrap_or_else(|| "no".into());
+        s.sub_visible = !req.subtitle_hidden;
+        s.notice = Some(audio_file_refused());
+    }
+    None
+}
+
+/// Adds the sound file the server streams as a track of its own, and plays it. It comes like the
+/// video, with the same `http-header-fields` authentication, so the token never goes in a URL.
+fn add_audio_file(
+    api: &LibMpvApi,
+    mpv: *mut MpvHandle,
+    audio: &AddedAudio,
+    snapshot: &Mutex<PlayerSnapshot>,
+) {
+    let lang = audio.lang.as_deref().unwrap_or("");
+    let parts = ["audio-add", audio.url.as_str(), "select", audio.title.as_str(), lang];
+    let rc = match parts.iter().map(|p| CString::new(*p)).collect::<Result<Vec<_>, _>>() {
+        Ok(cstrs) => {
+            let mut args: Vec<*const c_char> = cstrs.iter().map(|c| c.as_ptr()).collect();
+            args.push(ptr::null());
+            unsafe { (api.command)(mpv, args.as_ptr()) }
+        }
+        Err(_) => -1,
+    };
+    if rc >= 0 {
+        return;
+    }
+    log::warn!("Could not load the sound file '{}': {}", audio.title, api.err_msg(rc));
+    let aid = audio.otherwise.as_deref().unwrap_or("auto");
+    if let (Ok(cp), Ok(cv)) = (CString::new("aid"), CString::new(aid)) {
+        unsafe { (api.set_property_string)(mpv, cp.as_ptr(), cv.as_ptr()) };
+    }
+    if let Ok(mut s) = snapshot.lock() {
+        s.notice = Some(tr("The chosen sound track didn't load, so another one plays").to_string());
+    }
+}
+
 /// Loads the server's separate subtitle files as extra tracks. They are fetched like the video,
 /// with the same `http-header-fields` authentication, so the token never goes in a URL.
 fn add_external_subtitles(api: &LibMpvApi, mpv: *mut MpvHandle, subs: &[ExternalSubtitle]) {
@@ -2146,6 +2260,8 @@ mod tests {
             subtitle_lang: None,
             subtitle_style: Default::default(),
             external_subtitles: vec![],
+            audio_file: None,
+            play_session_id: None,
             track_map: TrackMap::default(),
             audio_only: false,
             initial_volume: None,
@@ -2306,6 +2422,150 @@ mod tests {
             }
         }).await.unwrap_or_else(|_| panic!("No first frame: {:?}", player.snapshot().error));
         eprintln!("Returned in {returned:?}, first local frame in {:?}", start.elapsed());
+        player.shutdown();
+    }
+
+    fn sound_file(url: &str, streamed: bool, otherwise: StartTracks) -> AudioFile {
+        use futures::FutureExt as _;
+        AudioFile {
+            url: url.into(),
+            title: "Ukrainian".into(),
+            lang: Some("ukr".into()),
+            ask: async move { streamed }.boxed(),
+            otherwise,
+            command_line_id: 1,
+        }
+    }
+
+    #[test]
+    fn a_sound_file_the_server_wont_stream_gives_way_to_the_tracks_inside() {
+        let otherwise = StartTracks {
+            audio_id: Some("2".into()),
+            subtitle_id: Some("1".into()),
+            subtitle_hidden: true,
+            ..Default::default()
+        };
+        let mut req = video_request("http://s/video");
+        req.audio_id = Some("no".into());
+        req.subtitle_id = Some("no".into());
+        req.external_subtitles = vec![ExternalSubtitle {
+            url: "http://s/sub.srt".into(),
+            title: "Ukrainian".into(),
+            lang: Some("ukr".into()),
+            mpv_track_id: 2,
+            select: true,
+        }];
+        let url = "http://s/Audio/film/master.m3u8";
+
+        req.audio_file = Some(sound_file(url, true, otherwise.clone()));
+        let snapshot = Mutex::new(PlayerSnapshot::default());
+        let added = settle_audio_file(&mut req, &snapshot).expect("the server streams it");
+        assert_eq!((added.url.as_str(), added.otherwise.as_deref()), (url, Some("2")));
+        assert_eq!(req.audio_id.as_deref(), Some("no"), "until it is added");
+        assert!(req.external_subtitles[0].select);
+        assert!(snapshot.lock().unwrap().notice.is_none());
+
+        req.audio_file = Some(sound_file(url, false, otherwise));
+        assert!(settle_audio_file(&mut req, &snapshot).is_none());
+        assert_eq!(
+            (req.audio_id.as_deref(), req.subtitle_id.as_deref(), req.subtitle_hidden),
+            (Some("2"), Some("1"), true)
+        );
+        assert!(!req.external_subtitles[0].select);
+        let s = snapshot.lock().unwrap();
+        assert_eq!((s.aid.as_str(), s.sid.as_str(), s.sub_visible), ("2", "1", false));
+        assert_eq!(s.notice.as_deref(), Some(audio_file_refused().as_str()));
+    }
+
+    /// Plays `frames` with the sound file at `path` of the same local server, which answers 404 for
+    /// any other path. Returns once the player has settled what it plays, with the requests sent.
+    async fn play_with_sound_file(lib: std::ffi::OsString, path: &str) -> (InbuiltMpvPlayer, Vec<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("crustyfin-libmpv-dub-{}-{}", std::process::id(), path.len()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_wav(&dir.join("dub.wav"));
+        let dub = std::fs::read(dir.join("dub.wav")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Long enough for the sound file to be added before it ends.
+        let mut video = b"YUV4MPEG2 W64 H36 F25:1 Ip A1:1 C420jpeg\n".to_vec();
+        for frame in 0..250u32 {
+            video.extend_from_slice(b"FRAME\n");
+            video.extend(std::iter::repeat_n((frame % 200) as u8 + 20, 64 * 36));
+            video.extend(std::iter::repeat_n(128u8, 64 * 36 / 2));
+        }
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = server.accept().await {
+                let (video, dub, log) = (video.clone(), dub.clone(), log.clone());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        if stream.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request).to_string();
+                    let (status, body) = match request.split_whitespace().nth(1) {
+                        Some("/video.y4m") => ("200 OK", video),
+                        Some("/dub.wav") => ("200 OK", dub),
+                        _ => ("404 Not Found", Vec::new()),
+                    };
+                    log.lock().unwrap().push(request);
+                    let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+        let mut req = video_request(&format!("{base}/video.y4m"));
+        req.audio_id = Some("no".into());
+        let otherwise = StartTracks { audio_id: Some("auto".into()), ..Default::default() };
+        req.audio_file = Some(sound_file(&format!("{base}{path}"), true, otherwise));
+        let player = InbuiltMpvPlayer::start_with_loader(req, move || LibMpvApi::load(Path::new(&lib))).unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let snap = player.snapshot();
+                assert!(snap.error.is_none(), "{:?}", snap.error);
+                let added = snap.tracks.iter().any(|t| t.track_type == "audio" && t.selected);
+                if snap.file_loaded && (added || snap.notice.is_some()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Nothing settled: {:?}", player.snapshot()));
+        let seen = seen.lock().unwrap().clone();
+        (player, seen)
+    }
+
+    /// A dub stored beside the video is fetched on its own, with the same sign-in, and plays.
+    #[tokio::test]
+    async fn a_sound_file_is_added_to_the_stream_and_plays() {
+        let Some(lib) = std::env::var_os("CRUSTYFIN_TEST_LIBMPV") else { return };
+        let (player, seen) = play_with_sound_file(lib, "/dub.wav").await;
+        let snap = player.snapshot();
+        let audio: Vec<_> = snap.tracks.iter().filter(|t| t.track_type == "audio").collect();
+        assert_eq!(audio.len(), 1, "{audio:?}");
+        assert!(audio[0].selected && audio[0].external_file.as_deref().is_some_and(|f| f.ends_with("/dub.wav")));
+        assert_eq!((audio[0].title.as_deref(), audio[0].lang.as_deref()), (Some("Ukrainian"), Some("ukr")));
+        assert!(player.take_notice().is_none());
+        let dub = seen.iter().find(|r| r.starts_with("GET /dub.wav ")).expect("the dub was fetched");
+        assert!(dub.contains("Token=\"test-token\""), "{dub}");
+        player.shutdown();
+    }
+
+    /// One that doesn't load leaves the viewer told, with the sound the stream has.
+    #[tokio::test]
+    async fn a_sound_file_that_doesnt_load_is_told_of() {
+        let Some(lib) = std::env::var_os("CRUSTYFIN_TEST_LIBMPV") else { return };
+        let (player, _) = play_with_sound_file(lib, "/gone.wav").await;
+        let notice = player.take_notice().expect("the viewer is told");
+        assert!(notice.contains("didn't load"), "{notice}");
+        assert!(player.take_notice().is_none(), "once");
         player.shutdown();
     }
 

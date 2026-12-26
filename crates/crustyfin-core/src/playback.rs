@@ -7,7 +7,10 @@ use serde_json::{Value, json};
 
 use crate::host_policy::is_under;
 use crate::i18n::{tr, trf};
-use crate::normalizer::{build_stream_url_with_options, normalize_server_url, strip_url_api_key};
+use crate::models::MediaStreamTrack;
+use crate::normalizer::{
+    build_stream_url_with_options, encode_path_segment, normalize_server_url, strip_url_api_key,
+};
 use crate::reporter::PlayMethod;
 
 /// More than any file has: 4K discs come to 150 million. Without it the server assumes 8 million.
@@ -194,6 +197,98 @@ pub fn playback_info_body(user_id: &str, request: &StreamRequest, caps: &DeviceC
     })
 }
 
+/// The body of a `PlaybackInfo` request that only asks whether the server streams `audio`, a
+/// sound file stored next to the video, to this account. It never plays one as it is: the server
+/// has to read it with the video's own, which it does only for an account it may convert for.
+pub fn audio_file_question(user_id: &str, media_source_id: &str, audio: i32) -> Value {
+    json!({
+        "UserId": user_id,
+        "MediaSourceId": media_source_id,
+        "AudioStreamIndex": audio,
+        "SubtitleStreamIndex": -1,
+        "EnableDirectPlay": true,
+        "EnableDirectStream": true,
+        "EnableTranscoding": true,
+        "AllowVideoStreamCopy": true,
+        "AllowAudioStreamCopy": true,
+        "AutoOpenLiveStream": false,
+        "DeviceProfile": {
+            "Name": "CrustyFin",
+            "MaxStreamingBitrate": MAX_BITRATE,
+            "MaxStaticBitrate": MAX_BITRATE,
+            // Any file plays as it is, so the sound file is all the server is asked about.
+            "DirectPlayProfiles": [{ "Type": "Video" }],
+            "TranscodingProfiles": [{
+                "Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "ts",
+                "VideoCodec": "h264", "AudioCodec": "aac",
+            }],
+            "CodecProfiles": [],
+            "SubtitleProfiles": [],
+            "ContainerProfiles": [],
+        },
+    })
+}
+
+/// The server's answer to [`audio_file_question`]: whether it streams that sound file.
+pub fn streams_audio_file(answer: &Value, media_source_id: &str) -> bool {
+    if answer["ErrorCode"]
+        .as_str()
+        .is_some_and(|code| !code.is_empty())
+    {
+        return false;
+    }
+    let sources = answer["MediaSources"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let Some(source) = sources
+        .iter()
+        .find(|s| s["Id"] == media_source_id)
+        .or(sources.first())
+    else {
+        return false;
+    };
+    // False when the account may not have anything converted.
+    let converts = source["SupportsTranscoding"] == true;
+    let offered = source["TranscodingUrl"]
+        .as_str()
+        .is_some_and(|u| !u.is_empty());
+    converts || offered
+}
+
+/// Where the server streams `track`, a sound file stored next to the video, on its own: as HLS,
+/// which can be sought in, under `play_session_id`, so the server ends it when the playback reported
+/// under that id stops. The sound is copied when HLS can hold it as it is, and made AC-3 otherwise.
+pub fn audio_file_url(
+    server_url: &str,
+    item_id: &str,
+    media_source_id: &str,
+    track: &MediaStreamTrack,
+    play_session_id: &str,
+    device_id: &str,
+) -> String {
+    let codec = track.codec.trim().to_ascii_lowercase();
+    let copied = matches!(codec.as_str(), "aac" | "ac3" | "eac3" | "mp3");
+    let mut query = vec![
+        format!("MediaSourceId={}", urlencoding::encode(media_source_id)),
+        format!("AudioStreamIndex={}", track.index),
+        format!("AudioCodec={}", if copied { "copy" } else { "ac3" }),
+    ];
+    if !copied {
+        query.push("TranscodingMaxAudioChannels=6".into());
+    }
+    query.extend([
+        "SegmentContainer=ts".into(),
+        format!("PlaySessionId={}", urlencoding::encode(play_session_id)),
+        format!("DeviceId={}", urlencoding::encode(device_id)),
+    ]);
+    format!(
+        "{}/Audio/{}/master.m3u8?{}",
+        normalize_server_url(server_url),
+        encode_path_segment(item_id),
+        query.join("&")
+    )
+}
+
 /// The file would have to be converted, and the server doesn't. Holds what to tell the viewer.
 #[derive(Debug)]
 pub struct NotConverted(&'static str);
@@ -241,9 +336,22 @@ pub fn choose_stream(
         let url = build_stream_url_with_options(server_url, item_id, Some(id), false);
         (url, PlayMethod::DirectPlay)
     } else {
-        let raw = source["TranscodingUrl"].as_str().ok_or(NotConverted(tr(
-            "This device can't play this file, and the server didn't offer to convert it",
-        )))?;
+        // A sound file stored next to the video is never played as it is.
+        let index = request.audio.map(i64::from);
+        let mut streams = source["MediaStreams"].as_array().into_iter().flatten();
+        let audio_file = streams.any(|t| {
+            t["Type"] == "Audio" && t["IsExternal"] == true && t["Index"].as_i64() == index
+        });
+        let refused = if audio_file {
+            tr(
+                "This sound track is a separate file, and the server won't stream it to your account",
+            )
+        } else {
+            tr("This device can't play this file, and the server didn't offer to convert it")
+        };
+        let raw = source["TranscodingUrl"]
+            .as_str()
+            .ok_or(NotConverted(refused))?;
         (resolve_server_url(server_url, raw)?, PlayMethod::Transcode)
     };
     let mut subtitles = Vec::new();
@@ -514,5 +622,89 @@ mod tests {
         assert!(said(json!({})).contains("no file"));
         assert!(said(source(Value::Null)).contains("didn't offer"));
         assert!(said(source(json!("//evil/master.m3u8"))).contains("isn't its own"));
+
+        // A sound file beside the video, which only an account the server converts for gets.
+        let request = StreamRequest {
+            audio: Some(0),
+            ..request
+        };
+        let answer = json!({ "MediaSources": [{ "Id": "file", "SupportsDirectPlay": false, "MediaStreams": [
+            { "Type": "Audio", "Index": 0, "IsExternal": true }, { "Type": "Audio", "Index": 2 },
+        ] }] });
+        let err = choose_stream("http://h/jf", "item", &request, &answer).unwrap_err();
+        assert!(err.is::<NotConverted>());
+        assert!(err.to_string().contains("separate file"), "{err}");
+        let inside = StreamRequest {
+            audio: Some(2),
+            ..request
+        };
+        let err = choose_stream("http://h/jf", "item", &inside, &answer).unwrap_err();
+        assert!(err.to_string().contains("didn't offer"), "{err}");
+    }
+
+    /// What Jellyfin 12.4 answered for a film with a dub in a `.mka` beside it, asked for the dub.
+    #[test]
+    fn a_sound_file_is_streamed_only_to_an_account_the_server_converts_for() {
+        let body = audio_file_question("viewer", "file", 0);
+        assert_eq!(
+            (&body["AudioStreamIndex"], &body["SubtitleStreamIndex"]),
+            (&json!(0), &json!(-1))
+        );
+        assert_eq!(
+            body["DeviceProfile"]["DirectPlayProfiles"],
+            json!([{ "Type": "Video" }])
+        );
+        assert_eq!(body["AutoOpenLiveStream"], false);
+
+        let may = json!({ "PlaySessionId": "p", "MediaSources": [{ "Id": "file", "SupportsDirectPlay": false,
+            "SupportsTranscoding": true, "TranscodingUrl": "/videos/item/master.m3u8?TranscodeReasons=AudioIsExternal" }] });
+        assert!(streams_audio_file(&may, "file"));
+        let may_not = json!({ "PlaySessionId": "p", "MediaSources": [{ "Id": "file", "SupportsDirectPlay": false,
+            "SupportsTranscoding": false }] });
+        assert!(!streams_audio_file(&may_not, "file"));
+        let refused = json!({ "ErrorCode": "NotAllowed", "MediaSources": may["MediaSources"] });
+        assert!(!streams_audio_file(&refused, "file"));
+        assert!(!streams_audio_file(&json!({}), "file"));
+    }
+
+    #[test]
+    fn a_sound_file_is_copied_when_it_can_be_and_made_ac3_otherwise() {
+        let track = |codec: &str| MediaStreamTrack {
+            index: 0,
+            stream_type: "Audio".into(),
+            codec: codec.into(),
+            language: Some("ukr".into()),
+            display_title: None,
+            title: None,
+            is_default: None,
+            is_forced: None,
+            channels: Some(8),
+            channel_layout: None,
+            bit_rate: None,
+            width: None,
+            height: None,
+            is_external: true,
+        };
+        let url = |codec| {
+            audio_file_url(
+                "http://h/jf/",
+                "it em",
+                "file",
+                &track(codec),
+                "cf-1",
+                "dev",
+            )
+        };
+        assert_eq!(
+            url("AC3"),
+            "http://h/jf/Audio/it%20em/master.m3u8?MediaSourceId=file&AudioStreamIndex=0\
+             &AudioCodec=copy&SegmentContainer=ts&PlaySessionId=cf-1&DeviceId=dev"
+        );
+        let dts = url("dts");
+        assert!(
+            dts.contains("&AudioCodec=ac3&TranscodingMaxAudioChannels=6&"),
+            "{dts}"
+        );
+        assert!(!dts.to_lowercase().contains("apikey") && !dts.contains("Token"));
     }
 }

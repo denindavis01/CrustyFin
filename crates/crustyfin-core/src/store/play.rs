@@ -10,7 +10,9 @@ use crate::chapters::{self, Chapter};
 use crate::cues::{Cues, Moment, Offer};
 use crate::federation;
 use crate::i18n::tr;
-use crate::library::{PoolView, TrackOverrides, UserChange, playback_selection, send_changes};
+use crate::library::{
+    PoolView, TrackOverrides, UserChange, audio_file, playback_selection, send_changes,
+};
 use crate::models::{
     FederatedItemRef, JellyfinSession, MediaItem, MediaSourceItem, SourceKey, TrickplayInfo,
     matching_source, next_episode_after,
@@ -80,6 +82,7 @@ pub struct Playback {
     next: Mutex<Option<MediaItem>>,
     chapters: Mutex<Vec<Chapter>>,
     without_subtitle: bool,
+    without_audio_file: bool,
 }
 
 struct Now {
@@ -240,9 +243,25 @@ impl LibraryStore {
         let mut stream = self
             .negotiate(generation, &server_id, &session, &item.id, &request, &caps)
             .await;
+        // A sound file next to the video only comes joined to it by the server, which may not do
+        // that for this account. The sound inside it plays then.
+        let refused = |stream: &anyhow::Result<VideoStream>| matches!(stream, Err(err) if err.is::<NotConverted>());
+        let without_audio_file =
+            audio_file(&source.media_streams, request.audio).is_some() && refused(&stream);
+        if without_audio_file {
+            let tracks = TrackOverrides {
+                without_audio_files: true,
+                ..tracks
+            };
+            let choice = playback_selection(&item, &source.media_streams, &prefs, tracks);
+            request.audio = choice.audio;
+            request.subtitle = choice.subtitle;
+            stream = self
+                .negotiate(generation, &server_id, &session, &item.id, &request, &caps)
+                .await;
+        }
         // Some subtitles only the server can draw. Without them the film may still play.
-        let without_subtitle =
-            request.subtitle.is_some() && matches!(&stream, Err(err) if err.is::<NotConverted>());
+        let without_subtitle = request.subtitle.is_some() && refused(&stream);
         if without_subtitle {
             request.subtitle = None;
             stream = self
@@ -295,6 +314,7 @@ impl LibraryStore {
             next: Mutex::default(),
             chapters: Mutex::default(),
             without_subtitle,
+            without_audio_file,
             item,
         })
     }
@@ -394,6 +414,12 @@ impl Playback {
     /// them and doesn't.
     pub fn without_subtitle(&self) -> bool {
         self.without_subtitle
+    }
+
+    /// The sound track the settings ask for is a file stored next to the video, which the server
+    /// doesn't stream to this account, so the best track inside the video plays.
+    pub fn without_audio_file(&self) -> bool {
+        self.without_audio_file
     }
 
     /// Where to begin.
