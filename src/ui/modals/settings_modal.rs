@@ -5218,7 +5218,7 @@ impl Render for SettingsModal {
                                                                 let v = opt.id.to_string();
                                                                 option_pill(
                                                                     SharedString::from(format!("st-hw-{}", opt.id)),
-                                                                    opt.label,
+                                                                    tr(opt.label),
                                                                     active,
                                                                     ui_scale,
                                                                     cx.listener(move |this, _, _, cx| {

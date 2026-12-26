@@ -663,6 +663,22 @@ const SW_SCALER_OPTIONS: &[(&str, &str)] = &[
     ("sws-fast", "no"),
 ];
 
+/// Sets mpv up for its software renderer: hardware decoders copy each frame back to memory, and
+/// libswscale/zimg do the scaling. Also works after `mpv_initialize`, before a file loads.
+fn use_software_renderer_options(
+    api: &LibMpvApi,
+    mpv: *mut MpvHandle,
+    resolved_hwdec: &str,
+) -> Result<()> {
+    unsafe {
+        api.set_opt(mpv, "hwdec", &inbuilt_hwdec_option(resolved_hwdec))?;
+        for (name, val) in SW_SCALER_OPTIONS {
+            let _ = api.set_opt(mpv, name, val);
+        }
+    }
+    Ok(())
+}
+
 /// Largest frame the GPU (D3D11) path renders: 4K UHD keeps 1440p/4K/HiDPI displays sharp.
 const GPU_RENDER_MAX: (u32, u32) = (3840, 2160);
 
@@ -1216,16 +1232,14 @@ fn run_mpv_session(
                     api.set_opt(mpv, "hwdec", &inbuilt_hwdec_option_for_d3d11(resolved_hwdec))?;
                     let _ = api.set_opt(mpv, "fbo-format", "rgba16f");
                 } else {
-                    api.set_opt(mpv, "hwdec", &inbuilt_hwdec_option(resolved_hwdec))?;
-                    for (name, val) in SW_SCALER_OPTIONS {
-                        let _ = api.set_opt(mpv, name, val);
-                    }
+                    use_software_renderer_options(&api, mpv, resolved_hwdec)?;
                 }
                 for (name, val) in SCALER_OPTIONS {
                     let _ = api.set_opt(mpv, name, val);
                 }
-                // Accurate HDR10 / HLG / Dolby Vision tone-mapping & BT.2020 -> BT.709 gamut compression
-                // matching External MPV's gpu-next / libplacebo color pipeline.
+                // HDR tone mapping and BT.2020 -> BT.709 gamut mapping. Only mpv's GPU renderer
+                // (the Direct3D 11 path) uses these. The software renderer converts HDR to SDR
+                // without tone mapping, so highlights clip (#19).
                 let _ = api.set_opt(mpv, "tone-mapping", "auto");
                 let _ = api.set_opt(mpv, "gamut-mapping-mode", "auto");
                 let _ = api.set_opt(mpv, "hdr-compute-peak", "yes");
@@ -1366,6 +1380,16 @@ fn run_mpv_session(
                 );
                 if rc_r >= 0 && !render_ctx.is_null() {
                     return Ok((render_ctx, RenderBackend::D3d11(d3d11)));
+                }
+                // Fall back to the software renderer, which needs each decoded frame copied back
+                // from the GPU: the decoder was set up for this renderer instead.
+                log::warn!(
+                    "mpv's Direct3D 11 renderer failed ({}); using the software renderer",
+                    api.err_msg(rc_r)
+                );
+                let resolved_hwdec = crate::platform::hwdec::detect().resolve_hwdec(&req.hwdec);
+                if let Err(e) = use_software_renderer_options(&api, mpv, resolved_hwdec) {
+                    log::warn!("Couldn't set up decoding for the software renderer: {e:#}");
                 }
             }
 
@@ -1512,7 +1536,8 @@ fn run_mpv_session(
                         let stride = sw_stride_for_width(w);
                         let needed = stride * (h as usize);
                         if sw_scratch.len() != needed {
-                            // `vec!` of zeros allocates already-zeroed pages, so this is cheap.
+                            // The last buffer went to the UI with its frame, so each frame needs
+                            // a new one. The system zeroes its pages: about 2,000 per 1080p frame.
                             sw_scratch = vec![0u8; needed];
                         }
                         let mut size = [w as c_int, h as c_int];
