@@ -14,7 +14,7 @@ From the [latest release](https://github.com/denindavis01/CrustyFin/releases/lat
 
 | System | File |
 | :--- | :--- |
-| **Windows** (x86_64) | `CrustyFin-windows-x86_64.zip`, with the player included. Or `CrustyFin.exe` alone; then install the player from **Settings → MPV Engine & Hardware** |
+| **Windows** (x86_64) | `CrustyFin-windows-x86_64-setup.exe` installs it for you, or `CrustyFin-windows-x86_64.zip` runs from any folder. Both include the player. Or `CrustyFin.exe` alone; then install the player from **Settings → MPV Engine & Hardware** |
 | **macOS** 12 and later | `CrustyFin-macos-arm64.dmg` for Apple Silicon, `CrustyFin-macos-x64.dmg` for Intel |
 | **Linux** (x86_64) | `CrustyFin-x86_64.AppImage` or `CrustyFin-linux-x86_64.tar.gz`. Both need [your system's mpv](#prerequisites) and glibc 2.39 or later |
 | **Android and Android TV** 7.1 and later | `CrustyFin-<version>-android-arm64-v8a.apk` for most devices. See [which one to pick](#android-and-android-tv) |
@@ -349,7 +349,7 @@ cd android
 ### Automated CI & Releases
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs tests and builds release artifacts on pushes to `main` or manual **workflow_dispatch**:
-- **Windows (`x86_64`)**: `CrustyFin-windows-x86_64.zip` *(with bundled MPV and `libmpv`)* and standalone `CrustyFin.exe`
+- **Windows (`x86_64`)**: `CrustyFin-windows-x86_64-setup.exe` and `CrustyFin-windows-x86_64.zip` *(both with bundled MPV and `libmpv`)* and standalone `CrustyFin.exe`
 - **macOS (`arm64` & `x86_64`)**: `CrustyFin-macos-arm64.dmg` / `.app.zip` and `CrustyFin-macos-x64.dmg` / `.app.zip` *(each with bundled `mpv.app` and `libmpv`)*
 - **Linux (`x86_64`)**: `CrustyFin-x86_64.AppImage` and `CrustyFin-linux-x86_64.tar.gz` *(both require system `mpv` / `libmpv2` and `glibc 2.39+`; the tarball includes `install.sh` for `.desktop` and dock integration)*
 - **Android & Android TV**: `CrustyFin-<version>-android-arm64-v8a.apk`, `-armeabi-v7a.apk` and `-universal.apk`, signed. Only version tags build these; other runs check that the app compiles and passes its tests. See [`docs/android/RELEASING.md`](docs/android/RELEASING.md).
@@ -358,7 +358,7 @@ Pushing a version tag (e.g. `git tag v0.10.0 && git push origin v0.10.0`) automa
 
 ## App Data Location
 
-- **Windows**: `%LOCALAPPDATA%\CrustyFin`
+- **Windows**: `%LOCALAPPDATA%\CrustyFin`. The installer puts the app itself in `%LOCALAPPDATA%\Programs\CrustyFin`; uninstalling it keeps your data.
 - **macOS**: `~/Library/Application Support/CrustyFin`
 - **Linux / Unix**: `$XDG_DATA_HOME/CrustyFin` (or `~/.local/share/CrustyFin`)
 - **Android**: inside the app's own storage. It isn't part of the device's backups, and uninstalling the app removes it.

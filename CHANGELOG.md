@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **An installer for Windows** (desktop): `CrustyFin-windows-x86_64-setup.exe` adds CrustyFin to the Start menu and to Windows' list of installed apps, with the player included. It installs for your user only, so it needs no administrator, and CrustyFin still updates itself. The zip and the single `CrustyFin.exe` stay.
+
 ### Fixed
 - **CrustyFin closed when a video was replaced from elsewhere** (desktop): in 1.0.0, sending a title from a phone with **Play on** while a video played in the built-in player closed the app. So did leaving the server with a video open, for example by switching profiles. ([#19](https://github.com/denindavis01/CrustyFin/issues/19))
 

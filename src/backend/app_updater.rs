@@ -762,6 +762,7 @@ mod tests {
             "CrustyFin-macos-arm64.dmg",
             "CrustyFin-macos-x64.app.zip",
             "CrustyFin-macos-x64.dmg",
+            "CrustyFin-windows-x86_64-setup.exe",
             "CrustyFin-windows-x86_64.zip",
             "CrustyFin-x86_64.AppImage",
             "CrustyFin.exe",
