@@ -6,10 +6,13 @@ param(
     [string] $Dir = "$env:LOCALAPPDATA\Programs\CrustyFin"
 )
 $ErrorActionPreference = 'Stop'
+$list = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'CrustyFin.lnk'
 
 function Get-Entry {
-    Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall |
+    # A new Windows user has no such list yet.
+    if (-not (Test-Path $list)) { return }
+    Get-ChildItem $list |
         Get-ItemProperty | Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -eq 'CrustyFin' }
 }
 function Invoke-Silent([string] $Exe, [string[]] $More = @()) {
