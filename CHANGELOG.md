@@ -7,10 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **An installer for Windows** (desktop): `CrustyFin-windows-x86_64-setup.exe` adds CrustyFin to the Start menu and to Windows' list of installed apps, with the player included. It installs for your user only, so it needs no administrator, and CrustyFin still updates itself. The zip and the single `CrustyFin.exe` stay.
+
 ## [1.0.1] - 2026-12-27
 
 ### Added
-- **An installer for Windows** (desktop): `CrustyFin-windows-x86_64-setup.exe` adds CrustyFin to the Start menu and to Windows' list of installed apps, with the player included. It installs for your user only, so it needs no administrator, and CrustyFin still updates itself. The zip and the single `CrustyFin.exe` stay.
 - **Ukrainian interface**: the desktop app's **Settings → Home & Interface → Language** and the Android app's **Settings → Language** now offer **Українська**, and every text in both follows it. Both read one list of 1,195 texts, so the two apps can't drift apart, and a text with no Ukrainian yet shows in English like the other languages. ([#29](https://github.com/denindavis01/CrustyFin/issues/29))
 
 ### Changed
