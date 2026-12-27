@@ -4505,12 +4505,33 @@ mod tests {
             format!("RGBA largest {max:?}, mean {mean:?}; {lit} of {n} pixels not black\n")
         }
 
+        /// Writes `frame` as a binary PPM into `dir`, for CI to keep (diagnostics for #19).
+        fn save_ppm(dir: &Path, frame: &RawVideoFrame) {
+            let _ = std::fs::create_dir_all(dir);
+            let name = format!(
+                "{}-{}-{}x{}.ppm",
+                std::process::id(),
+                std::thread::current().name().unwrap_or("test").replace("::", "-"),
+                frame.width,
+                frame.height
+            );
+            let mut ppm = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
+            for px in frame.bgra.chunks_exact(4) {
+                ppm.extend_from_slice(&[px[2], px[1], px[0]]);
+            }
+            match std::fs::write(dir.join(&name), ppm) {
+                Ok(()) => eprintln!("Saved the last frame as {name}"),
+                Err(e) => eprintln!("Couldn't save the last frame: {e}"),
+            }
+        }
+
         /// Waits for a frame of `w` × `h` showing the quarters the right way up.
         async fn wait_for_pattern(player: &InbuiltMpvPlayer, w: u32, h: u32) {
             let mut last = None;
             // Frames taken, by size, and how many of this size were all black.
             let mut sizes: std::collections::BTreeMap<(u32, u32), u32> = Default::default();
             let mut black = 0;
+            let mut last_frame = None;
             let found = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let snap = player.snapshot();
@@ -4527,6 +4548,7 @@ mod tests {
                                 black += 1;
                             }
                             last = Some((rgb, picture_map(&frame) + &channel_stats(&frame)));
+                            last_frame = Some(frame);
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -4534,6 +4556,9 @@ mod tests {
             })
             .await;
             if found.is_err() {
+                if let (Some(dir), Some(frame)) = (std::env::var_os("CRUSTYFIN_TEST_FRAMES_DIR"), &last_frame) {
+                    save_ppm(Path::new(&dir), frame);
+                }
                 let (rgba, map) = last.unzip();
                 panic!(
                     "no {w}x{h} frame with the quarters (RGBA); the last had {rgba:?}. Frames taken \

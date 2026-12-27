@@ -85,27 +85,29 @@ jobs:
           test -n "$LIB"
           export CRUSTYFIN_TEST_LIBMPV="$LIB"
           # Diagnostics for #19, to come out before merging: the picture test alone in a fresh
-          # process, six times with llvmpipe's rasterizer threads and six without. Mesa's shader
-          # cache is off, so every run compiles its shaders as the first one on a runner does.
+          # process, four times. A failing test saves its last frame for the artifact below.
+          export CRUSTYFIN_TEST_FRAMES_DIR="$RUNNER_TEMP/gl-frames"
           cargo test --locked -p crustyfin --no-run
-          for diag in "" LP_NUM_THREADS=0; do
-            for run in 1 2 3 4 5 6; do
-              alone=$(env MESA_SHADER_CACHE_DISABLE=true $diag cargo test --locked -p crustyfin -- gl_renderer::shows_the_picture_the_right_way_up_at_any_size --nocapture 2>&1) && r=passed || r=FAILED
-              echo "::group::Alone, ${diag:-as it is}, run $run: $r"
-              echo "$alone" | grep -v "^mpv "
-              echo "::endgroup::"
-              echo "Alone, ${diag:-as it is}, run $run: $r"
-            done
+          for run in 1 2 3 4; do
+            alone=$(cargo test --locked -p crustyfin -- gl_renderer::shows_the_picture_the_right_way_up_at_any_size --nocapture 2>&1) && r=passed || r=FAILED
+            echo "::group::Alone, run $run: $r"
+            echo "$alone"
+            echo "::endgroup::"
+            echo "Alone, run $run: $r"
           done
-          # llvmpipe's rasterizer threads sometimes let one of mpv's passes read a 16-bit float
-          # texture that an earlier pass hasn't finished drawing (#19): about half the runs show
-          # torn or black frames, even after glFinish. Drawing on one thread doesn't.
-          export LP_NUM_THREADS=0
           out=$(cargo test --locked -p crustyfin -- inbuilt_player::tests::gl_renderer:: --test-threads=1 --nocapture 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
           # Without the library the tests return at once and pass; require that they drew.
           echo "$out" | grep "GL renderer: llvmpipe"
           echo "$out" | grep "test result: ok. 5 passed"
+
+      - name: Keep the frames the GL tests failed on (diagnostics for #19)
+        if: failure() && runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gl-frames
+          path: ${{ runner.temp }}/gl-frames
+          if-no-files-found: ignore
 
       # Alone, the core is built without the features GPUI switches on in shared crates, as it is
       # for Android.
