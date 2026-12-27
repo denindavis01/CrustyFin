@@ -85,13 +85,13 @@ jobs:
           test -n "$LIB"
           export CRUSTYFIN_TEST_LIBMPV="$LIB"
           # Diagnostics for #19, to come out before merging: the picture test alone in a fresh
-          # process, with and without the timing that the stats overlay turns on.
-          for stats in 1 0; do
-            alone=$(CRUSTYFIN_TEST_GL_STATS=$stats cargo test --locked -p crustyfin -- gl_renderer::shows_the_picture_the_right_way_up_at_any_size --nocapture 2>&1) && r=passed || r=FAILED
-            echo "::group::Alone, stats $stats: $r"
+          # process, once as it is and once with each of these changed.
+          for diag in "" CRUSTYFIN_TEST_MPV_LOG=error CRUSTYFIN_GL_SCALERS=mpv CRUSTYFIN_TEST_GL_ROBUST=0 CRUSTYFIN_TEST_GL_STATS=0; do
+            alone=$(env $diag cargo test --locked -p crustyfin -- gl_renderer::shows_the_picture_the_right_way_up_at_any_size --nocapture 2>&1) && r=passed || r=FAILED
+            echo "::group::Alone, ${diag:-as it is}: $r"
             echo "$alone"
             echo "::endgroup::"
-            echo "Alone, stats $stats: $r"
+            echo "Alone, ${diag:-as it is}: $r"
           done
           out=$(cargo test --locked -p crustyfin -- inbuilt_player::tests::gl_renderer:: --test-threads=1 --nocapture 2>&1) || { echo "$out"; exit 1; }
           echo "$out"

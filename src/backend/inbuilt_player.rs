@@ -2844,8 +2844,12 @@ mod gl_backend {
                 unsafe { set_gl_options(api, mpv, &decoding, node_path.as_deref(), fence_stub) };
                 // Errors only, unless passthrough already asked for more: asking again would
                 // replace its level and drop what is buffered.
-                // The tests show mpv's verbose messages.
-                let level = if cfg!(test) { "v" } else { "error" };
+                // The tests show mpv's verbose messages. CRUSTYFIN_TEST_MPV_LOG picks another
+                // level (diagnostics for #19, to come out before merging).
+                #[cfg(test)]
+                let level = std::env::var("CRUSTYFIN_TEST_MPV_LOG").unwrap_or_else(|_| "v".into());
+                #[cfg(not(test))]
+                let level = "error";
                 if !req.audio_passthrough
                     && let Ok(level) = CString::new(level)
                 {
@@ -4473,6 +4477,26 @@ mod tests {
             map
         }
 
+        /// Each channel's largest and mean value (R, G, B, A), and how many pixels aren't black.
+        fn channel_stats(frame: &RawVideoFrame) -> String {
+            let mut max = [0u8; 4];
+            let mut sum = [0u64; 4];
+            let mut lit = 0usize;
+            for px in frame.bgra.chunks_exact(4) {
+                let rgba = [px[2], px[1], px[0], px[3]];
+                for c in 0..4 {
+                    max[c] = max[c].max(rgba[c]);
+                    sum[c] += rgba[c] as u64;
+                }
+                if rgba[..3] != [0, 0, 0] {
+                    lit += 1;
+                }
+            }
+            let n = (frame.bgra.len() / 4).max(1) as f64;
+            let mean = sum.map(|s| (s as f64 / n * 100.0).round() / 100.0);
+            format!("RGBA largest {max:?}, mean {mean:?}; {lit} of {n} pixels not black\n")
+        }
+
         /// Waits for a frame of `w` × `h` showing the quarters the right way up.
         async fn wait_for_pattern(player: &InbuiltMpvPlayer, w: u32, h: u32) {
             let mut last = None;
@@ -4494,7 +4518,7 @@ mod tests {
                             if frame.bgra.chunks_exact(4).all(|px| px[..3] == [0, 0, 0]) {
                                 black += 1;
                             }
-                            last = Some((rgb, picture_map(&frame)));
+                            last = Some((rgb, picture_map(&frame) + &channel_stats(&frame)));
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
