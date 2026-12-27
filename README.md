@@ -19,6 +19,21 @@ From the [latest release](https://github.com/denindavis01/CrustyFin/releases/lat
 | **Linux** (x86_64) | `CrustyFin-x86_64.AppImage` or `CrustyFin-linux-x86_64.tar.gz`. Both need [your system's mpv](#prerequisites) and glibc 2.39 or later |
 | **Android and Android TV** 7.1 and later | `CrustyFin-<version>-android-arm64-v8a.apk` for most devices. See [which one to pick](#android-and-android-tv) |
 
+Or with a package manager. Both include the player:
+
+- **Windows**, with [Scoop](https://scoop.sh):
+
+  ```
+  scoop bucket add crustyfin https://github.com/denindavis01/scoop-crustyfin
+  scoop install crustyfin
+  ```
+
+- **macOS**, with [Homebrew](https://brew.sh):
+
+  ```
+  brew install --cask denindavis01/crustyfin/crustyfin
+  ```
+
 **On a Mac**, the first launch is blocked, because the app isn't notarized by Apple. On macOS 15 and later, try to open it once, then choose **Open Anyway** in **System Settings → Privacy & Security**. On macOS 12–14, use **Right-Click → Open**. Or run `xattr -cr /Applications/CrustyFin.app` first.
 
 ## Philosophy
