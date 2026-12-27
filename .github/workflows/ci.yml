@@ -85,15 +85,18 @@ jobs:
           test -n "$LIB"
           export CRUSTYFIN_TEST_LIBMPV="$LIB"
           # Diagnostics for #19, to come out before merging: the picture test alone in a fresh
-          # process, four times. A failing test saves its last frame for the artifact below.
+          # process, three times as it is and three times with each mpv option below. A failing
+          # test saves its last frame for the artifact below.
           export CRUSTYFIN_TEST_FRAMES_DIR="$RUNNER_TEMP/gl-frames"
           cargo test --locked -p crustyfin --no-run
-          for run in 1 2 3 4; do
-            alone=$(cargo test --locked -p crustyfin -- gl_renderer::shows_the_picture_the_right_way_up_at_any_size --nocapture 2>&1) && r=passed || r=FAILED
-            echo "::group::Alone, run $run: $r"
-            echo "$alone"
-            echo "::endgroup::"
-            echo "Alone, run $run: $r"
+          for diag in "" scale=bilinear sigmoid-upscaling=no fbo-format=rgba8 gpu-dumb-mode=yes gpu-debug=yes; do
+            for run in 1 2 3; do
+              alone=$(CRUSTYFIN_TEST_MPV_OPTS="$diag" cargo test --locked -p crustyfin -- gl_renderer::shows_the_picture_the_right_way_up_at_any_size --nocapture 2>&1) && r=passed || r=FAILED
+              echo "::group::Alone, ${diag:-as it is}, run $run: $r"
+              echo "$alone"
+              echo "::endgroup::"
+              echo "Alone, ${diag:-as it is}, run $run: $r"
+            done
           done
           out=$(cargo test --locked -p crustyfin -- inbuilt_player::tests::gl_renderer:: --test-threads=1 --nocapture 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
