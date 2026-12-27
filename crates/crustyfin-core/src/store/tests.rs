@@ -527,6 +527,67 @@ async fn a_linked_profile_that_leaves_is_told_like_a_sign_out() {
     assert_eq!(told(), 1);
 }
 
+#[tokio::test]
+async fn home_is_there_at_the_next_launch_before_the_server_answers() {
+    let a = Fake::start("a", "", 30).await;
+    let cache = Arc::new(memory_cache());
+    let (store, mut events) = store_with(cache.clone());
+    let server = sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    store.save_homes();
+    let ahead = store.next_launch_title().unwrap().id;
+    drop(store);
+
+    let gate = Arc::new(Notify::new());
+    a.set(&[("/Users/Me", Rule::Hold(gate.clone()))]);
+    let (store, mut events) = store_with(cache.clone());
+    store.start();
+    let picture = format!("{}/Items/1/Images/Primary", a.url);
+    let header = store.auth_header_for(&picture);
+    assert_eq!(header, None, "it hasn't shown yet that it is the server");
+    let (film, spotlight) = store.with_library(|lib| {
+        assert_eq!(lib.views.len(), 1);
+        assert_eq!(lib.next_up.len(), 1);
+        assert!(lib.movies.is_empty(), "the library waits for the server");
+        let spotlight: Vec<_> = lib.hero.iter().map(|m| m.id.clone()).collect();
+        (ItemRef::of(&lib.continue_watching[0]), spotlight)
+    });
+    assert_eq!(spotlight[0], ahead);
+
+    // What is done meanwhile waits for the server instead of failing.
+    let marking = tokio::spawn({
+        let store = store.clone();
+        async move { store.set_favorite(&film, true).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!marking.is_finished());
+    a.set(&[]);
+    gate.notify_one();
+    marking.await.unwrap();
+    until_store(&store, &mut events, loaded).await;
+    assert!(store.auth_header_for(&picture).is_some());
+    store.with_library(|lib| {
+        assert_eq!(lib.movies.len(), 31);
+        let now: Vec<_> = lib.hero.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(now, spotlight, "it doesn't change under someone's eyes");
+    });
+
+    // Nothing stays behind for an account that signed out, not even a save that comes late.
+    let late = cache.saved_home(&server, "u-a").unwrap();
+    let turn = cache.home_turn();
+    cache.forget_home(&server, "u-a").unwrap();
+    cache.save_home(&server, "u-a", &late, turn).unwrap();
+    assert!(cache.saved_home(&server, "u-a").is_none());
+    let turn = cache.home_turn();
+    cache.save_home(&server, "u-a", &late, turn).unwrap();
+    assert!(cache.saved_home(&server, "u-a").is_some());
+    store.sign_out().unwrap();
+    assert!(cache.saved_home(&server, "u-a").is_none());
+    let turn = cache.home_turn();
+    cache.save_home(&server, "u-a", &late, turn).unwrap();
+    assert!(cache.saved_home(&server, "u-a").is_none());
+}
+
 /// The request for a whole movie library, not the few newest that Home asks for.
 const CATALOG: &str = "IncludeItemTypes=Movie&SortBy=SortName";
 const REFUSED: Rule = Rule::Status("401 Unauthorized");

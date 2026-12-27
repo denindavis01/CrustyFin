@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Dp
@@ -72,6 +73,8 @@ import io.github.denindavis01.crustyfin.core.Home
 import io.github.denindavis01.crustyfin.core.HomeSection
 import io.github.denindavis01.crustyfin.core.ServerHealth
 import io.github.denindavis01.crustyfin.core.Spotlight
+import io.github.denindavis01.crustyfin.atWidth
+import io.github.denindavis01.crustyfin.fetchAhead
 import io.github.denindavis01.crustyfin.tr
 import io.github.denindavis01.crustyfin.trf
 import kotlin.math.abs
@@ -119,6 +122,11 @@ fun HomeScreen(model: HomeModel, accounts: Accounts) {
     }
     // Tells the system, and whoever measures it, that the app has started.
     ReportDrawn()
+    val context = LocalContext.current
+    val wide = LocalWindowInfo.current.containerSize.width
+    LaunchedEffect(home.nextLaunch, wide) {
+        home.nextLaunch?.let { context.fetchAhead((it.facts.backdrop ?: it.card.wide)?.atWidth(wide), it.facts.logo) }
+    }
     val navigator = LocalNavigator.current
     val focus = rememberFocusKeeper(home)
     val list = rememberLazyListState()

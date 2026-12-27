@@ -8,6 +8,7 @@
 use crate::i18n::{tr, trf};
 use gpui::{Context, WeakEntity};
 
+use super::startup::Wait;
 use super::{CrustyFinState, ToastAction};
 use crate::backend::federation;
 use crate::backend::models::{HiddenNextUp, MediaItem};
@@ -76,6 +77,13 @@ impl CrustyFinState {
         let Some(card) = self.continue_watching_card(item).cloned() else {
             return;
         };
+        if self.copies_still_connecting(&card) {
+            self.show_toast(tr("Connecting"), false, cx);
+            self.wait_for_server(Wait::Change, move |state, cx| {
+                state.remove_from_continue_watching(&card, cx);
+            });
+            return;
+        }
         let origins = federation::item_origins(&card);
         let resumable: Vec<_> = origins
             .iter()
@@ -341,11 +349,13 @@ impl CrustyFinState {
                 HomeRow::ContinueWatching => &mut snap.continue_watching,
                 HomeRow::NextUp => &mut snap.next_up,
             };
-            taken.per_server.extend(
-                take_where(list, is_card)
-                    .into_iter()
-                    .map(|(i, m)| (server.clone(), i, m)),
-            );
+            let cards = take_where(list, is_card);
+            if !cards.is_empty() {
+                self.startup.unsaved.insert(server.clone());
+            }
+            taken
+                .per_server
+                .extend(cards.into_iter().map(|(i, m)| (server.clone(), i, m)));
         }
         taken
     }
@@ -359,6 +369,7 @@ impl CrustyFinState {
                     HomeRow::NextUp => &mut snap.next_up,
                 };
                 restore(list, vec![(i, card)]);
+                self.startup.unsaved.insert(server);
             }
         }
     }

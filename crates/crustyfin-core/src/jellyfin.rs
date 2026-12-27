@@ -492,7 +492,10 @@ impl JellyfinService {
         Ok((res, ms))
     }
 
-    /// Check the public instance ID before reusing a sign-in at either address. An address
+    /// Find the address to use: the LAN one when it answers, else the remote one. Both are asked
+    /// at once, so that away from home the LAN address doesn't have to time out first.
+    ///
+    /// The public instance ID is checked before a sign-in is reused at either address. An address
     /// that answers with a different identity is skipped, just like an unreachable address.
     pub async fn resolve_verified_endpoint(
         &self,
@@ -500,36 +503,45 @@ impl JellyfinService {
         remote: Option<&str>,
         expected: Option<&str>,
     ) -> Result<ResolvedServerEndpoint> {
+        const LAN_TIMEOUT: Duration = Duration::from_millis(1400);
+        const REMOTE_TIMEOUT: Duration = Duration::from_secs(8);
+        /// How much longer the LAN address gets once the remote one has answered.
+        const LAN_GRACE: Duration = Duration::from_millis(500);
+
+        let local = local.filter(|s| !s.is_empty());
+        let remote = remote.filter(|url| {
+            !url.is_empty()
+                && local.is_none_or(|l| !crate::normalizer::server_urls_equal(l, url))
+        });
+        let near = |url| self.check_endpoint(url, true, LAN_TIMEOUT, expected);
+        let far = |url| self.check_endpoint(url, false, REMOTE_TIMEOUT, expected);
+        let answers = match (local, remote) {
+            (Some(local), Some(remote)) => {
+                let (near, far) = (near(local), far(remote));
+                tokio::pin!(near, far);
+                tokio::select! {
+                    biased;
+                    lan = &mut near => match lan {
+                        Ok(_) => [Some(lan), None],
+                        Err(_) => [Some(lan), Some(far.await)],
+                    },
+                    wan = &mut far => match wan {
+                        Ok(_) => [tokio::time::timeout(LAN_GRACE, near).await.ok(), Some(wan)],
+                        Err(_) => [Some(near.await), Some(wan)],
+                    },
+                }
+            }
+            (Some(local), None) => [Some(near(local).await), None],
+            (None, Some(remote)) => [None, Some(far(remote).await)],
+            (None, None) => [None, None],
+        };
         let mut mismatch = false;
         let mut last_error = None;
-        for (lan, url) in [(true, local), (false, remote)] {
-            let Some(url) = url.filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let timeout = if lan {
-                Duration::from_millis(1400)
-            } else {
-                Duration::from_secs(8)
-            };
-            if !lan && local.is_some_and(|l| crate::normalizer::server_urls_equal(l, url)) {
-                continue;
-            }
-            match self.ping_server_with_timeout(url, timeout).await {
-                Ok((info, ping_ms)) => {
-                    if info.id.trim().is_empty()
-                        || expected.is_some_and(|id| !info.id.eq_ignore_ascii_case(id))
-                    {
-                        mismatch = true;
-                        continue;
-                    }
-                    return Ok(ResolvedServerEndpoint {
-                        url: normalize_server_url(url),
-                        info,
-                        ping_ms,
-                        is_local: lan || crate::normalizer::is_probable_local_url(url),
-                    });
-                }
-                Err(e) => last_error = Some(e),
+        for answer in answers.into_iter().flatten() {
+            match answer {
+                Ok(endpoint) => return Ok(endpoint),
+                Err(Some(err)) => last_error = Some(err),
+                Err(None) => mismatch = true,
             }
         }
         if mismatch {
@@ -538,6 +550,30 @@ impl JellyfinService {
             ));
         }
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!(tr("No server address configured"))))
+    }
+
+    /// Ask one address who it is. The error is `None` when another server answered.
+    async fn check_endpoint(
+        &self,
+        url: &str,
+        lan: bool,
+        timeout: Duration,
+        expected: Option<&str>,
+    ) -> std::result::Result<ResolvedServerEndpoint, Option<anyhow::Error>> {
+        let (info, ping_ms) = self
+            .ping_server_with_timeout(url, timeout)
+            .await
+            .map_err(Some)?;
+        if info.id.trim().is_empty() || expected.is_some_and(|id| !info.id.eq_ignore_ascii_case(id))
+        {
+            return Err(None);
+        }
+        Ok(ResolvedServerEndpoint {
+            url: normalize_server_url(url),
+            info,
+            ping_ms,
+            is_local: lan || crate::normalizer::is_probable_local_url(url),
+        })
     }
 
     /// Ping Jellyfin public info to verify server is reachable
@@ -4093,6 +4129,18 @@ mod tests {
             .await
             .expect("should fall back to remote");
         assert_eq!(res_failover.url, remote_url);
+
+        // 3. Away from home nothing answers at the LAN address: the remote one is used without
+        // waiting for it to time out
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_local = format!("http://{}", silent.local_addr().unwrap());
+        let started = Instant::now();
+        let res_away = jf
+            .resolve_verified_endpoint(Some(&silent_local), Some(&remote_url), None)
+            .await
+            .expect("should use remote");
+        assert_eq!(res_away.url, remote_url);
+        assert!(started.elapsed() < Duration::from_millis(1200), "{:?}", started.elapsed());
 
         h_loc.abort();
         h_rem.abort();

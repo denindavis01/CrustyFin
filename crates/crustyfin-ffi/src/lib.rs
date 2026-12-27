@@ -525,23 +525,23 @@ impl CrustyCore {
             let settings = home_settings(&store);
             let shows_servers = store.shows_servers();
             let loading = store.home_loading();
+            let next_launch = store.next_launch_title();
             Ok(store.with_library(|lib| {
                 let mut home = Home {
                     spotlight: Vec::new(),
                     rows: Vec::new(),
                     loading,
+                    next_launch: None,
                 };
                 for section in settings.sections.into_iter().filter(|s| s.enabled) {
                     let list = match section.section {
                         HomeSection::Spotlight => {
-                            home.spotlight = lib
-                                .hero
-                                .iter()
-                                .map(|m| Spotlight {
-                                    card: card(m, shows_servers),
-                                    facts: facts(m),
-                                })
-                                .collect();
+                            let spotlight = |m: &crustyfin_core::models::MediaItem| Spotlight {
+                                card: card(m, shows_servers),
+                                facts: facts(m),
+                            };
+                            home.spotlight = lib.hero.iter().map(spotlight).collect();
+                            home.next_launch = next_launch.as_ref().map(spotlight);
                             continue;
                         }
                         HomeSection::ContinueWatching => &lib.continue_watching,

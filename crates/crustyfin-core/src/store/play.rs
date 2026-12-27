@@ -99,6 +99,14 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl LibraryStore {
     /// Get a title ready to play. A show plays the episode to go on with.
     pub async fn play(&self, request: &PlayRequest, caps: DeviceCaps) -> anyhow::Result<Playback> {
+        // Home shows at launch before the servers have answered.
+        self.settled(&request.item.server_id).await;
+        if !self.is_online(&request.item.server_id) {
+            self.copies_settled(&request.item).await;
+        }
+        if let Some(server) = request.source.as_ref().and_then(|s| s.server_id.as_deref()) {
+            self.settled(server).await;
+        }
         let pool = self.pool_at(request.generation)?;
         let choice = self.choose(request, &pool).await?;
         let tracks = TrackOverrides::default();

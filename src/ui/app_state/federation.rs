@@ -22,7 +22,7 @@ use crate::backend::models::{
 use crate::backend::normalizer::normalize_server_url;
 use crate::library::{
     MemberSnapshot, MemberTarget, MergeInputs, PoolView, RESUME_LIMIT, linked_profile,
-    load_member_snapshot, merge_library,
+    load_member_snapshot, merge_library, renew_spotlight,
 };
 
 /// A server taking part in the Unified Library, and how it is doing.
@@ -340,6 +340,10 @@ impl CrustyFinState {
         else {
             return;
         };
+        if snap.auth_unauthorized {
+            // What this account could see isn't shown at the next launch either.
+            let _ = self.cache.forget_home(&id, &snap.tag.user_id);
+        }
         if m.is_primary && snap.auth_unauthorized {
             // A confirmed rejection ends this profile's access. Network failures alone
             // leave independently authenticated servers available.
@@ -384,6 +388,9 @@ impl CrustyFinState {
             }
         }
         let online = m.is_online;
+        if !online {
+            self.startup.given_up.insert(id.clone());
+        }
         let auth_changed = was_signed_out != m.auth_failed;
         let name = m.tag.server_name.clone();
         let was_initializing = self.is_initializing;
@@ -392,6 +399,8 @@ impl CrustyFinState {
         }
         if snap.auth_unauthorized {
             self.federation_snapshots.remove(&id);
+            self.hero_items
+                .retain(|m| federation::item_origins(m).iter().all(|o| o.server_id != id));
             if !was_signed_out {
                 self.show_toast(
                     trf("{} requires sign-in. Open Profiles to reconnect.", &[&name]),
@@ -408,11 +417,13 @@ impl CrustyFinState {
             ) {
                 self.save_hidden_next_up();
             }
+            self.startup.unsaved.insert(id.clone());
             self.federation_snapshots.insert(id, snap);
         } else if was_online || self.is_loading_content || was_initializing {
             self.show_toast(trf("{} is unavailable", &[&name]), true, cx);
         }
         if !online && !was_online && !auth_changed {
+            self.server_settled(cx);
             cx.notify();
             return;
         }
@@ -425,6 +436,7 @@ impl CrustyFinState {
         if was_online != online || auth_changed {
             self.invalidate_scoped_views(cx);
         }
+        self.server_settled(cx);
         cx.notify();
     }
 
@@ -457,7 +469,24 @@ impl CrustyFinState {
         self.youtube_catalog = merged.youtube;
 
         let had_hero = !self.hero_items.is_empty();
-        self.hero_items = merged.hero;
+        if self.startup.restored_hero {
+            // It doesn't reshuffle while someone is looking at it.
+            let snapshots = &self.federation_snapshots;
+            let (movies, shows) = (&self.movies_catalog, &self.shows_catalog);
+            renew_spotlight(&mut self.hero_items, movies, shows, |server| {
+                snapshots.get(server).is_some_and(|s| {
+                    s.is_live() && !(s.movies.is_empty() && s.shows.is_empty())
+                })
+            });
+            self.startup.restored_hero = !self.hero_items.is_empty();
+        }
+        if !self.startup.restored_hero {
+            // It is picked from the libraries, so it waits for them.
+            let too_early = self.is_loading_content
+                && self.movies_catalog.is_empty()
+                && self.shows_catalog.is_empty();
+            self.hero_items = if too_early { Vec::new() } else { merged.hero };
+        }
         if !had_hero && !self.hero_items.is_empty() {
             self.hero_index = 0;
             self.prev_hero_index = None;
