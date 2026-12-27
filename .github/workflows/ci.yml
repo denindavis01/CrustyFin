@@ -85,11 +85,11 @@ jobs:
           test -n "$LIB"
           export CRUSTYFIN_TEST_LIBMPV="$LIB"
           # Diagnostics for #19, to come out before merging: the picture test alone in a fresh
-          # process, twice as it is and twice with each of these changed. Mesa's shader cache is
-          # off, so every run compiles its shaders as the first one on a runner does.
+          # process, six times with llvmpipe's rasterizer threads and six without. Mesa's shader
+          # cache is off, so every run compiles its shaders as the first one on a runner does.
           cargo test --locked -p crustyfin --no-run
-          for diag in "" LP_NUM_THREADS=0 mesa_glthread=false CRUSTYFIN_TEST_GL_ROBUST=0 CRUSTYFIN_GL_SCALERS=mpv CRUSTYFIN_TEST_MPV_OPTS=vd-lavc-dr=no CRUSTYFIN_TEST_MPV_OPTS=gpu-dumb-mode=yes CRUSTYFIN_TEST_MPV_OPTS=fbo-format=rgba8 CRUSTYFIN_TEST_MPV_LOG=error; do
-            for run in 1 2; do
+          for diag in "" LP_NUM_THREADS=0; do
+            for run in 1 2 3 4 5 6; do
               alone=$(env MESA_SHADER_CACHE_DISABLE=true $diag cargo test --locked -p crustyfin -- gl_renderer::shows_the_picture_the_right_way_up_at_any_size --nocapture 2>&1) && r=passed || r=FAILED
               echo "::group::Alone, ${diag:-as it is}, run $run: $r"
               echo "$alone" | grep -v "^mpv "
@@ -97,6 +97,10 @@ jobs:
               echo "Alone, ${diag:-as it is}, run $run: $r"
             done
           done
+          # llvmpipe's rasterizer threads sometimes let one of mpv's passes read a 16-bit float
+          # texture that an earlier pass hasn't finished drawing (#19): about half the runs show
+          # torn or black frames, even after glFinish. Drawing on one thread doesn't.
+          export LP_NUM_THREADS=0
           out=$(cargo test --locked -p crustyfin -- inbuilt_player::tests::gl_renderer:: --test-threads=1 --nocapture 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
           # Without the library the tests return at once and pass; require that they drew.
