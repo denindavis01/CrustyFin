@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use futures::future::join_all;
 
-use super::catalog::{ViewCategory, classify_library};
+use super::staged::load_member_telling;
 use crate::federation::{self, MergeBase, OriginTag};
 use crate::i18n::tr;
 use crate::jellyfin::{JellyfinService, PersonFilter, PublicServerInfo, user_facing_error};
@@ -679,6 +679,33 @@ pub struct MemberSnapshot {
 }
 
 impl MemberSnapshot {
+    /// What is known of a server that hasn't returned anything.
+    pub fn empty(tag: &OriginTag) -> Self {
+        Self {
+            tag: tag.clone(),
+            loaded_url: String::new(),
+            auth_unauthorized: false,
+            is_admin: None,
+            views_err: None,
+            views: vec![],
+            continue_watching: vec![],
+            next_up: vec![],
+            recent: vec![],
+            recent_movies: vec![],
+            recent_shows: vec![],
+            movies: vec![],
+            shows: vec![],
+            youtube: vec![],
+            ping: Err(String::new()),
+        }
+    }
+
+    /// Whether the server returned this since the app was opened, as opposed to a Home that was
+    /// saved by an earlier launch.
+    pub fn is_live(&self) -> bool {
+        !self.loaded_url.is_empty()
+    }
+
     /// Note a change to this server's item `id` in every list.
     pub fn apply_change(&mut self, id: &str, change: UserChange) {
         let server = &self.tag.server_id;
@@ -721,127 +748,7 @@ pub async fn load_member_snapshot(
     jf: Arc<JellyfinService>,
     target: MemberTarget,
 ) -> MemberSnapshot {
-    let MemberTarget {
-        tag,
-        session,
-        local_url,
-        remote_url,
-        next_up_limit,
-    } = target;
-    let fail = |reason: String, unauthorized| MemberSnapshot {
-        tag: tag.clone(),
-        loaded_url: String::new(),
-        auth_unauthorized: unauthorized,
-        is_admin: None,
-        views_err: Some(reason.clone()),
-        ping: Err(reason),
-        views: vec![],
-        continue_watching: vec![],
-        next_up: vec![],
-        recent: vec![],
-        recent_movies: vec![],
-        recent_shows: vec![],
-        movies: vec![],
-        shows: vec![],
-        youtube: vec![],
-    };
-    let Some(expected) = session.server_id.as_deref().filter(|s| !s.is_empty()) else {
-        return fail(tr("Sign in again to verify this server").into(), true);
-    };
-    let ep = match jf
-        .resolve_verified_endpoint(local_url.as_deref(), remote_url.as_deref(), Some(expected))
-        .await
-    {
-        Ok(ep) => ep,
-        Err(e) => return fail(user_facing_error(&e), false),
-    };
-    let url = ep.url;
-    let tok = session.token;
-    let uid = session.user_id;
-    let is_admin = match jf.validate_session(&url, &tok).await {
-        Ok(Some(user)) if !uid.is_empty() && user.id == uid => user.is_administrator(),
-        Ok(_) => return fail(tr("Sign in again from Profiles").into(), true),
-        Err(e) => return fail(user_facing_error(&e), false),
-    };
-    let (views_r, cw_r, next_r, rec_r, rec_m_r, rec_s_r, mov_r, shw_r) = tokio::join!(
-        jf.get_user_views(&url, &uid, &tok),
-        jf.fetch_continue_watching(&url, &uid, &tok),
-        jf.fetch_next_up(&url, &uid, &tok, next_up_limit, None),
-        jf.fetch_library_media(&url, &uid, &tok, None, Some("recently_added"), Some(32)),
-        jf.fetch_library_media(
-            &url,
-            &uid,
-            &tok,
-            None,
-            Some("recently_added_movies"),
-            Some(24)
-        ),
-        jf.fetch_library_media(
-            &url,
-            &uid,
-            &tok,
-            None,
-            Some("recently_added_shows"),
-            Some(24)
-        ),
-        jf.fetch_library_media(&url, &uid, &tok, None, Some("movies"), None),
-        jf.fetch_library_media(&url, &uid, &tok, None, Some("tvshows"), None),
-    );
-
-    let views_err = views_r.as_ref().err().map(user_facing_error);
-    let mut views: Vec<LibraryView> = views_r
-        .unwrap_or_default()
-        .into_iter()
-        .map(|v| LibraryView {
-            id: v.id,
-            name: v.name,
-            collection_type: v.collection_type,
-            origin_server_id: None,
-            origin_server_name: None,
-            federated_sources: Vec::new(),
-        })
-        .collect();
-    federation::tag_views(&mut views, &tag);
-
-    let yt_view_id = views
-        .iter()
-        .find(|v| classify_library(v) == ViewCategory::YouTube)
-        .map(|v| v.id.clone());
-    let youtube = match yt_view_id.as_deref() {
-        Some(pid) => jf
-            .fetch_library_media(&url, &uid, &tok, Some(pid), Some("youtube"), None)
-            .await
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let yt_ids: std::collections::HashSet<String> = youtube.iter().map(|y| y.id.clone()).collect();
-    let not_youtube = |list: Vec<MediaItem>| -> Vec<MediaItem> {
-        list.into_iter()
-            .filter(|m| !yt_ids.contains(&m.id))
-            .collect()
-    };
-
-    let tagged = |mut list: Vec<MediaItem>| {
-        federation::tag_items(&mut list, &tag);
-        list
-    };
-    MemberSnapshot {
-        loaded_url: url,
-        auth_unauthorized: false,
-        is_admin,
-        views_err,
-        views,
-        continue_watching: tagged(cw_r.unwrap_or_default()),
-        next_up: tagged(next_r.unwrap_or_default()),
-        recent: tagged(not_youtube(rec_r.unwrap_or_default())),
-        recent_movies: tagged(not_youtube(rec_m_r.unwrap_or_default())),
-        recent_shows: tagged(rec_s_r.unwrap_or_default()),
-        movies: tagged(not_youtube(mov_r.unwrap_or_default())),
-        shows: tagged(shw_r.unwrap_or_default()),
-        youtube: tagged(youtube),
-        ping: Ok((ep.info, ep.ping_ms)),
-        tag,
-    }
+    load_member_telling(jf, target, |_| {}).await
 }
 
 /// Combine one list per server: as it came for one server, else merged per `merge`.

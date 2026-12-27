@@ -10,6 +10,7 @@
 //! only", kept here because titles are combined in many places, some off the UI thread.
 
 use crate::i18n::tr;
+use crate::library::SPOTLIGHT_TITLES;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -624,6 +625,16 @@ pub fn merge_resume(per_server: Vec<Vec<MediaItem>>) -> Vec<MediaItem> {
             .cmp(&a.last_played_date.is_some()),
     });
     merged
+}
+
+/// The spotlights saved for each server, in their order and alternating between servers.
+pub fn merge_spotlight(per_server: Vec<Vec<MediaItem>>) -> Vec<MediaItem> {
+    group_items(interleave(per_server))
+        .into_iter()
+        .map(|g| merge_group(g, MergeBase::First))
+        .filter(|m| !m.is_played.unwrap_or(false))
+        .take(SPOTLIGHT_TITLES)
+        .collect()
 }
 
 /// Next Up from every server, alternating between servers so none crowds the others out.

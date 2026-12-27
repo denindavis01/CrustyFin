@@ -79,39 +79,54 @@ impl LibraryStore {
     /// Fetch a tab's titles when the merged catalogs don't answer for it: a kind of library that
     /// isn't part of them, or one of several libraries of the same kind.
     pub async fn load_tab(&self, view_id: &str) -> anyhow::Result<()> {
-        let (view, epoch) = {
-            let st = self.lock();
-            let view = st
-                .view(view_id)
-                .context(tr("This library isn't available"))?;
-            if !st.needs_own_request(view) || st.tabs.contains_key(view_id) {
+        // Home and its tabs show at launch before the servers have answered.
+        let servers = self.lock().view(view_id).map(LibraryView::targets);
+        let servers: Vec<_> = servers.into_iter().flatten().map(|(id, _)| id).collect();
+        self.any_settled(&servers).await;
+        let online = |st: &State| servers.iter().filter(|id| st.member_is_online(id)).count();
+        loop {
+            let (view, epoch, asked) = {
+                let st = self.lock();
+                let view = st
+                    .view(view_id)
+                    .context(tr("This library isn't available"))?;
+                if !st.needs_own_request(view) || st.tabs.contains_key(view_id) {
+                    return Ok(());
+                }
+                (view.clone(), st.epoch(), online(&st))
+            };
+            let kind = view.collection_type.clone();
+            let (pool, _) = self.pool();
+            let jf = self.0.jf.clone();
+            let lists = pool
+                .fan_out(view.targets(), move |_, session, id| {
+                    let (jf, kind) = (jf.clone(), kind.clone());
+                    async move {
+                        let (url, uid, token) =
+                            (&session.server_url, &session.user_id, &session.token);
+                        jf.fetch_library_media(url, uid, token, Some(&id), kind.as_deref(), None)
+                            .await
+                    }
+                })
+                .await;
+            let items = combine(lists, |lists| {
+                let mut merged = federation::merge_catalog(lists);
+                federation::sort_by_title(&mut merged);
+                merged
+            });
+            let kept = self.update_at(epoch, |st, _| {
+                let whole = online(st) <= asked;
+                if whole {
+                    st.tabs.insert(view.id, items);
+                    st.revision += 1;
+                }
+                whole
+            });
+            // When another of its servers answered meanwhile, its titles are missing.
+            if kept != Some(false) {
                 return Ok(());
             }
-            (view.clone(), st.epoch())
-        };
-        let kind = view.collection_type.clone();
-        let (pool, _) = self.pool();
-        let jf = self.0.jf.clone();
-        let lists = pool
-            .fan_out(view.targets(), move |_, session, id| {
-                let (jf, kind) = (jf.clone(), kind.clone());
-                async move {
-                    let (url, uid, token) = (&session.server_url, &session.user_id, &session.token);
-                    jf.fetch_library_media(url, uid, token, Some(&id), kind.as_deref(), None)
-                        .await
-                }
-            })
-            .await;
-        let items = combine(lists, |lists| {
-            let mut merged = federation::merge_catalog(lists);
-            federation::sort_by_title(&mut merged);
-            merged
-        });
-        self.update_at(epoch, |st, _| {
-            st.tabs.insert(view.id, items);
-            st.revision += 1;
-        });
-        Ok(())
+        }
     }
 
     /// Read a tab. `read` runs under the lock: copy out what's needed and return.
@@ -337,7 +352,7 @@ impl LibraryStore {
         }
     }
 
-    fn is_online(&self, server_id: &str) -> bool {
+    pub(super) fn is_online(&self, server_id: &str) -> bool {
         self.lock().member_is_online(server_id)
     }
 
@@ -367,6 +382,9 @@ impl LibraryStore {
     /// Make a change to a copy, to its siblings on the same server, and to other servers' copies
     /// when this profile keeps them in step.
     async fn change(&self, item: &ItemRef, change: UserChange) {
+        if !self.copies_settled(item).await {
+            return;
+        }
         let (pool, generation) = self.pool();
         let targets = {
             let st = self.lock();
@@ -644,6 +662,10 @@ impl State {
         }
         if let Some(snap) = self.snapshots.get_mut(server) {
             snap.apply_change(id, change);
+            self.unsaved.insert(server.to_owned());
+        }
+        for item in self.picks.get_mut(server).into_iter().flatten() {
+            change.apply_to(item, server, id);
         }
         let kept = self.seasons.iter_mut().flat_map(|s| &mut s.episodes);
         let pages = self.pages.iter_mut();

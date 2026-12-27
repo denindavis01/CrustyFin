@@ -13,9 +13,9 @@ mod people;
 mod play;
 mod remote;
 mod rows;
-mod unfinished;
 #[cfg(test)]
 mod tests;
+mod unfinished;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -160,6 +160,13 @@ struct State {
     picks: HashMap<String, Vec<MediaItem>>,
     /// The spotlight is to be another one as soon as there is something to pick from.
     new_spotlight: bool,
+    /// The spotlight comes from the Home saved by an earlier launch, so its titles may be out of
+    /// date.
+    old_spotlight: bool,
+    /// Servers whose part of Home changed since it was saved.
+    unsaved: HashSet<String>,
+    /// Addresses at which a server has answered as itself since the app started.
+    verified: HashSet<String>,
     /// The address chosen for a server, by its id. Without one the first that answers is used.
     addresses: HashMap<String, String>,
     lib: MergedLibrary,
@@ -257,9 +264,17 @@ impl LibraryStore {
         store
     }
 
-    /// Load the signed-in profile's library and start watching the servers.
+    /// Show Home as it was last time, load the signed-in profile's library and start watching
+    /// the servers.
     pub fn start(&self) {
-        self.refresh();
+        let loads = self.update(|st, events| {
+            self.restore_home(st, events);
+            let loads = self.begin_load(st, events);
+            // The spotlight someone is looking at by then stays.
+            st.new_spotlight = !st.old_spotlight;
+            loads
+        });
+        self.run_loads(loads);
         self.watch_servers();
     }
 
@@ -268,6 +283,10 @@ impl LibraryStore {
     pub fn set_foreground(&self, foreground: bool) {
         self.0.foreground.store(foreground, Ordering::Release);
         self.relink(&self.lock());
+        if !foreground {
+            // The app may be stopped at any time from now on.
+            self.save_homes_soon();
+        }
         // The clock on the wall also counts while the device sleeps.
         let now = SystemTime::now();
         let since = {
@@ -275,7 +294,9 @@ impl LibraryStore {
             std::mem::replace(&mut *away, (!foreground).then_some(now))
         };
         let away = since.and_then(|since| now.duration_since(since).ok());
-        if foreground && away.is_some_and(|away| away >= LONG_AWAY) && self.active_session().is_some()
+        if foreground
+            && away.is_some_and(|away| away >= LONG_AWAY)
+            && self.active_session().is_some()
         {
             self.refresh();
         }
