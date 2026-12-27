@@ -2814,6 +2814,7 @@ mod gl_backend {
         let interop = unsafe { set_interop(api, mpv, decoding.interop) };
         let fence_stub = gl_policy::leaks_gl_fences(version)
             && !gl_policy::env_says_off(env("CRUSTYFIN_GL_FENCE_STUB").as_deref());
+        unsafe { set_render_options(api, mpv, fence_stub) };
 
         let abandoned = Arc::new(AtomicBool::new(false));
         let (result_tx, result_rx) = mpsc::sync_channel(1);
@@ -2841,7 +2842,7 @@ mod gl_backend {
         // holds this thread, and closing the player waits for it. Accepted.
         let reason = match result_rx.recv() {
             Ok(Ok(info)) => {
-                unsafe { set_gl_options(api, mpv, &decoding, node_path.as_deref(), fence_stub) };
+                unsafe { set_decoding_options(api, mpv, &decoding, node_path.as_deref()) };
                 // Errors only, unless passthrough already asked for more: asking again would
                 // replace its level and drop what is buffered.
                 // The tests show mpv's verbose messages. CRUSTYFIN_TEST_MPV_LOG picks another
@@ -2911,27 +2912,21 @@ mod gl_backend {
         None
     }
 
-    /// The GL renderer's options, set once it runs: decoding, scalers and tone mapping.
-    unsafe fn set_gl_options(
-        api: &LibMpvApi,
-        mpv: *mut MpvHandle,
-        decoding: &gl_policy::GlDecoding,
-        node: Option<&std::path::Path>,
-        fence_stub: bool,
-    ) {
+    /// Says when mpv refuses an option.
+    unsafe fn set_logged(api: &LibMpvApi, mpv: *mut MpvHandle, name: &str, val: &str) {
+        if let Err(e) = unsafe { api.set_opt(mpv, name, val) } {
+            log::warn!("mpv refused {name}={val}: {e:#}");
+        }
+    }
+
+    /// The GL renderer's scalers and tone mapping, set before its render context exists: mpv's
+    /// renderer reads them when it is made. Changed after that, it rebuilds its scalers when the
+    /// video starts, and on llvmpipe the upscaler's weights then came out wrong in about half the
+    /// runs: frames all black, or crossed by black lines (#19). The software renderer ignores
+    /// these, so a session the GL renderer gives up on doesn't need them undone.
+    unsafe fn set_render_options(api: &LibMpvApi, mpv: *mut MpvHandle, fence_stub: bool) {
         unsafe {
-            if let Err(e) = api.set_opt(mpv, "hwdec", &decoding.hwdec) {
-                log::warn!("mpv refused hwdec={}: {e:#}", decoding.hwdec);
-            }
-            let set = |name: &str, val: &str| {
-                if let Err(e) = api.set_opt(mpv, name, val) {
-                    log::warn!("mpv refused {name}={val}: {e:#}");
-                }
-            };
-            // Copy-back decodes on the GPU that renders.
-            if let Some(node) = node {
-                set("vaapi-device", &node.display().to_string());
-            }
+            let set = |name: &str, val: &str| set_logged(api, mpv, name, val);
             match GlScalers::from_env(env("CRUSTYFIN_GL_SCALERS").as_deref()) {
                 GlScalers::Light => {
                     for (name, val) in gl_policy::GL_LIGHT_SCALERS {
@@ -2962,6 +2957,25 @@ mod gl_backend {
                 for (name, val) in extra.split(';').filter_map(|o| o.split_once('=')) {
                     set(name, val);
                 }
+            }
+        }
+    }
+
+    /// The GL renderer's decoding, set once it runs, so a session it gives up on decodes as a
+    /// software session does.
+    unsafe fn set_decoding_options(
+        api: &LibMpvApi,
+        mpv: *mut MpvHandle,
+        decoding: &gl_policy::GlDecoding,
+        node: Option<&std::path::Path>,
+    ) {
+        unsafe {
+            if let Err(e) = api.set_opt(mpv, "hwdec", &decoding.hwdec) {
+                log::warn!("mpv refused hwdec={}: {e:#}", decoding.hwdec);
+            }
+            // Copy-back decodes on the GPU that renders.
+            if let Some(node) = node {
+                set_logged(api, mpv, "vaapi-device", &node.display().to_string());
             }
         }
     }
