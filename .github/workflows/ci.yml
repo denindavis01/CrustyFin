@@ -83,18 +83,11 @@ jobs:
           sudo apt-get install -y libmpv2 libegl1 libegl-mesa0 libgl1-mesa-dri
           LIB=$(dpkg -L libmpv2 | awk '/\/libmpv\.so\.2$/ && !p { p = $0 } END { print p }')
           test -n "$LIB"
-          # Repeated to check that #19's black frames are gone (temporary: once before merging).
-          for run in 1 2 3 4 5 6 7 8 9 10; do
-            alone=$(CRUSTYFIN_TEST_LIBMPV="$LIB" cargo test --locked -p crustyfin -- gl_renderer::shows_the_picture_the_right_way_up_at_any_size 2>&1) || { echo "$alone"; exit 1; }
-            echo "$alone" | grep "test result: ok. 1 passed"
-          done
-          for run in 1 2 3 4 5 6; do
           out=$(CRUSTYFIN_TEST_LIBMPV="$LIB" cargo test --locked -p crustyfin -- inbuilt_player::tests::gl_renderer:: --test-threads=1 --nocapture 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
           # Without the library the tests return at once and pass; require that they drew.
           echo "$out" | grep "GL renderer: llvmpipe"
           echo "$out" | grep "test result: ok. 5 passed"
-          done
 
       # Alone, the core is built without the features GPUI switches on in shared crates, as it is
       # for Android.
