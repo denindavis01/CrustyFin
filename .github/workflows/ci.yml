@@ -83,7 +83,17 @@ jobs:
           sudo apt-get install -y libmpv2 libegl1 libegl-mesa0 libgl1-mesa-dri
           LIB=$(dpkg -L libmpv2 | awk '/\/libmpv\.so\.2$/ && !p { p = $0 } END { print p }')
           test -n "$LIB"
-          out=$(CRUSTYFIN_TEST_LIBMPV="$LIB" cargo test --locked -p crustyfin -- inbuilt_player::tests::gl_renderer:: --test-threads=1 --nocapture 2>&1) || { echo "$out"; exit 1; }
+          export CRUSTYFIN_TEST_LIBMPV="$LIB"
+          # Diagnostics for #19, to come out before merging: the picture test alone in a fresh
+          # process, with and without the timing that the stats overlay turns on.
+          for stats in 1 0; do
+            alone=$(CRUSTYFIN_TEST_GL_STATS=$stats cargo test --locked -p crustyfin -- gl_renderer::shows_the_picture_the_right_way_up_at_any_size --nocapture 2>&1) && r=passed || r=FAILED
+            echo "::group::Alone, stats $stats: $r"
+            echo "$alone"
+            echo "::endgroup::"
+            echo "Alone, stats $stats: $r"
+          done
+          out=$(cargo test --locked -p crustyfin -- inbuilt_player::tests::gl_renderer:: --test-threads=1 --nocapture 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
           # Without the library the tests return at once and pass; require that they drew.
           echo "$out" | grep "GL renderer: llvmpipe"

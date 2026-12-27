@@ -1585,6 +1585,13 @@ fn wait_for_render_signal(sig: &RenderSignal, stop: &AtomicBool) -> bool {
     true
 }
 
+/// mpv waits 200 ms for a frame to be rendered, then makes it the current frame without flagging
+/// it (`flip_page` in vo_libmpv), so a frame that comes while the render thread is busy for that
+/// long is never reported, and the last one before a pause or the end would stay undrawn. After a
+/// pass of the render loop this long, the next wake redraws what mpv has. Not every wake: mpv
+/// also wakes the thread for its own requests, such as the software decoder's buffers.
+const MPV_MAY_GIVE_UP_AFTER: Duration = Duration::from_millis(150);
+
 /// How often the stats overlay's numbers refresh while it is open.
 const STATS_REFRESH: Duration = Duration::from_millis(750);
 
@@ -2029,6 +2036,7 @@ fn run_mpv_session(
             let mut has_rendered_any_frame = false;
             let mut sw_scratch: Vec<u8> = Vec::new();
             let mut times = FrameTimes::new();
+            let mut catch_up = false;
             loop {
                 if !wait_for_render_signal(&sig_r, &stop_r) {
                     break;
@@ -2036,6 +2044,7 @@ fn run_mpv_session(
                 if stop_r.load(Ordering::Acquire) {
                     break;
                 }
+                let woke = Instant::now();
 
                 let flags = unsafe { (api_r.render_context_update)(ctx) };
                 let needs_frame = (flags & MPV_RENDER_UPDATE_FRAME) != 0;
@@ -2047,7 +2056,8 @@ fn run_mpv_session(
                     (w, h)
                 };
                 let size_changed = has_rendered_any_frame && (w, h) != last_rendered_size;
-                if !needs_frame && !size_changed {
+                let redraw = std::mem::take(&mut catch_up) && has_rendered_any_frame;
+                if !needs_frame && !size_changed && !redraw {
                     continue;
                 }
 
@@ -2131,6 +2141,7 @@ fn run_mpv_session(
                     );
                     publish_frame(frame, &frame_r, &seq_r, &counters_r);
                 }
+                catch_up = woke.elapsed() >= MPV_MAY_GIVE_UP_AFTER;
             }
         }),
         )
@@ -3254,6 +3265,7 @@ mod gl_backend {
         let mut times = FrameTimes::new();
         let mut last_size: (u32, u32) = (0, 0);
         let mut rendered_any = false;
+        let mut catch_up = false;
         #[cfg(test)]
         let mut shown: u64 = 0;
         loop {
@@ -3272,6 +3284,7 @@ mod gl_backend {
             {
                 continue;
             }
+            let woke = Instant::now();
 
             let flags = unsafe { (args.api.render_context_update)(session.render_ctx) };
             let needs_frame = (flags & MPV_RENDER_UPDATE_FRAME) != 0;
@@ -3281,7 +3294,8 @@ mod gl_backend {
                 SW_RENDER_MAX,
             );
             let size_changed = rendered_any && (w, h) != last_size;
-            if !needs_frame && !size_changed {
+            let redraw = std::mem::take(&mut catch_up) && rendered_any;
+            if !needs_frame && !size_changed && !redraw {
                 continue;
             }
 
@@ -3308,6 +3322,7 @@ mod gl_backend {
                     shared.counters.rendered.fetch_add(1, Ordering::Relaxed);
                     times.record(started.elapsed(), split, overlay_open, &shared.counters);
                     publish_frame(frame, &shared.latest_frame, &shared.frame_seq, &shared.counters);
+                    catch_up = woke.elapsed() >= MPV_MAY_GIVE_UP_AFTER;
                 }
                 Err(result) => {
                     if failures.record(result) {
@@ -4399,7 +4414,11 @@ mod tests {
                 InbuiltMpvPlayer::start_with_loader(req, move || LibMpvApi::load(Path::new(&lib)))
                     .unwrap();
             // The renderer's counters reach the snapshot, and the GPU and read-back are timed apart.
-            player.set_stats_enabled(true);
+            // CRUSTYFIN_TEST_GL_STATS=0 leaves them off, to tell whether timing them changes the
+            // picture.
+            if std::env::var("CRUSTYFIN_TEST_GL_STATS").as_deref() != Ok("0") {
+                player.set_stats_enabled(true);
+            }
             player
         }
 
@@ -4426,32 +4445,71 @@ mod tests {
                 && rgba[3][..3].iter().all(|&v| v > 200)
         }
 
+        /// The frame as 32 × 18 letters, one for the colour at the middle of each cell: R, G, B
+        /// and W for the quarters' colours, K for black, `.` for anything else. Shows a frame that
+        /// is drawn in part, or at another size.
+        fn picture_map(frame: &RawVideoFrame) -> String {
+            let (w, h) = (frame.width as usize, frame.height as usize);
+            let (cols, rows) = (32, 18);
+            let mut map = String::new();
+            for row in 0..rows {
+                for col in 0..cols {
+                    let (x, y) = ((col * 2 + 1) * w / (cols * 2), (row * 2 + 1) * h / (rows * 2));
+                    let i = (y * w + x) * 4;
+                    let (b, g, r) = (frame.bgra[i], frame.bgra[i + 1], frame.bgra[i + 2]);
+                    let hi = |v: u8| v > 160;
+                    let lo = |v: u8| v < 90;
+                    map.push(match (r, g, b) {
+                        _ if hi(r) && lo(g) && lo(b) => 'R',
+                        _ if lo(r) && hi(g) && lo(b) => 'G',
+                        _ if lo(r) && lo(g) && hi(b) => 'B',
+                        _ if r > 200 && g > 200 && b > 200 => 'W',
+                        _ if r < 8 && g < 8 && b < 8 => 'K',
+                        _ => '.',
+                    });
+                }
+                map.push('\n');
+            }
+            map
+        }
+
         /// Waits for a frame of `w` × `h` showing the quarters the right way up.
         async fn wait_for_pattern(player: &InbuiltMpvPlayer, w: u32, h: u32) {
             let mut last = None;
+            // Frames taken, by size, and how many of this size were all black.
+            let mut sizes: std::collections::BTreeMap<(u32, u32), u32> = Default::default();
+            let mut black = 0;
             let found = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let snap = player.snapshot();
                     assert!(snap.error.is_none(), "{:?}", snap.error);
                     if let Some(frame) = player.take_latest_frame() {
                         assert_eq!(frame.bgra.len(), frame.width as usize * frame.height as usize * 4);
+                        *sizes.entry((frame.width, frame.height)).or_default() += 1;
                         if (frame.width, frame.height) == (w, h) {
                             let rgb = quarters(&frame);
                             if is_pattern(rgb) {
                                 return;
                             }
-                            last = Some(rgb);
+                            if frame.bgra.chunks_exact(4).all(|px| px[..3] == [0, 0, 0]) {
+                                black += 1;
+                            }
+                            last = Some((rgb, picture_map(&frame)));
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await;
-            assert!(
-                found.is_ok(),
-                "no {w}x{h} frame with the quarters (RGBA); the last had {last:?}. {:#?}",
-                player.snapshot()
-            );
+            if found.is_err() {
+                let (rgba, map) = last.unzip();
+                panic!(
+                    "no {w}x{h} frame with the quarters (RGBA); the last had {rgba:?}. Frames taken \
+                     by size: {sizes:?}, {black} of this size all black. The last:\n{}{:#?}",
+                    map.unwrap_or_default(),
+                    player.snapshot()
+                );
+            }
         }
 
         async fn wait_until(player: &InbuiltMpvPlayer, what: &str, done: impl Fn(&PlayerSnapshot) -> bool) {
@@ -4525,7 +4583,8 @@ mod tests {
             let snap = player.snapshot();
             assert!(snap.paused && !snap.buffering && !snap.eof_reached, "{snap:?}");
             assert_eq!(snap.error.as_deref(), Some(reason.as_str()));
-            assert!((snap.position_secs - held).abs() < 0.05, "moved from {held} to {}", snap.position_secs);
+            // Within a frame (0.04 s) and rounding.
+            assert!((snap.position_secs - held).abs() < 0.1, "moved from {held} to {}", snap.position_secs);
             player.shutdown();
 
             // The next video doesn't try the GPU renderer again.

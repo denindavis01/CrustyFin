@@ -480,6 +480,7 @@ impl GlOffscreen {
             if (egl.make_current)(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, context) == EGL_FALSE {
                 let err = (egl.get_error)();
                 (egl.destroy_context)(dpy, context);
+                (egl.release_thread)();
                 bail!("eglMakeCurrent failed (0x{err:x})");
             }
             let mut this = Self {
@@ -492,6 +493,7 @@ impl GlOffscreen {
                     Err(e) => {
                         (egl.make_current)(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
                         (egl.destroy_context)(dpy, context);
+                        (egl.release_thread)();
                         return Err(e);
                     }
                 },
@@ -638,12 +640,13 @@ impl GlOffscreen {
         self.fbo
     }
 
-    /// Fills the target with one colour.
+    /// Fills the target with one colour. Leaves the default framebuffer bound, as mpv expects.
     pub fn clear_target(&self, rgba: [f32; 4]) {
         unsafe {
             (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
             (self.gl.clear_color)(rgba[0], rgba[1], rgba[2], rgba[3]);
             (self.gl.clear)(GL_COLOR_BUFFER_BIT);
+            (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
         }
     }
 
@@ -653,8 +656,15 @@ impl GlOffscreen {
     }
 
     /// Reads the target back as BGRA, top row first, into a new buffer for the UI. mpv leaves the
-    /// default framebuffer bound after clearing, so ours is bound again first.
+    /// default framebuffer bound after clearing, so ours is bound again first, and the default is
+    /// bound again after, as mpv expects.
     pub fn read_back(&self) -> Result<Vec<u8>, FrameResult> {
+        let result = self.read_target();
+        unsafe { (self.gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, 0) };
+        result
+    }
+
+    fn read_target(&self) -> Result<Vec<u8>, FrameResult> {
         let (w, h) = self.size;
         if self.fbo == 0 {
             return Err(FrameResult::Failed);

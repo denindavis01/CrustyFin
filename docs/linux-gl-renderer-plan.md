@@ -10,6 +10,12 @@ Branch `feat/linux-gl-renderer`, from `origin/main` at `3dafca3`. Built as plann
 
 After round 7, the two changes Astra and Helium listed as what would make it a 10 were applied as they described them. No eighth round checked them.
 
+**Where the code differs from this plan** (from the code review):
+- The tests have other names: `shows_the_picture_the_right_way_up_at_any_size`, `a_failure_once_the_render_context_exists_falls_back_to_software`, `a_failure_while_the_video_plays_holds_it_paused_with_the_reason` and `two_videos_can_use_the_gpu_renderer_at_once`. A fifth, `the_next_video_starts_while_the_last_one_closes`, starts a video while the last one closes.
+- `gl_renderer_tone_maps_pq` was cut, as this plan allows.
+- The render thread's `GlInfo` carries the renderer's name and whether the context is robust. The control thread already knows the node and the fence stub.
+- Both render loops redraw once after a pass of 150 ms or more: mpv gives up waiting for a frame after 200 ms and doesn't flag it, so the last frame before a pause or the end could stay undrawn.
+
 Seven tables at the end list each finding and its fix: "What changed since round 7", and since rounds 6, 5, 4, 3, 2 and 1.
 
 ## The problem, in numbers from the reporter (UHD 630, 8C/16T, Debian 13, Mesa 25.0.7, mpv 0.40)
