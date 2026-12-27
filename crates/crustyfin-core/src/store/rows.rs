@@ -52,6 +52,9 @@ type Outcomes = Vec<(PositionWrite, Result<(), String>)>;
 impl LibraryStore {
     /// Take a title off a Home row. The toast that follows offers Undo.
     pub async fn remove_from_row(&self, item: &ItemRef, row: HomeRow) -> anyhow::Result<()> {
+        if !self.copies_settled(item).await {
+            return Ok(());
+        }
         match row {
             HomeRow::ContinueWatching => self.clear_resume_point(item).await,
             HomeRow::NextUp => self.hide_show(item),
@@ -307,6 +310,9 @@ impl State {
                 HomeRow::NextUp => &mut snap.next_up,
             };
             let taken = take_where(list, is_card);
+            if !taken.is_empty() {
+                self.unsaved.insert(server.clone());
+            }
             per_server.extend(taken.into_iter().map(|(i, m)| (server.clone(), i, m)));
         }
         TakenCards { shown, per_server }
@@ -321,6 +327,7 @@ impl State {
                     HomeRow::NextUp => &mut snap.next_up,
                 };
                 restore(list, vec![(i, card)]);
+                self.unsaved.insert(server);
             }
         }
     }

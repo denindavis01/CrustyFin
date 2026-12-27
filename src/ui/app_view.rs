@@ -823,6 +823,7 @@ impl Focusable for CrustyFinApp {
 impl Render for CrustyFinApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _perf = crate::perf::span(crate::perf::Span::App);
+        crate::perf::reached(crate::perf::Step::FirstFrame);
         transitions::begin_frame();
         crate::ui::components::hero_banner::begin_frame();
         window_frame::sync_main_window(window);
@@ -1358,6 +1359,10 @@ impl Render for CrustyFinApp {
                                             &metrics,
                                         ),
                                     );
+                                }
+                                crate::perf::reached(crate::perf::Step::Home);
+                                if !state.is_loading_content {
+                                    crate::perf::reached(crate::perf::Step::Loaded);
                                 }
                                 let fg_h = (metrics.hero_height - metrics.s(28.0)).max(metrics.s(290.0));
                                 let next_blend_tail = if !state.continue_watching.is_empty() {

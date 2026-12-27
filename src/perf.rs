@@ -22,6 +22,28 @@ struct Slot {
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { count: AtomicU64::new(0), total_ns: AtomicU64::new(0), max_ns: AtomicU64::new(0) } }; 3];
+/// Steps of a launch. Each is one more line, `name 1 unix_ns 0`, once it is reached.
+#[derive(Clone, Copy)]
+pub enum Step {
+    FirstFrame,
+    /// Home is drawn with titles on it.
+    Home,
+    /// Everything has come from the servers.
+    Loaded,
+}
+
+const STEP_NAMES: [&str; 3] = ["first_frame", "home_shown", "all_loaded"];
+static STEPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Note the time of a launch's `step`, the first time it is reached.
+pub fn reached(step: Step) {
+    let at = &STEPS[step as usize];
+    if enabled() && at.load(Ordering::Relaxed) == 0 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        at.store(now.map_or(1, |d| d.as_nanos() as u64), Ordering::Relaxed);
+    }
+}
+
 static ENABLED: OnceLock<bool> = OnceLock::new();
 
 fn enabled() -> bool {
@@ -46,6 +68,12 @@ fn enabled() -> bool {
                             slot.total_ns.load(Ordering::Relaxed),
                             slot.max_ns.load(Ordering::Relaxed)
                         ));
+                    }
+                    for (name, at) in STEP_NAMES.iter().zip(&STEPS) {
+                        match at.load(Ordering::Relaxed) {
+                            0 => {}
+                            at => out.push_str(&format!("{name} 1 {at} 0\n")),
+                        }
                     }
                     if std::fs::write(&tmp, out).is_ok() {
                         let _ = std::fs::rename(&tmp, &path);

@@ -56,6 +56,8 @@ pub use federation::FederatedEndpointState;
 mod home_rows;
 pub use home_rows::HomeRow;
 pub mod remote;
+mod startup;
+use startup::Wait;
 
 /// What asked for a title, where that changes how it plays.
 enum PlayedAs {
@@ -379,6 +381,7 @@ pub struct CrustyFinState {
     /// The last title taken off Continue Watching or Next Up, until its Undo is used or replaced.
     row_removal: Option<home_rows::RowRemoval>,
     next_removal_id: u64,
+    startup: startup::Startup,
 }
 
 /// The app setting holding the interface language's code.
@@ -582,10 +585,12 @@ impl CrustyFinState {
             next_up_hidden: Vec::new(),
             row_removal: None,
             next_removal_id: 1,
+            startup: Default::default(),
         };
 
         state.next_up_hidden = state.cache.get_hidden_next_up();
         state.read_profile_links();
+        state.restore_home();
         state.start_background_tasks(cx);
         if let Some(err) = cache_open_error {
             state.show_toast(
@@ -706,6 +711,7 @@ impl CrustyFinState {
         self.sync_remote();
         if !self.is_loading_content && !self.is_initializing && self.active_session.is_some() {
             self.tick_federation_members(crate::http::take_network_trouble(), cx);
+            self.save_homes(cx);
         }
     }
 
@@ -832,6 +838,7 @@ impl CrustyFinState {
         self.active_view_id = "home".to_owned();
         // Another profile's libraries must not stand in for this one's.
         self.federation_snapshots.clear();
+        self.startup = Default::default();
         self.library_views.clear();
         self.hero_items.clear();
         self.hero_index = 0;
@@ -1054,29 +1061,43 @@ impl CrustyFinState {
         self.rebuild_federation_pool();
         let req_gen = self.content_generation;
         self.is_loading_content = true;
+        self.startup.given_up.clear();
+        self.startup.early.clear();
+        self.startup.changes.clear();
         let jf = self.jellyfin.clone();
         self.load_epoch = self.load_epoch.wrapping_add(1);
         let epoch = self.load_epoch;
         let targets = self.member_targets();
+        // Each server tells of its Home rows first, then of everything.
+        let mut left = targets.len();
+        let (tell, mut arrived) = futures::channel::mpsc::unbounded();
+        for target in targets {
+            let (jf, tell) = (jf.clone(), tell.clone());
+            crate::tokio_rt::runtime().spawn(async move {
+                let first = tell.clone();
+                let home = move |home| {
+                    let _ = first.unbounded_send((false, home));
+                };
+                let whole = crate::library::load_member_telling(jf, target, home).await;
+                let _ = tell.unbounded_send((true, whole));
+            });
+        }
+        drop(tell);
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             use futures::StreamExt;
-            let mut pending = targets
-                .into_iter()
-                .map(|target| {
-                    crate::tokio_rt::run_tokio(crate::library::load_member_snapshot(
-                        jf.clone(),
-                        target,
-                    ))
-                })
-                .collect::<futures::stream::FuturesUnordered<_>>();
-            while let Some(snap) = pending.next().await {
+            while let Some((whole, snap)) = arrived.next().await {
                 if !this
                     .update(cx, |state, cx| {
                         if state.content_generation != req_gen || state.load_epoch != epoch {
                             return false;
                         }
-                        state.is_loading_content = !pending.is_empty();
-                        state.apply_member_snapshot(snap, cx);
+                        if whole {
+                            left -= 1;
+                            state.is_loading_content = left > 0;
+                            state.apply_member_snapshot(state.caught_up(snap), cx);
+                        } else {
+                            state.apply_home_snapshot(snap, cx);
+                        }
                         true
                     })
                     .unwrap_or(false)
@@ -1493,6 +1514,9 @@ impl CrustyFinState {
 
     pub fn active_custom_loading(&self) -> bool {
         self.library_loading.contains(&self.active_view_id)
+            || self
+                .active_library_view()
+                .is_some_and(|view| self.view_still_connecting(view))
     }
 
     pub fn ordered_nav_views(&self) -> Vec<(LibraryView, bool)> {
@@ -1711,7 +1735,9 @@ impl CrustyFinState {
             self.ensure_active_view_loaded(cx);
         }
         if let Some(item) = self.selected_media_for_details.clone() {
-            if item.is_person() {
+            if self.still_connecting(&item) {
+                // The page waits for its own server.
+            } else if item.is_person() {
                 // Every connected server is asked, by name when the person's own is offline.
                 if self.pool_view().members().is_empty() {
                     self.close_details(cx);
@@ -1729,6 +1755,10 @@ impl CrustyFinState {
     fn ensure_active_view_loaded(&mut self, cx: &mut Context<Self>) {
         let active_view = self.active_library_view().cloned();
         let cat = self.active_view_category();
+        if let Some(view) = active_view.as_ref().filter(|v| self.view_still_connecting(v)) {
+            self.wait_to_load_view(view.id.clone(), cx);
+            return;
+        }
         match cat {
             ViewCategory::Movies | ViewCategory::TvShows => {
                 let catalog_empty = if cat == ViewCategory::Movies {
@@ -1742,8 +1772,11 @@ impl CrustyFinState {
                     .filter(|v| classify_library(v) == cat)
                     .count()
                     > 1;
+                // An only library is on its way with everything else while that loads.
+                let on_its_way = !multi_libraries && self.is_loading_content;
                 if let Some(view) = active_view
                     && (multi_libraries || catalog_empty)
+                    && !on_its_way
                     && !self.library_items.contains_key(&view.id)
                 {
                     self.load_library_view_items(view, cx);
@@ -1780,6 +1813,31 @@ impl CrustyFinState {
             }
             _ => {}
         }
+    }
+
+    /// Show the open tab as loading until its server has answered, then load it.
+    fn wait_to_load_view(&mut self, view_id: String, cx: &mut Context<Self>) {
+        match self.active_view_category() {
+            ViewCategory::Music => self.music_loading = true,
+            ViewCategory::Playlists => self.playlists_loading = true,
+            ViewCategory::LiveTv => self.live_tv_loading = true,
+            // The others count as loading while `view_still_connecting`.
+            _ => {}
+        }
+        let availability_epoch = self.availability_epoch;
+        self.wait_for_server(Wait::View, move |state, cx| {
+            // Every tab is loaded again when a server comes or goes.
+            if state.availability_epoch != availability_epoch {
+                return;
+            }
+            state.live_tv_loading = false;
+            if state.active_view_id == view_id {
+                state.music_loading = false;
+                state.playlists_loading = false;
+                state.ensure_active_view_loaded(cx);
+            }
+        });
+        cx.notify();
     }
 
     fn apply_nav_entry(&mut self, entry: NavHistoryEntry, cx: &mut Context<Self>) {
@@ -2155,8 +2213,16 @@ impl CrustyFinState {
             return false;
         }
         let source = self.details_source(&item).map(|s| s.key());
-        let tracks = self.details_tracks(&item);
-        self.play_item(item, source, tracks.audio, Some(tracks.subtitle), true, cx);
+        let chosen = source.as_ref().and_then(|s| s.server_id.as_deref());
+        let waits = self.still_connecting(&item) || chosen.is_some_and(|s| self.awaits(s));
+        let (audio, subtitle) = if waits {
+            // The file may be another by now, so only what was picked by hand counts.
+            (self.selected_audio_stream_index, self.selected_subtitle_stream_index)
+        } else {
+            let tracks = self.details_tracks(&item);
+            (tracks.audio, Some(tracks.subtitle))
+        };
+        self.play_item(item, source, audio, subtitle, true, cx);
         true
     }
 
@@ -2368,8 +2434,11 @@ impl CrustyFinState {
         let series = match known {
             Some(series) => series,
             None => {
-                let Some(sess) = self.session_for_item(episode) else {
-                    return;
+                // Only image links use the server's address, and the page sets its own.
+                let server_url = match self.session_for_item(episode) {
+                    Some(sess) => sess.server_url,
+                    None if self.still_connecting(episode) => String::new(),
+                    None => return,
                 };
                 // A placeholder until the full details arrive (open_details fetches them by id).
                 let mut series = crate::backend::normalizer::normalize_jellyfin_item(
@@ -2378,7 +2447,7 @@ impl CrustyFinState {
                         "Name": episode.series_title.clone().unwrap_or_default(),
                         "Type": "Series",
                     }),
-                    &sess.server_url,
+                    &server_url,
                 );
                 series.origin_user_id = episode.origin_user_id.clone();
                 series.origin_server_id = episode.origin_server_id.clone();
@@ -2490,6 +2559,15 @@ impl CrustyFinState {
             cx.notify();
             return;
         }
+        if self.still_connecting(&item) {
+            self.selected_season_id = season_id.clone();
+            self.wait_for_server(Wait::Details, move |state, cx| {
+                if state.details_epoch == details_epoch && state.details_show(&item) {
+                    state.load_details_no_history(item, season_id, cx);
+                }
+            });
+            return;
+        }
         let target_id = item.id.clone();
         let target_server = item.origin_server_id.clone();
         let jf = self.jellyfin.clone();
@@ -2589,6 +2667,14 @@ impl CrustyFinState {
         if self.active_session.is_none() {
             self.details_loading = false;
             cx.notify();
+            return;
+        }
+        if self.still_connecting(&person) {
+            self.wait_for_server(Wait::Details, move |state, cx| {
+                if state.details_epoch == details_epoch && state.details_show(&person) {
+                    state.load_details_no_history(person, None, cx);
+                }
+            });
             return;
         }
         let target_id = person.id.clone();
@@ -2708,6 +2794,12 @@ impl CrustyFinState {
             });
         })
         .detach();
+    }
+
+    /// The details page is open, and about `item`.
+    fn details_show(&self, item: &MediaItem) -> bool {
+        let shown = self.selected_media_for_details.as_ref();
+        shown.is_some_and(|m| m.same_card(item))
     }
 
     pub fn close_details(&mut self, cx: &mut Context<Self>) {
@@ -2834,6 +2926,16 @@ impl CrustyFinState {
         skip_current: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.copies_still_connecting(item) {
+            if !skip_current {
+                self.show_toast(tr("Connecting"), false, cx);
+            }
+            let (item, server, id) = (item.clone(), server.to_owned(), id.to_owned());
+            self.wait_for_server(Wait::Change, move |state, cx| {
+                state.write_copies(&item, &server, &id, change, skip_current, cx);
+            });
+            return;
+        }
         let pool = self.pool_view();
         let Some((tag, _)) = pool.get(Some(server)) else {
             self.show_toast(tr("This version's server is offline"), true, cx);
@@ -2913,6 +3015,11 @@ impl CrustyFinState {
         }
         if let Some(s) = self.federation_snapshots.get_mut(server) {
             s.apply_change(id, change);
+            self.startup.unsaved.insert(server.to_owned());
+            if self.is_loading_content {
+                let change = (server.to_owned(), id.to_owned(), change);
+                self.startup.changes.push(change);
+            }
         }
         self.selected_media_for_details
             .iter_mut()
@@ -2947,6 +3054,20 @@ impl CrustyFinState {
     ) {
         if self.active_session.is_none() {
             self.show_toast(tr("Connect to a server first"), true, cx);
+            return;
+        }
+        let chosen = source_override.as_ref().and_then(|s| s.server_id.as_deref());
+        let saved = self.still_connecting(&item);
+        if saved || chosen.is_some_and(|server| self.awaits(server)) {
+            self.show_toast(tr("Connecting"), false, cx);
+            self.play_when_connected(
+                item,
+                source_override,
+                audio_override,
+                subtitle_override,
+                resume,
+                saved,
+            );
             return;
         }
         let order = self.remote.call_off();

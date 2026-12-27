@@ -8,7 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Ukrainian interface**: the desktop app's **Settings → Home & Interface → Language** and the Android app's **Settings → Language** now offer **Українська**, and every text in both follows it. Both read one list of 1,195 texts, so the two apps can't drift apart, and a text with no Ukrainian yet shows in English like the other languages. ([#29](https://github.com/denindavis01/CrustyFin/issues/29))
 - **The built-in player draws on the graphics card on Linux** (desktop): on graphics other than NVIDIA's, such as Intel and AMD, it now renders video with OpenGL instead of on the processor, and reads each finished picture back at up to 1080p. HDR is tone-mapped instead of clipped. With **VAAPI** decoding the video can stay on the graphics card until then, where before each decoded picture was copied back and converted on the processor; when the driver can't hand it over directly, it is copied back as before. NVIDIA cards, mpv older than 0.36 and drivers that draw OpenGL on the processor keep the software renderer. **Settings → MPV Engine & Hardware → Video renderer** switches between the two, and `CRUSTYFIN_GPU_RENDERER=0` turns the GPU renderer off for one run. If the GPU renderer fails during a video, the video pauses and says so, and videos started after that use the software renderer. mpv 0.40 and 0.41 leak memory with every frame their OpenGL renderer draws; CrustyFin works around it. **Playback & File Info** (`I`) now shows the renderer, the size it draws at, the time each frame takes and how many frames were shown, on every desktop system. ([#19](https://github.com/denindavis01/CrustyFin/issues/19))
+
+### Changed
+- **Home is there as soon as the app opens**: CrustyFin keeps Home as it was last time and shows it at once, then brings it up to date when your servers answer. Before, the app showed nothing until then. What you open, play or mark in the meantime waits for the server. When a server can't be reached, its part of Home stays on screen.
+- **Pictures are kept on the computer** (desktop), about 300 MB of them, so they no longer load from the server at every start.
+- **Away from home, the app connects sooner**: a server's local and remote addresses are now tried at the same time. The local one is still preferred.
+- **Home no longer waits for your whole library** (desktop) the first time you open a server.
 
 ### Fixed
 - **CrustyFin closed when a video was replaced from elsewhere** (desktop): in 1.0.0, sending a title from a phone with **Play on** while a video played in the built-in player closed the app. So did leaving the server with a video open, for example by switching profiles. ([#19](https://github.com/denindavis01/CrustyFin/issues/19))

@@ -7,15 +7,16 @@ use std::time::{Duration, Instant};
 use reqwest::Url;
 
 use super::unfinished::CATCH_UP_WAIT;
-use super::{Epoch, Events, Health, LibraryStore, Member, State, StoreEvent};
+use super::{Epoch, Events, Health, ItemRef, LibraryStore, Member, State, StoreEvent};
 use crate::federation::{self, OriginTag};
 use crate::i18n::trf;
 use crate::jellyfin::{JellyfinService, is_unauthorized, user_facing_error};
 use crate::library::{
     CatalogLists, HomeLists, MemberErrorSink, MemberSnapshot, MemberTarget, MemberUnavailable,
-    MergeInputs, RESUME_LIMIT, ValidatedMember, build_hero_spotlight, endpoints_for_session,
-    linked_profile, load_catalogs, load_home_snapshot, load_spotlight, merge_library,
-    origin_tag_for_session, server_display_label, validate_member,
+    MergeInputs, RESUME_LIMIT, SavedHome, ValidatedMember, build_hero_spotlight,
+    endpoints_for_session, linked_profile, load_catalogs, load_home_snapshot, load_spotlight,
+    merge_library, next_spotlight, origin_tag_for_session, renew_spotlight, server_display_label,
+    validate_member,
 };
 use crate::models::{LibraryView, MediaItem, release_watched_on};
 
@@ -67,6 +68,79 @@ impl LibraryStore {
             let store = self.clone();
             crate::tokio_rt::runtime().spawn(async move { store.load_member(target, at).await });
         }
+    }
+
+    /// Show Home as the servers last returned it, until they answer. Without the signed-in
+    /// server's part there is nothing to show.
+    pub(super) fn restore_home(&self, st: &mut State, events: &mut Events) {
+        self.rebuild_members(st);
+        let mut spotlights = Vec::new();
+        for m in &st.members {
+            let id = &m.tag.server_id;
+            match self.0.cache.saved_home(id, &m.session.user_id) {
+                Some(saved) => {
+                    let (snapshot, picks) = saved.into_snapshot(&m.tag);
+                    st.snapshots.insert(id.clone(), snapshot);
+                    st.picks.insert(id.clone(), picks.clone());
+                    spotlights.push(picks);
+                }
+                None if m.is_primary => return,
+                None => {}
+            }
+        }
+        if st.members.is_empty() {
+            return;
+        }
+        st.lib.hero = federation::merge_spotlight(spotlights);
+        self.rebuild(st, events);
+        st.old_spotlight = !st.lib.hero.is_empty();
+    }
+
+    /// Keep what changed of Home for the next launch, away from the thread that asks.
+    pub(super) fn save_homes_soon(&self) {
+        if self.lock().unsaved.is_empty() {
+            return;
+        }
+        let store = self.clone();
+        crate::tokio_rt::runtime().spawn_blocking(move || store.save_homes());
+    }
+
+    pub(super) fn save_homes(&self) {
+        let (turn, homes): (u64, Vec<(OriginTag, SavedHome)>) = {
+            let mut st = self.lock();
+            let unsaved = std::mem::take(&mut st.unsaved);
+            let live = unsaved.iter().filter_map(|id| {
+                let snap = st.snapshots.get(id).filter(|snap| snap.is_live())?;
+                Some((
+                    snap.tag.clone(),
+                    SavedHome::of(snap, self.next_picks(&st, id)),
+                ))
+            });
+            (self.0.cache.home_turn(), live.collect())
+        };
+        for (tag, home) in homes {
+            let cache = &self.0.cache;
+            if let Err(err) = cache.save_home(&tag.server_id, &tag.user_id, &home, turn) {
+                log::warn!("Home wasn't saved: {err:#}");
+            }
+        }
+    }
+
+    fn next_picks(&self, st: &State, id: &str) -> Vec<MediaItem> {
+        let picks = st.picks.get(id).map_or(&[][..], Vec::as_slice);
+        next_spotlight(picks, &[], &[], self.0.launch_seed)
+    }
+
+    /// The title the next launch starts with, once that is known, so that its pictures can be
+    /// fetched ahead.
+    pub fn next_launch_title(&self) -> Option<MediaItem> {
+        let st = self.lock();
+        let primary = st.members.iter().find(|m| m.is_primary)?;
+        if primary.health != Health::Online || primary.catalogs_pending {
+            return None;
+        }
+        let picks = self.next_picks(&st, &primary.tag.server_id);
+        picks.into_iter().next()
     }
 
     async fn load_member(&self, target: MemberTarget, at: Epoch) {
@@ -162,6 +236,7 @@ impl LibraryStore {
             m.incomplete = false;
             was_online
         };
+        st.verified.insert(member.session.server_url.clone());
         self.addresses_changed(st);
         let _ = self.0.cache.update_server_ping(
             &member.session.server_url,
@@ -173,7 +248,7 @@ impl LibraryStore {
         let mut snap = st
             .snapshots
             .remove(id)
-            .unwrap_or_else(|| empty_snapshot(&member.tag));
+            .unwrap_or_else(|| MemberSnapshot::empty(&member.tag));
         snap.tag = member.tag.clone();
         snap.loaded_url = member.session.server_url.clone();
         snap.is_admin = member.is_admin;
@@ -201,6 +276,7 @@ impl LibraryStore {
         }
         if std::mem::take(&mut st.new_spotlight) {
             st.lib.hero.clear();
+            st.old_spotlight = false;
         }
         self.rebuild(st, events);
         events.push(StoreEvent::MemberStatus);
@@ -225,6 +301,7 @@ impl LibraryStore {
         if next && release_watched_on(&mut st.hidden, server, user, &snap.next_up) {
             let _ = self.0.cache.set_hidden_next_up(&st.hidden);
         }
+        st.unsaved.insert(id.to_owned());
         watching && next
     }
 
@@ -279,6 +356,8 @@ impl LibraryStore {
         m.settle();
         m.health = Health::NeedsSignIn;
         let name = m.tag.server_name.clone();
+        // What this account could see isn't shown at the next launch either.
+        let _ = self.0.cache.forget_home(&m.tag.server_id, &m.tag.user_id);
         if m.is_primary {
             st.expired = true;
             self.clear_content(st, events);
@@ -298,7 +377,7 @@ impl LibraryStore {
     /// Merge the servers' lists again.
     pub(super) fn rebuild(&self, st: &mut State, events: &mut Events) {
         let order: Vec<String> = st.members.iter().map(|m| m.tag.server_id.clone()).collect();
-        let hero = std::mem::take(&mut st.lib.hero);
+        let mut hero = std::mem::take(&mut st.lib.hero);
         st.lib = merge_library(MergeInputs {
             order: &order,
             snapshots: &st.snapshots,
@@ -306,6 +385,17 @@ impl LibraryStore {
             combine_by_kind: st.links.enabled && st.links.combine_libraries_by_type,
             launch_seed: self.0.launch_seed,
         });
+        if st.old_spotlight {
+            renew_spotlight(&mut hero, &st.lib.movies, &st.lib.shows, |server| {
+                st.members.iter().any(|m| {
+                    m.tag.server_id == server
+                        && m.health == Health::Online
+                        && !m.catalogs_pending
+                        && !m.incomplete
+                })
+            });
+            st.old_spotlight = !hero.is_empty();
+        }
         // The spotlight doesn't reshuffle while someone is looking at it.
         if !hero.is_empty() {
             st.lib.hero = hero;
@@ -393,9 +483,12 @@ impl LibraryStore {
         }
     }
 
-    /// Work out again which addresses get which header, and which the app may be sent on to.
+    /// Work out again which addresses get which header, and which the app may be sent on to. An
+    /// address gets one once the server has answered there as itself: Home shows pictures before
+    /// that, and on another network something else may be at a home address.
     pub(super) fn addresses_changed(&self, st: &State) {
         let mut headers = Vec::new();
+        let mut bases = Vec::new();
         let signed_in = |m: &&Member| m.health != Health::NeedsSignIn;
         for m in st.members.iter().filter(signed_in) {
             let addresses = [
@@ -404,8 +497,11 @@ impl LibraryStore {
                 m.remote_url.as_ref(),
             ];
             for address in addresses.into_iter().flatten() {
-                if let Ok(url) = Url::parse(address)
-                    && !headers.iter().any(|(known, _)| known == &url)
+                let Ok(url) = Url::parse(address) else {
+                    continue;
+                };
+                bases.push(url.clone());
+                if st.verified.contains(address) && !headers.iter().any(|(known, _)| known == &url)
                 {
                     let header = JellyfinService::authorization(address, Some(&m.session.token));
                     headers.push((url, header));
@@ -413,7 +509,7 @@ impl LibraryStore {
             }
         }
         if let Some(policy) = &crate::platform().host_policy {
-            policy.set_bases(headers.iter().map(|(url, _)| url.clone()).collect());
+            policy.set_bases(bases);
         }
         *self.0.headers.write().unwrap_or_else(|e| e.into_inner()) = headers;
         self.relink(st);
@@ -426,6 +522,8 @@ impl LibraryStore {
         st.members.clear();
         st.snapshots.clear();
         st.picks.clear();
+        st.unsaved.clear();
+        st.old_spotlight = false;
         st.lib = Default::default();
         st.tabs.clear();
         st.pages.clear();
@@ -453,6 +551,7 @@ impl LibraryStore {
                 if inner.foreground.load(Ordering::Acquire) {
                     let store = LibraryStore(inner);
                     store.check_servers(crate::http::take_network_trouble());
+                    store.save_homes_soon();
                     store.relink(&store.lock());
                 }
             }
@@ -560,14 +659,41 @@ impl LibraryStore {
         });
     }
 
-    /// Wait until `server_id` has answered or been given up on, so a screen restored at launch
+    /// Wait until every server with a copy of `item` has answered or been given up on. Returns
+    /// whether the same profile is still signed in.
+    pub(super) async fn copies_settled(&self, item: &ItemRef) -> bool {
+        let mut servers = vec![item.server_id.clone()];
+        let generation = {
+            let st = self.lock();
+            if let Some(card) = st.find(item) {
+                let copies = federation::item_origins(card);
+                servers.extend(copies.into_iter().map(|o| o.server_id));
+            }
+            st.generation
+        };
+        for server in servers {
+            self.settled(&server).await;
+        }
+        self.lock().generation == generation
+    }
+
+    /// Wait until `server_id` has answered or been given up on, so a screen shown at launch
     /// doesn't fail for being early.
     pub(super) async fn settled(&self, server_id: &str) {
+        self.any_settled(&[server_id.to_owned()]).await;
+    }
+
+    /// Like [`Self::settled`], for a screen that one of `servers` is enough for.
+    pub(super) async fn any_settled(&self, servers: &[String]) {
         let mut changed = self.0.changed.subscribe();
         let connecting = || {
-            self.lock()
-                .member(server_id)
-                .is_some_and(|m| m.health == Health::Connecting)
+            let st = self.lock();
+            let is = |health| {
+                servers
+                    .iter()
+                    .any(|id| st.member(id).is_some_and(|m| m.health == health))
+            };
+            is(Health::Connecting) && !is(Health::Online)
         };
         while connecting() {
             if changed.changed().await.is_err() {
@@ -601,6 +727,7 @@ impl State {
         let videos = |m: &&MediaItem| !youtube.iter().any(|v| v.id == m.id);
         let picks = picks.iter().filter(videos).cloned().collect();
         self.picks.insert(id.to_owned(), picks);
+        self.unsaved.insert(id.to_owned());
     }
 
     /// Drop what a server returned.
@@ -680,26 +807,6 @@ impl Member {
             Health::Connecting | Health::Offline => OFFLINE_GAP,
         };
         self.last_probe.is_none_or(|at| at.elapsed() >= gap)
-    }
-}
-
-fn empty_snapshot(tag: &OriginTag) -> MemberSnapshot {
-    MemberSnapshot {
-        tag: tag.clone(),
-        loaded_url: String::new(),
-        auth_unauthorized: false,
-        is_admin: None,
-        views_err: None,
-        views: vec![],
-        continue_watching: vec![],
-        next_up: vec![],
-        recent: vec![],
-        recent_movies: vec![],
-        recent_shows: vec![],
-        movies: vec![],
-        shows: vec![],
-        youtube: vec![],
-        ping: Err(String::new()),
     }
 }
 

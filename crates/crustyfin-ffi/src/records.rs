@@ -267,6 +267,9 @@ pub struct Home {
     pub rows: Vec<CardRow>,
     /// A server may still add to it.
     pub loading: bool,
+    /// What the next launch starts with, once that is known. Its pictures can be fetched ahead.
+    #[uniffi(default = None)]
+    pub next_launch: Option<Spotlight>,
 }
 
 /// A part of Home that can be turned off or moved.
