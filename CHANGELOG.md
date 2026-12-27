@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Ukrainian interface**: the desktop app's **Settings → Home & Interface → Language** and the Android app's **Settings → Language** now offer **Українська**, and every text in both follows it. Both read one list of 1,195 texts, so the two apps can't drift apart, and a text with no Ukrainian yet shows in English like the other languages. ([#29](https://github.com/denindavis01/CrustyFin/issues/29))
+
 ### Changed
 - **Home is there as soon as the app opens**: CrustyFin keeps Home as it was last time and shows it at once, then brings it up to date when your servers answer. Before, the app showed nothing until then. What you open, play or mark in the meantime waits for the server. When a server can't be reached, its part of Home stays on screen.
 - **Pictures are kept on the computer** (desktop), about 300 MB of them, so they no longer load from the server at every start.
