@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-27
+
 ### Added
 - **Ukrainian interface**: the desktop app's **Settings → Home & Interface → Language** and the Android app's **Settings → Language** now offer **Українська**, and every text in both follows it. Both read one list of 1,195 texts, so the two apps can't drift apart, and a text with no Ukrainian yet shows in English like the other languages. ([#29](https://github.com/denindavis01/CrustyFin/issues/29))
 
