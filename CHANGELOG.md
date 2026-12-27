@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The built-in player draws on the graphics card on Linux** (desktop): on Intel and AMD graphics it now renders video with OpenGL instead of on the processor, and reads each finished picture back at up to 1080p. HDR is tone-mapped instead of clipped, and with **VAAPI** decoding the video stays on the graphics card until then, where before each decoded picture was copied back and converted on the processor. NVIDIA cards, mpv older than 0.36 and drivers that draw OpenGL on the processor keep the software renderer. **Settings → MPV Engine & Hardware → Video renderer** switches between the two, and `CRUSTYFIN_GPU_RENDERER=0` turns the GPU renderer off for one run. If the GPU renderer fails during a video, the video pauses and says so, and videos started after that use the software renderer. mpv 0.40 and 0.41 leak memory with every frame their OpenGL renderer draws; CrustyFin works around it. **Playback & File Info** (`I`) now shows the renderer, the size it draws at, the time each frame takes and how many frames were shown, on every desktop system. ([#19](https://github.com/denindavis01/CrustyFin/issues/19))
+
 ### Fixed
 - **CrustyFin closed when a video was replaced from elsewhere** (desktop): in 1.0.0, sending a title from a phone with **Play on** while a video played in the built-in player closed the app. So did leaving the server with a video open, for example by switching profiles. ([#19](https://github.com/denindavis01/CrustyFin/issues/19))
 

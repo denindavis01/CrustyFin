@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use libloading::{Library, Symbol};
 
+use super::gl_policy::{self, CopyBackSwitch, GlLog, SwitchAction};
 use super::models::SubtitleStyleSettings;
 use super::mpv_runner::libmpv_candidates;
 use super::track_map::{StartTracks, TrackMap};
@@ -37,19 +38,48 @@ const MPV_END_FILE_REASON_ERROR: c_int = 4;
 
 const MPV_RENDER_PARAM_INVALID: c_int = 0;
 const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
+const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
+const MPV_RENDER_PARAM_OPENGL_FBO: c_int = 3;
+const MPV_RENDER_PARAM_FLIP_Y: c_int = 4;
 const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
+const MPV_RENDER_PARAM_DRM_DISPLAY_V2: c_int = 16;
 const MPV_RENDER_PARAM_SW_SIZE: c_int = 17;
 const MPV_RENDER_PARAM_SW_FORMAT: c_int = 18;
 const MPV_RENDER_PARAM_SW_STRIDE: c_int = 19;
 const MPV_RENDER_PARAM_SW_POINTER: c_int = 20;
 const MPV_RENDER_PARAM_D3D11_INIT_PARAMS: c_int = 21;
 const MPV_RENDER_PARAM_D3D11_FBO: c_int = 22;
+/// Client API 2.7 (mpv 0.43) and later only.
+const MPV_RENDER_PARAM_RENDERER: c_int = 23;
 
 const MPV_RENDER_UPDATE_FRAME: u64 = 1 << 0;
 
 #[repr(C)]
 struct MpvD3d11InitParams {
     device: *mut c_void,
+}
+
+#[repr(C)]
+struct MpvOpenglInitParams {
+    get_proc_address: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void>,
+    get_proc_address_ctx: *mut c_void,
+}
+
+#[repr(C)]
+struct MpvOpenglFbo {
+    fbo: c_int,
+    w: c_int,
+    h: c_int,
+    internal_format: c_int,
+}
+
+#[repr(C)]
+struct MpvOpenglDrmParamsV2 {
+    fd: c_int,
+    crtc_id: c_int,
+    connector_id: c_int,
+    atomic_request_ptr: *mut *mut c_void,
+    render_fd: c_int,
 }
 
 #[repr(C)]
@@ -409,6 +439,171 @@ pub struct PlayerStreamStats {
     pub decoder_dropped_frames: Option<i64>,
 }
 
+/// Which renderer draws a session's video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RendererKind {
+    /// mpv's `sw` render API: every frame drawn on the CPU.
+    Software,
+    /// mpv's GPU renderer on Direct3D 11 (Windows).
+    Direct3D11,
+    /// mpv's GPU renderer on OpenGL, read back into memory (Linux).
+    OpenGl,
+}
+
+/// How the session's renderer is doing, for the stats overlay. Kept apart from `stats`, which
+/// each refresh replaces whole.
+#[derive(Debug, Clone, Default)]
+pub struct RendererStats {
+    pub kind: Option<RendererKind>,
+    /// The OpenGL driver's name for the GPU.
+    pub gl_renderer: Option<String>,
+    /// mpv 0.40 and 0.41 leak a GL fence per frame; CrustyFin hands them none.
+    pub fence_workaround: bool,
+    pub output_size: Option<(u32, u32)>,
+    /// Frames mpv rendered.
+    pub frames_rendered: u64,
+    /// Frames handed to the view.
+    pub frames_published: u64,
+    /// Frames replaced by a newer one before the view took them.
+    pub frames_replaced: u64,
+    /// Frames the view took to draw.
+    pub frames_taken: u64,
+    /// Render plus read-back per frame: the average over the last 2 seconds.
+    pub frame_ms_avg: Option<f64>,
+    /// The longest since the overlay was opened.
+    pub frame_ms_max: Option<f64>,
+    /// While the overlay is open, the GPU's render and the read-back apart.
+    pub render_ms_avg: Option<f64>,
+    pub readback_ms_avg: Option<f64>,
+}
+
+/// What the render thread counts, for `RendererStats`.
+#[derive(Default)]
+struct RenderCounters {
+    rendered: AtomicU64,
+    published: AtomicU64,
+    replaced: AtomicU64,
+    taken: AtomicU64,
+    out_w: AtomicU32,
+    out_h: AtomicU32,
+    /// Microseconds; 0 until known.
+    frame_us_avg: AtomicU64,
+    frame_us_max: AtomicU64,
+    render_us_avg: AtomicU64,
+    readback_us_avg: AtomicU64,
+}
+
+impl RenderCounters {
+    fn copy_into(&self, r: &mut RendererStats) {
+        let ms = |a: &AtomicU64| {
+            let us = a.load(Ordering::Relaxed);
+            (us > 0).then(|| us as f64 / 1000.0)
+        };
+        let (w, h) = (self.out_w.load(Ordering::Relaxed), self.out_h.load(Ordering::Relaxed));
+        r.output_size = (w > 0 && h > 0).then_some((w, h));
+        r.frames_rendered = self.rendered.load(Ordering::Relaxed);
+        r.frames_published = self.published.load(Ordering::Relaxed);
+        r.frames_replaced = self.replaced.load(Ordering::Relaxed);
+        r.frames_taken = self.taken.load(Ordering::Relaxed);
+        r.frame_ms_avg = ms(&self.frame_us_avg);
+        r.frame_ms_max = ms(&self.frame_us_max);
+        r.render_ms_avg = ms(&self.render_us_avg);
+        r.readback_ms_avg = ms(&self.readback_us_avg);
+    }
+}
+
+/// Times frames on a render thread: averages over 2-second windows, and the longest frame since
+/// the overlay opened.
+struct FrameTimes {
+    window_start: Instant,
+    sum: Duration,
+    frames: u32,
+    render_sum: Duration,
+    readback_sum: Duration,
+    split_frames: u32,
+    max: Duration,
+    overlay_open: bool,
+}
+
+impl FrameTimes {
+    const WINDOW: Duration = Duration::from_secs(2);
+
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            sum: Duration::ZERO,
+            frames: 0,
+            render_sum: Duration::ZERO,
+            readback_sum: Duration::ZERO,
+            split_frames: 0,
+            max: Duration::ZERO,
+            overlay_open: false,
+        }
+    }
+
+    /// `split`: the render and the read-back apart, measured only while the overlay is open.
+    fn record(
+        &mut self,
+        total: Duration,
+        split: Option<(Duration, Duration)>,
+        overlay_open: bool,
+        counters: &RenderCounters,
+    ) {
+        if overlay_open && !self.overlay_open {
+            self.max = Duration::ZERO;
+        }
+        self.overlay_open = overlay_open;
+        self.max = self.max.max(total);
+        counters
+            .frame_us_max
+            .store(self.max.as_micros() as u64, Ordering::Relaxed);
+        self.sum += total;
+        self.frames += 1;
+        if let Some((render, readback)) = split {
+            self.render_sum += render;
+            self.readback_sum += readback;
+            self.split_frames += 1;
+        }
+        if self.window_start.elapsed() < Self::WINDOW {
+            return;
+        }
+        let avg = |sum: Duration, n: u32| if n > 0 { (sum / n).as_micros() as u64 } else { 0 };
+        counters
+            .frame_us_avg
+            .store(avg(self.sum, self.frames), Ordering::Relaxed);
+        counters
+            .render_us_avg
+            .store(avg(self.render_sum, self.split_frames), Ordering::Relaxed);
+        counters
+            .readback_us_avg
+            .store(avg(self.readback_sum, self.split_frames), Ordering::Relaxed);
+        let max = self.max;
+        *self = Self {
+            max,
+            overlay_open,
+            ..Self::new()
+        };
+    }
+}
+
+/// Hands a rendered frame to the view.
+fn publish_frame(
+    frame: RawVideoFrame,
+    slot: &Mutex<Option<RawVideoFrame>>,
+    seq: &FrameSignal,
+    counters: &RenderCounters,
+) {
+    counters.out_w.store(frame.width, Ordering::Relaxed);
+    counters.out_h.store(frame.height, Ordering::Relaxed);
+    if let Ok(mut slot) = slot.lock()
+        && slot.replace(frame).is_some()
+    {
+        counters.replaced.fetch_add(1, Ordering::Relaxed);
+    }
+    counters.published.fetch_add(1, Ordering::Relaxed);
+    seq.publish();
+}
+
 #[derive(Debug, Clone)]
 pub struct PlayerSnapshot {
     pub item_id: String,
@@ -416,6 +611,9 @@ pub struct PlayerSnapshot {
     pub paused: bool,
     pub buffering: bool,
     pub position_secs: f64,
+    /// The position mpv last reported. Seeks write `position_secs` before mpv has moved; this
+    /// moves only when mpv does. Starts at the resume point.
+    pub confirmed_position_secs: f64,
     pub duration_secs: f64,
     pub cache_duration_secs: f64,
     pub cache_end_secs: f64,
@@ -438,6 +636,7 @@ pub struct PlayerSnapshot {
     pub video_rotate: i64,
     /// Something to tell the viewer once, such as why another sound track plays than the one chosen.
     pub notice: Option<String>,
+    pub renderer: RendererStats,
 }
 
 impl Default for PlayerSnapshot {
@@ -448,6 +647,7 @@ impl Default for PlayerSnapshot {
             paused: false,
             buffering: false,
             position_secs: 0.0,
+            confirmed_position_secs: 0.0,
             duration_secs: 0.0,
             cache_duration_secs: 0.0,
             cache_end_secs: 0.0,
@@ -465,6 +665,7 @@ impl Default for PlayerSnapshot {
             video_aspect: None,
             video_rotate: 0,
             notice: None,
+            renderer: RendererStats::default(),
         }
     }
 }
@@ -568,6 +769,49 @@ pub struct InbuiltPlaybackRequest {
     pub audio_only: bool,
     pub initial_volume: Option<f64>,
     pub initial_muted: bool,
+    /// Draw video with OpenGL on the graphics card where that works (Linux only).
+    pub gpu_renderer: bool,
+}
+
+/// Set once the GPU renderer has failed in this run of the app, so later videos use the software
+/// renderer.
+static GL_RENDERER_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Gives up the GPU renderer: for this session, which pauses and shows why, and for the rest of
+/// this run of the app.
+fn mark_renderer_failed(session: &AtomicBool) {
+    session.store(true, Ordering::SeqCst);
+    GL_RENDERER_FAILED.store(true, Ordering::SeqCst);
+}
+
+/// What the viewer is told when the GPU renderer fails during playback.
+pub fn gpu_renderer_failed_message() -> String {
+    tr("The GPU renderer stopped working. Start the video again to play it with the software renderer.")
+        .to_string()
+}
+
+/// Failures the GL tests cause on purpose. Each has its own switch.
+#[cfg(all(test, target_os = "linux"))]
+mod gl_test_hooks {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    /// Render on Mesa's software EGL device, which needs no graphics card, instead of a render
+    /// node. Skips the check that refuses software rendering.
+    pub static SOFTWARE_DEVICE: AtomicBool = AtomicBool::new(false);
+    /// Fail the test render once the mpv render context exists.
+    pub static FAIL_TEST_RENDER: AtomicBool = AtomicBool::new(false);
+    /// Set when `FAIL_TEST_RENDER` failed a test render.
+    pub static TEST_RENDER_FAILED: AtomicBool = AtomicBool::new(false);
+    /// Fail every frame after this many were shown (0: never).
+    pub static FAIL_AFTER_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+    pub fn reset() {
+        for flag in [&SOFTWARE_DEVICE, &FAIL_TEST_RENDER, &TEST_RENDER_FAILED] {
+            flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        FAIL_AFTER_FRAMES.store(0, std::sync::atomic::Ordering::SeqCst);
+        super::GL_RENDERER_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 enum PlayerCmd {
@@ -662,6 +906,9 @@ pub struct InbuiltMpvPlayer {
     cmd_tx: Sender<PlayerCmd>,
     ctrl_thread: Mutex<Option<JoinHandle<()>>>,
     track_map: TrackMap,
+    /// The GPU renderer failed: the session holds paused at the last position mpv reported.
+    renderer_failed: Arc<AtomicBool>,
+    counters: Arc<RenderCounters>,
 }
 
 pub fn inbuilt_hwdec_option(hwdec: &str) -> String {
@@ -770,6 +1017,7 @@ impl InbuiltMpvPlayer {
             title: req.title.clone(),
             buffering: true,
             position_secs: req.start_seconds.unwrap_or(0) as f64,
+            confirmed_position_secs: req.start_seconds.unwrap_or(0) as f64,
             cache_end_secs: req.start_seconds.unwrap_or(0) as f64,
             aid: req.audio_id.clone().unwrap_or_else(|| "auto".into()),
             sid: req.subtitle_id.clone().unwrap_or_else(|| "no".into()),
@@ -786,20 +1034,29 @@ impl InbuiltMpvPlayer {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let render_signal = Arc::new(RenderSignal::new());
         let mpv_cell = Arc::new(MpvHandleCell(Mutex::new(None)));
+        let renderer_failed = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(RenderCounters::default());
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<PlayerCmd>();
+        let session = SessionShared {
+            snapshot: snapshot.clone(),
+            latest_frame: latest_frame.clone(),
+            frame_seq: frame_seq.clone(),
+            target_w: target_w.clone(),
+            target_h: target_h.clone(),
+            stats_enabled: stats_enabled.clone(),
+            stop_flag: stop_flag.clone(),
+            render_signal: render_signal.clone(),
+            mpv_cell: mpv_cell.clone(),
+            renderer_failed: renderer_failed.clone(),
+            counters: counters.clone(),
+        };
         let snap_t = snapshot.clone();
-        let frame_t = latest_frame.clone();
-        let seq_t = frame_seq.clone();
-        let tw_t = target_w.clone();
-        let th_t = target_h.clone();
-        let st_t = stats_enabled.clone();
         let stop_t = stop_flag.clone();
-        let sig_t = render_signal.clone();
-        let cell_t = mpv_cell.clone();
 
+        // Linux shows thread names of 15 characters.
         let ctrl_thread = thread::Builder::new()
-            .name("crustyfin-inbuilt-mpv".into())
+            .name("cf-mpv-control".into())
             .spawn(move || {
                 // Never wait for dynamic linking, GPU setup or loadfile on the
                 // UI thread. The player already displays buffering and errors
@@ -808,10 +1065,7 @@ impl InbuiltMpvPlayer {
                     if stop_t.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    run_mpv_session(
-                        req, api, snap_t.clone(), frame_t, seq_t, tw_t, th_t, st_t,
-                        stop_t.clone(), sig_t, cell_t, cmd_rx,
-                    )
+                    run_mpv_session(req, api, session, cmd_rx)
                 });
                 if let Err(err) = result {
                     if let Ok(mut snap) = snap_t.lock() {
@@ -836,6 +1090,8 @@ impl InbuiltMpvPlayer {
             cmd_tx,
             ctrl_thread: Mutex::new(Some(ctrl_thread)),
             track_map,
+            renderer_failed,
+            counters,
         })
     }
 
@@ -877,11 +1133,26 @@ impl InbuiltMpvPlayer {
     }
 
     pub fn take_latest_frame(&self) -> Option<RawVideoFrame> {
-        self.latest_frame.lock().ok().and_then(|mut g| g.take())
+        let frame = self.latest_frame.lock().ok().and_then(|mut g| g.take());
+        if frame.is_some() {
+            self.counters.taken.fetch_add(1, Ordering::Relaxed);
+        }
+        frame
     }
 
+    /// Once the GPU renderer has failed, the position is the last one mpv reported: a seek sent
+    /// just before the failure was dropped, and must not reach the server or the resume point.
     pub fn snapshot(&self) -> PlayerSnapshot {
-        self.snapshot.lock().map(|g| g.clone()).unwrap_or_default()
+        self.snapshot
+            .lock()
+            .map(|g| {
+                let mut snap = g.clone();
+                if self.renderer_failed.load(Ordering::Acquire) {
+                    snap.position_secs = snap.confirmed_position_secs;
+                }
+                snap
+            })
+            .unwrap_or_default()
     }
 
     /// Which of the server's tracks its own are.
@@ -912,7 +1183,12 @@ impl InbuiltMpvPlayer {
 
     pub fn seek_absolute(&self, secs: f64) {
         let target = secs.max(0.0);
-        if let Ok(mut s) = self.snapshot.lock() {
+        // Shown at once, unless the session holds after a renderer failure and ignores seeks.
+        // Checked under the lock the hold takes to restore the position, so a seek either lands
+        // before that or sees the flag.
+        if let Ok(mut s) = self.snapshot.lock()
+            && !self.renderer_failed.load(Ordering::Acquire)
+        {
             s.position_secs = target;
         }
         self.send_cmd(PlayerCmd::SeekAbsolute(target));
@@ -1045,7 +1321,7 @@ mod d3d11_backend {
         tex_h: u32,
     }
 
-    // All render_* methods execute exclusively on `crustyfin-inbuilt-mpv-render`.
+    // All render_* methods execute exclusively on `cf-mpv-render`.
     unsafe impl Send for D3d11Renderer {}
 
     impl D3d11Renderer {
@@ -1242,10 +1518,9 @@ enum RenderBackend {
     Sw,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_mpv_session(
-    req: InbuiltPlaybackRequest,
-    api: Arc<LibMpvApi>,
+/// What a session shares between the player, its control thread and its render thread.
+#[derive(Clone)]
+struct SessionShared {
     snapshot: Arc<Mutex<PlayerSnapshot>>,
     latest_frame: Arc<Mutex<Option<RawVideoFrame>>>,
     frame_seq: Arc<FrameSignal>,
@@ -1255,8 +1530,137 @@ fn run_mpv_session(
     stop_flag: Arc<AtomicBool>,
     render_signal: Arc<RenderSignal>,
     mpv_cell: Arc<MpvHandleCell>,
+    renderer_failed: Arc<AtomicBool>,
+    counters: Arc<RenderCounters>,
+}
+
+/// Where a session's video goes.
+enum VideoOut {
+    /// Sound only.
+    None,
+    /// The control thread owns the render context: mpv's software or Direct3D 11 renderer.
+    Owned(*mut MpvRenderContext, RenderBackend),
+    /// The OpenGL render thread owns it, and already runs (Linux).
+    Gl(gl_backend::GlRunning),
+}
+
+/// How starting the OpenGL renderer went.
+enum GlStart {
+    /// It wasn't wanted or can't run here: the software renderer, as before.
+    NotTried,
+    Running(gl_backend::GlRunning),
+    /// Setup failed and was undone: the software renderer on the same core.
+    Failed,
+    /// Setup failed and its render context couldn't be freed: the core can't take another.
+    Abandoned,
+}
+
+/// Waits until mpv has something to render or `stop` is set. False when the render thread should
+/// end.
+fn wait_for_render_signal(sig: &RenderSignal, stop: &AtomicBool) -> bool {
+    let Ok(mut dirty) = sig.lock.lock() else {
+        return false;
+    };
+    while !*dirty && !stop.load(Ordering::Acquire) {
+        match sig.cv.wait_timeout(dirty, Duration::from_millis(80)) {
+            Ok((g, _)) => dirty = g,
+            Err(_) => return false,
+        }
+    }
+    *dirty = false;
+    true
+}
+
+/// How often the stats overlay's numbers refresh while it is open.
+const STATS_REFRESH: Duration = Duration::from_millis(750);
+
+/// Leaves a core whose GPU render context can't be freed to idle for the rest of the process.
+/// Freeing that context without its GL context current is undefined, and destroying a core with a
+/// render context still set aborts. Can't happen by design: nothing makes the context current
+/// again after setup.
+fn abandon_core(api: &Arc<LibMpvApi>, mpv: *mut MpvHandle) {
+    log::error!("Leaving this player's mpv core idle: its GPU render context can't be freed safely");
+    unsafe {
+        if let Ok(stop) = CString::new("stop") {
+            let args = [stop.as_ptr(), ptr::null()];
+            (api.command)(mpv, args.as_ptr());
+        }
+        if let Ok(no) = CString::new("no") {
+            (api.request_log_messages)(mpv, no.as_ptr());
+        }
+    }
+    // The core's thread runs libmpv's code until the process ends: libmpv must stay loaded.
+    std::mem::forget(api.clone());
+}
+
+/// What an `END_FILE` event changes. Once the GPU renderer has failed, the session keeps its error
+/// and stays where it is: neither an error end (from the video chain going) nor the end of the
+/// file replaces them.
+fn apply_end_file(
+    s: &mut PlayerSnapshot,
+    reason: c_int,
+    error: impl FnOnce() -> String,
+    renderer_failed: bool,
+) {
+    s.buffering = false;
+    if renderer_failed {
+        return;
+    }
+    if reason == MPV_END_FILE_REASON_EOF {
+        s.eof_reached = true;
+    } else if reason == MPV_END_FILE_REASON_ERROR {
+        s.error = Some(format!("Playback error: {}", error()));
+    }
+}
+
+/// Pauses the session for good after the GPU renderer failed, back at the last position mpv
+/// reported (a seek may have been dropped), and tells the viewer.
+fn enter_renderer_hold(api: &LibMpvApi, mpv: *mut MpvHandle, snapshot: &Mutex<PlayerSnapshot>) {
+    log::warn!("The GPU renderer failed: holding this video paused");
+    let mut yes: c_int = 1;
+    if let Ok(cname) = CString::new("pause") {
+        unsafe {
+            (api.set_property)(
+                mpv,
+                cname.as_ptr(),
+                MPV_FORMAT_FLAG,
+                (&mut yes as *mut c_int) as *mut c_void,
+            )
+        };
+    }
+    if let Ok(mut s) = snapshot.lock() {
+        s.position_secs = s.confirmed_position_secs;
+        s.error = Some(gpu_renderer_failed_message());
+        s.buffering = false;
+    }
+}
+
+fn refresh_renderer_stats(counters: &RenderCounters, snapshot: &Mutex<PlayerSnapshot>) {
+    if let Ok(mut s) = snapshot.lock() {
+        counters.copy_into(&mut s.renderer);
+    }
+}
+
+fn run_mpv_session(
+    req: InbuiltPlaybackRequest,
+    api: Arc<LibMpvApi>,
+    shared: SessionShared,
     cmd_rx: mpsc::Receiver<PlayerCmd>,
 ) -> Result<()> {
+    let gl_shared = shared.clone();
+    let SessionShared {
+        snapshot,
+        latest_frame,
+        frame_seq,
+        target_w,
+        target_h,
+        stats_enabled,
+        stop_flag,
+        render_signal,
+        mpv_cell,
+        renderer_failed,
+        counters,
+    } = shared;
     let mut req = req;
     let mut added_audio = settle_audio_file(&mut req, &snapshot);
     if stop_flag.load(Ordering::Acquire) {
@@ -1266,8 +1670,11 @@ fn run_mpv_session(
     if mpv.is_null() {
         bail!("mpv_create returned null");
     }
+    let resolved_hwdec = crate::platform::hwdec::detect().resolve_hwdec(&req.hwdec);
+    // Set when the core must never be destroyed (see `abandon_core`).
+    let mut abandoned = false;
 
-    let setup_res = (|| -> Result<(*mut MpvRenderContext, RenderBackend)> {
+    let setup_res = (|| -> Result<VideoOut> {
         unsafe {
             #[cfg(target_os = "windows")]
             let d3d11_dev = if req.audio_only {
@@ -1283,21 +1690,22 @@ fn run_mpv_session(
                 api.set_opt(mpv, "vo", "null")?;
                 api.set_opt(mpv, "keep-open", "no")?;
             } else {
-                let resolved_hwdec = crate::platform::hwdec::detect().resolve_hwdec(&req.hwdec);
                 api.set_opt(mpv, "vo", "libmpv")?;
                 if d3d11_dev.is_some() {
                     #[cfg(target_os = "windows")]
                     api.set_opt(mpv, "hwdec", &inbuilt_hwdec_option_for_d3d11(resolved_hwdec))?;
                     let _ = api.set_opt(mpv, "fbo-format", "rgba16f");
                 } else {
+                    // Also where the OpenGL renderer starts from: it changes only what it needs
+                    // once it runs, so a session it gives up on is like any software session.
                     use_software_renderer_options(&api, mpv, resolved_hwdec)?;
                 }
                 for (name, val) in SCALER_OPTIONS {
                     let _ = api.set_opt(mpv, name, val);
                 }
-                // HDR tone mapping and BT.2020 -> BT.709 gamut mapping. Only mpv's GPU renderer
-                // (the Direct3D 11 path) uses these. The software renderer converts HDR to SDR
-                // without tone mapping, so highlights clip (#19).
+                // HDR tone mapping and BT.2020 -> BT.709 gamut mapping. Only mpv's GPU renderers
+                // (Direct3D 11, and OpenGL on Linux) use these. The software renderer converts HDR
+                // to SDR without tone mapping, so highlights clip (#19).
                 let _ = api.set_opt(mpv, "tone-mapping", "auto");
                 let _ = api.set_opt(mpv, "gamut-mapping-mode", "auto");
                 let _ = api.set_opt(mpv, "hdr-compute-peak", "yes");
@@ -1407,7 +1815,22 @@ fn run_mpv_session(
             api.observe(mpv, 16, "sub-visibility", MPV_FORMAT_FLAG);
 
             if req.audio_only {
-                return Ok((ptr::null_mut(), RenderBackend::Sw));
+                return Ok(VideoOut::None);
+            }
+
+            match gl_backend::start(&api, mpv, &req, resolved_hwdec, &gl_shared) {
+                GlStart::Running(gl) => return Ok(VideoOut::Gl(gl)),
+                GlStart::Abandoned => {
+                    abandoned = true;
+                    mark_renderer_failed(&renderer_failed);
+                    bail!(gpu_renderer_failed_message());
+                }
+                GlStart::Failed => {
+                    if let Err(e) = use_software_renderer_options(&api, mpv, resolved_hwdec) {
+                        log::warn!("Couldn't set up decoding for the software renderer: {e:#}");
+                    }
+                }
+                GlStart::NotTried => {}
             }
 
             #[cfg(target_os = "windows")]
@@ -1437,7 +1860,8 @@ fn run_mpv_session(
                     params.as_mut_ptr(),
                 );
                 if rc_r >= 0 && !render_ctx.is_null() {
-                    return Ok((render_ctx, RenderBackend::D3d11(d3d11)));
+                    log::info!("Video renderer: Direct3D 11");
+                    return Ok(VideoOut::Owned(render_ctx, RenderBackend::D3d11(d3d11)));
                 }
                 // Fall back to the software renderer, which needs each decoded frame copied back
                 // from the GPU: the decoder was set up for this renderer instead.
@@ -1445,7 +1869,6 @@ fn run_mpv_session(
                     "mpv's Direct3D 11 renderer failed ({}); using the software renderer",
                     api.err_msg(rc_r)
                 );
-                let resolved_hwdec = crate::platform::hwdec::detect().resolve_hwdec(&req.hwdec);
                 if let Err(e) = use_software_renderer_options(&api, mpv, resolved_hwdec) {
                     log::warn!("Couldn't set up decoding for the software renderer: {e:#}");
                 }
@@ -1471,23 +1894,52 @@ fn run_mpv_session(
             if rc_r < 0 || render_ctx.is_null() {
                 bail!("mpv_render_context_create failed: {}", api.err_msg(rc_r));
             }
-            Ok((render_ctx, RenderBackend::Sw))
+            log::info!("Video renderer: software");
+            Ok(VideoOut::Owned(render_ctx, RenderBackend::Sw))
         }
     })();
 
-    let (render_ctx, mut backend) = match setup_res {
-        Ok(pair) => pair,
+    let video = match setup_res {
+        Ok(video) => video,
         Err(e) => {
-            unsafe { (api.terminate_destroy)(mpv) };
+            if abandoned {
+                abandon_core(&api, mpv);
+            } else {
+                unsafe { (api.terminate_destroy)(mpv) };
+            }
             return Err(e);
         }
     };
+    let mut gl: Option<gl_backend::GlRunning> = None;
+    let (render_ctx, mut backend) = match video {
+        VideoOut::None => (ptr::null_mut(), RenderBackend::Sw),
+        VideoOut::Owned(ctx, backend) => (ctx, backend),
+        VideoOut::Gl(running) => {
+            gl = Some(running);
+            (ptr::null_mut(), RenderBackend::Sw)
+        }
+    };
+    let kind = if gl.is_some() {
+        Some(RendererKind::OpenGl)
+    } else if render_ctx.is_null() {
+        None
+    } else {
+        match backend {
+            #[cfg(target_os = "windows")]
+            RenderBackend::D3d11(_) => Some(RendererKind::Direct3D11),
+            RenderBackend::Sw => Some(RendererKind::Software),
+        }
+    };
+    if let Ok(mut s) = snapshot.lock() {
+        s.renderer.kind = kind;
+    }
 
     if let Ok(mut guard) = mpv_cell.0.lock() {
         *guard = Some((SendMpvHandle(mpv), api.clone()));
     }
 
-    // Store callback pointer using Arc::into_raw when a video render context exists.
+    // Store callback pointer using Arc::into_raw when a video render context exists. The GL
+    // render thread registers its own.
     let cb_ptr: Option<*mut c_void> = if !render_ctx.is_null() {
         let p = Arc::into_raw(render_signal.clone()) as *mut c_void;
         unsafe {
@@ -1498,7 +1950,7 @@ fn run_mpv_session(
         None
     };
 
-    let cleanup_early = |api: &LibMpvApi| {
+    let cleanup_early = |api: &Arc<LibMpvApi>, gl: Option<gl_backend::GlRunning>| {
         if let Ok(mut guard) = mpv_cell.0.lock() {
             *guard = None;
         }
@@ -1508,13 +1960,16 @@ fn run_mpv_session(
                 (api.render_context_free)(render_ctx);
                 drop(Arc::from_raw(cb as *const RenderSignal));
             }
-            (api.terminate_destroy)(mpv);
+            match gl.map(|gl| gl.stop(&stop_flag, &render_signal)) {
+                Some(stopped) => stopped.finish(api, mpv),
+                None => (api.terminate_destroy)(mpv),
+            }
         }
     };
 
     // The user may have closed the player while the renderer was starting.
     if stop_flag.load(Ordering::Acquire) {
-        cleanup_early(&api);
+        cleanup_early(&api, gl.take());
         return Ok(());
     }
 
@@ -1524,12 +1979,12 @@ fn run_mpv_session(
             let args = [cmd.as_ptr(), url.as_ptr(), ptr::null()];
             let rc = unsafe { (api.command)(mpv, args.as_ptr()) };
             if rc < 0 {
-                cleanup_early(&api);
+                cleanup_early(&api, gl.take());
                 bail!(crate::i18n::trf("Failed loading media stream: {}", &[&api.err_msg(rc)]));
             }
         }
         _ => {
-            cleanup_early(&api);
+            cleanup_early(&api, gl.take());
             bail!("Stream URL contains invalid NUL byte");
         }
     }
@@ -1543,11 +1998,13 @@ fn run_mpv_session(
         let th_r = target_h;
         let stop_r = stop_flag.clone();
         let sig_r = render_signal.clone();
+        let stats_r = stats_enabled.clone();
+        let counters_r = counters.clone();
         let send_ctx = SendRenderCtx(render_ctx);
 
         Some(
             thread::Builder::new()
-                .name("crustyfin-inbuilt-mpv-render".into())
+                .name("cf-mpv-render".into())
                 .spawn(move || {
             let ctx = send_ctx;
             let ctx = ctx.0;
@@ -1555,18 +2012,10 @@ fn run_mpv_session(
             let mut last_rendered_size: (u32, u32) = (0, 0);
             let mut has_rendered_any_frame = false;
             let mut sw_scratch: Vec<u8> = Vec::new();
+            let mut times = FrameTimes::new();
             loop {
-                {
-                    let Ok(mut dirty) = sig_r.lock.lock() else {
-                        break;
-                    };
-                    while !*dirty && !stop_r.load(Ordering::Acquire) {
-                        match sig_r.cv.wait_timeout(dirty, Duration::from_millis(80)) {
-                            Ok((g, _)) => dirty = g,
-                            Err(_) => return,
-                        }
-                    }
-                    *dirty = false;
+                if !wait_for_render_signal(&sig_r, &stop_r) {
+                    break;
                 }
                 if stop_r.load(Ordering::Acquire) {
                     break;
@@ -1586,6 +2035,7 @@ fn run_mpv_session(
                     continue;
                 }
 
+                let started = Instant::now();
                 let rendered = match &mut backend {
                     #[cfg(target_os = "windows")]
                     RenderBackend::D3d11(d3d11) => d3d11.render_frame(&api_r, ctx, w, h),
@@ -1656,10 +2106,14 @@ fn run_mpv_session(
                 if let Some(frame) = rendered {
                     last_rendered_size = (w, h);
                     has_rendered_any_frame = true;
-                    if let Ok(mut slot) = frame_r.lock() {
-                        *slot = Some(frame);
-                    }
-                    seq_r.publish();
+                    counters_r.rendered.fetch_add(1, Ordering::Relaxed);
+                    times.record(
+                        started.elapsed(),
+                        None,
+                        stats_r.load(Ordering::Relaxed),
+                        &counters_r,
+                    );
+                    publish_frame(frame, &frame_r, &seq_r, &counters_r);
                 }
             }
         }),
@@ -1669,11 +2123,33 @@ fn run_mpv_session(
     };
 
     // Control + event loop on mpv core handle
-    let mut stats_poll_counter: u32 = 0;
+    let mut next_stats = Instant::now();
     // Keeps the screen awake while this session plays; released when the loop ends.
     let mut wake_lock = WakeLockGuard::new();
     let mut external_subs_added = false;
+    // Only the GL renderer watches mpv's log for frames it fails to show.
+    let mut switch = gl.as_ref().map(|gl| CopyBackSwitch::new(gl.zero_copy()));
+    let mut held = false;
     while !stop_flag.load(Ordering::Acquire) {
+        // A failed GPU renderer (from either thread) holds the session before anything else.
+        if !held && renderer_failed.load(Ordering::Acquire) {
+            held = true;
+            if let Some(switch) = switch.as_mut() {
+                switch.give_up();
+            }
+            enter_renderer_hold(&api, mpv, &snapshot);
+        }
+        if let Some(sw) = switch.as_mut()
+            && sw.waiting_for_decoder()
+        {
+            let current = unsafe { api.get_prop_str(mpv, "hwdec-current") };
+            if sw.on_decoder(current.as_deref(), Instant::now()) == SwitchAction::Fatal {
+                log::error!("mpv named no decoder within 5 s of switching to copy-back");
+                mark_renderer_failed(&renderer_failed);
+                render_signal.signal();
+                continue;
+            }
+        }
         if let Ok(s) = snapshot.lock() {
             wake_lock.set(wake_mode_for(
                 s.file_loaded,
@@ -1689,6 +2165,14 @@ fn run_mpv_session(
                     stop_flag.store(true, Ordering::SeqCst);
                     break;
                 }
+                // Held after a renderer failure: nothing may unpause or move it. (A forward frame
+                // step unpauses while a video chain exists.)
+                PlayerCmd::TogglePause
+                | PlayerCmd::SetPaused(false)
+                | PlayerCmd::FrameStep(_)
+                | PlayerCmd::SeekAbsolute(_)
+                | PlayerCmd::SeekRelative(_)
+                    if renderer_failed.load(Ordering::Acquire) => {}
                 PlayerCmd::TogglePause => {
                     let cur = unsafe { api.get_prop_flag(mpv, "pause") }.unwrap_or(false);
                     let mut next: c_int = if cur { 0 } else { 1 };
@@ -1822,6 +2306,7 @@ fn run_mpv_session(
                 }
                 PlayerCmd::RefreshStats => {
                     refresh_stream_stats(&api, mpv, &snapshot);
+                    refresh_renderer_stats(&counters, &snapshot);
                 }
             }
         }
@@ -1831,11 +2316,14 @@ fn run_mpv_session(
         }
 
         let ev_ptr = unsafe { (api.wait_event)(mpv, 0.25) };
+        // On a clock: a steady stream of events (time-pos alone changes every frame) would
+        // otherwise hold back a refresh that waits for a quiet moment.
+        if stats_enabled.load(Ordering::Acquire) && Instant::now() >= next_stats {
+            refresh_stream_stats(&api, mpv, &snapshot);
+            refresh_renderer_stats(&counters, &snapshot);
+            next_stats = Instant::now() + STATS_REFRESH;
+        }
         if ev_ptr.is_null() {
-            stats_poll_counter = stats_poll_counter.wrapping_add(1);
-            if stats_enabled.load(Ordering::Acquire) && stats_poll_counter.is_multiple_of(3) {
-                refresh_stream_stats(&api, mpv, &snapshot);
-            }
             continue;
         }
         let ev = unsafe { &*ev_ptr };
@@ -1848,15 +2336,59 @@ fn run_mpv_session(
                         if is_spdif_pcm_fallback_log(&txt) {
                             recover_pcm_audio_after_spdif_fallback(&api, mpv);
                         }
+                        if let Some(sw) = switch.as_mut() {
+                            let prefix = if lm.prefix.is_null() {
+                                Default::default()
+                            } else {
+                                unsafe { CStr::from_ptr(lm.prefix) }.to_string_lossy()
+                            };
+                            // Never logged as it is: it can hold the stream's URL.
+                            match gl_policy::classify_gl_log(&prefix, lm.log_level, &txt) {
+                                GlLog::Overflow => {
+                                    log::warn!("libmpv dropped log messages the GPU renderer watches")
+                                }
+                                kind => match sw.on_log(kind, Instant::now()) {
+                                    SwitchAction::Nothing => {}
+                                    SwitchAction::UseCopyBack => {
+                                        let set = match (CString::new("hwdec"), CString::new("vaapi-copy")) {
+                                            (Ok(cp), Ok(cv)) => {
+                                                let rc = unsafe {
+                                                    (api.set_property_string)(mpv, cp.as_ptr(), cv.as_ptr())
+                                                };
+                                                rc >= 0
+                                            }
+                                            _ => false,
+                                        };
+                                        if set {
+                                            log::warn!(
+                                                "The GPU renderer couldn't show VAAPI frames directly: copying them back from now on"
+                                            );
+                                        } else {
+                                            log::error!("Couldn't switch the GPU renderer to copy-back decoding");
+                                            sw.give_up();
+                                            mark_renderer_failed(&renderer_failed);
+                                            render_signal.signal();
+                                        }
+                                    }
+                                    SwitchAction::Fatal => {
+                                        log::error!(
+                                            "The GPU renderer can't show this video ({})",
+                                            if kind == GlLog::ShaderFailure {
+                                                "a shader failed"
+                                            } else {
+                                                "frames still fail after copy-back"
+                                            }
+                                        );
+                                        mark_renderer_failed(&renderer_failed);
+                                        render_signal.signal();
+                                    }
+                                },
+                            }
+                        }
                     }
                 }
             }
-            MPV_EVENT_NONE => {
-                stats_poll_counter = stats_poll_counter.wrapping_add(1);
-                if stats_enabled.load(Ordering::Acquire) && stats_poll_counter.is_multiple_of(3) {
-                    refresh_stream_stats(&api, mpv, &snapshot);
-                }
-            }
+            MPV_EVENT_NONE => {}
             MPV_EVENT_SHUTDOWN => {
                 stop_flag.store(true, Ordering::SeqCst);
                 break;
@@ -1879,16 +2411,9 @@ fn run_mpv_session(
             MPV_EVENT_END_FILE => {
                 if !ev.data.is_null() {
                     let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
+                    let failed = renderer_failed.load(Ordering::Acquire);
                     if let Ok(mut s) = snapshot.lock() {
-                        s.buffering = false;
-                        if end.reason == MPV_END_FILE_REASON_EOF {
-                            s.eof_reached = true;
-                        } else if end.reason == MPV_END_FILE_REASON_ERROR {
-                            s.error = Some(format!(
-                                "Playback error: {}",
-                                api.err_msg(end.error)
-                            ));
-                        }
+                        apply_end_file(&mut s, end.reason, || api.err_msg(end.error), failed);
                     }
                 }
             }
@@ -1906,6 +2431,7 @@ fn run_mpv_session(
                         if val.is_finite()
                             && let Ok(mut s) = snapshot.lock() {
                                 s.position_secs = val.max(0.0);
+                                s.confirmed_position_secs = s.position_secs;
                             }
                     }
                     2 if prop.format == MPV_FORMAT_DOUBLE => {
@@ -1934,7 +2460,10 @@ fn run_mpv_session(
                             s.muted = val;
                         }
                     }
-                    6 if prop.format == MPV_FORMAT_FLAG => {
+                    // Held after a renderer failure: never buffering again.
+                    6 if prop.format == MPV_FORMAT_FLAG
+                        && !renderer_failed.load(Ordering::Acquire) =>
+                    {
                         let val = unsafe { *(prop.data as *const c_int) } != 0;
                         if let Ok(mut s) = snapshot.lock() {
                             s.buffering = val;
@@ -1990,7 +2519,11 @@ fn run_mpv_session(
                                 s.cache_end_secs = val.max(s.position_secs);
                             }
                     }
-                    13 if prop.format == MPV_FORMAT_FLAG => {
+                    // Held after a renderer failure: the end of the file would close the player
+                    // or start the next episode over the error.
+                    13 if prop.format == MPV_FORMAT_FLAG
+                        && !renderer_failed.load(Ordering::Acquire) =>
+                    {
                         let val = unsafe { *(prop.data as *const c_int) } != 0;
                         if val
                             && let Ok(mut s) = snapshot.lock()
@@ -2044,17 +2577,689 @@ fn run_mpv_session(
     if let Some(Ok(jh)) = render_thread {
         let _ = jh.join();
     }
+    // The GL render thread frees its own render context on the way out.
+    let gl_stopped = gl.take().map(|gl| gl.stop(&stop_flag, &render_signal));
     // 3. Free render context BEFORE mpv core destroy, then reclaim callback Arc cleanly.
     unsafe {
         if !render_ctx.is_null() {
             (api.render_context_free)(render_ctx);
         }
-        (api.terminate_destroy)(mpv);
+        match gl_stopped {
+            Some(stopped) => stopped.finish(&api, mpv),
+            None => (api.terminate_destroy)(mpv),
+        }
         if let Some(cb) = cb_ptr {
             drop(Arc::from_raw(cb as *const RenderSignal));
         }
     }
     Ok(())
+}
+
+/// The OpenGL renderer exists only on Linux.
+#[cfg(not(target_os = "linux"))]
+mod gl_backend {
+    use super::*;
+
+    /// Never made off Linux.
+    pub(super) enum GlRunning {}
+
+    pub(super) enum GlStopped {}
+
+    impl GlRunning {
+        pub(super) fn zero_copy(&self) -> bool {
+            match *self {}
+        }
+
+        pub(super) fn stop(self, _stop_flag: &AtomicBool, _sig: &RenderSignal) -> GlStopped {
+            match self {}
+        }
+    }
+
+    impl GlStopped {
+        pub(super) unsafe fn finish(self, _api: &Arc<LibMpvApi>, _mpv: *mut MpvHandle) {
+            match self {}
+        }
+    }
+
+    pub(super) unsafe fn start(
+        _api: &Arc<LibMpvApi>,
+        _mpv: *mut MpvHandle,
+        _req: &InbuiltPlaybackRequest,
+        _resolved_hwdec: &str,
+        _shared: &SessionShared,
+    ) -> GlStart {
+        GlStart::NotTried
+    }
+}
+
+/// mpv's OpenGL render API on a graphics card's render node, read back for GPUI (#19). The render
+/// thread owns the EGL context, the GL objects, the mpv render context and its update callback;
+/// the control thread waits for it to set up before loading the file.
+#[cfg(target_os = "linux")]
+mod gl_backend {
+    use std::mem::ManuallyDrop;
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::backend::gl_offscreen::{GlErrors, GlOffscreen, GlTarget, TARGET_INTERNAL_FORMAT};
+    use crate::backend::gl_policy::{FrameResult, GlScalers, RenderFailures};
+
+    /// The OpenGL renderer, set up and running.
+    pub(super) struct GlRunning {
+        thread: JoinHandle<()>,
+        /// The render node mpv's VAAPI decoder uses until the core is destroyed.
+        node_fd: Option<OwnedFd>,
+        abandoned: Arc<AtomicBool>,
+        zero_copy: bool,
+    }
+
+    /// The render thread has ended; the core is still to be destroyed.
+    pub(super) struct GlStopped {
+        node_fd: Option<OwnedFd>,
+        abandoned: bool,
+    }
+
+    impl GlRunning {
+        /// Whether mpv shows VAAPI frames without copying them back.
+        pub(super) fn zero_copy(&self) -> bool {
+            self.zero_copy
+        }
+
+        /// Ends the render thread, which frees its render context on the way out. Call with
+        /// `mpv_cell` cleared.
+        pub(super) fn stop(self, stop_flag: &AtomicBool, sig: &RenderSignal) -> GlStopped {
+            stop_flag.store(true, Ordering::SeqCst);
+            sig.signal();
+            if self.thread.join().is_err() {
+                log::error!("The GPU render thread panicked");
+            }
+            GlStopped {
+                node_fd: self.node_fd,
+                abandoned: self.abandoned.load(Ordering::SeqCst),
+            }
+        }
+    }
+
+    impl GlStopped {
+        /// Destroys the core, then closes the render node. Leaves both if the render context
+        /// couldn't be freed.
+        pub(super) unsafe fn finish(self, api: &Arc<LibMpvApi>, mpv: *mut MpvHandle) {
+            if self.abandoned {
+                abandon_core(api, mpv);
+                std::mem::forget(self.node_fd);
+            } else {
+                unsafe { (api.terminate_destroy)(mpv) };
+                drop(self.node_fd);
+            }
+        }
+    }
+
+    enum TargetSpec {
+        Node(PathBuf, RawFd),
+        #[cfg(test)]
+        Software,
+    }
+
+    struct GlThreadArgs {
+        api: Arc<LibMpvApi>,
+        mpv: SendMpvHandle,
+        target: TargetSpec,
+        fence_stub: bool,
+        renderer_param: bool,
+        shared: SessionShared,
+        abandoned: Arc<AtomicBool>,
+    }
+
+    struct GlInfo {
+        renderer: String,
+    }
+
+    fn env(name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+
+    /// Tries the OpenGL renderer: after `mpv_initialize`, before `loadfile`. Sets only
+    /// `gpu-hwdec-interop` before it knows the renderer runs, so a session it gives up on is set
+    /// up like any software session.
+    pub(super) unsafe fn start(
+        api: &Arc<LibMpvApi>,
+        mpv: *mut MpvHandle,
+        req: &InbuiltPlaybackRequest,
+        resolved_hwdec: &str,
+        shared: &SessionShared,
+    ) -> GlStart {
+        let version = unsafe { (api.client_api_version)() } as u64;
+        let not_tried = |why: &str| {
+            log::info!("Not using the GPU renderer: {why}");
+            GlStart::NotTried
+        };
+        if !req.gpu_renderer {
+            return not_tried("the GPU renderer is off in Settings");
+        }
+        if gl_policy::env_says_off(env("CRUSTYFIN_GPU_RENDERER").as_deref()) {
+            return not_tried("CRUSTYFIN_GPU_RENDERER turns the GPU renderer off");
+        }
+        if !gl_policy::gl_supported_by(version) {
+            return not_tried("the GPU renderer needs mpv 0.36 or newer");
+        }
+        if GL_RENDERER_FAILED.load(Ordering::Acquire) {
+            return not_tried("the GPU renderer failed earlier");
+        }
+        #[cfg(test)]
+        let test_target = gl_test_hooks::SOFTWARE_DEVICE.load(Ordering::SeqCst).then(|| {
+            (
+                TargetSpec::Software,
+                None::<OwnedFd>,
+                "Mesa's software device".to_string(),
+            )
+        });
+        #[cfg(not(test))]
+        let test_target: Option<(TargetSpec, Option<OwnedFd>, String)> = None;
+        let (target, node_fd, node_name) = match test_target {
+            Some(target) => target,
+            None => match crate::platform::hwdec::gl_render_node() {
+                Some((path, fd)) => {
+                    let name = path.display().to_string();
+                    (TargetSpec::Node(path, fd.as_raw_fd()), Some(fd), name)
+                }
+                None => return not_tried("no Intel or AMD render node to use"),
+            },
+        };
+        let node_path = match &target {
+            TargetSpec::Node(path, _) => Some(path.clone()),
+            #[cfg(test)]
+            TargetSpec::Software => None,
+        };
+
+        // Before the render context exists: mpv loads interops when it is created, and a named
+        // one stops it from loading any other. Left at `auto`, it would load CUDA's too, which
+        // wakes an NVIDIA card.
+        let decoding = gl_policy::gl_decoding(resolved_hwdec);
+        let interop = unsafe { set_interop(api, mpv, decoding.interop) };
+        let fence_stub = gl_policy::leaks_gl_fences(version)
+            && !gl_policy::env_says_off(env("CRUSTYFIN_GL_FENCE_STUB").as_deref());
+
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let args = GlThreadArgs {
+            api: api.clone(),
+            mpv: SendMpvHandle(mpv),
+            target,
+            fence_stub,
+            renderer_param: gl_policy::takes_renderer_param(version),
+            shared: shared.clone(),
+            abandoned: abandoned.clone(),
+        };
+        let thread = match thread::Builder::new()
+            .name("cf-mpv-render".into())
+            .spawn(move || run(args, result_tx))
+        {
+            Ok(thread) => thread,
+            Err(e) => {
+                log::warn!("The GPU renderer didn't start ({e}): using the software renderer");
+                return GlStart::Failed;
+            }
+        };
+        // No timeout: mpv allows one render context per core, and the render thread might still
+        // make one after a timeout, so nothing could safely take over. A driver that hangs here
+        // holds this thread, and closing the player waits for it. Accepted.
+        let reason = match result_rx.recv() {
+            Ok(Ok(info)) => {
+                unsafe { set_gl_options(api, mpv, &decoding, node_path.as_deref(), fence_stub) };
+                // Errors only, unless passthrough already asked for more: asking again would
+                // replace its level and drop what is buffered.
+                if !req.audio_passthrough
+                    && let Ok(level) = CString::new("error")
+                {
+                    unsafe { (api.request_log_messages)(mpv, level.as_ptr()) };
+                }
+                log::info!("Video renderer: OpenGL on {node_name} ({})", info.renderer);
+                if fence_stub {
+                    log::info!("mpv 0.40/0.41 fence workaround on");
+                }
+                if let Ok(mut s) = shared.snapshot.lock() {
+                    s.renderer.gl_renderer = Some(info.renderer);
+                    s.renderer.fence_workaround = fence_stub;
+                }
+                return GlStart::Running(GlRunning {
+                    thread,
+                    node_fd,
+                    abandoned,
+                    zero_copy: interop == Some("vaapi"),
+                });
+            }
+            Ok(Err(reason)) => reason,
+            Err(_) => "its thread ended during setup".to_string(),
+        };
+        if thread.join().is_err() {
+            log::error!("The GPU render thread panicked during setup");
+        }
+        if abandoned.load(Ordering::SeqCst) {
+            // The core keeps using the render node until the process ends.
+            std::mem::forget(node_fd);
+            return GlStart::Abandoned;
+        }
+        log::warn!("The GPU renderer didn't start ({reason}): using the software renderer");
+        // Nothing uses the node now: no file is loaded, and freeing the render context let go
+        // of its VAAPI display.
+        drop(node_fd);
+        GlStart::Failed
+    }
+
+    /// `gpu-hwdec-interop`, or `no` if mpv was built without the one asked for. Returns what was
+    /// set.
+    unsafe fn set_interop(
+        api: &LibMpvApi,
+        mpv: *mut MpvHandle,
+        wanted: &'static str,
+    ) -> Option<&'static str> {
+        for value in [wanted, "no"] {
+            match unsafe { api.set_opt(mpv, "gpu-hwdec-interop", value) } {
+                Ok(()) => return Some(value),
+                Err(e) => log::warn!("mpv refused gpu-hwdec-interop={value}: {e:#}"),
+            }
+            if value == "no" {
+                break;
+            }
+        }
+        None
+    }
+
+    /// The GL renderer's options, set once it runs: decoding, scalers and tone mapping.
+    unsafe fn set_gl_options(
+        api: &LibMpvApi,
+        mpv: *mut MpvHandle,
+        decoding: &gl_policy::GlDecoding,
+        node: Option<&std::path::Path>,
+        fence_stub: bool,
+    ) {
+        unsafe {
+            if let Err(e) = api.set_opt(mpv, "hwdec", &decoding.hwdec) {
+                log::warn!("mpv refused hwdec={}: {e:#}", decoding.hwdec);
+            }
+            // Copy-back decodes on the GPU that renders.
+            if let Some(node) = node {
+                let _ = api.set_opt(mpv, "vaapi-device", &node.display().to_string());
+            }
+            match GlScalers::from_env(env("CRUSTYFIN_GL_SCALERS").as_deref()) {
+                GlScalers::Light => {
+                    for (name, val) in gl_policy::GL_LIGHT_SCALERS {
+                        let _ = api.set_opt(mpv, name, val);
+                    }
+                }
+                GlScalers::Mpv => {
+                    log::info!("CRUSTYFIN_GL_SCALERS=mpv: mpv's own scalers");
+                    for (name, _) in gl_policy::GL_LIGHT_SCALERS {
+                        if let Some(default) =
+                            api.get_prop_str(mpv, &format!("option-info/{name}/default-value"))
+                        {
+                            let _ = api.set_opt(mpv, name, &default);
+                        }
+                    }
+                }
+            }
+            let _ = api.set_opt(mpv, "tone-mapping", "bt.2390");
+            let _ = api.set_opt(mpv, "hdr-compute-peak", "no");
+            if fence_stub {
+                // A guard: direct rendering's buffers are fenced, and fences are stubbed out.
+                // mpv uses it only with MPV_RENDER_PARAM_ADVANCED_CONTROL, which is never passed.
+                let _ = api.set_opt(mpv, "vd-lavc-dr", "no");
+            }
+        }
+    }
+
+    /// The render thread's EGL context and mpv render context, freed in order on drop (also
+    /// when unwinding).
+    struct GlSession {
+        api: Arc<LibMpvApi>,
+        gl: ManuallyDrop<GlOffscreen>,
+        render_ctx: *mut MpvRenderContext,
+        /// The `Arc<RenderSignal>` mpv's update callback holds.
+        callback: *mut c_void,
+        abandoned: Arc<AtomicBool>,
+    }
+
+    impl Drop for GlSession {
+        fn drop(&mut self) {
+            // Current from setup on; a lost context stays current too.
+            let current = self.gl.is_current() || self.gl.make_current();
+            if !current && !self.render_ctx.is_null() {
+                // Freeing would be undefined, and the core can't be destroyed with it set.
+                // Leaks the callback's Arc, the render context and the EGL context, so a late
+                // callback still finds valid memory.
+                log::error!("The GPU renderer's context can't be made current to free it");
+                self.abandoned.store(true, Ordering::SeqCst);
+                return;
+            }
+            unsafe {
+                if !self.render_ctx.is_null() {
+                    // Takes the lock mpv's update() runs under: no callback runs after this.
+                    (self.api.render_context_set_update_callback)(
+                        self.render_ctx,
+                        None,
+                        ptr::null_mut(),
+                    );
+                    if !self.callback.is_null() {
+                        drop(Arc::from_raw(self.callback as *const RenderSignal));
+                    }
+                    (self.api.render_context_free)(self.render_ctx);
+                }
+                // Deletes the target and destroys the context, current or not.
+                ManuallyDrop::drop(&mut self.gl);
+            }
+        }
+    }
+
+    /// Created once setup succeeded, and dropped before the `GlSession`: if the render thread
+    /// ends while the video plays (a panic), the control thread hears of it first.
+    struct RenderExit<'a> {
+        args: &'a GlThreadArgs,
+    }
+
+    impl Drop for RenderExit<'_> {
+        fn drop(&mut self) {
+            if !self.args.shared.stop_flag.load(Ordering::Acquire) {
+                log::error!("The GPU render thread ended while the video played");
+                mark_renderer_failed(&self.args.shared.renderer_failed);
+                unsafe { (self.args.api.wakeup)(self.args.mpv.0) };
+            }
+        }
+    }
+
+    fn run(args: GlThreadArgs, result_tx: mpsc::SyncSender<Result<GlInfo, String>>) {
+        let (mut session, info) = match setup(&args) {
+            Ok(ready) => ready,
+            Err(e) => {
+                let _ = result_tx.send(Err(format!("{e:#}")));
+                return;
+            }
+        };
+        if result_tx.send(Ok(info)).is_err() {
+            return;
+        }
+        drop(result_tx);
+        let _exit = RenderExit { args: &args };
+        render_loop(&mut session, &args);
+    }
+
+    fn setup(args: &GlThreadArgs) -> Result<(GlSession, GlInfo)> {
+        let (target, render_fd) = match &args.target {
+            TargetSpec::Node(path, fd) => (GlTarget::Node(path), *fd),
+            #[cfg(test)]
+            TargetSpec::Software => (GlTarget::SoftwareForTests, -1),
+        };
+        let gl = GlOffscreen::create(&target, args.fence_stub)?;
+        let renderer = gl.renderer().to_string();
+        let mut session = GlSession {
+            api: args.api.clone(),
+            gl: ManuallyDrop::new(gl),
+            render_ctx: ptr::null_mut(),
+            callback: ptr::null_mut(),
+            abandoned: args.abandoned.clone(),
+        };
+
+        let api_type = CString::new("opengl")?;
+        let renderer_name = CString::new("gpu")?;
+        let (get_proc_address, get_proc_address_ctx) = session.gl.mpv_get_proc_address();
+        let mut init = MpvOpenglInitParams {
+            get_proc_address: Some(get_proc_address),
+            get_proc_address_ctx,
+        };
+        let mut drm = MpvOpenglDrmParamsV2 {
+            fd: -1,
+            crtc_id: -1,
+            connector_id: -1,
+            atomic_request_ptr: ptr::null_mut(),
+            render_fd,
+        };
+        let mut params = vec![
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_API_TYPE,
+                data: api_type.as_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+                data: (&mut init as *mut MpvOpenglInitParams) as *mut c_void,
+            },
+        ];
+        // VAAPI opens its display on the render node.
+        if render_fd >= 0 {
+            params.push(MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_DRM_DISPLAY_V2,
+                data: (&mut drm as *mut MpvOpenglDrmParamsV2) as *mut c_void,
+            });
+        }
+        // From mpv 0.43, gpu-next is the default; on the reporter's GPU it dropped frames.
+        if args.renderer_param {
+            params.push(MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_RENDERER,
+                data: renderer_name.as_ptr() as *mut c_void,
+            });
+        }
+        // Never MPV_RENDER_PARAM_ADVANCED_CONTROL: without it mpv does no direct rendering, whose
+        // buffers would need the fences stubbed out on 0.40/0.41, and only flip_page waits on
+        // this thread (200 ms at most), which lets it park after a failure.
+        params.push(MpvRenderParam {
+            param_type: MPV_RENDER_PARAM_INVALID,
+            data: ptr::null_mut(),
+        });
+        let mut ctx: *mut MpvRenderContext = ptr::null_mut();
+        let rc = unsafe {
+            (args.api.render_context_create)(&mut ctx, args.mpv.0, params.as_mut_ptr())
+        };
+        if rc < 0 || ctx.is_null() {
+            bail!("mpv's OpenGL render context: {}", args.api.err_msg(rc));
+        }
+        session.render_ctx = ctx;
+        // VAAPI's format probing can leave GL errors behind.
+        if session.gl.take_errors() == GlErrors::ContextLost {
+            bail!("the GL context was lost");
+        }
+        let callback = Arc::into_raw(args.shared.render_signal.clone()) as *mut c_void;
+        unsafe {
+            (args.api.render_context_set_update_callback)(ctx, Some(on_mpv_render_update), callback)
+        };
+        session.callback = callback;
+        test_render(&mut session)?;
+        Ok((session, GlInfo { renderer }))
+    }
+
+    /// One frame into a 64 × 64 target cleared to magenta. With no file loaded mpv draws its
+    /// black background: every pixel must come back opaque black, with no GL error.
+    fn test_render(session: &mut GlSession) -> Result<()> {
+        #[cfg(test)]
+        if gl_test_hooks::FAIL_TEST_RENDER.load(Ordering::SeqCst) {
+            gl_test_hooks::TEST_RENDER_FAILED.store(true, Ordering::SeqCst);
+            bail!("the test render failed on purpose");
+        }
+        if !session.gl.ensure_target(64, 64) {
+            bail!("the test framebuffer isn't complete");
+        }
+        session.gl.clear_target([1.0, 0.0, 1.0, 1.0]);
+        session.gl.take_errors();
+        let rc = render_into_target(session, 64, 64);
+        if rc < 0 {
+            bail!("the test render failed: {}", session.api.err_msg(rc));
+        }
+        if session.gl.take_errors() != GlErrors::None {
+            bail!("the test render left GL errors");
+        }
+        let pixels = session
+            .gl
+            .read_back()
+            .map_err(|_| anyhow!("the test frame couldn't be read back"))?;
+        if let Some(px) = pixels.chunks_exact(4).find(|px| *px != [0, 0, 0, 255]) {
+            bail!("the test frame isn't black (BGRA {px:?})");
+        }
+        Ok(())
+    }
+
+    fn render_into_target(session: &GlSession, w: u32, h: u32) -> c_int {
+        let mut fbo = MpvOpenglFbo {
+            fbo: session.gl.fbo() as c_int,
+            w: w as c_int,
+            h: h as c_int,
+            internal_format: TARGET_INTERNAL_FORMAT,
+        };
+        let mut flip_y: c_int = 0;
+        // Never block inside libmpv: the update callback and GPUI's frames pace presentation.
+        let mut block: c_int = 0;
+        let mut params = [
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_OPENGL_FBO,
+                data: (&mut fbo as *mut MpvOpenglFbo) as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_FLIP_Y,
+                data: (&mut flip_y as *mut c_int) as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                data: (&mut block as *mut c_int) as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
+        ];
+        unsafe { (session.api.render_context_render)(session.render_ctx, params.as_mut_ptr()) }
+    }
+
+    /// One frame at `w` × `h`, read back. With `split`, the GPU's work and the read-back are
+    /// timed apart (a `glFinish` between them), while the stats overlay is open.
+    #[allow(clippy::type_complexity)]
+    fn render_frame(
+        session: &mut GlSession,
+        w: u32,
+        h: u32,
+        split: bool,
+    ) -> Result<(RawVideoFrame, Option<(Duration, Duration)>), FrameResult> {
+        if !session.gl.ensure_target(w, h) {
+            return Err(FrameResult::Failed);
+        }
+        match session.gl.take_errors() {
+            GlErrors::ContextLost => return Err(FrameResult::Lost),
+            GlErrors::OutOfMemory => return Err(FrameResult::Failed),
+            GlErrors::Other | GlErrors::None => {}
+        }
+        let started = Instant::now();
+        if render_into_target(session, w, h) < 0 {
+            return Err(FrameResult::Failed);
+        }
+        let render_time = split.then(|| {
+            session.gl.finish();
+            started.elapsed()
+        });
+        let read_started = Instant::now();
+        let bgra = session.gl.read_back()?;
+        if session.gl.reset_happened() {
+            return Err(FrameResult::Lost);
+        }
+        Ok((
+            RawVideoFrame {
+                width: w,
+                height: h,
+                bgra,
+            },
+            render_time.map(|r| (r, read_started.elapsed())),
+        ))
+    }
+
+    /// Stops rendering after a failure and waits for the session to end. The render context
+    /// stays alive until then, so the video chain isn't killed; the session holds paused.
+    fn park(args: &GlThreadArgs) {
+        log::warn!("The GPU render thread stopped rendering");
+        let sig = &args.shared.render_signal;
+        while !args.shared.stop_flag.load(Ordering::Acquire) {
+            let Ok(dirty) = sig.lock.lock() else {
+                thread::sleep(Duration::from_millis(80));
+                continue;
+            };
+            let _ = sig.cv.wait_timeout(dirty, Duration::from_millis(80));
+        }
+    }
+
+    fn render_loop(session: &mut GlSession, args: &GlThreadArgs) {
+        let shared = &args.shared;
+        let mut failures = RenderFailures::default();
+        let mut times = FrameTimes::new();
+        let mut last_size: (u32, u32) = (0, 0);
+        let mut rendered_any = false;
+        #[cfg(test)]
+        let mut shown: u64 = 0;
+        loop {
+            if shared.stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+            if shared.renderer_failed.load(Ordering::Acquire) {
+                park(args);
+                return;
+            }
+            if !wait_for_render_signal(&shared.render_signal, &shared.stop_flag) {
+                return;
+            }
+            if shared.stop_flag.load(Ordering::Acquire)
+                || shared.renderer_failed.load(Ordering::Acquire)
+            {
+                continue;
+            }
+
+            let flags = unsafe { (args.api.render_context_update)(session.render_ctx) };
+            let needs_frame = (flags & MPV_RENDER_UPDATE_FRAME) != 0;
+            let (w, h) = clamp_render_dimensions(
+                shared.target_w.load(Ordering::Acquire).max(320),
+                shared.target_h.load(Ordering::Acquire).max(180),
+                SW_RENDER_MAX,
+            );
+            let size_changed = rendered_any && (w, h) != last_size;
+            if !needs_frame && !size_changed {
+                continue;
+            }
+
+            let overlay_open = shared.stats_enabled.load(Ordering::Relaxed);
+            let started = Instant::now();
+            #[allow(unused_mut)]
+            let mut result = render_frame(session, w, h, overlay_open);
+            #[cfg(test)]
+            {
+                let after = gl_test_hooks::FAIL_AFTER_FRAMES.load(Ordering::SeqCst);
+                if after > 0 && shown >= after {
+                    result = Err(FrameResult::Failed);
+                }
+            }
+            match result {
+                Ok((frame, split)) => {
+                    #[cfg(test)]
+                    {
+                        shown += 1;
+                    }
+                    failures.record(FrameResult::Shown);
+                    last_size = (w, h);
+                    rendered_any = true;
+                    shared.counters.rendered.fetch_add(1, Ordering::Relaxed);
+                    times.record(started.elapsed(), split, overlay_open, &shared.counters);
+                    publish_frame(frame, &shared.latest_frame, &shared.frame_seq, &shared.counters);
+                }
+                Err(result) => {
+                    if failures.record(result) {
+                        log::error!(
+                            "The GPU renderer failed ({})",
+                            if result == FrameResult::Lost {
+                                "the GPU was reset or its context lost"
+                            } else {
+                                "three frames in a row"
+                            }
+                        );
+                        mark_renderer_failed(&shared.renderer_failed);
+                        unsafe { (args.api.wakeup)(args.mpv.0) };
+                        park(args);
+                        return;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Asks the server whether it streams the sound file `req` is to play. When it doesn't, the best
@@ -2291,6 +3496,8 @@ mod tests {
             audio_only: false,
             initial_volume: None,
             initial_muted: true,
+            // These tests are about the software renderer; the GL tests ask for the GPU.
+            gpu_renderer: false,
         }
     }
 
@@ -2312,6 +3519,47 @@ mod tests {
         let snap = player.snapshot();
         assert_eq!(snap.error.as_deref(), Some("test engine failed"));
         assert!(!snap.buffering && !snap.file_loaded);
+    }
+
+    #[test]
+    fn after_a_renderer_failure_the_end_of_the_file_keeps_the_reason_and_the_place() {
+        let reason = gpu_renderer_failed_message();
+        let mut s = PlayerSnapshot {
+            buffering: true,
+            error: Some(reason.clone()),
+            ..Default::default()
+        };
+        // The video chain going ends the file with an error.
+        apply_end_file(&mut s, MPV_END_FILE_REASON_ERROR, || "video output gone".into(), true);
+        apply_end_file(&mut s, MPV_END_FILE_REASON_EOF, || panic!("not an error"), true);
+        assert_eq!(s.error.as_deref(), Some(reason.as_str()));
+        assert!(!s.buffering && !s.eof_reached);
+
+        let mut s = PlayerSnapshot::default();
+        apply_end_file(&mut s, MPV_END_FILE_REASON_EOF, || panic!("not an error"), false);
+        assert!(s.eof_reached && s.error.is_none());
+        apply_end_file(&mut s, MPV_END_FILE_REASON_ERROR, || "gone".into(), false);
+        assert_eq!(s.error.as_deref(), Some("Playback error: gone"));
+    }
+
+    #[test]
+    fn after_a_renderer_failure_the_position_is_the_last_one_mpv_reported() {
+        let (release, waiting) = mpsc::channel();
+        let mut req = video_request("https://example.invalid/video");
+        req.start_seconds = Some(42);
+        let player = InbuiltMpvPlayer::start_with_loader(req, move || {
+            waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+            bail!("test engine failed")
+        })
+        .unwrap();
+        player.seek_absolute(100.0);
+        assert_eq!(player.snapshot().position_secs, 100.0, "a seek shows at once");
+        player.renderer_failed.store(true, Ordering::SeqCst);
+        assert_eq!(player.snapshot().position_secs, 42.0, "the seek never landed");
+        player.seek_absolute(200.0);
+        assert_eq!(player.snapshot().position_secs, 42.0, "held");
+        release.send(()).unwrap();
+        player.shutdown();
     }
 
     #[test]
@@ -2965,5 +4213,238 @@ mod tests {
     fn detects_spdif_pcm_fallback_log_message() {
         assert!(is_spdif_pcm_fallback_log("Falling back to PCM output.\n"));
         assert!(!is_spdif_pcm_fallback_log("AO: [wasapi] 48000Hz"));
+    }
+
+    /// The OpenGL renderer with the libmpv at `CRUSTYFIN_TEST_LIBMPV`, on Mesa's software EGL
+    /// device, which needs no graphics card. Run one at a time (`--test-threads=1`): the renderer's
+    /// failure switches are global. Without the variable they do nothing.
+    #[cfg(target_os = "linux")]
+    mod gl_renderer {
+        use super::super::gl_test_hooks as hooks;
+        use super::*;
+
+        /// Clears the failure switches when a test ends, passed or not.
+        struct Hooks;
+
+        impl Drop for Hooks {
+            fn drop(&mut self) {
+                hooks::reset();
+            }
+        }
+
+        fn software_device() -> Hooks {
+            hooks::reset();
+            hooks::SOFTWARE_DEVICE.store(true, Ordering::SeqCst);
+            Hooks
+        }
+
+        /// Red, green, blue and white quarters (top left, top right, bottom left, bottom right)
+        /// in 4:4:4, so no colour bleeds across the middle. BT.601 limited range, which mpv
+        /// assumes for video this small.
+        fn quarters_video(frames: u32) -> Vec<u8> {
+            let (w, h) = (128usize, 72usize);
+            const RED: [u8; 3] = [81, 90, 240];
+            const GREEN: [u8; 3] = [145, 54, 34];
+            const BLUE: [u8; 3] = [41, 240, 110];
+            const WHITE: [u8; 3] = [235, 128, 128];
+            let mut planes = [vec![0u8; w * h], vec![0u8; w * h], vec![0u8; w * h]];
+            for y in 0..h {
+                for x in 0..w {
+                    let yuv = match (x < w / 2, y < h / 2) {
+                        (true, true) => RED,
+                        (false, true) => GREEN,
+                        (true, false) => BLUE,
+                        (false, false) => WHITE,
+                    };
+                    for (plane, value) in planes.iter_mut().zip(yuv) {
+                        plane[y * w + x] = value;
+                    }
+                }
+            }
+            let mut y4m = format!("YUV4MPEG2 W{w} H{h} F25:1 Ip A1:1 C444\n").into_bytes();
+            for _ in 0..frames {
+                y4m.extend_from_slice(b"FRAME\n");
+                for plane in &planes {
+                    y4m.extend_from_slice(plane);
+                }
+            }
+            y4m
+        }
+
+        /// Serves `data` to every request, on a local port. No Jellyfin is involved.
+        async fn serve(data: Vec<u8>) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/quarters.y4m", server.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = server.accept().await {
+                    let data = data.clone();
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            if stream.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                        }
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&data).await;
+                    });
+                }
+            });
+            url
+        }
+
+        fn start(url: &str, lib: &std::ffi::OsStr) -> InbuiltMpvPlayer {
+            let mut req = video_request(url);
+            req.gpu_renderer = true;
+            let lib = lib.to_owned();
+            InbuiltMpvPlayer::start_with_loader(req, move || LibMpvApi::load(Path::new(&lib)))
+                .unwrap()
+        }
+
+        /// The colour at the middle of each quarter, as RGB.
+        fn quarters(frame: &RawVideoFrame) -> [[u8; 3]; 4] {
+            let (w, h) = (frame.width as usize, frame.height as usize);
+            [(w / 4, h / 4), (w * 3 / 4, h / 4), (w / 4, h * 3 / 4), (w * 3 / 4, h * 3 / 4)].map(
+                |(x, y)| {
+                    let i = (y * w + x) * 4;
+                    let px = &frame.bgra[i..i + 4];
+                    [px[2], px[1], px[0]]
+                },
+            )
+        }
+
+        fn is_pattern(rgb: [[u8; 3]; 4]) -> bool {
+            let only = |c: [u8; 3], channel: usize| {
+                (0..3).all(|i| if i == channel { c[i] > 160 } else { c[i] < 90 })
+            };
+            only(rgb[0], 0) && only(rgb[1], 1) && only(rgb[2], 2) && rgb[3].iter().all(|&v| v > 200)
+        }
+
+        /// Waits for a frame of `w` × `h` showing the quarters the right way up.
+        async fn wait_for_pattern(player: &InbuiltMpvPlayer, w: u32, h: u32) {
+            let mut last = None;
+            let found = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let snap = player.snapshot();
+                    assert!(snap.error.is_none(), "{:?}", snap.error);
+                    if let Some(frame) = player.take_latest_frame() {
+                        assert_eq!(frame.bgra.len(), frame.width as usize * frame.height as usize * 4);
+                        if (frame.width, frame.height) == (w, h) {
+                            let rgb = quarters(&frame);
+                            if is_pattern(rgb) {
+                                return;
+                            }
+                            last = Some(rgb);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(found.is_ok(), "no {w}x{h} frame with the quarters; the last had {last:?}");
+        }
+
+        async fn wait_until(player: &InbuiltMpvPlayer, what: &str, done: impl Fn(&PlayerSnapshot) -> bool) {
+            let waited = tokio::time::timeout(Duration::from_secs(30), async {
+                while !done(&player.snapshot()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(waited.is_ok(), "{what}: {:?}", player.snapshot());
+        }
+
+        #[tokio::test]
+        async fn shows_the_picture_the_right_way_up_at_any_size() {
+            let Some(lib) = std::env::var_os("CRUSTYFIN_TEST_LIBMPV") else { return };
+            let _hooks = software_device();
+            let url = serve(quarters_video(50)).await;
+            let player = start(&url, &lib);
+            for (w, h) in [(640, 360), (320, 180), (1920, 1080)] {
+                player.set_target_size(w, h);
+                wait_for_pattern(&player, w, h).await;
+            }
+            let snap = player.snapshot();
+            assert_eq!(snap.renderer.kind, Some(RendererKind::OpenGl));
+            eprintln!("GL renderer: {}", snap.renderer.gl_renderer.unwrap_or_default());
+            player.shutdown();
+        }
+
+        #[tokio::test]
+        async fn a_failure_once_the_render_context_exists_falls_back_to_software() {
+            let Some(lib) = std::env::var_os("CRUSTYFIN_TEST_LIBMPV") else { return };
+            let _hooks = software_device();
+            hooks::FAIL_TEST_RENDER.store(true, Ordering::SeqCst);
+            let url = serve(quarters_video(50)).await;
+            let player = start(&url, &lib);
+            player.set_target_size(640, 360);
+            wait_for_pattern(&player, 640, 360).await;
+            assert!(hooks::TEST_RENDER_FAILED.load(Ordering::SeqCst), "the GL renderer was tried");
+            assert_eq!(player.snapshot().renderer.kind, Some(RendererKind::Software));
+            assert!(
+                !GL_RENDERER_FAILED.load(Ordering::SeqCst),
+                "only a failure during playback gives up the GPU renderer for later videos"
+            );
+            player.shutdown();
+        }
+
+        #[tokio::test]
+        async fn a_failure_while_the_video_plays_holds_it_paused_with_the_reason() {
+            let Some(lib) = std::env::var_os("CRUSTYFIN_TEST_LIBMPV") else { return };
+            let _hooks = software_device();
+            hooks::FAIL_AFTER_FRAMES.store(5, Ordering::SeqCst);
+            // Ten seconds, so it still plays when the frames start failing.
+            let url = serve(quarters_video(250)).await;
+            let player = start(&url, &lib);
+            player.set_target_size(640, 360);
+            let reason = gpu_renderer_failed_message();
+            wait_until(&player, "the hold", |s| s.paused && s.error.as_deref() == Some(reason.as_str())).await;
+            assert!(GL_RENDERER_FAILED.load(Ordering::SeqCst));
+            let held = player.snapshot().position_secs;
+            player.set_paused(false);
+            player.toggle_pause();
+            player.frame_step(true);
+            player.seek_absolute(5.0);
+            player.seek_relative(3.0);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let snap = player.snapshot();
+            assert!(snap.paused && !snap.buffering && !snap.eof_reached, "{snap:?}");
+            assert_eq!(snap.error.as_deref(), Some(reason.as_str()));
+            assert!((snap.position_secs - held).abs() < 0.05, "moved from {held} to {}", snap.position_secs);
+            player.shutdown();
+
+            // The next video doesn't try the GPU renderer again.
+            let player = start(&url, &lib);
+            player.set_target_size(640, 360);
+            wait_for_pattern(&player, 640, 360).await;
+            assert_eq!(player.snapshot().renderer.kind, Some(RendererKind::Software));
+            player.shutdown();
+        }
+
+        #[tokio::test]
+        async fn two_videos_can_use_the_gpu_renderer_at_once() {
+            let Some(lib) = std::env::var_os("CRUSTYFIN_TEST_LIBMPV") else { return };
+            let _hooks = software_device();
+            let url = serve(quarters_video(50)).await;
+            let first = start(&url, &lib);
+            let second = start(&url, &lib);
+            first.set_target_size(640, 360);
+            second.set_target_size(320, 180);
+            wait_for_pattern(&first, 640, 360).await;
+            wait_for_pattern(&second, 320, 180).await;
+            for player in [&first, &second] {
+                assert_eq!(player.snapshot().renderer.kind, Some(RendererKind::OpenGl));
+            }
+            first.shutdown();
+            // The second still draws once the first has gone.
+            second.set_target_size(480, 270);
+            wait_for_pattern(&second, 480, 270).await;
+            second.shutdown();
+        }
     }
 }

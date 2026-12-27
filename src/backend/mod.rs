@@ -1,4 +1,7 @@
 pub mod app_updater;
+#[cfg(target_os = "linux")]
+pub mod gl_offscreen;
+pub mod gl_policy;
 pub mod inbuilt_player;
 pub mod mpv_runner;
 pub mod track_map;

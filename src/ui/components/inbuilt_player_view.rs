@@ -20,7 +20,7 @@ use image::{Frame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
 
 use crate::backend::inbuilt_player::{
-    InbuiltMpvPlayer, PlayerSnapshot, PlayerTrack, RawVideoFrame,
+    InbuiltMpvPlayer, PlayerSnapshot, PlayerTrack, RawVideoFrame, RendererKind,
 };
 use crate::backend::metadata::{format_date_ymd, truncate_text_at_word};
 use crate::backend::models::{
@@ -526,7 +526,8 @@ impl InbuiltPlayerView {
                         || snap.sid != this.snapshot.sid
                         || snap.sub_visible != this.snapshot.sub_visible
                         || snap.muted != this.snapshot.muted
-                        || (snap.volume - this.snapshot.volume).abs() >= 0.5;
+                        || (snap.volume - this.snapshot.volume).abs() >= 0.5
+                        || snap.error != this.snapshot.error;
 
                     this.snapshot = snap.clone();
                     if let Some(notice) = sess.player.take_notice() {
@@ -4545,7 +4546,47 @@ fn render_stream_info_popover(
     let drops = match (st.dropped_frames, st.decoder_dropped_frames) {
         (Some(vo), Some(dec)) => format!("{} vo / {} dec", vo, dec),
         (Some(vo), None) => trf("{} frames", &[&vo]),
-        _ => tr("0 frames").into(),
+        // mpv hasn't said (yet): not the same as none dropped.
+        _ => "—".into(),
+    };
+    let r = &snap.renderer;
+    let renderer = {
+        let name = match r.kind {
+            Some(RendererKind::OpenGl) => match r.gl_renderer.as_deref().filter(|g| !g.is_empty()) {
+                Some(gpu) => format!("OpenGL • {gpu}"),
+                None => "OpenGL".into(),
+            },
+            Some(RendererKind::Direct3D11) => "Direct3D 11".into(),
+            Some(RendererKind::Software) => tr("Software").into(),
+            None => "—".into(),
+        };
+        if r.fence_workaround {
+            format!("{name} • {}", tr("mpv 0.40/0.41 fence workaround"))
+        } else {
+            name
+        }
+    };
+    let output_size = r
+        .output_size
+        .map(|(w, h)| format!("{w}×{h}"))
+        .unwrap_or_else(|| "—".into());
+    let ms = |v: f64| format!("{v:.1}");
+    let frame_time = match (r.frame_ms_avg, r.frame_ms_max) {
+        (Some(avg), Some(max)) => trf("{} ms average • {} ms longest", &[&ms(avg), &ms(max)]),
+        (Some(avg), None) => trf("{} ms average", &[&ms(avg)]),
+        _ => "—".into(),
+    };
+    let split_time = match (r.render_ms_avg, r.readback_ms_avg) {
+        (Some(render), Some(read)) => trf("{} ms GPU • {} ms read-back", &[&ms(render), &ms(read)]),
+        _ => "—".into(),
+    };
+    let frames = if r.frames_rendered > 0 {
+        trf(
+            "{} rendered • {} shown • {} replaced",
+            &[&r.frames_rendered, &r.frames_taken, &r.frames_replaced],
+        )
+    } else {
+        "—".into()
     };
     let network_tag = if s_info.server_is_local {
         tr("Local LAN")
@@ -4662,6 +4703,11 @@ fn render_stream_info_popover(
                 .child(info_cell(tr("BUFFER MEMORY"), cache_mem))
                 .child(info_cell(tr("FILE SIZE"), file_size_str))
                 .child(info_cell(tr("DROPPED FRAMES"), drops))
+                .child(wide_info_cell(tr("RENDERER"), renderer))
+                .child(info_cell(tr("OUTPUT SIZE"), output_size))
+                .child(info_cell(tr("FRAME TIME"), frame_time))
+                .child(wide_info_cell(tr("FRAMES"), frames))
+                .child(wide_info_cell(tr("GPU / READ-BACK"), split_time))
                 .child(info_cell(tr("RELEASE / AIRED"), premiere))
                 .child(info_cell(tr("ADDED TO SERVER"), date_added)),
         )
@@ -4835,7 +4881,8 @@ impl InbuiltPipView {
                         >= 0.25
                         || snap.paused != this.snapshot.paused
                         || snap.muted != this.snapshot.muted
-                        || snap.eof_reached != this.snapshot.eof_reached;
+                        || snap.eof_reached != this.snapshot.eof_reached
+                        || snap.error != this.snapshot.error;
                     this.snapshot = snap.clone();
 
                     throttle.tick(&sess, &snap, &this.app_state, cx);
@@ -5355,6 +5402,35 @@ impl Render for InbuiltPipView {
                                 } else {
                                     tr("Opening...")
                                 }),
+                        ),
+                )
+            })
+            // Why the video stopped, such as a failed GPU renderer holding it paused.
+            .when_some(snap.error.clone(), |root, err| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .p(px(12.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w_full()
+                                .px(px(12.))
+                                .py(px(10.))
+                                .rounded(radii::control())
+                                .bg(gpui::rgba(0x0B0B0EE8))
+                                .border_1()
+                                .border_color(colors::red_border())
+                                .flex()
+                                .items_start()
+                                .gap(px(8.))
+                                .text_size(px(crate::ui::theme::ft(12.)))
+                                .text_color(colors::text_secondary())
+                                .child(icon(IconName::AlertCircle, 14., colors::red_light()))
+                                .child(div().flex_1().min_w_0().child(err)),
                         ),
                 )
             })
@@ -6529,6 +6605,15 @@ fn section_label(txt: &'static str) -> impl IntoElement {
 }
 
 fn info_cell(label: &'static str, value: String) -> impl IntoElement {
+    info_cell_div(label, value)
+}
+
+/// A cell as wide as the grid, for values too long for half of it.
+fn wide_info_cell(label: &'static str, value: String) -> impl IntoElement {
+    info_cell_div(label, value).col_span_full()
+}
+
+fn info_cell_div(label: &'static str, value: String) -> gpui::Div {
     div()
         .flex()
         .flex_col()

@@ -90,6 +90,54 @@ fn has_non_nvidia_drm_render_node() -> bool {
     false
 }
 
+/// The DRM render nodes the built-in player's OpenGL renderer may use, lowest number first. A node
+/// on an NVIDIA card, or one whose vendor can't be read, is left out: that renderer is for Intel
+/// and AMD graphics (#19). Reads `dev_dri` and `sys_class_drm` as `/dev/dri` and `/sys/class/drm`.
+pub fn gl_render_node_candidates(
+    dev_dri: &std::path::Path,
+    sys_class_drm: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dev_dri) else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<(u32, String)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let number = name.strip_prefix("renderD")?.parse::<u32>().ok()?;
+            Some((number, name))
+        })
+        .collect();
+    nodes.sort();
+    nodes
+        .into_iter()
+        .filter(|(_, name)| {
+            std::fs::read_to_string(sys_class_drm.join(name).join("device").join("vendor"))
+                .is_ok_and(|vendor| !vendor.trim().eq_ignore_ascii_case("0x10de"))
+        })
+        .map(|(_, name)| dev_dri.join(name))
+        .collect()
+}
+
+/// The render node the OpenGL renderer uses: the first candidate that opens for reading and
+/// writing, with the descriptor that stays open for the session. mpv's VAAPI decoder uses it until
+/// the player is gone, and doesn't close it.
+#[cfg(target_os = "linux")]
+pub fn gl_render_node() -> Option<(std::path::PathBuf, std::os::fd::OwnedFd)> {
+    use std::path::Path;
+    gl_render_node_candidates(Path::new("/dev/dri"), Path::new("/sys/class/drm"))
+        .into_iter()
+        .find_map(|path| {
+            // Rust opens files with O_CLOEXEC.
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .ok()?;
+            Some((path, file.into()))
+        })
+}
+
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn probe_system_hwdec_capabilities() -> HwdecCapabilities {
     use std::path::Path;
@@ -124,5 +172,36 @@ fn probe_system_hwdec_capabilities() -> HwdecCapabilities {
         has_videotoolbox: false,
         has_vaapi,
         has_vulkan,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gl_render_nodes_are_sorted_by_number_without_nvidia_or_unknown_vendors() {
+        let root = std::env::temp_dir().join(format!("crustyfin-dri-{}", std::process::id()));
+        let (dev, sys) = (root.join("dev"), root.join("sys"));
+        std::fs::create_dir_all(&dev).unwrap();
+        for (node, vendor) in [
+            ("renderD1000", Some("0x8086\n")),
+            ("renderD200", Some("0x1002\n")),
+            ("renderD128", Some("0x10DE\n")),
+            ("renderD129", None),
+            ("card0", Some("0x8086\n")),
+            ("renderDx", Some("0x8086\n")),
+        ] {
+            std::fs::write(dev.join(node), b"").unwrap();
+            if let Some(vendor) = vendor {
+                let device = sys.join(node).join("device");
+                std::fs::create_dir_all(&device).unwrap();
+                std::fs::write(device.join("vendor"), vendor).unwrap();
+            }
+        }
+        let found = gl_render_node_candidates(&dev, &sys);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found, vec![dev.join("renderD200"), dev.join("renderD1000")]);
+        assert!(gl_render_node_candidates(&root.join("missing"), &sys).is_empty());
     }
 }
