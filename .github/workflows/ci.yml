@@ -83,47 +83,18 @@ jobs:
           sudo apt-get install -y libmpv2 libegl1 libegl-mesa0 libgl1-mesa-dri
           LIB=$(dpkg -L libmpv2 | awk '/\/libmpv\.so\.2$/ && !p { p = $0 } END { print p }')
           test -n "$LIB"
-          export CRUSTYFIN_TEST_LIBMPV="$LIB"
-          # Diagnostics for #19, to come out before merging. mpv leaves two floats of each row of
-          # a 6-tap scaler's weight table unset; glibc's MALLOC_PERTURB_ decides what is in them
-          # (255 fills new memory with 0x00, 128 with 0x7f, which is infinity in half floats).
-          # Each trial runs the picture test alone in a fresh process; failures keep their frame.
-          cargo test --locked -p crustyfin --no-run
-          trial() {
-            slug=$1; count=$2; shift 2; pass=0
-            for run in $(seq "$count"); do
-              alone=$(env CRUSTYFIN_TEST_FRAMES_DIR="$RUNNER_TEMP/gl-frames/$slug-$run" "$@" cargo test --locked -p crustyfin -- gl_renderer::shows_the_picture_the_right_way_up_at_any_size --nocapture 2>&1) && { r=passed; pass=$((pass + 1)); } || r=FAILED
-              echo "::group::$slug, run $run: $r"
-              echo "$alone"
-              echo "::endgroup::"
-            done
-            echo "RESULT $slug ($*): $pass of $count passed"
-          }
-          trial as-is 6
-          trial zeroed 6 MALLOC_PERTURB_=255
-          trial inf 4 MALLOC_PERTURB_=128
-          trial inf-spline16 4 MALLOC_PERTURB_=128 CRUSTYFIN_TEST_MPV_OPTS=scale=spline16
-          trial inf-spline64 3 MALLOC_PERTURB_=128 CRUSTYFIN_TEST_MPV_OPTS=scale=spline64
-          trial spline16 6 CRUSTYFIN_TEST_MPV_OPTS=scale=spline16
-          zeroed=$(MALLOC_PERTURB_=255 cargo test --locked -p crustyfin -- inbuilt_player::tests::gl_renderer:: --test-threads=1 --nocapture 2>&1) && r=passed || r=FAILED
-          echo "::group::Suite with zeroed memory: $r"
-          echo "$zeroed"
-          echo "::endgroup::"
-          echo "RESULT suite-zeroed: $(echo "$zeroed" | grep 'test result:')"
-          export CRUSTYFIN_TEST_FRAMES_DIR="$RUNNER_TEMP/gl-frames/suite"
-          out=$(cargo test --locked -p crustyfin -- inbuilt_player::tests::gl_renderer:: --test-threads=1 --nocapture 2>&1) || { echo "$out"; exit 1; }
+          # Repeated to check that #19's black frames are gone (temporary: once before merging).
+          for run in 1 2 3 4 5 6 7 8 9 10; do
+            alone=$(CRUSTYFIN_TEST_LIBMPV="$LIB" cargo test --locked -p crustyfin -- gl_renderer::shows_the_picture_the_right_way_up_at_any_size 2>&1) || { echo "$alone"; exit 1; }
+            echo "$alone" | grep "test result: ok. 1 passed"
+          done
+          for run in 1 2 3 4 5 6; do
+          out=$(CRUSTYFIN_TEST_LIBMPV="$LIB" cargo test --locked -p crustyfin -- inbuilt_player::tests::gl_renderer:: --test-threads=1 --nocapture 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
           # Without the library the tests return at once and pass; require that they drew.
           echo "$out" | grep "GL renderer: llvmpipe"
           echo "$out" | grep "test result: ok. 5 passed"
-
-      - name: Keep the frames the GL tests failed on (diagnostics for #19)
-        if: always() && runner.os == 'Linux'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: gl-frames
-          path: ${{ runner.temp }}/gl-frames
-          if-no-files-found: ignore
+          done
 
       # Alone, the core is built without the features GPUI switches on in shared crates, as it is
       # for Android.

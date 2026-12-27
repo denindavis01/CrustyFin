@@ -2814,7 +2814,6 @@ mod gl_backend {
         let interop = unsafe { set_interop(api, mpv, decoding.interop) };
         let fence_stub = gl_policy::leaks_gl_fences(version)
             && !gl_policy::env_says_off(env("CRUSTYFIN_GL_FENCE_STUB").as_deref());
-        unsafe { set_render_options(api, mpv, fence_stub) };
 
         let abandoned = Arc::new(AtomicBool::new(false));
         let (result_tx, result_rx) = mpsc::sync_channel(1);
@@ -2842,15 +2841,11 @@ mod gl_backend {
         // holds this thread, and closing the player waits for it. Accepted.
         let reason = match result_rx.recv() {
             Ok(Ok(info)) => {
-                unsafe { set_decoding_options(api, mpv, &decoding, node_path.as_deref()) };
+                unsafe { set_gl_options(api, mpv, &decoding, node_path.as_deref(), fence_stub) };
                 // Errors only, unless passthrough already asked for more: asking again would
                 // replace its level and drop what is buffered.
-                // The tests show mpv's verbose messages. CRUSTYFIN_TEST_MPV_LOG picks another
-                // level (diagnostics for #19, to come out before merging).
-                #[cfg(test)]
-                let level = std::env::var("CRUSTYFIN_TEST_MPV_LOG").unwrap_or_else(|_| "v".into());
-                #[cfg(not(test))]
-                let level = "error";
+                // The tests show mpv's verbose messages.
+                let level = if cfg!(test) { "v" } else { "error" };
                 if !req.audio_passthrough
                     && let Ok(level) = CString::new(level)
                 {
@@ -2912,21 +2907,27 @@ mod gl_backend {
         None
     }
 
-    /// Says when mpv refuses an option.
-    unsafe fn set_logged(api: &LibMpvApi, mpv: *mut MpvHandle, name: &str, val: &str) {
-        if let Err(e) = unsafe { api.set_opt(mpv, name, val) } {
-            log::warn!("mpv refused {name}={val}: {e:#}");
-        }
-    }
-
-    /// The GL renderer's scalers and tone mapping, set before its render context exists: mpv's
-    /// renderer reads them when it is made. Changed after that, it rebuilds its scalers when the
-    /// video starts, and on llvmpipe the upscaler's weights then came out wrong in about half the
-    /// runs: frames all black, or crossed by black lines (#19). The software renderer ignores
-    /// these, so a session the GL renderer gives up on doesn't need them undone.
-    unsafe fn set_render_options(api: &LibMpvApi, mpv: *mut MpvHandle, fence_stub: bool) {
+    /// The GL renderer's options, set once it runs: decoding, scalers and tone mapping.
+    unsafe fn set_gl_options(
+        api: &LibMpvApi,
+        mpv: *mut MpvHandle,
+        decoding: &gl_policy::GlDecoding,
+        node: Option<&std::path::Path>,
+        fence_stub: bool,
+    ) {
         unsafe {
-            let set = |name: &str, val: &str| set_logged(api, mpv, name, val);
+            if let Err(e) = api.set_opt(mpv, "hwdec", &decoding.hwdec) {
+                log::warn!("mpv refused hwdec={}: {e:#}", decoding.hwdec);
+            }
+            let set = |name: &str, val: &str| {
+                if let Err(e) = api.set_opt(mpv, name, val) {
+                    log::warn!("mpv refused {name}={val}: {e:#}");
+                }
+            };
+            // Copy-back decodes on the GPU that renders.
+            if let Some(node) = node {
+                set("vaapi-device", &node.display().to_string());
+            }
             match GlScalers::from_env(env("CRUSTYFIN_GL_SCALERS").as_deref()) {
                 GlScalers::Light => {
                     for (name, val) in gl_policy::GL_LIGHT_SCALERS {
@@ -2943,39 +2944,20 @@ mod gl_backend {
                     }
                 }
             }
+            // mpv never fills two floats in each row of a 6-tap scaler's weight table, such as
+            // spline36's when it upscales (`reinit_scaler` in video/out/gpu/video.c), so they
+            // hold whatever the memory held. GPUs evidently give them no weight: mpv's own
+            // default upscaler, lanczos, has the same gaps. llvmpipe, which the tests draw with,
+            // let them blacken about half the runs, whole frames or thin lines (#19), so the
+            // tests upscale with spline64, whose table has no gaps.
+            #[cfg(test)]
+            set("scale", "spline64");
             set("tone-mapping", "bt.2390");
             set("hdr-compute-peak", "no");
             if fence_stub {
                 // A guard: direct rendering's buffers are fenced, and fences are stubbed out.
                 // mpv uses it only with MPV_RENDER_PARAM_ADVANCED_CONTROL, which is never passed.
                 set("vd-lavc-dr", "no");
-            }
-            // Diagnostics for #19, to come out before merging: more options, as
-            // `name=value;name=value`.
-            #[cfg(test)]
-            if let Ok(extra) = std::env::var("CRUSTYFIN_TEST_MPV_OPTS") {
-                for (name, val) in extra.split(';').filter_map(|o| o.split_once('=')) {
-                    set(name, val);
-                }
-            }
-        }
-    }
-
-    /// The GL renderer's decoding, set once it runs, so a session it gives up on decodes as a
-    /// software session does.
-    unsafe fn set_decoding_options(
-        api: &LibMpvApi,
-        mpv: *mut MpvHandle,
-        decoding: &gl_policy::GlDecoding,
-        node: Option<&std::path::Path>,
-    ) {
-        unsafe {
-            if let Err(e) = api.set_opt(mpv, "hwdec", &decoding.hwdec) {
-                log::warn!("mpv refused hwdec={}: {e:#}", decoding.hwdec);
-            }
-            // Copy-back decodes on the GPU that renders.
-            if let Some(node) = node {
-                set_logged(api, mpv, "vaapi-device", &node.display().to_string());
             }
         }
     }
@@ -4440,11 +4422,7 @@ mod tests {
                 InbuiltMpvPlayer::start_with_loader(req, move || LibMpvApi::load(Path::new(&lib)))
                     .unwrap();
             // The renderer's counters reach the snapshot, and the GPU and read-back are timed apart.
-            // CRUSTYFIN_TEST_GL_STATS=0 leaves them off, to tell whether timing them changes the
-            // picture.
-            if std::env::var("CRUSTYFIN_TEST_GL_STATS").as_deref() != Ok("0") {
-                player.set_stats_enabled(true);
-            }
+            player.set_stats_enabled(true);
             player
         }
 
@@ -4519,33 +4497,12 @@ mod tests {
             format!("RGBA largest {max:?}, mean {mean:?}; {lit} of {n} pixels not black\n")
         }
 
-        /// Writes `frame` as a binary PPM into `dir`, for CI to keep (diagnostics for #19).
-        fn save_ppm(dir: &Path, frame: &RawVideoFrame) {
-            let _ = std::fs::create_dir_all(dir);
-            let name = format!(
-                "{}-{}-{}x{}.ppm",
-                std::process::id(),
-                std::thread::current().name().unwrap_or("test").replace("::", "-"),
-                frame.width,
-                frame.height
-            );
-            let mut ppm = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
-            for px in frame.bgra.chunks_exact(4) {
-                ppm.extend_from_slice(&[px[2], px[1], px[0]]);
-            }
-            match std::fs::write(dir.join(&name), ppm) {
-                Ok(()) => eprintln!("Saved the last frame as {name}"),
-                Err(e) => eprintln!("Couldn't save the last frame: {e}"),
-            }
-        }
-
         /// Waits for a frame of `w` × `h` showing the quarters the right way up.
         async fn wait_for_pattern(player: &InbuiltMpvPlayer, w: u32, h: u32) {
             let mut last = None;
             // Frames taken, by size, and how many of this size were all black.
             let mut sizes: std::collections::BTreeMap<(u32, u32), u32> = Default::default();
             let mut black = 0;
-            let mut last_frame = None;
             let found = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let snap = player.snapshot();
@@ -4562,7 +4519,6 @@ mod tests {
                                 black += 1;
                             }
                             last = Some((rgb, picture_map(&frame) + &channel_stats(&frame)));
-                            last_frame = Some(frame);
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -4570,9 +4526,6 @@ mod tests {
             })
             .await;
             if found.is_err() {
-                if let (Some(dir), Some(frame)) = (std::env::var_os("CRUSTYFIN_TEST_FRAMES_DIR"), &last_frame) {
-                    save_ppm(Path::new(&dir), frame);
-                }
                 let (rgba, map) = last.unzip();
                 panic!(
                     "no {w}x{h} frame with the quarters (RGBA); the last had {rgba:?}. Frames taken \

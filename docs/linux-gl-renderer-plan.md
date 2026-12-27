@@ -15,6 +15,7 @@ After round 7, the two changes Astra and Helium listed as what would make it a 1
 - `gl_renderer_tone_maps_pq` was cut, as this plan allows.
 - The render thread's `GlInfo` carries the renderer's name and whether the context is robust. The control thread already knows the node and the fence stub.
 - Both render loops redraw once after a pass of 150 ms or more: mpv gives up waiting for a frame after 200 ms and doesn't flag it, so the last frame before a pause or the end could stay undrawn.
+- The tests upscale with `spline64`, not `spline36`. mpv never fills two floats in each row of a 6-tap scaler's weight table (`reinit_scaler` in `video/out/gpu/video.c`, still so in mpv's master). On llvmpipe, what those floats held blackened about half the CI runs, whole frames or thin lines. With new memory zero-filled (glibc's `MALLOC_PERTURB_=255`), every run passed, and so did every run with `spline16`, whose table has no gaps. GPUs evidently ignore the gaps: mpv's own default upscaler, `lanczos`, has them too. Users keep `spline36`.
 
 Seven tables at the end list each finding and its fix: "What changed since round 7", and since rounds 6, 5, 4, 3, 2 and 1.
 

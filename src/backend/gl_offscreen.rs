@@ -846,11 +846,6 @@ unsafe fn create_context(
                 if robust && robust_attrs.is_none() {
                     continue;
                 }
-                // Diagnostics for #19, to come out before merging.
-                #[cfg(test)]
-                if robust && std::env::var("CRUSTYFIN_TEST_GL_ROBUST").as_deref() == Ok("0") {
-                    continue;
-                }
                 let mut attrs = Vec::with_capacity(11);
                 if core {
                     attrs.extend([
