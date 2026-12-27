@@ -550,7 +550,13 @@ impl FrameTimes {
         counters: &RenderCounters,
     ) {
         if overlay_open && !self.overlay_open {
+            // Opened: the longest frame and the split times start afresh.
             self.max = Duration::ZERO;
+            self.render_sum = Duration::ZERO;
+            self.readback_sum = Duration::ZERO;
+            self.split_frames = 0;
+            counters.render_us_avg.store(0, Ordering::Relaxed);
+            counters.readback_us_avg.store(0, Ordering::Relaxed);
         }
         self.overlay_open = overlay_open;
         self.max = self.max.max(total);
@@ -1632,6 +1638,8 @@ fn enter_renderer_hold(api: &LibMpvApi, mpv: *mut MpvHandle, snapshot: &Mutex<Pl
         s.position_secs = s.confirmed_position_secs;
         s.error = Some(gpu_renderer_failed_message());
         s.buffering = false;
+        // At once, with the error: mpv's own report follows.
+        s.paused = true;
     }
 }
 
@@ -2143,7 +2151,8 @@ fn run_mpv_session(
             && sw.waiting_for_decoder()
         {
             let current = unsafe { api.get_prop_str(mpv, "hwdec-current") };
-            if sw.on_decoder(current.as_deref(), Instant::now()) == SwitchAction::Fatal {
+            let stalled = snapshot.lock().map(|s| s.paused || s.buffering).unwrap_or(false);
+            if sw.on_decoder(current.as_deref(), stalled, Instant::now()) == SwitchAction::Fatal {
                 log::error!("mpv named no decoder within 5 s of switching to copy-back");
                 mark_renderer_failed(&renderer_failed);
                 render_signal.signal();
@@ -2333,6 +2342,11 @@ fn run_mpv_session(
                     let lm = unsafe { &*(ev.data as *const MpvEventLogMessage) };
                     if !lm.text.is_null() {
                         let txt = unsafe { CStr::from_ptr(lm.text) }.to_string_lossy();
+                        #[cfg(test)]
+                        if !lm.prefix.is_null() {
+                            let prefix = unsafe { CStr::from_ptr(lm.prefix) }.to_string_lossy();
+                            eprintln!("mpv {mpv:?} [{prefix}] {}: {}", lm.log_level, txt.trim_end());
+                        }
                         if is_spdif_pcm_fallback_log(&txt) {
                             recover_pcm_audio_after_spdif_fallback(&api, mpv);
                         }
@@ -2713,6 +2727,8 @@ mod gl_backend {
 
     struct GlInfo {
         renderer: String,
+        /// A GPU reset is reported as a lost context.
+        robust: bool,
     }
 
     fn env(name: &str) -> Option<String> {
@@ -2809,12 +2825,18 @@ mod gl_backend {
                 unsafe { set_gl_options(api, mpv, &decoding, node_path.as_deref(), fence_stub) };
                 // Errors only, unless passthrough already asked for more: asking again would
                 // replace its level and drop what is buffered.
+                // The tests show mpv's verbose messages.
+                let level = if cfg!(test) { "v" } else { "error" };
                 if !req.audio_passthrough
-                    && let Ok(level) = CString::new("error")
+                    && let Ok(level) = CString::new(level)
                 {
                     unsafe { (api.request_log_messages)(mpv, level.as_ptr()) };
                 }
-                log::info!("Video renderer: OpenGL on {node_name} ({})", info.renderer);
+                log::info!(
+                    "Video renderer: OpenGL on {node_name} ({}{})",
+                    info.renderer,
+                    if info.robust { ", robust context" } else { "" }
+                );
                 if fence_stub {
                     log::info!("mpv 0.40/0.41 fence workaround on");
                 }
@@ -2878,33 +2900,37 @@ mod gl_backend {
             if let Err(e) = api.set_opt(mpv, "hwdec", &decoding.hwdec) {
                 log::warn!("mpv refused hwdec={}: {e:#}", decoding.hwdec);
             }
+            let set = |name: &str, val: &str| {
+                if let Err(e) = api.set_opt(mpv, name, val) {
+                    log::warn!("mpv refused {name}={val}: {e:#}");
+                }
+            };
             // Copy-back decodes on the GPU that renders.
             if let Some(node) = node {
-                let _ = api.set_opt(mpv, "vaapi-device", &node.display().to_string());
+                set("vaapi-device", &node.display().to_string());
             }
             match GlScalers::from_env(env("CRUSTYFIN_GL_SCALERS").as_deref()) {
                 GlScalers::Light => {
                     for (name, val) in gl_policy::GL_LIGHT_SCALERS {
-                        let _ = api.set_opt(mpv, name, val);
+                        set(name, val);
                     }
                 }
                 GlScalers::Mpv => {
                     log::info!("CRUSTYFIN_GL_SCALERS=mpv: mpv's own scalers");
                     for (name, _) in gl_policy::GL_LIGHT_SCALERS {
-                        if let Some(default) =
-                            api.get_prop_str(mpv, &format!("option-info/{name}/default-value"))
-                        {
-                            let _ = api.set_opt(mpv, name, &default);
+                        match api.get_prop_str(mpv, &format!("option-info/{name}/default-value")) {
+                            Some(default) => set(name, &default),
+                            None => log::warn!("mpv has no default for {name}"),
                         }
                     }
                 }
             }
-            let _ = api.set_opt(mpv, "tone-mapping", "bt.2390");
-            let _ = api.set_opt(mpv, "hdr-compute-peak", "no");
+            set("tone-mapping", "bt.2390");
+            set("hdr-compute-peak", "no");
             if fence_stub {
                 // A guard: direct rendering's buffers are fenced, and fences are stubbed out.
                 // mpv uses it only with MPV_RENDER_PARAM_ADVANCED_CONTROL, which is never passed.
-                let _ = api.set_opt(mpv, "vd-lavc-dr", "no");
+                set("vd-lavc-dr", "no");
             }
         }
     }
@@ -2991,6 +3017,7 @@ mod gl_backend {
         };
         let gl = GlOffscreen::create(&target, args.fence_stub)?;
         let renderer = gl.renderer().to_string();
+        let robust = gl.robust();
         let mut session = GlSession {
             api: args.api.clone(),
             gl: ManuallyDrop::new(gl),
@@ -3062,7 +3089,7 @@ mod gl_backend {
         };
         session.callback = callback;
         test_render(&mut session)?;
-        Ok((session, GlInfo { renderer }))
+        Ok((session, GlInfo { renderer, robust }))
     }
 
     /// One frame into a 64 × 64 target cleared to magenta. With no file loaded mpv draws its
@@ -4233,6 +4260,10 @@ mod tests {
         }
 
         fn software_device() -> Hooks {
+            let _ = env_logger::builder()
+                .is_test(true)
+                .filter_level(log::LevelFilter::Info)
+                .try_init();
             hooks::reset();
             hooks::SOFTWARE_DEVICE.store(true, Ordering::SeqCst);
             Hooks
@@ -4302,27 +4333,35 @@ mod tests {
             let mut req = video_request(url);
             req.gpu_renderer = true;
             let lib = lib.to_owned();
-            InbuiltMpvPlayer::start_with_loader(req, move || LibMpvApi::load(Path::new(&lib)))
-                .unwrap()
+            let player =
+                InbuiltMpvPlayer::start_with_loader(req, move || LibMpvApi::load(Path::new(&lib)))
+                    .unwrap();
+            // The renderer's counters reach the snapshot, and the GPU and read-back are timed apart.
+            player.set_stats_enabled(true);
+            player
         }
 
-        /// The colour at the middle of each quarter, as RGB.
-        fn quarters(frame: &RawVideoFrame) -> [[u8; 3]; 4] {
+        /// The colour at the middle of each quarter, as RGBA.
+        fn quarters(frame: &RawVideoFrame) -> [[u8; 4]; 4] {
             let (w, h) = (frame.width as usize, frame.height as usize);
             [(w / 4, h / 4), (w * 3 / 4, h / 4), (w / 4, h * 3 / 4), (w * 3 / 4, h * 3 / 4)].map(
                 |(x, y)| {
                     let i = (y * w + x) * 4;
                     let px = &frame.bgra[i..i + 4];
-                    [px[2], px[1], px[0]]
+                    [px[2], px[1], px[0], px[3]]
                 },
             )
         }
 
-        fn is_pattern(rgb: [[u8; 3]; 4]) -> bool {
-            let only = |c: [u8; 3], channel: usize| {
+        fn is_pattern(rgba: [[u8; 4]; 4]) -> bool {
+            let only = |c: [u8; 4], channel: usize| {
                 (0..3).all(|i| if i == channel { c[i] > 160 } else { c[i] < 90 })
             };
-            only(rgb[0], 0) && only(rgb[1], 1) && only(rgb[2], 2) && rgb[3].iter().all(|&v| v > 200)
+            rgba.iter().all(|c| c[3] == 255)
+                && only(rgba[0], 0)
+                && only(rgba[1], 1)
+                && only(rgba[2], 2)
+                && rgba[3][..3].iter().all(|&v| v > 200)
         }
 
         /// Waits for a frame of `w` × `h` showing the quarters the right way up.
@@ -4346,7 +4385,11 @@ mod tests {
                 }
             })
             .await;
-            assert!(found.is_ok(), "no {w}x{h} frame with the quarters; the last had {last:?}");
+            assert!(
+                found.is_ok(),
+                "no {w}x{h} frame with the quarters (RGBA); the last had {last:?}. {:#?}",
+                player.snapshot()
+            );
         }
 
         async fn wait_until(player: &InbuiltMpvPlayer, what: &str, done: impl Fn(&PlayerSnapshot) -> bool) {
@@ -4445,6 +4488,23 @@ mod tests {
             second.set_target_size(480, 270);
             wait_for_pattern(&second, 480, 270).await;
             second.shutdown();
+        }
+
+        /// The next episode: the next video starts while the last one is still closing.
+        #[tokio::test]
+        async fn the_next_video_starts_while_the_last_one_closes() {
+            let Some(lib) = std::env::var_os("CRUSTYFIN_TEST_LIBMPV") else { return };
+            let _hooks = software_device();
+            let url = serve(quarters_video(250)).await;
+            let last = start(&url, &lib);
+            last.set_target_size(640, 360);
+            wait_for_pattern(&last, 640, 360).await;
+            let next = start(&url, &lib);
+            next.set_target_size(640, 360);
+            last.shutdown();
+            wait_for_pattern(&next, 640, 360).await;
+            assert_eq!(next.snapshot().renderer.kind, Some(RendererKind::OpenGl));
+            next.shutdown();
         }
     }
 }

@@ -1443,6 +1443,8 @@ impl InbuiltPlayerView {
         };
         // The small window has no room to lift subtitles over its controls.
         sess.player.set_subtitle_position(100);
+        // PiP has no info panel. Left on, the GPU renderer would time each frame apart for it.
+        sess.player.set_stats_enabled(false);
         if window.is_fullscreen() {
             window.toggle_fullscreen();
         }
@@ -4691,8 +4693,10 @@ fn render_stream_info_popover(
                 .gap(px(10.))
                 .child(info_cell(tr("PLAYBACK METHOD"), s_info.stream_method_label.clone()))
                 .child(info_cell(tr("ENDPOINT"), network_tag.to_string()))
-                .child(info_cell(tr("CONTAINER"), container))
+                // The video's size, and the size the player draws it at.
                 .child(info_cell(tr("RESOLUTION"), resolution))
+                .child(info_cell(tr("OUTPUT SIZE"), output_size))
+                .child(info_cell(tr("CONTAINER"), container))
                 .child(info_cell(tr("VIDEO CODEC"), video_codec))
                 .child(info_cell(tr("FRAME RATE"), fps_str))
                 .child(info_cell(tr("COLOR & RANGE"), hdr_str))
@@ -4703,13 +4707,15 @@ fn render_stream_info_popover(
                 .child(info_cell(tr("BUFFER MEMORY"), cache_mem))
                 .child(info_cell(tr("FILE SIZE"), file_size_str))
                 .child(info_cell(tr("DROPPED FRAMES"), drops))
-                .child(wide_info_cell(tr("RENDERER"), renderer))
-                .child(info_cell(tr("OUTPUT SIZE"), output_size))
-                .child(info_cell(tr("FRAME TIME"), frame_time))
-                .child(wide_info_cell(tr("FRAMES"), frames))
-                .child(wide_info_cell(tr("GPU / READ-BACK"), split_time))
                 .child(info_cell(tr("RELEASE / AIRED"), premiere))
-                .child(info_cell(tr("ADDED TO SERVER"), date_added)),
+                .child(info_cell(tr("ADDED TO SERVER"), date_added))
+                .child(wide_info_cell(tr("RENDERER"), renderer))
+                .child(wide_info_cell(tr("FRAME TIME"), frame_time))
+                .child(wide_info_cell(tr("FRAMES"), frames))
+                // Only the GPU renderer on Linux times the two apart.
+                .when(r.kind == Some(RendererKind::OpenGl), |grid| {
+                    grid.child(wide_info_cell(tr("GPU / READ-BACK"), split_time))
+                }),
         )
         // Media File Path + Copy button
         .child(

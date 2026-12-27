@@ -240,8 +240,14 @@ impl CopyBackSwitch {
         }
     }
 
-    /// `hwdec-current` as mpv reports it now, while `waiting_for_decoder`.
-    pub fn on_decoder(&mut self, hwdec_current: Option<&str>, now: Instant) -> SwitchAction {
+    /// `hwdec-current` as mpv reports it now, while `waiting_for_decoder`. `stalled`: playback is
+    /// paused or waiting for data, so the decoder may have nothing to decode; the wait starts again.
+    pub fn on_decoder(
+        &mut self,
+        hwdec_current: Option<&str>,
+        stalled: bool,
+        now: Instant,
+    ) -> SwitchAction {
         let SwitchState::Waiting { since } = self.state else {
             return SwitchAction::Nothing;
         };
@@ -251,6 +257,9 @@ impl CopyBackSwitch {
             self.state = SwitchState::Settling {
                 until: now + SWITCH_SETTLE,
             };
+            SwitchAction::Nothing
+        } else if stalled {
+            self.state = SwitchState::Waiting { since: now };
             SwitchAction::Nothing
         } else if now.saturating_duration_since(since) >= SWITCH_WAIT_LIMIT {
             self.fatal()
@@ -430,12 +439,12 @@ mod tests {
         let t1 = t0 + Duration::from_millis(250);
         assert_eq!(switch.on_log(GlLog::MapFailure, t1), SwitchAction::Nothing);
         for not_yet in [None, Some(""), Some("vaapi")] {
-            assert_eq!(switch.on_decoder(not_yet, t1), SwitchAction::Nothing);
+            assert_eq!(switch.on_decoder(not_yet, false, t1), SwitchAction::Nothing);
             assert!(switch.waiting_for_decoder(), "{not_yet:?}");
         }
 
         let named = t0 + Duration::from_secs(1);
-        assert_eq!(switch.on_decoder(Some("vaapi-copy"), named), SwitchAction::Nothing);
+        assert_eq!(switch.on_decoder(Some("vaapi-copy"), false, named), SwitchAction::Nothing);
         assert!(!switch.waiting_for_decoder());
 
         // Inside the settling time any number of late failures pass.
@@ -458,7 +467,7 @@ mod tests {
         let t0 = Instant::now();
         let mut switch = CopyBackSwitch::new(true);
         assert_eq!(switch.on_log(GlLog::MapFailure, t0), SwitchAction::UseCopyBack);
-        assert_eq!(switch.on_decoder(Some("no"), t0), SwitchAction::Nothing);
+        assert_eq!(switch.on_decoder(Some("no"), false, t0), SwitchAction::Nothing);
         assert!(!switch.waiting_for_decoder());
     }
 
@@ -468,9 +477,30 @@ mod tests {
         let mut switch = CopyBackSwitch::new(true);
         assert_eq!(switch.on_log(GlLog::MapFailure, t0), SwitchAction::UseCopyBack);
         let almost = t0 + SWITCH_WAIT_LIMIT - Duration::from_millis(1);
-        assert_eq!(switch.on_decoder(None, almost), SwitchAction::Nothing);
-        assert_eq!(switch.on_decoder(Some("vaapi"), t0 + SWITCH_WAIT_LIMIT), SwitchAction::Fatal);
+        assert_eq!(switch.on_decoder(None, false, almost), SwitchAction::Nothing);
+        assert_eq!(
+            switch.on_decoder(Some("vaapi"), false, t0 + SWITCH_WAIT_LIMIT),
+            SwitchAction::Fatal
+        );
         assert!(!switch.waiting_for_decoder());
+    }
+
+    #[test]
+    fn the_wait_for_a_decoder_starts_again_while_playback_is_stalled() {
+        let t0 = Instant::now();
+        let mut switch = CopyBackSwitch::new(true);
+        assert_eq!(switch.on_log(GlLog::MapFailure, t0), SwitchAction::UseCopyBack);
+        // Paused or buffering for a minute: still waiting.
+        let resumed = t0 + Duration::from_secs(60);
+        assert_eq!(switch.on_decoder(None, true, resumed), SwitchAction::Nothing);
+        assert!(switch.waiting_for_decoder());
+        // The five seconds count from when it played again.
+        let almost = resumed + SWITCH_WAIT_LIMIT - Duration::from_millis(1);
+        assert_eq!(switch.on_decoder(None, false, almost), SwitchAction::Nothing);
+        assert_eq!(
+            switch.on_decoder(None, false, resumed + SWITCH_WAIT_LIMIT),
+            SwitchAction::Fatal
+        );
     }
 
     #[test]
@@ -483,7 +513,7 @@ mod tests {
             let mut switch = CopyBackSwitch::new(true);
             switch.on_log(GlLog::MapFailure, t0);
             if stage == 1 {
-                switch.on_decoder(Some("vaapi-copy"), t0);
+                switch.on_decoder(Some("vaapi-copy"), false, t0);
             }
             assert_eq!(switch.on_log(GlLog::ShaderFailure, t0), SwitchAction::Fatal, "{stage}");
         }
@@ -506,7 +536,7 @@ mod tests {
         switch.give_up();
         assert!(!switch.waiting_for_decoder());
         assert_eq!(switch.on_log(GlLog::ShaderFailure, t0), SwitchAction::Nothing);
-        assert_eq!(switch.on_decoder(None, t0 + Duration::from_secs(9)), SwitchAction::Nothing);
+        assert_eq!(switch.on_decoder(None, false, t0 + Duration::from_secs(9)), SwitchAction::Nothing);
     }
 
     #[test]
