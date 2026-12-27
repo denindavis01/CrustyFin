@@ -783,11 +783,11 @@ pub struct InbuiltPlaybackRequest {
 /// renderer.
 static GL_RENDERER_FAILED: AtomicBool = AtomicBool::new(false);
 
-/// Gives up the GPU renderer: for this session, which pauses and shows why, and for the rest of
-/// this run of the app.
+/// Gives up the GPU renderer: for the rest of this run of the app, and then for this session,
+/// which pauses and shows why. In that order, so whoever sees the session held also sees the rest.
 fn mark_renderer_failed(session: &AtomicBool) {
-    session.store(true, Ordering::SeqCst);
     GL_RENDERER_FAILED.store(true, Ordering::SeqCst);
+    session.store(true, Ordering::SeqCst);
 }
 
 /// What the viewer is told when the GPU renderer fails during playback.
@@ -1146,8 +1146,10 @@ impl InbuiltMpvPlayer {
         frame
     }
 
-    /// Once the GPU renderer has failed, the position is the last one mpv reported: a seek sent
-    /// just before the failure was dropped, and must not reach the server or the resume point.
+    /// Once the GPU renderer has failed, the session is held from the moment the flag is set,
+    /// before the control thread gets to it: paused at the last position mpv reported (a seek sent
+    /// just before the failure was dropped, and must not reach the server or the resume point),
+    /// never at the end (which would start the next episode), with the reason.
     pub fn snapshot(&self) -> PlayerSnapshot {
         self.snapshot
             .lock()
@@ -1155,6 +1157,12 @@ impl InbuiltMpvPlayer {
                 let mut snap = g.clone();
                 if self.renderer_failed.load(Ordering::Acquire) {
                     snap.position_secs = snap.confirmed_position_secs;
+                    snap.paused = true;
+                    snap.buffering = false;
+                    snap.eof_reached = false;
+                    if snap.error.is_none() {
+                        snap.error = Some(gpu_renderer_failed_message());
+                    }
                 }
                 snap
             })
@@ -2944,6 +2952,8 @@ mod gl_backend {
         /// The `Arc<RenderSignal>` mpv's update callback holds.
         callback: *mut c_void,
         abandoned: Arc<AtomicBool>,
+        /// A GL error after mpv's draw was logged (once a session).
+        draw_error_logged: bool,
     }
 
     impl Drop for GlSession {
@@ -3024,6 +3034,7 @@ mod gl_backend {
             render_ctx: ptr::null_mut(),
             callback: ptr::null_mut(),
             abandoned: args.abandoned.clone(),
+            draw_error_logged: false,
         };
 
         let api_type = CString::new("opengl")?;
@@ -3153,18 +3164,37 @@ mod gl_backend {
         unsafe { (session.api.render_context_render)(session.render_ctx, params.as_mut_ptr()) }
     }
 
+    /// A rendered frame, and with `split` the GPU's and the read-back's times.
+    type RenderedFrame = (RawVideoFrame, Option<(Duration, Duration)>);
+
     /// One frame at `w` × `h`, read back. With `split`, the GPU's work and the read-back are
-    /// timed apart (a `glFinish` between them), while the stats overlay is open.
-    #[allow(clippy::type_complexity)]
+    /// timed apart (a `glFinish` between them), while the stats overlay is open. A failure at any
+    /// step counts as a lost context when the GPU was reset.
     fn render_frame(
         session: &mut GlSession,
         w: u32,
         h: u32,
         split: bool,
-    ) -> Result<(RawVideoFrame, Option<(Duration, Duration)>), FrameResult> {
+    ) -> Result<RenderedFrame, FrameResult> {
+        let result = draw_and_read(session, w, h, split);
+        match result {
+            Err(FrameResult::Failed) if session.gl.reset_happened() => Err(FrameResult::Lost),
+            Ok(_) if session.gl.reset_happened() => Err(FrameResult::Lost),
+            other => other,
+        }
+    }
+
+    fn draw_and_read(
+        session: &mut GlSession,
+        w: u32,
+        h: u32,
+        split: bool,
+    ) -> Result<RenderedFrame, FrameResult> {
         if !session.gl.ensure_target(w, h) {
             return Err(FrameResult::Failed);
         }
+        // Left from before this frame (the target's setup, a driver's probe): only a lost context
+        // or a full GPU counts.
         match session.gl.take_errors() {
             GlErrors::ContextLost => return Err(FrameResult::Lost),
             GlErrors::OutOfMemory => return Err(FrameResult::Failed),
@@ -3174,15 +3204,26 @@ mod gl_backend {
         if render_into_target(session, w, h) < 0 {
             return Err(FrameResult::Failed);
         }
+        // mpv reports success once it has sent the draw, so an error it left means the frame may
+        // be wrong (a texture import that failed, say). One such frame passes; three in a row end
+        // the renderer.
+        let (drawn, code) = session.gl.take_errors_and_first();
+        if drawn != GlErrors::None {
+            if !session.draw_error_logged {
+                session.draw_error_logged = true;
+                log::warn!("GL error 0x{code:x} after mpv drew a frame");
+            }
+            return Err(match drawn.frame_result() {
+                FrameResult::Shown => FrameResult::Failed,
+                result => result,
+            });
+        }
         let render_time = split.then(|| {
             session.gl.finish();
             started.elapsed()
         });
         let read_started = Instant::now();
         let bgra = session.gl.read_back()?;
-        if session.gl.reset_happened() {
-            return Err(FrameResult::Lost);
-        }
         Ok((
             RawVideoFrame {
                 width: w,
@@ -3585,6 +3626,20 @@ mod tests {
         assert_eq!(player.snapshot().position_secs, 42.0, "the seek never landed");
         player.seek_absolute(200.0);
         assert_eq!(player.snapshot().position_secs, 42.0, "held");
+
+        // Whatever mpv said last, the hold shows a paused video with the reason, not a finished one.
+        {
+            let mut s = player.snapshot.lock().unwrap();
+            s.paused = false;
+            s.buffering = true;
+            s.eof_reached = true;
+            s.error = None;
+        }
+        let snap = player.snapshot();
+        assert!(snap.paused && !snap.buffering && !snap.eof_reached, "{snap:?}");
+        assert_eq!(snap.error, Some(gpu_renderer_failed_message()));
+        player.snapshot.lock().unwrap().error = Some("Playback error: gone".into());
+        assert_eq!(player.snapshot().error.as_deref(), Some("Playback error: gone"), "an earlier reason stays");
         release.send(()).unwrap();
         player.shutdown();
     }
@@ -4243,15 +4298,21 @@ mod tests {
     }
 
     /// The OpenGL renderer with the libmpv at `CRUSTYFIN_TEST_LIBMPV`, on Mesa's software EGL
-    /// device, which needs no graphics card. Run one at a time (`--test-threads=1`): the renderer's
-    /// failure switches are global. Without the variable they do nothing.
+    /// device, which needs no graphics card. The renderer's failure switches are global, so these
+    /// tests take turns. Without the variable they do nothing.
     #[cfg(target_os = "linux")]
     mod gl_renderer {
         use super::super::gl_test_hooks as hooks;
         use super::*;
 
-        /// Clears the failure switches when a test ends, passed or not.
-        struct Hooks;
+        /// One test at a time, even without `--test-threads=1`.
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        /// This test's turn. Clears the failure switches when the test ends, passed or not,
+        /// before the next one starts.
+        struct Hooks {
+            _turn: std::sync::MutexGuard<'static, ()>,
+        }
 
         impl Drop for Hooks {
             fn drop(&mut self) {
@@ -4260,13 +4321,14 @@ mod tests {
         }
 
         fn software_device() -> Hooks {
+            let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
             let _ = env_logger::builder()
                 .is_test(true)
                 .filter_level(log::LevelFilter::Info)
                 .try_init();
             hooks::reset();
             hooks::SOFTWARE_DEVICE.store(true, Ordering::SeqCst);
-            Hooks
+            Hooks { _turn: turn }
         }
 
         /// Red, green, blue and white quarters (top left, top right, bottom left, bottom right)
@@ -4408,7 +4470,12 @@ mod tests {
             let _hooks = software_device();
             let url = serve(quarters_video(50)).await;
             let player = start(&url, &lib);
-            for (w, h) in [(640, 360), (320, 180), (1920, 1080)] {
+            player.set_target_size(640, 360);
+            wait_for_pattern(&player, 640, 360).await;
+            // A paused video draws again at the new size, with no new frame from the decoder.
+            player.set_paused(true);
+            wait_until(&player, "the pause", |s| s.paused).await;
+            for (w, h) in [(320, 180), (1920, 1080)] {
                 player.set_target_size(w, h);
                 wait_for_pattern(&player, w, h).await;
             }

@@ -294,7 +294,7 @@ impl LiveReportThrottle {
 
 fn merge_player_snapshot(view_snap: &PlayerSnapshot, sess: &InbuiltPlaybackSession) -> PlayerSnapshot {
     let mut live = sess.player.snapshot();
-    if view_snap.eof_reached {
+    if view_snap.eof_reached && live.error.is_none() {
         live.eof_reached = true;
     }
     if live.duration_secs <= 0.0 && view_snap.duration_secs > 0.0 {
@@ -1278,6 +1278,7 @@ impl InbuiltPlayerView {
         let credits_countdown = window.autoplay_at_secs < duration - 0.5;
         if credits_countdown
             && !self.snapshot.paused
+            && self.snapshot.error.is_none()
             && !self.dragging_seek
             && pos >= window.autoplay_at_secs - 0.25
             && self.auto_play_next_enabled(cx)
@@ -4584,7 +4585,7 @@ fn render_stream_info_popover(
     };
     let frames = if r.frames_rendered > 0 {
         trf(
-            "{} rendered • {} shown • {} replaced",
+            "{} rendered • {} taken by the window • {} replaced before it took them",
             &[&r.frames_rendered, &r.frames_taken, &r.frames_replaced],
         )
     } else {
@@ -6611,15 +6612,29 @@ fn section_label(txt: &'static str) -> impl IntoElement {
 }
 
 fn info_cell(label: &'static str, value: String) -> impl IntoElement {
-    info_cell_div(label, value)
+    info_cell_div(label).child(
+        info_value()
+            .truncate()
+            .child(ellipsis(value)),
+    )
 }
 
-/// A cell as wide as the grid, for values too long for half of it.
+/// A cell as wide as the grid whose value wraps, for diagnostics too long for half of it.
 fn wide_info_cell(label: &'static str, value: String) -> impl IntoElement {
-    info_cell_div(label, value).col_span_full()
+    info_cell_div(label)
+        .col_span_full()
+        .child(info_value().child(value))
 }
 
-fn info_cell_div(label: &'static str, value: String) -> gpui::Div {
+fn info_value() -> gpui::Div {
+    div()
+        .font_family(theme::FONT_MONO)
+        .text_size(px(crate::ui::theme::ft(11.5)))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(colors::white())
+}
+
+fn info_cell_div(label: &'static str) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -6630,15 +6645,6 @@ fn info_cell_div(label: &'static str, value: String) -> gpui::Div {
                 .text_size(px(crate::ui::theme::ft(9.5)))
                 .text_color(colors::text_muted())
                 .child(label),
-        )
-        .child(
-            div()
-                .font_family(theme::FONT_MONO)
-                .text_size(px(crate::ui::theme::ft(11.5)))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(colors::white())
-                .truncate()
-                .child(ellipsis(value)),
         )
 }
 

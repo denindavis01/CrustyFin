@@ -558,16 +558,28 @@ impl GlOffscreen {
 
     /// Reads `glGetError` until it is clear, at most 16 times. A lost context ends it at once.
     pub fn take_errors(&self) -> GlErrors {
+        self.take_errors_and_first().0
+    }
+
+    /// `take_errors`, and the first error's code for the log (0 when there was none).
+    pub fn take_errors_and_first(&self) -> (GlErrors, u32) {
         let mut worst = GlErrors::None;
+        let mut first = GL_NO_ERROR;
         for _ in 0..16 {
-            match unsafe { (self.gl.get_error)() } {
-                GL_NO_ERROR => break,
-                GL_CONTEXT_LOST => return GlErrors::ContextLost,
+            let error = unsafe { (self.gl.get_error)() };
+            if error == GL_NO_ERROR {
+                break;
+            }
+            if first == GL_NO_ERROR {
+                first = error;
+            }
+            match error {
+                GL_CONTEXT_LOST => return (GlErrors::ContextLost, first),
                 GL_OUT_OF_MEMORY => worst = worst.min(GlErrors::OutOfMemory),
                 _ => worst = worst.min(GlErrors::Other),
             }
         }
-        worst
+        (worst, first)
     }
 
     /// Whether the GPU was reset under this context. Only a robust context can tell.
@@ -658,10 +670,11 @@ impl GlOffscreen {
             (gl.pixel_storei)(GL_PACK_ROW_LENGTH, 0);
             (gl.pixel_storei)(GL_PACK_SKIP_ROWS, 0);
             (gl.pixel_storei)(GL_PACK_SKIP_PIXELS, 0);
-            // mpv's own errors from the frame are its business: it reports a failed render.
-            let before = self.take_errors();
-            if before <= GlErrors::OutOfMemory {
-                return Err(before.frame_result());
+            // The caller took mpv's errors: these are from the binds and pack state just set.
+            match self.take_errors() {
+                GlErrors::None => {}
+                GlErrors::ContextLost => return Err(FrameResult::Lost),
+                GlErrors::OutOfMemory | GlErrors::Other => return Err(FrameResult::Failed),
             }
             let len = w as usize * h as usize * 4;
             let mut bgra = Vec::<u8>::with_capacity(len);

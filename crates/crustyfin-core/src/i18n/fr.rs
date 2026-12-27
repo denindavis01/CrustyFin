@@ -1251,7 +1251,7 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("{} ms average • {} ms longest", "{} ms en moyenne • {} ms au plus"),
     ("{} ms average", "{} ms en moyenne"),
     ("{} ms GPU • {} ms read-back", "{} ms GPU • {} ms de relecture"),
-    ("{} rendered • {} shown • {} replaced", "{} rendues • {} affichées • {} remplacées"),
+    ("{} rendered • {} taken by the window • {} replaced before it took them", "{} rendues • {} prises par la fenêtre • {} remplacées avant qu'elle les prenne"),
     ("RENDERER", "RENDU"),
     ("OUTPUT SIZE", "TAILLE DE SORTIE"),
     ("FRAME TIME", "TEMPS PAR IMAGE"),

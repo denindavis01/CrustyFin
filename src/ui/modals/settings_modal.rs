@@ -5235,8 +5235,8 @@ impl Render for SettingsModal {
                                                     }),
                                             ),
                                     )
-                                    // Only Linux has a choice: the built-in player draws on the
-                                    // GPU elsewhere, and on Linux it reads frames back (#19).
+                                    // Only Linux has a choice (#19): Windows always draws with
+                                    // Direct3D 11, and macOS always in software.
                                     .when(
                                         cfg!(target_os = "linux")
                                             && mpv.playback_mode == PlaybackEngineMode::Inbuilt,
