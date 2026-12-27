@@ -2955,6 +2955,14 @@ mod gl_backend {
                 // mpv uses it only with MPV_RENDER_PARAM_ADVANCED_CONTROL, which is never passed.
                 set("vd-lavc-dr", "no");
             }
+            // Diagnostics for #19, to come out before merging: more options, as
+            // `name=value;name=value`.
+            #[cfg(test)]
+            if let Ok(extra) = std::env::var("CRUSTYFIN_TEST_MPV_OPTS") {
+                for (name, val) in extra.split(';').filter_map(|o| o.split_once('=')) {
+                    set(name, val);
+                }
+            }
         }
     }
 
