@@ -303,7 +303,8 @@ class PlayerModel(
         if (away || problem != null) return
         position = engine.position
         buffered = engine.buffered
-        engine.duration.let { if (it > 0) duration = it }
+        // What is watched is judged by the length, and a converted stream may stop short.
+        engine.duration.let { if (it > 0) duration = if (stream?.limit == null) it else maxOf(it, runtime) }
         if (isStuck()) return giveUpQuality()
         if (!seen || ended) return
         tellSound()
@@ -336,7 +337,7 @@ class PlayerModel(
                     if (original == null) return@trying offerRetry()
                     open(original, at)
                     sayNews(playback)
-                }) { offerRetry() }
+                }) { offerRetry(::giveUpQuality) }
             }
         }
     }
@@ -396,11 +397,11 @@ class PlayerModel(
         if (playback.goesOn()) playNext(byItself = true) else close()
     }
 
-    /** The server knows how long the title is. A stream that ends well before that broke off. */
-    private fun endsEarly(): Boolean {
-        val whole = playing?.durationSecs?.millis() ?: 0
-        return engine.position < whole - minOf(EARLY, whole / 10)
-    }
+    /** How long the title is, as the server knows it. */
+    private val runtime get() = playing?.durationSecs?.millis() ?: 0
+
+    /** A stream that ends well before the title does broke off. */
+    private fun endsEarly() = engine.position < runtime - minOf(EARLY, runtime / 10)
 
     override fun onStopped(trouble: Trouble) {
         val playback = playback ?: return
@@ -429,14 +430,14 @@ class PlayerModel(
         }
     }
 
-    private fun offerRetry() {
+    private fun offerRetry(again: () -> Unit = engine::retry) {
         // Otherwise the server, and a remote with it, takes it to play on.
         report(PlayChange.PAUSED, paused = true)
         problem = Problem(tr("The server stopped sending the video")) {
             problem = null
             report(PlayChange.TIME)
             waiting = true
-            engine.retry()
+            again()
         }
     }
 

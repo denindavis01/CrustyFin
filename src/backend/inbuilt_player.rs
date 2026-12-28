@@ -1430,6 +1430,8 @@ impl InbuiltMpvPlayer {
                     snap.paused = true;
                     snap.buffering = false;
                     snap.eof_reached = false;
+                    // Not the server's doing, on a converted stream either.
+                    snap.broke_off = false;
                     if snap.error.is_none() {
                         snap.error = Some(gpu_renderer_failed_message());
                     }
@@ -1443,8 +1445,9 @@ impl InbuiltMpvPlayer {
         self.stream.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// It broke off and nothing can take over: say so.
+    /// Nothing can take over from it: say so. Playing on, it would only break off again.
     pub fn give_up(&self, error: String) {
+        self.shutdown();
         if let Ok(mut s) = self.snapshot.lock() {
             s.broke_off = false;
             s.error = Some(error);
@@ -2462,6 +2465,8 @@ fn run_mpv_session(
     let mut wake_lock = WakeLockGuard::new();
     let mut external_subs_added = false;
     let mut loading_subs: Vec<Option<ExternalSubtitle>> = Vec::new();
+    // Chosen before there was a film to show them on.
+    let mut early_sub: Option<ExternalSubtitle> = None;
     // Only the GL renderer watches mpv's log for frames it fails to show.
     let mut switch = gl.as_ref().map(|gl| CopyBackSwitch::new(gl.zero_copy()));
     let mut held = false;
@@ -2644,7 +2649,11 @@ fn run_mpv_session(
                     }
                 }
                 PlayerCmd::ShowSubtitleFile(sub) => {
-                    show_subtitle_file(&api, mpv, sub, &snapshot, &mut loading_subs);
+                    if snapshot.lock().is_ok_and(|s| s.file_loaded) {
+                        show_subtitle_file(&api, mpv, sub, &snapshot, &mut loading_subs);
+                    } else {
+                        early_sub = Some(sub);
+                    }
                 }
                 PlayerCmd::RefreshStats => {
                     refresh_stream_stats(&api, mpv, &snapshot);
@@ -2768,8 +2777,9 @@ fn run_mpv_session(
                 refresh_tracks(&api, mpv, &snapshot);
                 refresh_stream_stats(&api, mpv, &snapshot);
                 let info = stream.lock().map(|s| s.clone()).unwrap_or_default();
+                let first = || info.starts_with.1.and_then(|i| info.subtitle_file(i));
                 if info.limit.is_some()
-                    && let Some(sub) = info.starts_with.1.and_then(|i| info.subtitle_file(i))
+                    && let Some(sub) = early_sub.take().or_else(first)
                 {
                     // Not if something else was chosen, or none, while the film was loading.
                     let wanted = snapshot.lock().is_ok_and(|s| s.sub_wanted.as_ref() == Some(&sub.url));
@@ -2784,9 +2794,10 @@ fn run_mpv_session(
                 if let Some(sub) = loaded {
                     refresh_tracks(&api, mpv, &snapshot);
                     let wanted = snapshot.lock().is_ok_and(|s| s.sub_wanted.as_ref() == Some(&sub.url));
-                    if wanted && ev.error >= 0 {
-                        show_subtitle_file(&api, mpv, sub, &snapshot, &mut loading_subs);
-                    } else if wanted && let Ok(mut s) = snapshot.lock() {
+                    if wanted
+                        && !(ev.error >= 0 && show_loaded_subtitle(&api, mpv, &sub.url, &snapshot))
+                        && let Ok(mut s) = snapshot.lock()
+                    {
                         s.sub_wanted = None;
                         s.notice = Some(tr("The subtitles didn't load").to_string());
                     }
@@ -2833,7 +2844,7 @@ fn run_mpv_session(
                         let val = unsafe { *(prop.data as *const c_double) };
                         if val.is_finite()
                             && let Ok(mut s) = snapshot.lock() {
-                                s.duration_secs = val.max(0.0);
+                                s.duration_secs = watch.length(val.max(0.0));
                             }
                     }
                     3 if prop.format == MPV_FORMAT_FLAG => {
@@ -3808,6 +3819,30 @@ fn settle_audio_file(
     None
 }
 
+/// Shows the subtitle file at `url` if mpv has it.
+fn show_loaded_subtitle(
+    api: &LibMpvApi,
+    mpv: *mut MpvHandle,
+    url: &str,
+    snapshot: &Arc<Mutex<PlayerSnapshot>>,
+) -> bool {
+    let is_it = |t: &&PlayerTrack| t.track_type == "sub" && t.external_file.as_deref() == Some(url);
+    let loaded = snapshot.lock().ok().and_then(|s| s.tracks.iter().find(is_it).map(|t| t.id));
+    let Some(id) = loaded else {
+        return false;
+    };
+    for (name, value) in [("sid", id.to_string()), ("sub-visibility", "yes".into())] {
+        if let (Ok(name), Ok(value)) = (CString::new(name), CString::new(value)) {
+            unsafe { (api.set_property_string)(mpv, name.as_ptr(), value.as_ptr()) };
+        }
+    }
+    if let Ok(mut s) = snapshot.lock() {
+        s.sub_wanted = None;
+    }
+    refresh_tracks(api, mpv, snapshot);
+    true
+}
+
 /// Shows a subtitle file, loading it first if mpv doesn't have it. mpv says when it is in, and
 /// `loading` keeps which one its answer is about.
 fn show_subtitle_file(
@@ -3817,21 +3852,9 @@ fn show_subtitle_file(
     snapshot: &Arc<Mutex<PlayerSnapshot>>,
     loading: &mut Vec<Option<ExternalSubtitle>>,
 ) {
-    let is_it = |t: &&PlayerTrack| t.track_type == "sub" && t.external_file.as_ref() == Some(&sub.url);
-    let loaded = snapshot.lock().ok().and_then(|s| s.tracks.iter().find(is_it).map(|t| t.id));
-    if let Some(id) = loaded {
-        for (name, value) in [("sid", id.to_string()), ("sub-visibility", "yes".into())] {
-            if let (Ok(name), Ok(value)) = (CString::new(name), CString::new(value)) {
-                unsafe { (api.set_property_string)(mpv, name.as_ptr(), value.as_ptr()) };
-            }
-        }
-        if let Ok(mut s) = snapshot.lock() {
-            s.sub_wanted = None;
-        }
-        refresh_tracks(api, mpv, snapshot);
-        return;
-    }
-    if loading.iter().flatten().any(|l| l.url == sub.url) {
+    if show_loaded_subtitle(api, mpv, &sub.url, snapshot)
+        || loading.iter().flatten().any(|l| l.url == sub.url)
+    {
         return;
     }
     let lang = sub.lang.as_deref().unwrap_or("");
@@ -3842,8 +3865,12 @@ fn show_subtitle_file(
     };
     let mut args: Vec<*const c_char> = cstrs.iter().map(|c| c.as_ptr()).collect();
     args.push(ptr::null());
-    unsafe { (api.command_async)(mpv, loading.len() as u64, args.as_ptr()) };
-    loading.push(Some(sub));
+    if unsafe { (api.command_async)(mpv, loading.len() as u64, args.as_ptr()) } >= 0 {
+        loading.push(Some(sub));
+    } else if let Ok(mut s) = snapshot.lock() {
+        s.sub_wanted = None;
+        s.notice = Some(tr("The subtitles didn't load").to_string());
+    }
 }
 
 /// Adds the sound file the server streams as a track of its own, and plays it. It comes like the

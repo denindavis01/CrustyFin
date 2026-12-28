@@ -130,9 +130,10 @@ pub fn pick_quality(
     limit: Option<u32>,
     cx: &mut App,
 ) {
+    sess.asked.lock().picked = Some(limit);
     let wanted = wanted_now(sess);
     if wanted.limit != limit {
-        change_stream(state, sess, Wanted { limit, ..wanted }, true, cx);
+        change_stream(state, sess, Wanted { limit, ..wanted }, cx);
     }
 }
 
@@ -155,7 +156,7 @@ pub fn choose_audio(
     }
     // A stream being asked for is to have it too.
     if !has_it || sess.asked.wanted().is_some() {
-        change_stream(state, sess, wanted, false, cx);
+        change_stream(state, sess, wanted, cx);
     }
 }
 
@@ -190,7 +191,7 @@ pub fn choose_subtitle(
         sess.player.set_subtitles_visible(false);
     }
     if !has_it || sess.asked.wanted().is_some() {
-        change_stream(state, sess, wanted, false, cx);
+        change_stream(state, sess, wanted, cx);
     }
 }
 
@@ -199,33 +200,38 @@ pub fn recover(state: &Entity<CrustyFinState>, sess: &InbuiltPlaybackSession, cx
     if sess.asked.wanted().is_some() {
         return;
     }
-    let text = tr("The server stopped converting this video, so the original plays");
-    state.update(cx, |state, cx| state.show_toast(text, true, cx));
     let wanted = Wanted { limit: None, ..wanted_now(sess) };
-    change_stream(state, sess, wanted, false, cx);
+    if change_stream(state, sess, wanted, cx) {
+        let text = tr("The server stopped converting this video, so the original plays");
+        state.update(cx, |state, cx| state.show_toast(text, true, cx));
+    }
 }
 
+/// Whether there is no need for another stream, or one is on its way.
 fn change_stream(
     state: &Entity<CrustyFinState>,
     sess: &InbuiltPlaybackSession,
     wanted: Wanted,
-    picked: bool,
     cx: &mut App,
-) {
+) -> bool {
     let current = sess.player.stream();
-    if wanted.limit.is_none() && current.limit.is_none() && current.asking.is_none() {
-        // The file plays already: only what was being asked for is off.
+    if current.asking.is_none()
+        && wanted.limit == current.limit
+        && (current.limit.is_none() || has_tracks(&current, &wanted))
+    {
+        // It plays already: only what was being asked for is off.
         sess.asked.ask(None);
-        if picked {
-            sess.asked.lock().picked = Some(None);
-        }
-        return;
+        return true;
     }
     let ask = sess.asked.ask(Some(wanted));
     let Some(mut req) = request_for(state.read(cx), sess, wanted) else {
         sess.asked.ask(None);
-        give_up(state, sess, tr("The server this title is on isn't connected"), cx);
-        return;
+        let text = tr("The server this title is on isn't connected");
+        if sess.player.snapshot().broke_off {
+            sess.player.give_up(text.to_owned());
+        }
+        state.update(cx, |state, cx| state.show_toast(text, true, cx));
+        return false;
     };
     let (state, sess) = (state.clone(), sess.clone());
     cx.spawn(async move |cx| {
@@ -265,7 +271,7 @@ fn change_stream(
             let holder = cx.update(|cx| Holder::of(&state, &sess, cx));
             match holder {
                 Ok(Some(holder)) => {
-                    let _ = cx.update(|cx| take_over(&state, &sess, holder, req, wanted, picked, cx));
+                    let _ = cx.update(|cx| take_over(&state, &sess, holder, req, wanted, cx));
                     return;
                 }
                 Ok(None) => cx.background_executor().timer(Duration::from_millis(50)).await,
@@ -274,6 +280,7 @@ fn change_stream(
         }
     })
     .detach();
+    true
 }
 
 /// Whether the stream that plays goes on when no other could be had. The file does when it is
@@ -329,7 +336,6 @@ fn take_over(
     holder: Holder,
     mut req: InbuiltPlaybackRequest,
     wanted: Wanted,
-    picked: bool,
     cx: &mut App,
 ) {
     let snap = old.player.snapshot();
@@ -346,24 +352,23 @@ fn take_over(
         subtitle_stream_index: Some(wanted.subtitle.unwrap_or(-1)),
         streams_sound: req.play_session_id.is_some(),
     });
+    // First of all, or a last request of its would have the server begin the old conversion again.
+    old.player.shutdown();
     let next = match old.with_stream(req) {
         Ok(next) => next,
         Err(err) => {
             old.asked.ask(None);
             let reason = crate::backend::jellyfin::user_facing_error(&err);
             let text = trf("Failed starting inbuilt player: {}", &[&reason]);
-            give_up(state, old, &text, cx);
+            old.player.give_up(text.clone());
+            state.update(cx, |state, cx| state.show_toast(text, true, cx));
             return;
         }
     };
     if let Some(to_file) = to_file {
         old.reporter.rebind(to_file);
     }
-    old.player.shutdown();
     old.asked.ask(None);
-    if picked {
-        old.asked.lock().picked = Some(wanted.limit);
-    }
     match holder {
         Holder::Player(view) => view.update(cx, |view, cx| view.go_on_with(next, cx)),
         Holder::Pip(window) => {
@@ -372,14 +377,6 @@ fn take_over(
             let _ = window.update(cx, |view, _, cx| view.go_on_with(next, cx));
         }
     }
-}
-
-/// Say that no other stream can be had. Without one that plays, that is all there is to see.
-fn give_up(state: &Entity<CrustyFinState>, sess: &InbuiltPlaybackSession, text: &str, cx: &mut App) {
-    if sess.player.snapshot().broke_off {
-        sess.player.give_up(text.to_owned());
-    }
-    state.update(cx, |state, cx| state.show_toast(text.to_owned(), true, cx));
 }
 
 #[cfg(test)]

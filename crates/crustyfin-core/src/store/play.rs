@@ -555,8 +555,11 @@ impl Playback {
                 return Ok(now.stream.clone());
             }
         }
-        let convert = locked(&self.now).convert;
-        self.ask_again(pick, convert, position_secs).await
+        let (level, convert) = {
+            let now = locked(&self.now);
+            (now.level, now.convert)
+        };
+        self.ask_again(pick, level, convert, position_secs).await
     }
 
     /// The most bits per second the stream may have, if the viewer limited it.
@@ -586,10 +589,10 @@ impl Playback {
         let convert = {
             let mut now = locked(&self.now);
             now.picked = Some(level);
-            now.level = level;
             now.convert
         };
-        self.ask_again(self.tracks(), convert, position_secs).await
+        self.ask_again(self.tracks(), level, convert, position_secs)
+            .await
     }
 
     /// The stream broke off or ended early. If it was one the viewer limited, returns the original
@@ -605,16 +608,17 @@ impl Playback {
         position_secs: f64,
     ) -> anyhow::Result<Option<VideoStream>> {
         let convert = {
-            let mut now = locked(&self.now);
+            let now = locked(&self.now);
             if now.limited.is_none() {
                 return Ok(None);
             }
-            now.level = None;
-            now.news = why;
             now.convert
         };
-        let stream = self.ask_again(self.tracks(), convert, position_secs);
-        stream.await.map(Some)
+        let stream = self
+            .ask_again(self.tracks(), None, convert, position_secs)
+            .await?;
+        locked(&self.now).news = why;
+        Ok(Some(stream))
     }
 
     /// The file didn't play here. Returns a stream the server converts, or `None` when that is
@@ -624,20 +628,24 @@ impl Playback {
             let why = KeepOriginal::Refused.message();
             return self.give_up(why, position_secs).await;
         }
-        let pick = self.tracks();
+        let (pick, level) = (self.tracks(), locked(&self.now).level);
         if self.stream().method == PlayMethod::Transcode {
             return Ok(None);
         }
-        self.ask_again(pick, true, position_secs).await.map(Some)
+        let stream = self.ask_again(pick, level, true, position_secs);
+        stream.await.map(Some)
     }
 
+    /// Nothing changes unless there is an answer.
     async fn ask_again(
         &self,
         pick: TrackPick,
+        mut level: Option<u32>,
         convert: bool,
         position_secs: f64,
     ) -> anyhow::Result<VideoStream> {
-        let limit = limit_for(self.source.bitrate, locked(&self.now).level);
+        let limit = limit_for(self.source.bitrate, level);
+        let mut news = None;
         let mut request = StreamRequest {
             media_source_id: self.source.id.clone(),
             audio: pick.audio,
@@ -659,10 +667,9 @@ impl Playback {
             Ok(Some(stream)) => (stream.take(), limit),
             otherwise => {
                 if let Err(why) = otherwise
-                    && let Some(news) = why.message()
+                    && let Some(text) = why.message()
                 {
-                    let mut now = locked(&self.now);
-                    (now.level, now.news) = (None, Some(news));
+                    (level, news) = (None, Some(text));
                 }
                 request.max_bitrate = None;
                 let stream = self
@@ -683,7 +690,9 @@ impl Playback {
         self.reporter.rebind(Rebind::from(&stream));
         let mut now = locked(&self.now);
         now.stream = stream.clone();
+        now.level = level;
         now.limited = limited;
+        now.news = news.or(now.news);
         now.burn_in = pick.burn_in;
         now.convert = convert;
         Ok(stream)

@@ -246,6 +246,12 @@ impl Watch {
         })
     }
 
+    /// How long the film is, when the stream says `secs`: "watched" is judged by that, and a stream
+    /// may stop short.
+    pub fn length(&self, secs: f64) -> f64 {
+        self.over.map_or(secs, |runtime| secs.max(runtime))
+    }
+
     pub fn is_on(&self) -> bool {
         self.over.is_some()
     }
@@ -307,6 +313,7 @@ mod tests {
         assert!(!stuck.is_there(18.0, &broken));
         assert!(over(600.0).is_there(599.0, &at(598.0)));
         assert!(Watch::default().is_there(599.0, &at(1.0)));
+        assert_eq!([stuck.length(18.0), Watch::default().length(18.0)], [600.0, 18.0]);
 
         let start = Instant::now();
         let after = |secs| start + Duration::from_secs(secs);

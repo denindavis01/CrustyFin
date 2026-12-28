@@ -498,15 +498,21 @@ class PlayerModelTest {
         assertFalse("give up" in playback.told)
     }
 
-    @Test fun `without an answer about the original the viewer can try again`() {
+    @Test fun `without an answer about the original the viewer can ask again`() {
+        var answers = false
         core.playback = object : FakePlayback() {
-            override suspend fun giveUpLimit(positionSecs: Double): PlayStream? = throw failure("The server doesn't answer")
+            override suspend fun giveUpLimit(positionSecs: Double): PlayStream? =
+                if (answers) super.giveUpLimit(positionSecs) else throw failure("The server doesn't answer")
         }
         check {
             lowered()
             model.onStopped(Trouble.CONNECTION)
             runCurrent()
-            assertNotNull(model.problem?.again)
+            answers = true
+            model.problem!!.again!!()
+            runCurrent()
+            assertEquals(listOf("open a/file 30000"), engine.told)
+            assertNull(model.problem)
         }
     }
 

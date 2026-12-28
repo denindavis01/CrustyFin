@@ -322,7 +322,7 @@ impl Worker {
                     let replaced = self.meta.play_session_id != to.play_session_id;
                     if self.stopped {
                         // Playback ended while the server was asked for this one.
-                        if replaced && to.play_method == PlayMethod::Transcode {
+                        if replaced && (to.play_method == PlayMethod::Transcode || to.streams_sound) {
                             self.end(&to.play_session_id).await;
                         }
                         continue;
