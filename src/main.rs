@@ -160,6 +160,7 @@ fn main() {
                     .detach();
                 }
                 window.on_window_should_close(cx, move |_win, cx| {
+                    log::info!("The window was asked to close");
                     finish_playback(cx);
                     true
                 });

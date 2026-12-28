@@ -353,6 +353,18 @@ jobs:
           # A renamed test would match nothing and pass; require that it ran.
           echo "$out" | grep "test result: ok. 1 passed"
 
+      # The GPU renderer (#19) on Mesa's software EGL device. Only the picture test: ci.yml runs
+      # the failure tests.
+      - name: Render through OpenGL with the distribution's libmpv
+        run: |
+          sudo apt-get install -y libegl1 libegl-mesa0 libgl1-mesa-dri
+          LIB=$(dpkg -L libmpv2 | awk '/\/libmpv\.so\.2$/ && !p { p = $0 } END { print p }')
+          test -n "$LIB"
+          out=$(CRUSTYFIN_TEST_LIBMPV="$LIB" cargo test --locked -p crustyfin -- gl_renderer::shows_the_picture_the_right_way_up_at_any_size --nocapture 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          echo "$out" | grep "GL renderer: llvmpipe"
+          echo "$out" | grep "test result: ok. 1 passed"
+
       # The desktop's media controls talk to CrustyFin over D-Bus; the test runs a bus of its own.
       - name: Answer the desktop's media controls (MPRIS)
         run: |

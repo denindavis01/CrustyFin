@@ -3589,6 +3589,7 @@ impl CrustyFinState {
             audio_only,
             initial_volume: audio_only.then_some(self.music_volume),
             initial_muted: audio_only && self.music_muted,
+            gpu_renderer: mpv_cfg.gpu_renderer,
         };
         let is_local = is_probable_local_url(&sess.server_url);
         Some((req, resolved_source_id, is_local, method_label, target))
