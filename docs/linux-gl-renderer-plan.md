@@ -127,7 +127,8 @@ The rules:
 - **Memory over 10→20 min** (`VmRSS + SUnreclaim`): A +19.2 MiB, C +50.1 MiB, so A minus C is −31 MiB, under the 7 MiB limit.
 - **C is a weaker baseline than planned:** the software renderer dropped about half its frames, so the two runs didn't draw at the same rate. L supports the result: it is the same GPU renderer, and its sum fell by 1.1 MiB.
 - **Rule 3's metric was wrong.** The leak is in slab, mostly `SReclaimable`, which that metric leaves out. Over both slab counters, L minus A is 25.4 MiB in 20 minutes: about 0.9 kB per frame at 23.976 fps, or 80 MB an hour. It was measured once, and the counters cover the whole system.
-- **The window took few of the frames in these runs** (A 37 %, C 46 %, L 75 %, where the short runs had 94–99 %). The cause isn't known yet.
+- **The window took few of the frames in these runs** (A 37 %, C 46 %, L 75 %, where the short runs had 94–99 %), because the screen went dark and the compositor stopped asking the window to draw. The reporter had started CrustyFin over SSH, where it can't hold an idle inhibitor. Started from the desktop, it holds one for both idle and suspend.
+- **So A's 10→20 min covers mpv's rendering and the read-back, not the window.** L covers the window as well: it drew again for most of those 10 minutes, and memory didn't grow.
 
 ## Design
 
