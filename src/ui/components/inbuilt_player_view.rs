@@ -888,7 +888,11 @@ impl InbuiltPlayerView {
         };
         let jf = self.app_state.read(cx).jellyfin.clone();
         let is_episode = item.series_id.is_some();
-        let duration = item.total_duration_seconds.unwrap_or(0) as f64;
+        let mut versions = item.media_sources.iter().flatten();
+        let duration = versions
+            .find(|s| Some(&s.id) == source_id.as_ref())
+            .map(|s| s.runtime_secs(&item))
+            .unwrap_or(item.total_duration_seconds.unwrap_or(0) as f64);
         let server = item.origin_server_id;
         let item_id = item.id;
 

@@ -96,7 +96,7 @@ pub struct NowPlaying {
     /// The show and number of an episode, or a film's year.
     pub subtitle: String,
     pub start_secs: f64,
-    /// As the server knows it.
+    /// The played version's length, as the server knows it.
     pub duration_secs: f64,
     pub audio: Vec<PlayTrack>,
     pub subtitles: Vec<PlayTrack>,

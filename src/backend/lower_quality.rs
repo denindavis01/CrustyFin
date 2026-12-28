@@ -92,7 +92,7 @@ pub struct LimitedQuestion {
     pub ask: BoxFuture<'static, Result<LimitedStream, KeepOriginal>>,
     /// The file's sound and subtitles.
     pub tracks: Vec<MediaStreamTrack>,
-    /// The film's length as the server knows it, or 0.
+    /// The played version's length as the server knows it, or 0.
     pub runtime_secs: f64,
     /// The server's address.
     pub server: String,

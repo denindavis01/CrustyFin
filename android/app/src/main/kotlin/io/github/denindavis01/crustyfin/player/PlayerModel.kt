@@ -397,10 +397,10 @@ class PlayerModel(
         if (playback.goesOn()) playNext(byItself = true) else close()
     }
 
-    /** How long the title is, as the server knows it. */
+    /** How long the played version is, as the server knows it. */
     private val runtime get() = playing?.durationSecs?.millis() ?: 0
 
-    /** A stream that ends well before the title does broke off. */
+    /** A stream that ends well before the played version does broke off. */
     private fun endsEarly(): Boolean {
         val whole = if (runtime > 0) runtime else engine.duration
         return engine.position < whole - minOf(EARLY, whole / 10)

@@ -21,7 +21,7 @@
     ]
   },
   "hero": {
-    "all_fields": "bb4580ba8d48e835",
+    "all_fields": "1ddd4cf7fc6908a1",
     "items": [
       "srv-b/b-m37 Movie 19 []",
       "srv-a/a-show5 Show 5 [srv-a/a-show5 srv-b/b-show5]",
@@ -36,7 +36,7 @@
     ]
   },
   "movies": {
-    "all_fields": "1213360794c718b7",
+    "all_fields": "ab51b8973a4b1c17",
     "items": [
       "srv-a/a-m0 Movie 00 []",
       "srv-b/b-m40 Movie 00 []",
@@ -127,7 +127,7 @@
     ]
   },
   "recent": {
-    "all_fields": "8d5175a3c7b6c215",
+    "all_fields": "b3cc102dcbccfcf9",
     "items": [
       "srv-a/a-m23 Movie 01 []",
       "srv-b/b-m23 Movie 01 []",
@@ -164,7 +164,7 @@
     ]
   },
   "recent_movies": {
-    "all_fields": "e763d5547d909e1b",
+    "all_fields": "467c854e6c181bf7",
     "items": [
       "srv-a/a-m23 Movie 01 []",
       "srv-b/b-m23 Movie 01 []",

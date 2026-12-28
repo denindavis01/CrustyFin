@@ -967,8 +967,8 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str) -> MediaItem {
                 bitrate: src_bitrate,
                 total_duration_seconds: src["RunTimeTicks"]
                     .as_i64()
-                    .filter(|ticks| *ticks > 0)
-                    .map(|ticks| ticks / 10_000_000),
+                    .map(|ticks| ticks / 10_000_000)
+                    .filter(|secs| *secs > 0),
                 video_type: src_video_type,
                 media_streams: src_streams,
                 origin_server_id: None,
