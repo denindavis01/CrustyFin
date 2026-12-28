@@ -232,6 +232,12 @@ pub struct SourceKey {
 }
 
 impl MediaSourceItem {
+    /// How long this version of `item` is, in seconds; 0 when the server doesn't say.
+    pub fn runtime_secs(&self, item: &MediaItem) -> f64 {
+        let secs = self.total_duration_seconds.or(item.total_duration_seconds);
+        secs.unwrap_or(0) as f64
+    }
+
     pub fn key(&self) -> SourceKey {
         SourceKey {
             user_id: self.origin_user_id.clone(),
@@ -301,6 +307,9 @@ pub struct MediaSourceItem {
     pub container: Option<String>,
     pub size: Option<i64>,
     pub bitrate: Option<i64>,
+    /// This version's own length: versions can differ in it.
+    #[serde(default)]
+    pub total_duration_seconds: Option<i64>,
     pub video_type: Option<String>,
     pub media_streams: Vec<MediaStreamTrack>,
     /// The server this file is on. Several servers' copies of a title are offered as versions,
@@ -2996,6 +3005,7 @@ mod tests {
                 container: Some("mkv".into()),
                 size: None,
                 bitrate: None,
+                total_duration_seconds: None,
                 video_type: None,
                 media_streams: streams,
                 origin_server_id: None,
@@ -3029,6 +3039,7 @@ mod tests {
             container: Some("mkv".into()),
             size: Some(size),
             bitrate: None,
+            total_duration_seconds: None,
             video_type: None,
             media_streams: vec![serde_json::from_value(serde_json::json!({
                 "index": 0, "streamType": "Video", "codec": "hevc", "height": h
@@ -3113,6 +3124,7 @@ mod tests {
                     container: None,
                     size: None,
                     bitrate: None,
+                    total_duration_seconds: None,
                     video_type: None,
                     media_streams: Vec::new(),
                     origin_server_id: None,

@@ -17,7 +17,7 @@
     ]
   },
   "hero": {
-    "all_fields": "b2c84fdde3ed8463",
+    "all_fields": "b3f6df22c2b04ba3",
     "items": [
       "srv-b/b-show4 Show 4 []",
       "srv-b/b-show3 Show 3 []",
@@ -32,7 +32,7 @@
     ]
   },
   "movies": {
-    "all_fields": "1ece4afa3d5d7488",
+    "all_fields": "c2a33557690ab018",
     "items": [
       "srv-b/b-m40 Movie 00 []",
       "srv-b/b-m23 Movie 01 []",
@@ -98,7 +98,7 @@
     ]
   },
   "recent": {
-    "all_fields": "b90f548ec3aca0f3",
+    "all_fields": "b55597d134849b87",
     "items": [
       "srv-b/b-m23 Movie 01 []",
       "srv-b/b-m47 Movie 09 []",
@@ -135,7 +135,7 @@
     ]
   },
   "recent_movies": {
-    "all_fields": "373fce5bee4d63ba",
+    "all_fields": "df696ca0d1caa7e2",
     "items": [
       "srv-b/b-m23 Movie 01 []",
       "srv-b/b-m47 Movie 09 []",
@@ -212,7 +212,7 @@
   ],
   "views_all_fields": "64921a00dfdc101f",
   "youtube": {
-    "all_fields": "9420ec31c3f67090",
+    "all_fields": "965ecb3017f49c60",
     "items": [
       "srv-b/b-m88 Movie 16 []",
       "srv-b/b-m89 Movie 23 []",

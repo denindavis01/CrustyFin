@@ -501,6 +501,11 @@ impl Playback {
         &self.source
     }
 
+    /// How long the file being played is, in seconds; 0 when the server doesn't say.
+    pub fn runtime_secs(&self) -> f64 {
+        self.source.runtime_secs(&self.item)
+    }
+
     /// The subtitles the settings ask for were left out, because the server would have to draw
     /// them and doesn't.
     pub fn without_subtitle(&self) -> bool {
@@ -721,7 +726,7 @@ impl Playback {
             source_id: self.source.id.clone(),
             play_session_id: self.stream().play_session_id,
             position_secs,
-            duration_secs: self.item.total_duration_seconds.unwrap_or(0) as f64,
+            duration_secs: self.runtime_secs(),
             was_played: self.item.is_played.unwrap_or(false),
             noted: chrono::Utc::now().timestamp(),
             stage,
@@ -739,7 +744,7 @@ impl Playback {
         let duration = if duration_secs > 0.0 {
             duration_secs
         } else {
-            self.item.total_duration_seconds.unwrap_or(0) as f64
+            self.runtime_secs()
         };
         let pos =
             effective_playback_stop_secs(position_secs, duration, seen, ended, self.start_secs);
@@ -819,7 +824,7 @@ impl Playback {
         let (chapters, duration) = noted(chapters, "the chapters").unwrap_or_default();
         if self.item.series_id.is_some() {
             // Another copy of the episode can be longer or shorter.
-            let duration = duration.unwrap_or(self.item.total_duration_seconds.unwrap_or(0) as f64);
+            let duration = duration.unwrap_or(self.runtime_secs());
             chapters::add_skips(&mut segments, &chapters, duration);
         }
         *locked(&self.chapters) = chapters;

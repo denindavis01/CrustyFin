@@ -3593,7 +3593,9 @@ impl CrustyFinState {
                 server,
                 ask: ask.boxed(),
                 tracks: tracks.to_vec(),
-                runtime_secs: item.total_duration_seconds.unwrap_or(0) as f64,
+                runtime_secs: selected_src
+                    .map(|s| s.runtime_secs(item))
+                    .unwrap_or(item.total_duration_seconds.unwrap_or(0) as f64),
                 reporter: None,
             }
         });

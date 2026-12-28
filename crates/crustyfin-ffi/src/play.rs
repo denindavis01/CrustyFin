@@ -286,7 +286,7 @@ impl Playback {
             title: item.title.clone(),
             subtitle: subtitle(item),
             start_secs: self.playing.start_secs(),
-            duration_secs: item.total_duration_seconds.unwrap_or(0) as f64,
+            duration_secs: self.playing.runtime_secs(),
             audio: tracks("Audio"),
             subtitles: tracks("Subtitle"),
             qualities: limits

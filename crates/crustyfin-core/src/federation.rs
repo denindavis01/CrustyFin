@@ -520,6 +520,7 @@ fn sources_of(item: &MediaItem) -> Vec<MediaSourceItem> {
         container: None,
         size: None,
         bitrate: None,
+        total_duration_seconds: item.total_duration_seconds,
         video_type: None,
         media_streams: item.media_streams.clone().unwrap_or_default(),
         origin_server_id: item.origin_server_id.clone(),

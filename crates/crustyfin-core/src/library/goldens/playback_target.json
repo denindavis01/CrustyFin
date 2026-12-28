@@ -1,7 +1,7 @@
 {
   "both: default": {
     "item": {
-      "all_fields": "b5dd94bb5f563b4d",
+      "all_fields": "76fdf62ec6b09abd",
       "items": [
         "srv-b/b-m12 Movie 04 [srv-a/a-m12 srv-b/b-m12]"
       ]
@@ -14,7 +14,7 @@
   },
   "both: src-a-12": {
     "item": {
-      "all_fields": "95d4fad2eebf3fb3",
+      "all_fields": "f93409cb6f0e6d17",
       "items": [
         "srv-a/a-m12 Movie 04 [srv-a/a-m12 srv-b/b-m12]"
       ]
@@ -27,7 +27,7 @@
   },
   "both: src-b-12": {
     "item": {
-      "all_fields": "b5dd94bb5f563b4d",
+      "all_fields": "76fdf62ec6b09abd",
       "items": [
         "srv-b/b-m12 Movie 04 [srv-a/a-m12 srv-b/b-m12]"
       ]
@@ -40,7 +40,7 @@
   },
   "only b: default": {
     "item": {
-      "all_fields": "b5dd94bb5f563b4d",
+      "all_fields": "76fdf62ec6b09abd",
       "items": [
         "srv-b/b-m12 Movie 04 [srv-a/a-m12 srv-b/b-m12]"
       ]
@@ -54,7 +54,7 @@
   "only b: src-a-12": null,
   "only b: src-b-12": {
     "item": {
-      "all_fields": "b5dd94bb5f563b4d",
+      "all_fields": "76fdf62ec6b09abd",
       "items": [
         "srv-b/b-m12 Movie 04 [srv-a/a-m12 srv-b/b-m12]"
       ]
