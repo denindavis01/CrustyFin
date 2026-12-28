@@ -30,6 +30,8 @@ OutputBaseFilename=CrustyFin-windows-x86_64-setup
 SetupIconFile=..\..\assets\icon.ico
 UninstallDisplayIcon={app}\CrustyFin.exe
 WizardStyle=modern
+; Uses the language of Windows, and asks only when it is none of those below.
+ShowLanguageDialog=auto
 Compression=lzma2
 SolidCompression=yes
 CloseApplications=yes
