@@ -380,7 +380,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.empty()
         self.json({"Items": [], "TotalRecordCount": 0, "StartIndex": 0})
 
-
     def playback_info(self, item, body):
         """As Jellyfin answers: a file over the limit gets the address of a conversion, also for an account that may
         not have one."""
@@ -423,10 +422,10 @@ class Handler(BaseHTTPRequestHandler):
                     f"#EXTINF:6.0,\nhls1/main/{n}.ts?{args}\n" for n in range(count)) + "#EXT-X-ENDLIST\n"
             return self.send_text("application/vnd.apple.mpegurl", text)
         fault = srv.fault.get("convert")
-        if fault == "slow":
-            time.sleep(float(srv.fault.get("delay", 30)))
         with srv.lock:
             srv.conversions[query.get("playsessionid")] = "running"
+        if fault == "slow":
+            time.sleep(float(srv.fault.get("delay", 30)))
         if fault == "segments_refused" or (fault == "segments_stop" and int(number) > 2):
             return self.empty(500)
         self.send_video(os.path.join(srv.hls, f"{number}.ts"), "video/mp2t")
