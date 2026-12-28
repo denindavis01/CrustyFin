@@ -37,7 +37,7 @@ Levels: **Original**, 40, 20, 10, 5 and 3 Mbit/s: what the server aims for, not 
 
 Tried on 2026-12-28 against the sandbox (`tools/test-servers/sandbox.py`, a real Jellyfin 12.4) with a throwaway account, and read in the sources.
 
-- **An account that may not convert gets no refusal.** With `Policy.EnableVideoPlaybackTranscoding` off, `PlaybackInfo` still says `SupportsTranscoding: true` and gives an address. The playlist claims the asked bitrate (`BANDWIDTH=1000000`), but `EncodingHelper` forces the picture to be *copied*: the full-size video arrives, HEVC included. Status 200 throughout. Only the policy tells. Just with video, sound *and* remuxing off is no address given.
+- **An account that may not convert gets no refusal.** With `Policy.EnableVideoPlaybackTranscoding` off, `PlaybackInfo` still says `SupportsTranscoding: true` and gives an address. The playlist claims the asked bitrate (`BANDWIDTH=1000000`), but `EncodingHelper` forces the picture to be *copied*: the full-size video arrives, HEVC included. Status 200 throughout. Only the policy tells. No address is given only when video, sound *and* remuxing are all off.
 - The limit counts against the file's whole bitrate (40 Mbit/s is assumed when unknown). Above it, the picture is copied if its codec fits and its own bitrate is under the target, otherwise converted and made smaller.
 - An HLS conversion holds one sound track and no image subtitles. Text subtitles come as separate files, others are drawn into the picture.
 - The address names no start position. mpv fetches the first segment, then seeks: 2.5 s to a picture at 5:00 of a 10 minute 1080p file.
