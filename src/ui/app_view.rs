@@ -1768,6 +1768,7 @@ pub fn finish_playback_before_close(state: &Entity<CrustyFinState>, cx: &mut gpu
 
 /// What the app-drawn close button does: the same as the desktop's close button.
 pub fn close_main_window(state: &Entity<CrustyFinState>, window: &mut Window, cx: &mut gpui::App) {
+    log::info!("The title bar's close button was clicked");
     finish_playback_before_close(state, cx);
     window.remove_window();
 }

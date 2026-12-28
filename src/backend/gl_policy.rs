@@ -102,6 +102,13 @@ pub fn gl_decoding(resolved_hwdec: &str) -> GlDecoding {
     GlDecoding { hwdec, interop }
 }
 
+/// Whether the video is decoded on the processor by choice. Each decoded picture would have to be
+/// uploaded to the GPU, which at 4K takes a weak one longer than the software renderer needs for
+/// the whole frame (#19).
+pub fn decodes_on_cpu(resolved_hwdec: &str) -> bool {
+    gl_decoding(resolved_hwdec).hwdec == "no"
+}
+
 /// Renderer names of OpenGL drivers that draw on the CPU: mpv's own list
 /// (`video/out/opengl/common.c`) plus swrast and zink. Mesa 24 can hand one out for a GPU's
 /// render node (on `virtio_gpu` and `vgem`), so the name is always checked.
@@ -375,6 +382,7 @@ mod tests {
             let d = gl_decoding(setting);
             assert_eq!((d.hwdec.as_str(), d.interop), (hwdec, interop), "{setting}");
             assert_eq!(d.zero_copy(), interop == "vaapi");
+            assert_eq!(decodes_on_cpu(setting), setting == "no", "{setting}");
         }
     }
 

@@ -380,6 +380,45 @@ pub fn flh(base_lh: f32) -> f32 {
     (base_lh * active_font_scale()).round()
 }
 
+/// The built-in player's colours. It is dark in every theme, video behind it and dark menus on top,
+/// so with a light theme it takes the dark theme's colours: dark text would be unreadable there.
+pub mod player_colors {
+    use super::*;
+    pub use super::colors::{black, white};
+
+    static DARK: LazyLock<ResolvedTheme> = LazyLock::new(ResolvedTheme::default_dark);
+
+    pub(super) fn for_player(active: ResolvedTheme) -> ResolvedTheme {
+        if active.is_light { *DARK } else { active }
+    }
+
+    macro_rules! player_colors {
+        ($($name:ident),* $(,)?) => {
+            $(pub fn $name() -> Hsla {
+                for_player(active_theme()).$name
+            })*
+        };
+    }
+
+    player_colors!(
+        surface,
+        card_placeholder,
+        text_secondary,
+        text_muted,
+        border_subtle,
+        border_faint,
+        border_medium,
+        pill_surface,
+        pill_hover,
+        emerald_light,
+        emerald_tint,
+        emerald_border,
+        red_light,
+        red_border,
+        amber_light,
+    );
+}
+
 pub mod colors {
     use super::*;
     pub use super::with_alpha;
@@ -1376,6 +1415,18 @@ mod tests {
         DisplayMetrics::compute_for(vw, vh, &prefs)
     }
     use crate::backend::models::{CustomThemeSpec, InterfaceFontMode, UiScaleMode};
+
+    #[test]
+    fn the_player_stays_dark_with_a_light_theme() {
+        let prefs = ThemePreferences { color_scheme: ColorSchemeMode::Light, ..Default::default() };
+        let light = ResolvedTheme::from_prefs(&prefs, false);
+        assert!(light.is_light && light.surface.l > 0.9 && light.text_muted.l < 0.5);
+        let player = player_colors::for_player(light);
+        assert!(!player.is_light && player.surface.l < 0.2 && player.text_muted.l > 0.5);
+        // A dark theme keeps its own colours.
+        let dark = ResolvedTheme { surface: rgb(0x203040).into(), ..ResolvedTheme::default_dark() };
+        assert_eq!(player_colors::for_player(dark).surface, dark.surface);
+    }
 
     #[test]
     fn display_metrics_scales_hero_cards_and_targets_across_presets() {

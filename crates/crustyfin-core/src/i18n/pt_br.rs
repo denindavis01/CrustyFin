@@ -1260,5 +1260,5 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("GPU / READ-BACK", "GPU / LEITURA"),
     ("VIDEO RENDERER", "RENDERIZAÇÃO DE VÍDEO"),
     ("GPU (OpenGL)", "GPU (OpenGL)"),
-    ("GPU tone-maps HDR and uses less CPU. Software works everywhere.", "A GPU faz o mapeamento de tons do HDR e usa menos CPU. A renderização por software funciona em qualquer lugar."),
+    ("GPU tone-maps HDR and uses less CPU. Software works everywhere, and always draws with Software (CPU) decoding.", "A GPU faz o mapeamento de tons do HDR e usa menos CPU. A renderização por software funciona em qualquer lugar e é sempre usada com a decodificação por software (CPU)."),
 ];

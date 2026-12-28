@@ -35,8 +35,8 @@ use crate::backend::normalizer::build_image_url;
 use crate::ui::app_state::CrustyFinState;
 use crate::ui::icons::{IconName, icon, spinner};
 use crate::ui::theme::{
-    self, colors, format_bytes, format_kbps, format_runtime_hm, hover_pill_layer, lerp_hsla,
-    radii,
+    self, format_bytes, format_kbps, format_runtime_hm, hover_pill_layer, lerp_hsla,
+    player_colors as colors, radii,
 };
 use crate::ui::transitions;
 
@@ -2064,6 +2064,7 @@ impl Render for InbuiltPlayerView {
                     .child(VideoFrameElement {
                         frame: self.current_frame.clone(),
                         viewport_px: self.viewport_px.clone(),
+                        player: self.session.as_ref().and_then(timed_player),
                     }),
             )
             // Loading / buffering spinner overlay for PiP (suppressed on error)
@@ -5378,6 +5379,7 @@ impl Render for InbuiltPipView {
                     .child(VideoFrameElement {
                         frame: self.current_frame.clone(),
                         viewport_px: self.viewport_px.clone(),
+                        player: self.session.as_ref().and_then(timed_player),
                     }),
             )
             // Loading / buffering spinner overlay for PiP (suppressed on error)
@@ -6874,6 +6876,8 @@ impl Element for TrickplayFrame {
 struct VideoFrameElement {
     frame: Option<Arc<RenderImage>>,
     viewport_px: Rc<Cell<(u32, u32)>>,
+    /// Told when the frame is painted, with `CRUSTYFIN_PLAYER_STATS=1`.
+    player: Option<Arc<InbuiltMpvPlayer>>,
 }
 
 impl IntoElement for VideoFrameElement {
@@ -6943,8 +6947,30 @@ impl Element for VideoFrameElement {
                 window.scale_factor(),
             );
             let _ = window.paint_image(fit_bounds, Corners::default(), img, 0, false);
+            if let Some(stats) = self.player.as_ref().and_then(|p| p.window_stats()) {
+                stats.painted(Instant::now());
+            }
         }
     }
+}
+
+/// Times the window's refreshes for `CRUSTYFIN_PLAYER_STATS=1`, until another window takes the
+/// player over or it is gone. A frame callback doesn't redraw anything by itself.
+fn time_window_refreshes(player: std::sync::Weak<InbuiltMpvPlayer>, watcher: u64, window: &Window) {
+    window.on_next_frame(move |window, _| {
+        let watching = player.upgrade().is_some_and(|p| {
+            p.window_stats()
+                .is_some_and(|stats| stats.refreshed(watcher, Instant::now()))
+        });
+        if watching {
+            time_window_refreshes(player, watcher, window);
+        }
+    });
+}
+
+/// The player, if it times its window (`CRUSTYFIN_PLAYER_STATS=1`).
+fn timed_player(sess: &InbuiltPlaybackSession) -> Option<Arc<InbuiltMpvPlayer>> {
+    sess.player.window_stats().map(|_| sess.player.clone())
 }
 
 fn pull_frame_for_session(
@@ -6961,6 +6987,13 @@ fn pull_frame_for_session(
     let vp_h = (f32::from(vp.height) * scale).round().max(180.0) as u32;
     viewport_px.set((vp_w, vp_h));
     sess.player.set_target_size(vp_w, vp_h);
+    if let Some(watcher) = sess
+        .player
+        .window_stats()
+        .and_then(|stats| stats.watch(window.window_handle().window_id().as_u64()))
+    {
+        time_window_refreshes(Arc::downgrade(&sess.player), watcher, window);
+    }
     let seq = sess.player.frame_seq();
     if seq != *last_frame_seq
         && let Some(RawVideoFrame {
@@ -6974,6 +7007,15 @@ fn pull_frame_for_session(
             release_frame(prev, Some(window), cx);
         }
         *last_frame_seq = seq;
+        if sess.player.window_stats().is_some() {
+            // Deferred from a draw, this runs once the window has presented it.
+            let player = sess.player.clone();
+            cx.defer(move |_| {
+                if let Some(stats) = player.window_stats() {
+                    stats.presented(Instant::now());
+                }
+            });
+        }
     }
 }
 

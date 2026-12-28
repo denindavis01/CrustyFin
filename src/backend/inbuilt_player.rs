@@ -534,6 +534,7 @@ struct StatsLog {
     drawn: Mutex<FrameGaps>,
     published: Mutex<FrameGaps>,
     taken: Mutex<FrameGaps>,
+    window: WindowStats,
 }
 
 impl StatsLog {
@@ -553,7 +554,7 @@ impl StatsLog {
         let gaps = |g: &Mutex<FrameGaps>| g.lock().map(|mut g| g.take()).unwrap_or_default();
         let (r, st) = (&s.renderer, &s.stats);
         format!(
-            "Player stats: {} | {} | hwdec {} | {} fps | dropped vo {} dec {} | frame ms avg {} max {:.1} | gpu {} read-back {} | rendered {} taken {} replaced {} | held {held} late {late} | gaps drawn [{}] | gaps shown [{}] | gaps at window [{}]",
+            "Player stats: {} | {} | hwdec {} | {} fps | dropped vo {} dec {} | frame ms avg {} max {:.1} | gpu {} read-back {} | rendered {} taken {} replaced {} | held {held} late {late} | gaps drawn [{}] | gaps shown [{}] | gaps at window [{}] | {}",
             or_dash(r.kind.map(|k| format!("{k:?}"))),
             or_dash(r.output_size.map(|(w, h)| format!("{w}x{h}"))),
             st.hwdec_current.as_deref().unwrap_or("-"),
@@ -570,30 +571,133 @@ impl StatsLog {
             gaps(&self.drawn),
             gaps(&self.published),
             gaps(&self.taken),
+            self.window.take(),
         )
     }
 }
 
-/// The time between one frame and the next, counted to the nearest 5 ms.
+/// Times to the nearest 5 ms, and how often each came up.
+#[derive(Default)]
+struct TimeCounts(std::collections::BTreeMap<u64, u32>);
+
+impl TimeCounts {
+    fn add(&mut self, time: Duration) {
+        let us = time.as_micros() as u64;
+        *self.0.entry((us + 2_500) / 5_000 * 5).or_default() += 1;
+    }
+
+    /// `35ms x60, 50ms x59`, emptied for the next line.
+    fn take(&mut self) -> String {
+        let counts = std::mem::take(&mut self.0);
+        let parts: Vec<_> = counts.iter().map(|(ms, n)| format!("{ms}ms x{n}")).collect();
+        parts.join(", ")
+    }
+}
+
+/// The time between one frame and the next.
 #[derive(Default)]
 struct FrameGaps {
     last: Option<Instant>,
-    counts: std::collections::BTreeMap<u64, u32>,
+    counts: TimeCounts,
 }
 
 impl FrameGaps {
     fn frame(&mut self, now: Instant) {
         if let Some(last) = self.last.replace(now) {
-            let us = now.saturating_duration_since(last).as_micros() as u64;
-            *self.counts.entry((us + 2_500) / 5_000 * 5).or_default() += 1;
+            self.counts.add(now.saturating_duration_since(last));
         }
     }
 
-    /// `35ms x60, 50ms x59`, emptied for the next line.
     fn take(&mut self) -> String {
-        let counts = std::mem::take(&mut self.counts);
-        let parts: Vec<_> = counts.iter().map(|(ms, n)| format!("{ms}ms x{n}")).collect();
-        parts.join(", ")
+        self.counts.take()
+    }
+}
+
+/// What the window does with the frames it is handed, for `CRUSTYFIN_PLAYER_STATS=1`: how often it
+/// gets to draw, how long a frame waits for that, and how long drawing and presenting take.
+#[derive(Default)]
+pub struct WindowStats {
+    /// Raised by each window that starts reporting: the player and PiP hand the session back and
+    /// forth, and only the latest counts.
+    watcher: AtomicU64,
+    /// The window reporting now; 0 for none.
+    window: AtomicU64,
+    times: Mutex<WindowTimes>,
+}
+
+#[derive(Default)]
+struct WindowTimes {
+    refreshes: FrameGaps,
+    waits: TimeCounts,
+    draws: TimeCounts,
+    presents: TimeCounts,
+    /// The refresh being drawn, whether it took a new frame, and when that frame was painted.
+    refreshed_at: Option<Instant>,
+    took_frame: bool,
+    painted_at: Option<Instant>,
+}
+
+impl WindowStats {
+    /// A number for a window that isn't reporting yet, to pass to `refreshed`.
+    pub fn watch(&self, window_id: u64) -> Option<u64> {
+        (self.window.swap(window_id, Ordering::Relaxed) != window_id)
+            .then(|| self.watcher.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    /// The window can draw now. False once another window has taken over.
+    pub fn refreshed(&self, watcher: u64, now: Instant) -> bool {
+        if self.watcher.load(Ordering::Relaxed) != watcher {
+            return false;
+        }
+        if let Ok(mut t) = self.times.lock() {
+            t.refreshes.frame(now);
+            t.refreshed_at = Some(now);
+            t.took_frame = false;
+            t.painted_at = None;
+        }
+        true
+    }
+
+    fn took_frame(&self, waited: Option<Duration>) {
+        if let Ok(mut t) = self.times.lock() {
+            if let Some(waited) = waited {
+                t.waits.add(waited);
+            }
+            t.took_frame = true;
+        }
+    }
+
+    /// The video's picture was handed to the graphics card, which copies it.
+    pub fn painted(&self, now: Instant) {
+        if let Ok(mut t) = self.times.lock() {
+            t.painted_at = Some(now);
+        }
+    }
+
+    /// The window finished drawing and presenting. Counts only a refresh that took a new frame.
+    pub fn presented(&self, now: Instant) {
+        if let Ok(mut t) = self.times.lock() {
+            let (refreshed, painted) = (t.refreshed_at.take(), t.painted_at.take());
+            if std::mem::take(&mut t.took_frame)
+                && let (Some(refreshed), Some(painted)) = (refreshed, painted)
+            {
+                t.draws.add(painted.saturating_duration_since(refreshed));
+                t.presents.add(now.saturating_duration_since(painted));
+            }
+        }
+    }
+
+    fn take(&self) -> String {
+        let Ok(mut t) = self.times.lock() else {
+            return String::new();
+        };
+        format!(
+            "window refreshes [{}] | waits for window [{}] | window draws [{}] | window presents [{}]",
+            t.refreshes.take(),
+            t.waits.take(),
+            t.draws.take(),
+            t.presents.take(),
+        )
     }
 }
 
@@ -1259,13 +1363,21 @@ impl InbuiltMpvPlayer {
         let frame = self.latest_frame.lock().ok().and_then(|mut g| g.take());
         if frame.is_some() {
             self.counters.taken.fetch_add(1, Ordering::Relaxed);
-            if let Some(log) = &self.counters.log
-                && let Ok(mut gaps) = log.taken.lock()
-            {
-                gaps.frame(Instant::now());
+            if let Some(log) = &self.counters.log {
+                let now = Instant::now();
+                if let Ok(mut gaps) = log.taken.lock() {
+                    gaps.frame(now);
+                }
+                let shown = log.published.lock().ok().and_then(|gaps| gaps.last);
+                log.window.took_frame(shown.map(|at| now.saturating_duration_since(at)));
             }
         }
         frame
+    }
+
+    /// Where the window reports its own times, with `CRUSTYFIN_PLAYER_STATS=1`.
+    pub fn window_stats(&self) -> Option<&WindowStats> {
+        self.counters.log.as_ref().map(|log| &log.window)
     }
 
     /// Once the GPU renderer has failed, the session is held from the moment the flag is set,
@@ -2930,6 +3042,9 @@ mod gl_backend {
         let test_target: Option<(TargetSpec, Option<OwnedFd>, String)> = None;
         let (target, node_fd, node_name) = match test_target {
             Some(target) => target,
+            None if gl_policy::decodes_on_cpu(resolved_hwdec) => {
+                return not_tried("Software (CPU) decoding is chosen in Settings");
+            }
             None => match crate::platform::hwdec::gl_render_node() {
                 Some((path, fd)) => {
                     let name = path.display().to_string();
@@ -3770,6 +3885,44 @@ mod tests {
         assert!(!line.contains("Secret"), "{line}");
         let next = log.line(&snap, 7, 2);
         assert!(next.contains("max 0.0") && next.contains("gaps at window []"), "{next}");
+    }
+
+    #[test]
+    fn window_stats_count_refreshes_that_took_a_frame() {
+        let stats = WindowStats::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let player = stats.watch(7).unwrap();
+        assert_eq!(stats.watch(7), None);
+
+        // A refresh with a new frame, one without, and one drawn late.
+        assert!(stats.refreshed(player, at(0)));
+        stats.took_frame(Some(Duration::from_millis(10)));
+        stats.painted(at(5));
+        stats.presented(at(25));
+        assert!(stats.refreshed(player, at(35)));
+        stats.painted(at(36));
+        stats.presented(at(37));
+        assert!(stats.refreshed(player, at(50)));
+        stats.took_frame(None);
+        stats.painted(at(60));
+        stats.presented(at(60));
+        // A draw between refreshes, for a key press, isn't counted.
+        stats.took_frame(None);
+        stats.painted(at(62));
+        stats.presented(at(64));
+        assert_eq!(
+            stats.take(),
+            "window refreshes [15ms x1, 35ms x1] | waits for window [10ms x1] | \
+             window draws [5ms x1, 10ms x1] | window presents [0ms x1, 20ms x1]"
+        );
+
+        // Another window takes over, then the first one again.
+        let pip = stats.watch(8).unwrap();
+        assert!(!stats.refreshed(player, at(70)) && stats.refreshed(pip, at(70)));
+        let again = stats.watch(7).unwrap();
+        assert!(!stats.refreshed(player, at(80)) && !stats.refreshed(pip, at(80)));
+        assert!(stats.refreshed(again, at(80)));
     }
 
     fn video_request(url: &str) -> InbuiltPlaybackRequest {

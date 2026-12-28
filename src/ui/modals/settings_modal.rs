@@ -5286,7 +5286,7 @@ impl Render for SettingsModal {
                                                             .text_size(px(metrics.t(11.)))
                                                             .text_color(colors::text_muted())
                                                             .child(tr(
-                                                                "GPU tone-maps HDR and uses less CPU. Software works everywhere.",
+                                                                "GPU tone-maps HDR and uses less CPU. Software works everywhere, and always draws with Software (CPU) decoding.",
                                                             )),
                                                     ),
                                             )

@@ -130,6 +130,8 @@ Linux only (`#[cfg(target_os = "linux")]`). All of these must hold:
    - It returns the first node that opens with `O_RDWR | O_CLOEXEC`, as an `OwnedFd` with its path.
 5. The GL renderer hasn't failed at the renderer level earlier in this run (a process-wide flag).
 
+6. Decoding isn't set to **Software (CPU)**. The GL renderer would have to upload every decoded picture. On the reporter's UHD 630 that took about 30 ms per 4K frame and made nearly all of them late, while the software renderer kept up (2026-12-28).
+
 Otherwise: `sw`, exactly as today.
 
 ### One owner: the render thread
@@ -384,13 +386,17 @@ Changing `hwdec` reinitialises the decoder and seeks exactly (`command.c:7861-78
 ### Setting and environment variables
 
 - **Setting:** `MpvEngineSettings.gpu_renderer: bool`, true both in the serde default (`default_true`) and in `MpvEngineSettings::default()`. It travels in `InbuiltPlaybackRequest.gpu_renderer` (built at `app_state.rs:3449`).
-- **Settings → MPV Engine & Hardware,** Linux and built-in mode only: the row **Video renderer**, with the pills **GPU (OpenGL)** and **Software**, and the line "GPU tone-maps HDR and uses less CPU. Software works everywhere." Strings go in `crates/crustyfin-core/src/i18n/fr.rs` and `pt_br.rs`.
+- **Settings → MPV Engine & Hardware,** Linux and built-in mode only: the row **Video renderer**, with the pills **GPU (OpenGL)** and **Software**, and the line "GPU tone-maps HDR and uses less CPU. Software works everywhere, and always draws with Software (CPU) decoding." Strings go in `crates/crustyfin-core/src/i18n/fr.rs` and `pt_br.rs`.
 - **Environment variables:**
   - `CRUSTYFIN_GPU_RENDERER=0|off|no|false` turns the renderer off. Only under rule 4 of the fence-leak decision does `1|on|yes|true` turn it on for API 2.5.
   - `CRUSTYFIN_GL_SCALERS=light|mpv` is described above.
   - `CRUSTYFIN_GL_FENCE_STUB=0` exists only in the test build.
   - `CRUSTYFIN_GL_PACING=0` shows frames as soon as they are drawn, to compare with the pacing.
-  - `CRUSTYFIN_PLAYER_STATS=1` writes the stats panel's numbers to the terminal every 5 s, with the time between frames as they are drawn, as they are shown and as the window takes them. The line holds no title, path or address.
+  - `CRUSTYFIN_PLAYER_STATS=1` writes the stats panel's numbers to the terminal every 5 s, with the time between frames as they are drawn, as they are shown and as the window takes them. The line holds no title, path or address. It also says what the window does, to the nearest 5 ms:
+    - `window refreshes`: the time between one chance to draw and the next.
+    - `waits for window`: how long a shown frame waits until the window takes it.
+    - `window draws`: from the start of a refresh that takes a frame until the picture is painted.
+    - `window presents`: from there until the window has presented it.
   - All of them are parsed in pure functions.
 
 ### What the session reports
