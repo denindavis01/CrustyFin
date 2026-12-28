@@ -67,6 +67,12 @@ private const val ANSWER = 300L
 private const val END_MARGIN = 5_000L
 private const val WELL_INTO = 3_000L
 
+/** Lengths differ by a little. A stream in a lower quality that ends longer before the end broke off. */
+private const val EARLY = 10_000L
+
+/** A stream in a lower quality that loads nothing for so many ticks won't go on. */
+private const val STUCK_TICKS = 120
+
 /** Until those the viewer chose are read. */
 private val UsualSettings = PlayerSettings(
     swipeLevels = true, swipeSeek = true, pinchZoom = true, holdChapters = true, rememberBrightness = false, brightness = null,
@@ -138,6 +144,10 @@ class PlayerModel(
         private set
     private var ended = false
     private var ticks = 0
+
+    /** How long the video has been loading nothing, and what was loaded then. */
+    private var stuck = 0
+    private var loaded = 0L
     private var landing: Job? = null
     private var passing = false
 
@@ -253,7 +263,13 @@ class PlayerModel(
             core.events.say(tr("This device can't show these subtitles, and the server can't draw them"), isError = true)
         }
         open(ready.stream, ready.playing.startSecs.millis())
+        sayNews(ready.playback)
         complete(ready.playback)
+    }
+
+    /** Says why the original plays although a lower quality was chosen. */
+    private fun sayNews(playback: PlaybackInterface) {
+        playback.takeNews()?.let { core.events.say(it, isError = true) }
     }
 
     /** Loads what comes with the video. It is asked for at once, so that an intro at the very start is known in time. */
@@ -277,6 +293,7 @@ class PlayerModel(
         this.stream = stream
         waiting = true
         ended = false
+        stuck = 0
         position = from
         engine.open(playing!!, stream, from)
     }
@@ -286,7 +303,9 @@ class PlayerModel(
         if (away || problem != null) return
         position = engine.position
         buffered = engine.buffered
-        engine.duration.let { if (it > 0) duration = it }
+        // What is watched is judged by the length, and a converted stream may stop short.
+        engine.duration.let { if (it > 0) duration = if (stream?.limit == null) it else maxOf(it, runtime) }
+        if (isStuck()) return giveUpQuality()
         if (!seen || ended) return
         tellSound()
         if (++ticks % REPORT_TICKS == 0) report(PlayChange.TIME)
@@ -296,6 +315,34 @@ class PlayerModel(
         now.seekTo?.let(::pass)
         if (now.playNext) playNext(byItself = true)
     }
+
+    /** The server converts this video for the quality chosen, and has stopped sending it. */
+    private fun isStuck(): Boolean {
+        val loads = !waiting || paused || buffered != loaded || stream?.limit == null
+        loaded = buffered
+        stuck = if (loads) 0 else stuck + 1
+        return stuck == STUCK_TICKS
+    }
+
+    /** Goes on with the original, after a lower quality broke off. */
+    private fun giveUpQuality() {
+        val (meant, broke, at) = Triple(playback, stream, engine.position)
+        waiting = true
+        scope.launch {
+            turns.withLock {
+                // Meanwhile something else may have been chosen, or the next episode has come.
+                val playback = playback?.takeIf { it === meant && stream === broke } ?: return@withLock
+                trying({
+                    val original = core.ask { giveUp(playback, at) }
+                    if (original == null) return@trying offerRetry()
+                    open(original, at)
+                    sayNews(playback)
+                }) { offerRetry(::giveUpQuality) }
+            }
+        }
+    }
+
+    private suspend fun giveUp(playback: PlaybackInterface, at: Long) = playback.giveUpLimit(at.secs())
 
     private fun report(change: PlayChange, paused: Boolean = this.paused) {
         if (!seen || ended || problem != null) return
@@ -345,15 +392,25 @@ class PlayerModel(
         val playback = playback ?: return
         // A step back in the last second still counts.
         if (aim != null) return land()
+        if (stream?.limit != null && endsEarly()) return giveUpQuality()
         ended = true
         if (playback.goesOn()) playNext(byItself = true) else close()
+    }
+
+    /** How long the played version is, as the server knows it. */
+    private val runtime get() = playing?.durationSecs?.millis() ?: 0
+
+    /** A stream that ends well before the played version does broke off. */
+    private fun endsEarly(): Boolean {
+        val whole = if (runtime > 0) runtime else engine.duration
+        return engine.position < whole - minOf(EARLY, whole / 10)
     }
 
     override fun onStopped(trouble: Trouble) {
         val playback = playback ?: return
         when {
             away -> broken = true
-            trouble == Trouble.CONNECTION -> offerRetry()
+            trouble == Trouble.CONNECTION -> if (stream?.limit == null) offerRetry() else giveUpQuality()
             trouble == Trouble.SUBTITLES -> scope.launch {
                 core.events.say(tr("The subtitles didn't load"), isError = true)
                 pickSubtitle(null).join()
@@ -369,20 +426,21 @@ class PlayerModel(
                     trying({
                         val other = core.ask { playback.convert(at.secs()) }
                         if (other == null) fail(tr("This device can't play this video")) else open(other, at)
+                        sayNews(playback)
                     }, ::fail)
                 }
             }
         }
     }
 
-    private fun offerRetry() {
+    private fun offerRetry(again: () -> Unit = engine::retry) {
         // Otherwise the server, and a remote with it, takes it to play on.
         report(PlayChange.PAUSED, paused = true)
         problem = Problem(tr("The server stopped sending the video")) {
             problem = null
             report(PlayChange.TIME)
             waiting = true
-            engine.retry()
+            again()
         }
     }
 
@@ -469,7 +527,10 @@ class PlayerModel(
     /** Changes the subtitles, or turns them off. [drawn]: the server draws them into the picture. */
     fun pickSubtitle(track: Int?, drawn: Boolean = false) = change { playback, now, at -> playback.pick(now.audio, track, drawn, at) }
 
-    /** Changes a track, which takes another stream when the player can't do it by itself. */
+    /** Goes on in another quality, where null is the original. Until the server sends it, this one plays on. */
+    fun pickQuality(limit: UInt?) = change { playback, _, at -> playback.setQuality(limit, at) }
+
+    /** Changes a track or the quality, which takes another stream when the player can't do it by itself. */
     private fun change(pick: suspend (PlaybackInterface, PlayStream, Double) -> PlayStream): Job {
         val meant = playback
         return scope.launch {
@@ -486,6 +547,7 @@ class PlayerModel(
                     } else {
                         open(after, engine.position)
                     }
+                    sayNews(playback)
                     report(PlayChange.TIME)
                 }
             }

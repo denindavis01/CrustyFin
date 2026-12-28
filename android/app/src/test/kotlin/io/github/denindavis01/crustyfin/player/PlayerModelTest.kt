@@ -415,6 +415,107 @@ class PlayerModelTest {
         assertEquals("choose 2 4", engine.told.last())
     }
 
+    // Quality
+
+    private val five = 5_000_000u
+
+    /** Plays in a lower quality from 30 seconds on. */
+    private fun TestScope.lowered() {
+        shows()
+        engine.position = 30_000
+        model.pickQuality(five)
+        runCurrent()
+        shows()
+    }
+
+    @Test fun `another quality goes on from the same place`() = check {
+        shows()
+        engine.position = 30_000
+        model.pickQuality(five)
+        runCurrent()
+        assertEquals(listOf("quality 5000000", "time 30"), playback.told)
+        assertEquals(listOf("open a/5000000 30000"), engine.told)
+        engine.loaded()
+        model.pickQuality(null)
+        runCurrent()
+        assertEquals("open a/file 30000", engine.told.last())
+        assertFalse(playback.told.any { it.startsWith("started") })
+    }
+
+    @Test fun `a lower quality that breaks off goes on as the original, each time`() = check {
+        for (breaks in listOf({ model.onStopped(Trouble.CONNECTION) }, { model.onEnded() })) {
+            lowered()
+            engine.position = 60_000
+            breaks()
+            runCurrent()
+            assertEquals(listOf("give up"), playback.told)
+            assertEquals(listOf("open a/file 60000"), engine.told)
+            assertEquals("The original plays", core.said())
+            assertFalse(model.closed)
+        }
+        // The original is never given up.
+        model.onStopped(Trouble.CONNECTION)
+        assertNotNull(model.problem)
+    }
+
+    @Test fun `a lower quality that ends where the title does is over`() = check {
+        lowered()
+        engine.position = 95_000
+        model.onEnded()
+        runCurrent()
+        assertTrue(model.closed)
+    }
+
+    @Test fun `a lower quality that stops loading goes on as the original`() = check {
+        lowered()
+        engine.play()
+        engine.listener!!.onWaiting(true)
+        repeat(5) {
+            advanceTimeBy(20_000)
+            engine.buffered += 1_000
+        }
+        model.togglePause()
+        advanceTimeBy(60_000)
+        assertEquals("a/5000000", engine.stream?.url)
+        model.togglePause()
+        advanceTimeBy(29_000)
+        assertEquals("a/5000000", engine.stream?.url)
+        advanceTimeBy(2_000)
+        assertEquals("a/file", engine.stream?.url)
+        engine.listener!!.onWaiting(true)
+        advanceTimeBy(60_000)
+        assertEquals(1, playback.told.count { it == "give up" })
+    }
+
+    @Test fun `a lower quality is tried again when the app comes back`() = check {
+        lowered()
+        model.onBackground()
+        model.onStopped(Trouble.CONNECTION)
+        runCurrent()
+        assertEquals(emptyList<String>(), engine.told)
+        model.onForeground()
+        assertEquals(listOf("retry"), engine.told)
+        assertFalse("give up" in playback.told)
+    }
+
+    @Test fun `without an answer about the original the viewer can ask again`() {
+        var answers = false
+        core.playback = object : FakePlayback() {
+            override suspend fun giveUpLimit(positionSecs: Double): PlayStream? =
+                if (answers) super.giveUpLimit(positionSecs) else throw failure("The server doesn't answer")
+        }
+        check {
+            lowered()
+            model.onStopped(Trouble.CONNECTION)
+            runCurrent()
+            answers = true
+            model.problem!!.again!!()
+            runCurrent()
+            assertEquals(listOf("open a/file 30000"), engine.told)
+            assertNull(model.problem)
+        }
+    }
+
     // Seeking
 
     @Test fun `a step goes as far as the viewer wants`() {

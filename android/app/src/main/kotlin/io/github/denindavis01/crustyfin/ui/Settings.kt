@@ -179,9 +179,15 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
                 core.act { setPlaybackSettings(next) }
             }
             panel(tr("Playback")) {
+                Setting("quality", tr("Video quality"), now.quality) { save(now.copy(quality = now.quality.copy(chosen = it))) }
+                val about = tr("Original plays the file as it is. With a lower quality, the server converts bigger videos while you watch, which takes a fast enough server.")
+                val refuse = now.onlyOriginal.map { trf("{} doesn't let your account convert video, so the original plays from there.", it) }
+                (listOf(about) + refuse).forEach {
+                    Label(it, Modifier.padding(horizontal = 14.dp, vertical = 6.dp), fonts.small, colors.textMuted, lines = 4)
+                }
                 Setting("audio-language", tr("Sound language"), now.audioLanguage) { save(now.copy(audioLanguage = now.audioLanguage.copy(chosen = it))) }
-                val about = if (sizes.isTv) tr("Seeking and skipping") else tr("Gestures, seeking and skipping")
-                Line(tr("Player"), about, Modifier.keepsFocus(focus, "player"), end = { Glyph(R.drawable.ic_chevron_right, colors.textMuted) }) {
+                val within = if (sizes.isTv) tr("Seeking and skipping") else tr("Gestures, seeking and skipping")
+                Line(tr("Player"), within, Modifier.keepsFocus(focus, "player"), end = { Glyph(R.drawable.ic_chevron_right, colors.textMuted) }) {
                     navigator.playerSettings()
                 }
                 Toggle(tr("Play the next episode"), tr("By itself, during the credits or at the end"), now.playNext, "play-next") { save(now.copy(playNext = it)) }

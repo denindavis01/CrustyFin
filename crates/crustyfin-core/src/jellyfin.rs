@@ -85,12 +85,20 @@ pub struct JellyfinUser {
 pub struct JellyfinUserPolicy {
     #[serde(rename = "IsAdministrator", default)]
     pub is_administrator: bool,
+    /// Whether the server converts video for this account.
+    #[serde(rename = "EnableVideoPlaybackTranscoding", default)]
+    pub converts_video: Option<bool>,
 }
 
 impl JellyfinUser {
     /// `None` when the server didn't include a policy (unknown, so admin-only UI stays visible).
     pub fn is_administrator(&self) -> Option<bool> {
         self.policy.as_ref().map(|p| p.is_administrator)
+    }
+
+    /// `None` when the server didn't say.
+    pub fn can_convert(&self) -> Option<bool> {
+        self.policy.as_ref().and_then(|p| p.converts_video)
     }
 }
 
@@ -1311,6 +1319,31 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         Self::send_json(resp, "Asking how to play this").await
+    }
+
+    /// Start to fetch a part of a stream, as the player that calls itself `agent` would.
+    pub(crate) async fn get_media(
+        &self,
+        url: &str,
+        agent: &str,
+        token: &str,
+    ) -> Result<reqwest::Response> {
+        let resp = self
+            .client
+            .get(url)
+            .headers(Self::auth_headers(url, Some(token)))
+            .header(reqwest::header::USER_AGENT, agent)
+            // Those who ask don't wait this long.
+            .timeout(Duration::from_secs(30))
+            .send_tracked()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(status_error(
+                resp.status(),
+                format!("Fetching a stream failed (HTTP {})", resp.status()),
+            ));
+        }
+        Ok(resp)
     }
 
     /// Fetch full item details including MediaStreams, People, MediaSources

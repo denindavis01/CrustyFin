@@ -52,6 +52,7 @@ Most desktop media clients either wrap a heavy browser engine that wastes memory
 - **Live TV**: Dedicated **Live TV** channel grid with channel numbers, logos, `LIVE` badges, current programme metadata and progress bars, automatic guide refresh, and direct/HLS channel tuning with proper Jellyfin tuner release on stop.
 - **Picture-in-Picture Mode**: Pop video out from the inbuilt player (`P` or the player HUD button) into a floating mini window while browsing the rest of your library or working across other apps. Drag it from anywhere but its buttons and scrub bar. It opens where you last left it, at the size you left it. On Windows and macOS it keeps the video's shape as you resize it, and its pin button (or **Settings → Audio & Subtitles**) chooses whether it stays on top; on top on macOS, it follows you across Spaces and sits alongside fullscreen windows. Drags and edge-resizes on Linux/GNOME, includes hover playback controls (play/pause, ±10s skip, mute, scrub bar with cache progress, elapsed/total duration), continuous Jellyfin resume tracking, and one-click return via **Expand** or **Resume Full Player** in the top navigation bar.
 - **Smart Playback & Track Intelligence**: Configurable hardware video decoding (`NVDEC`, `D3D11VA`, `VAAPI`, `Vulkan`, `VideoToolbox`, `Auto Safe`, or decoding on the CPU), tunable demuxer RAM cache sizes (`512` / `1024` / `2048 MB`), optional audio passthrough, and automatic language/track ranking for audio and subtitles.
+- **Lower Quality When You Need It**: for a slow connection or computer, pick **40**, **20**, **10**, **5** or **3 Mbit/s** in the inbuilt player's **Audio & Playback** menu, or as the default in **Settings → Audio & Subtitles → Video quality**, and your Jellyfin server converts the video while you watch. **Original** stays the default: unless you choose otherwise, the file plays as it is. See [Video Quality](#video-quality).
 - **Unified Library, Multi-Server Failover & Quick Connect**: Link one saved profile per Jellyfin server into a **Unified Library** that combines tabs (same name, or every movie library in one tab and every show library in another) and merges matching titles across servers with selectable **Video Versions** or only the **best quality** copy, per-profile **Watched / Favorite** sync switches, dual LAN (`HTTP`) and remote (`HTTPS`) endpoint probing with automatic failover, passwordless **Quick Connect** sign-in, a **Profiles & Servers** management view, and global Quick Search (`Ctrl+K` / `Cmd+K`).
 - **Theming Engine & Ambient Personalization**: Supports **System**, **Light**, and **Dark** appearance modes, six curated presets (**CrustyFin**, **Fjord**, **Ocean**, **Grove**, **Ember**, **Obsidian**), custom hex theme cloning and editing, tunable contrast and glass opacity sliders, selectable interface fonts (**Outfit**, **System Sans**, **JetBrains Mono**), **Font Size Scaling** (`100%`–`140%`), and optional adaptive ambient page gradients sampled from each title's backdrop or album cover.
 - **Customizable Home & Responsive Catalogs**: Full-bleed hero spotlight blending into Continue Watching and Next Up (with **Remove** + Undo directly on cards), independent **Home hero** and **Details backdrop** height sliders, a **Home card size** slider (`50%`–`130%`), optional **Info on hover** for Home's cards (synopsis, and the languages: original, dub, subtitles or multi-language), customizable Home section ordering and visibility per profile, background poster prefetching, virtualized card grids for smooth scrolling on massive libraries, and flexible display scaling (`Auto`, `90%`–`130%`).
@@ -200,6 +201,21 @@ CrustyFin shows what is playing in the player, picture-in-picture or the music p
 - **Linux**: GNOME's and KDE Plasma's media controls, through MPRIS. `playerctl` works too.
 
 The play/pause, next and previous keys on keyboards and headsets control it, as do remotes such as KDE Connect on a phone. Next plays the next episode or track; Previous goes back to the start (for music, to the track before when near the start already); Stop closes the player or picture-in-picture, or stops the music. Dragging the position seeks. On Linux, the volume can be set from the media controls too, and clicking CrustyFin there brings its window to the front.
+
+## Video Quality
+
+CrustyFin plays the original file. If your connection or computer can't keep up, you can have the Jellyfin server convert videos to a lower bitrate while you watch:
+
+- **For one video**: **Audio & Playback → Quality** in the inbuilt player; on Android, the **Quality** tab in the player's menu. It holds until you close the player, for the next episodes too, and goes on from where you are.
+- **Always**: **Settings → Audio & Subtitles → Video quality**; on Android, **Settings → Playback**. Each profile has its own, on that device only. Videos already within the limit still play as they are.
+
+Good to know:
+
+- Converting is work for the server. If it can't convert a video, takes too long, or stops halfway, the original goes on from the same place and CrustyFin says so.
+- Your account needs permission: **Allow video playback that requires transcoding**, in the user's settings on the Jellyfin dashboard. Without it, the lower qualities are greyed out and the original always plays.
+- HDR becomes SDR. Colours look right only if **tone mapping** is turned on in the server's playback settings.
+- While a lower quality plays on the desktop, changing the sound track, or subtitles that are pictures (PGS, DVD), takes a few seconds, because the server has to make a new stream.
+- [External players](#external-players) always get the original.
 
 ## External Players
 

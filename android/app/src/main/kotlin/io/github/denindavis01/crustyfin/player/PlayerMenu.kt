@@ -80,6 +80,9 @@ import io.github.denindavis01.crustyfin.ui.take
 import io.github.denindavis01.crustyfin.ui.thisDevice
 import kotlinx.coroutines.flow.first
 
+/** What can be chosen in the menu for sound and subtitles. */
+internal enum class Tab { SUBTITLES, SOUND, QUALITY }
+
 /** What a menu over the video is for. */
 internal enum class Menu { TRACKS, CHAPTERS, DEVICES }
 
@@ -91,8 +94,7 @@ internal class MenuState {
     var open by mutableStateOf(false)
         private set
 
-    /** The tab for sound was chosen, not the one for subtitles. */
-    var sounds by mutableStateOf(false)
+    var tab by mutableStateOf(Tab.SUBTITLES)
 
     fun show(menu: Menu) {
         this.menu = menu
@@ -234,40 +236,66 @@ private fun OtherDevices(model: PlayerModel, core: AppCore, first: Modifier, cho
 private fun Tracks(model: PlayerModel, state: MenuState, first: Modifier, choose: (() -> Unit) -> Unit) {
     val playing = model.playing ?: return
     val stream = model.stream ?: return
-    val sounds = state.sounds && playing.audio.isNotEmpty()
-    fun show(sounds: Boolean) {
-        if (state.open) state.sounds = sounds
+    val tabs = Tab.entries.filter {
+        when (it) {
+            Tab.SUBTITLES -> true
+            Tab.SOUND -> playing.audio.isNotEmpty()
+            Tab.QUALITY -> playing.qualities.size > 1
+        }
     }
-    if (playing.audio.isEmpty()) {
+    val tab = state.tab.takeIf { it in tabs } ?: Tab.SUBTITLES
+    if (tabs.size == 1) {
         Title(tr("Subtitles"))
     } else {
         val chosen = remember { FocusRequester() }
         fun at(it: Boolean) = if (it) Modifier.focusRequester(chosen) else Modifier
         // From the list one comes to the chosen tab, not to the nearest.
         Row(Modifier.focusProperties { onEnter = { chosen.take() } }.focusGroup()) {
-            Chip(tr("Subtitles"), !sounds, { show(sounds = false) }, at(!sounds))
-            Chip(tr("Sound"), sounds, { show(sounds = true) }, at(sounds))
+            tabs.forEach {
+                val name = when (it) {
+                    Tab.SUBTITLES -> tr("Subtitles")
+                    Tab.SOUND -> tr("Sound")
+                    Tab.QUALITY -> tr("Quality")
+                }
+                Chip(name, it == tab, { if (state.open) state.tab = it }, at(it == tab))
+            }
         }
     }
-    // Each of the two lists starts at what is chosen in it.
-    key(sounds) {
-        if (sounds) {
-            val at = playing.audio.indexOfFirst { it.index == stream.audio }.coerceAtLeast(0)
-            Lines(at) {
-                itemsIndexed(playing.audio) { i, it ->
-                    Line(it.name, it.index == stream.audio, if (i == at) first else Modifier, it.detail) { choose { model.pickSound(it.index) } }
+    // Each of the lists starts at what is chosen in it.
+    key(tab) {
+        when (tab) {
+            Tab.SOUND -> {
+                val at = playing.audio.indexOfFirst { it.index == stream.audio }.coerceAtLeast(0)
+                Lines(at) {
+                    itemsIndexed(playing.audio) { i, it ->
+                        Line(it.name, it.index == stream.audio, if (i == at) first else Modifier, it.detail) { choose { model.pickSound(it.index) } }
+                    }
                 }
             }
-        } else {
-            // The first line is "Off".
-            val at = playing.subtitles.indexOfFirst { it.index == stream.subtitle } + 1
-            Lines(at) {
-                item { Line(tr("Off"), stream.subtitle == null, if (at == 0) first else Modifier) { choose { model.pickSubtitle(null) } } }
-                itemsIndexed(playing.subtitles) { i, it ->
-                    Line(it.name, it.index == stream.subtitle, if (i + 1 == at) first else Modifier, it.detail) { choose { model.pickSubtitle(it.index) } }
+            Tab.SUBTITLES -> {
+                // The first line is "Off".
+                val at = playing.subtitles.indexOfFirst { it.index == stream.subtitle } + 1
+                Lines(at) {
+                    item { Line(tr("Off"), stream.subtitle == null, if (at == 0) first else Modifier) { choose { model.pickSubtitle(null) } } }
+                    itemsIndexed(playing.subtitles) { i, it ->
+                        Line(it.name, it.index == stream.subtitle, if (i + 1 == at) first else Modifier, it.detail) { choose { model.pickSubtitle(it.index) } }
+                    }
+                    if (BuildConfig.TEST_SERVERS.isNotEmpty() && stream.subtitle != null) {
+                        item { Line("For testing: have the server draw them", stream.drawn) { choose { model.pickSubtitle(stream.subtitle, !stream.drawn) } } }
+                    }
                 }
-                if (BuildConfig.TEST_SERVERS.isNotEmpty() && stream.subtitle != null) {
-                    item { Line("For testing: have the server draw them", stream.drawn) { choose { model.pickSubtitle(stream.subtitle, !stream.drawn) } } }
+            }
+            Tab.QUALITY -> {
+                val at = playing.qualities.indexOfFirst { it.limit == stream.limit }.coerceAtLeast(0)
+                Lines(at) {
+                    itemsIndexed(playing.qualities) { i, it ->
+                        val usable = it.limit == null || !playing.onlyOriginal
+                        Line(it.name, i == at, if (i == at) first else Modifier, enabled = usable) { choose { if (i != at) model.pickQuality(it.limit) } }
+                    }
+                    if (playing.onlyOriginal) item {
+                        val why = tr("This server doesn't let your account convert video")
+                        Label(why, Modifier.padding(horizontal = 12.dp, vertical = 6.dp), fonts.small, colors.textMuted, lines = 3)
+                    }
                 }
             }
         }

@@ -28,6 +28,7 @@ use crate::backend::{
         UserHomePreferences, UserMediaPreferences,
     },
     mpv_runner,
+    lower_quality::{self, LimitedQuestion},
     track_map::TrackMap,
     normalizer::{
         is_probable_local_url, normalize_jellyfin_item, normalize_server_url,
@@ -44,11 +45,12 @@ pub use crate::library::{
     reorder_home_sections,
 };
 use crate::ui::components::inbuilt_player_view::{
-    AwaitedReport, InbuiltPlaybackSession, InbuiltPlayerView,
+    InbuiltPlaybackSession, InbuiltPlayerView,
 };
 use crustyfin_core::live_channel::TunedChannel;
-use crustyfin_core::playback;
+use crustyfin_core::{playback, quality};
 use futures::FutureExt as _;
+use crate::ui::stream_change::AskedStream;
 use crate::ui::widgets::text_input::TextInputMenuRequest;
 
 mod federation;
@@ -3191,7 +3193,9 @@ impl CrustyFinState {
     ) -> PlaybackSessionReporter {
         let meta = PlaybackReportMeta::new(&item.id, media_source_id);
         let meta = match play_session_id {
-            Some(play_session_id) => PlaybackReportMeta { play_session_id, ..meta },
+            Some(play_session_id) => {
+                PlaybackReportMeta { play_session_id, streams_sound: true, ..meta }
+            }
             None => meta,
         };
         self.reporter_for(self.session_for_item(item).as_ref(), meta, initial_pos_secs)
@@ -3369,8 +3373,8 @@ impl CrustyFinState {
     }
 
     /// Everything mpv needs to play `item`, plus the version picked, whether the server is on the
-    /// LAN, how it is streamed, and the copy of `item` actually played (on the server its
-    /// version is on, with that server's ids).
+    /// LAN, and the copy of `item` actually played (on the server its version is on, with that
+    /// server's ids). A version over `limit` bits per second is asked for in a lower quality first.
     pub fn build_inbuilt_playback_request(
         &self,
         item: &MediaItem,
@@ -3378,7 +3382,8 @@ impl CrustyFinState {
         audio_override: Option<i32>,
         subtitle_override: Option<Option<i32>>,
         resume: bool,
-    ) -> Option<(InbuiltPlaybackRequest, Option<String>, bool, String, MediaItem)> {
+        limit: Option<u32>,
+    ) -> Option<(InbuiltPlaybackRequest, Option<String>, bool, MediaItem)> {
         self.build_inbuilt_playback_request_with_mode(
             item,
             source_override,
@@ -3386,6 +3391,7 @@ impl CrustyFinState {
             subtitle_override,
             resume,
             false,
+            limit,
         )
     }
 
@@ -3397,7 +3403,8 @@ impl CrustyFinState {
         subtitle_override: Option<Option<i32>>,
         resume: bool,
         audio_only: bool,
-    ) -> Option<(InbuiltPlaybackRequest, Option<String>, bool, String, MediaItem)> {
+        limit: Option<u32>,
+    ) -> Option<(InbuiltPlaybackRequest, Option<String>, bool, MediaItem)> {
         let (target, sess) = self.playback_target(item, source_override)?;
         let item = &target;
         let is_audio = item
@@ -3444,6 +3451,7 @@ impl CrustyFinState {
                 .collect(),
             subtitles: embedded_subs.iter().map(|t| t.index).collect(),
             files: Vec::new(),
+            drawn: None,
         };
         if !is_audio && !audio_only {
             for t in tracks.iter().filter(is_sub).filter(|t| t.is_external) {
@@ -3561,11 +3569,36 @@ impl CrustyFinState {
             item.title.clone()
         };
 
-        let method_label = if is_audio {
-            tr("Direct Play (audio)").to_string()
-        } else {
-            tr("Direct Play").to_string()
-        };
+        let limit = limit.filter(|_| !is_audio && !audio_only);
+        let limited = quality::limit_for(selected_src.and_then(|s| s.bitrate), limit).map(|limit| {
+            let request = playback::StreamRequest {
+                media_source_id: resolved_source_id.clone().unwrap_or_else(|| item.id.clone()),
+                audio: choice.audio,
+                subtitle: choice.subtitle,
+                max_bitrate: Some(limit),
+                ..Default::default()
+            };
+            let (jf, item_id, server) =
+                (self.jellyfin.clone(), item.id.clone(), sess.server_url.clone());
+            let sess = sess.clone();
+            let ask = async move {
+                let (profile, agent) = (playback::desktop_profile(), lower_quality::PLAYER_AGENT);
+                quality::limited_stream(
+                    &jf, &sess, &item_id, &request, profile, agent, quality::PATIENCE,
+                )
+                .await
+            };
+            LimitedQuestion {
+                limit,
+                server,
+                ask: ask.boxed(),
+                tracks: tracks.to_vec(),
+                runtime_secs: selected_src
+                    .map(|s| s.runtime_secs(item))
+                    .unwrap_or(item.total_duration_seconds.unwrap_or(0) as f64),
+                reporter: None,
+            }
+        });
 
         let req = InbuiltPlaybackRequest {
             item_id: item.id.clone(),
@@ -3586,13 +3619,18 @@ impl CrustyFinState {
             audio_file,
             play_session_id,
             track_map,
+            starts_with: (choice.audio, choice.subtitle),
+            limited,
             audio_only,
             initial_volume: audio_only.then_some(self.music_volume),
             initial_muted: audio_only && self.music_muted,
+            initial_paused: false,
+            initial_speed: None,
+            initial_duration: 0.0,
             gpu_renderer: mpv_cfg.gpu_renderer,
         };
         let is_local = is_probable_local_url(&sess.server_url);
-        Some((req, resolved_source_id, is_local, method_label, target))
+        Some((req, resolved_source_id, is_local, target))
     }
 
     pub fn play_music_queue(
@@ -3693,8 +3731,8 @@ impl CrustyFinState {
         let Some(track) = queue.get(idx).cloned() else {
             return;
         };
-        let Some((req, resolved_source_id, _, _, played)) = self
-            .build_inbuilt_playback_request_with_mode(&track, None, None, None, false, true)
+        let Some((req, resolved_source_id, _, played)) = self
+            .build_inbuilt_playback_request_with_mode(&track, None, None, None, false, true, None)
         else {
             self.show_toast(tr("The server this track is on isn't connected"), true, cx);
             return;
@@ -3991,8 +4029,13 @@ impl CrustyFinState {
                 req.audio_file = None;
                 req.play_session_id = None;
                 req.track_map = TrackMap::default();
+                req.starts_with = (None, None);
+                req.limited = None;
             }
             PlayedAs::Remote { start_secs } => {
+                if let Some(question) = &mut req.limited {
+                    question.hurry();
+                }
                 req.start_seconds = Some(start_secs.round() as u64).filter(|&secs| secs > 0);
             }
         };
@@ -4015,7 +4058,9 @@ impl CrustyFinState {
                     }
                 };
                 let meta = match req.play_session_id.clone() {
-                    Some(play_session_id) => PlaybackReportMeta { play_session_id, ..meta },
+                    Some(play_session_id) => {
+                        PlaybackReportMeta { play_session_id, streams_sound: true, ..meta }
+                    }
                     None => meta,
                 };
                 state.reporter_for(Some(&sess), meta, start)
@@ -4041,36 +4086,24 @@ impl CrustyFinState {
             if self.active_pip_session.is_some() || self.active_pip_window.is_some() {
                 self.close_active_pip_window(true, cx);
             }
-            let Some((mut req, resolved_source_id, is_local, method_label, _)) = self
+            let Some((mut req, resolved_source_id, is_local, _)) = self
                 .build_inbuilt_playback_request(
                     &item,
                     source_override.as_ref(),
                     audio_override,
                     subtitle_override,
                     resume,
+                    prefs.max_bitrate,
                 )
             else {
                 return;
             };
             adapt(&mut req);
-            let stream_url = req.stream_url.clone();
-            let title = req.title.clone();
             let reporter = make_reporter(self, &item, &req, resolved_source_id.clone());
-            match InbuiltMpvPlayer::start(req) {
-                Ok(player) => {
-                    let playback_sess = InbuiltPlaybackSession {
-                        player: Arc::new(player),
-                        item,
-                        source_id: resolved_source_id,
-                        stream_url,
-                        stream_method_label: method_label,
-                        server_is_local: is_local,
-                        title,
-                        reporter,
-                        awaited: AwaitedReport::default(),
-                    };
-                    self.activate_inbuilt_session(playback_sess, cx);
-                }
+            match InbuiltPlaybackSession::start(
+                req, item, resolved_source_id, is_local, reporter, AskedStream::default(),
+            ) {
+                Ok(playback_sess) => self.activate_inbuilt_session(playback_sess, cx),
                 Err(e) => {
                     self.show_toast(
                         trf(
@@ -4087,12 +4120,14 @@ impl CrustyFinState {
 
         let mpv_cfg = self.mpv_settings.clone();
         self.shutdown_active_music_session(cx);
-        let Some((mut req, resolved_source_id, _, _, _)) = self.build_inbuilt_playback_request(
+        let Some((mut req, resolved_source_id, _, _)) = self.build_inbuilt_playback_request(
             &item,
             source_override.as_ref(),
             audio_override,
             subtitle_override,
             resume,
+            // These players can't be followed well enough to know when to have the server stop.
+            None,
         ) else {
             return;
         };

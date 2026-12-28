@@ -1,6 +1,6 @@
 {
   "' MOVIE 1 '": {
-    "all_fields": "11b2ee2d7fa44955",
+    "all_fields": "a672d7a21e7994c5",
     "items": [
       "srv-a/a-m2 Movie 14 []",
       "srv-a/a-m8 Movie 16 []",
@@ -16,7 +16,7 @@
     ]
   },
   "''": {
-    "all_fields": "4d78780b88a50107",
+    "all_fields": "dc3b62d8e394e697",
     "items": [
       "srv-a/a-m0 Movie 00 []",
       "srv-a/a-m1 Movie 07 []",
@@ -39,7 +39,7 @@
     ]
   },
   "'movie'": {
-    "all_fields": "4d78780b88a50107",
+    "all_fields": "dc3b62d8e394e697",
     "items": [
       "srv-a/a-m0 Movie 00 []",
       "srv-a/a-m1 Movie 07 []",
@@ -66,7 +66,7 @@
     "items": []
   },
   "'sci'": {
-    "all_fields": "13c2a63109a2bf02",
+    "all_fields": "8e36dc9dd3c0e58a",
     "items": [
       "srv-a/a-m1 Movie 07 []",
       "srv-a/a-m2 Movie 14 []",

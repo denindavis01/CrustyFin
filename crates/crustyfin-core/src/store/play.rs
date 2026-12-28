@@ -1,6 +1,7 @@
 //! Playing a title: which file, how it gets here, what its server is told, and what comes next.
 
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 
@@ -19,9 +20,12 @@ use crate::models::{
 };
 use crate::playback::{
     DeviceCaps, NotConverted, StreamRequest, SubtitleDelivery, VideoStream, choose_stream,
-    playback_info_body,
+    device_profile, playback_info_body,
 };
 use crate::player_prefs::PlayerPreferences;
+use crate::quality::{
+    KeepOriginal, LimitedStream, PATIENCE, first_from, limit_for, limited_stream,
+};
 use crate::reporter::{
     PlayMethod, PlaybackReportMeta, PlaybackSessionReporter, Rebind, ReporterPolicy,
     effective_playback_stop_secs,
@@ -50,6 +54,24 @@ pub struct TrackPick {
     pub subtitle: Option<i32>,
     /// Have the server draw the subtitles into the picture even if the player could show them.
     pub burn_in: bool,
+}
+
+/// How good the video is to be.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Quality {
+    /// What was picked in the player, where `Some(None)` is the file itself. It holds until the
+    /// player closes. Without it, what the settings say.
+    pub picked: Option<Option<u32>>,
+    pub patience: Duration,
+}
+
+impl Default for Quality {
+    fn default() -> Self {
+        Self {
+            picked: None,
+            patience: PATIENCE,
+        }
+    }
 }
 
 /// The file a title plays from, and where it begins.
@@ -87,6 +109,13 @@ pub struct Playback {
 
 struct Now {
     stream: VideoStream,
+    /// The most bits per second wanted. `None` again once the server didn't deliver.
+    level: Option<u32>,
+    /// The limit `stream` was made for.
+    limited: Option<u32>,
+    picked: Option<Option<u32>>,
+    /// Why the original plays after all, until the viewer was told.
+    news: Option<&'static str>,
     burn_in: bool,
     /// The file itself didn't play here, so it isn't tried again.
     convert: bool,
@@ -110,7 +139,8 @@ impl LibraryStore {
         let pool = self.pool_at(request.generation)?;
         let choice = self.choose(request, &pool).await?;
         let tracks = TrackOverrides::default();
-        self.open(choice, request.generation, tracks, caps).await
+        self.open(choice, request.generation, tracks, caps, Quality::default())
+            .await
     }
 
     /// Which file to play of a title, among the servers in `pool`. A show becomes the episode to
@@ -229,6 +259,7 @@ impl LibraryStore {
         generation: u64,
         tracks: TrackOverrides,
         caps: DeviceCaps,
+        quality: Quality,
     ) -> anyhow::Result<Playback> {
         let Choice {
             card,
@@ -247,10 +278,40 @@ impl LibraryStore {
             start_secs,
             burn_in: false,
             convert: false,
+            max_bitrate: None,
         };
-        let mut stream = self
-            .negotiate(generation, &server_id, &session, &item.id, &request, &caps)
-            .await;
+        let mut level = quality.picked.unwrap_or(prefs.max_bitrate);
+        let mut news = None;
+        let mut limited = limit_for(source.bitrate, level);
+        let mut within_limit = None;
+        if limited.is_some() {
+            let request = StreamRequest {
+                max_bitrate: limited,
+                ..request.clone()
+            };
+            match self
+                .limited(&session, &item.id, &request, &caps, quality.patience)
+                .await
+            {
+                Ok(stream) => within_limit = Some(stream),
+                Err(why) => {
+                    limited = None;
+                    news = why.message();
+                    level = level.filter(|_| news.is_none());
+                    if why == KeepOriginal::NotAllowed && !first_from(&session.server_url) {
+                        news = None;
+                    }
+                }
+            }
+            ensure!(generation == self.generation(), super::another_profile());
+        }
+        let mut stream = match within_limit {
+            Some(stream) => Ok(stream.take()),
+            None => {
+                self.negotiate(generation, &server_id, &session, &item.id, &request, &caps)
+                    .await
+            }
+        };
         // A sound file next to the video only comes joined to it by the server, which may not do
         // that for this account. The sound inside it plays then.
         let refused = |stream: &anyhow::Result<VideoStream>| matches!(stream, Err(err) if err.is::<NotConverted>());
@@ -315,6 +376,10 @@ impl LibraryStore {
             reporter,
             now: Mutex::new(Now {
                 stream,
+                level,
+                limited,
+                picked: quality.picked,
+                news,
                 burn_in: false,
                 convert: false,
             }),
@@ -325,6 +390,24 @@ impl LibraryStore {
             without_audio_file,
             item,
         })
+    }
+
+    /// Ask for a stream within `request.max_bitrate`.
+    async fn limited(
+        &self,
+        session: &JellyfinSession,
+        item_id: &str,
+        request: &StreamRequest,
+        caps: &DeviceCaps,
+        patience: Duration,
+    ) -> Result<LimitedStream, KeepOriginal> {
+        let profile = device_profile(caps, request.burn_in);
+        // The player on Android calls itself what the app does.
+        let agent = crate::platform().identity.user_agent();
+        limited_stream(
+            &self.0.jf, session, item_id, request, profile, &agent, patience,
+        )
+        .await
     }
 
     async fn negotiate(
@@ -418,6 +501,11 @@ impl Playback {
         &self.source
     }
 
+    /// How long the file being played is, in seconds; 0 when the server doesn't say.
+    pub fn runtime_secs(&self) -> f64 {
+        self.source.runtime_secs(&self.item)
+    }
+
     /// The subtitles the settings ask for were left out, because the server would have to draw
     /// them and doesn't.
     pub fn without_subtitle(&self) -> bool {
@@ -472,56 +560,146 @@ impl Playback {
                 return Ok(now.stream.clone());
             }
         }
-        let convert = locked(&self.now).convert;
-        self.ask_again(pick, convert, position_secs).await
+        let (level, convert) = {
+            let now = locked(&self.now);
+            (now.level, now.convert)
+        };
+        self.ask_again(pick, level, convert, position_secs).await
+    }
+
+    /// The most bits per second the stream may have, if the viewer limited it.
+    pub fn limited(&self) -> Option<u32> {
+        locked(&self.now).limited
+    }
+
+    /// Whether the server converts video for this account, when it said.
+    pub fn can_convert(&self) -> Option<bool> {
+        let mut members = self.store.members().into_iter();
+        members
+            .find(|m| m.tag.server_id == self.server_id)?
+            .can_convert
+    }
+
+    /// Why the original plays although a limit was asked for. Said once.
+    pub fn take_news(&self) -> Option<&'static str> {
+        locked(&self.now).news.take()
+    }
+
+    /// Go on in another quality, where `None` is the original, also in the episodes after this.
+    pub async fn set_quality(
+        &self,
+        level: Option<u32>,
+        position_secs: f64,
+    ) -> anyhow::Result<VideoStream> {
+        let convert = {
+            let mut now = locked(&self.now);
+            now.picked = Some(level);
+            now.convert
+        };
+        self.ask_again(self.tracks(), level, convert, position_secs)
+            .await
+    }
+
+    /// The stream broke off or ended early. If it was one the viewer limited, returns the original
+    /// to go on with.
+    pub async fn give_up_limit(&self, position_secs: f64) -> anyhow::Result<Option<VideoStream>> {
+        let why = tr("The server stopped converting this video, so the original plays");
+        self.give_up(Some(why), position_secs).await
+    }
+
+    async fn give_up(
+        &self,
+        why: Option<&'static str>,
+        position_secs: f64,
+    ) -> anyhow::Result<Option<VideoStream>> {
+        let convert = {
+            let now = locked(&self.now);
+            if now.limited.is_none() {
+                return Ok(None);
+            }
+            now.convert
+        };
+        let stream = self
+            .ask_again(self.tracks(), None, convert, position_secs)
+            .await?;
+        locked(&self.now).news = why;
+        Ok(Some(stream))
     }
 
     /// The file didn't play here. Returns a stream the server converts, or `None` when that is
     /// what failed.
     pub async fn convert(&self, position_secs: f64) -> anyhow::Result<Option<VideoStream>> {
-        let pick = self.tracks();
+        if self.limited().is_some() {
+            let why = KeepOriginal::Refused.message();
+            return self.give_up(why, position_secs).await;
+        }
+        let (pick, level) = (self.tracks(), locked(&self.now).level);
         if self.stream().method == PlayMethod::Transcode {
             return Ok(None);
         }
-        self.ask_again(pick, true, position_secs).await.map(Some)
+        let stream = self.ask_again(pick, level, true, position_secs);
+        stream.await.map(Some)
     }
 
+    /// Nothing changes unless there is an answer.
     async fn ask_again(
         &self,
         pick: TrackPick,
+        mut level: Option<u32>,
         convert: bool,
         position_secs: f64,
     ) -> anyhow::Result<VideoStream> {
-        let request = StreamRequest {
+        let limit = limit_for(self.source.bitrate, level);
+        let mut news = None;
+        let mut request = StreamRequest {
             media_source_id: self.source.id.clone(),
             audio: pick.audio,
             subtitle: pick.subtitle,
             start_secs: position_secs,
             burn_in: pick.burn_in,
             convert,
+            max_bitrate: limit,
         };
-        let stream = self
-            .store
-            .negotiate(
-                self.generation,
-                &self.server_id,
-                &self.session,
-                &self.item.id,
-                &request,
-                &self.caps,
-            )
-            .await?;
-        self.reporter.rebind(Rebind {
-            play_session_id: stream.play_session_id.clone(),
-            play_method: stream.method,
-            audio_stream_index: stream.audio,
-            subtitle_stream_index: Some(stream.subtitle.unwrap_or(-1)),
-        });
-        *locked(&self.now) = Now {
-            stream: stream.clone(),
-            burn_in: pick.burn_in,
-            convert,
+        let limited = match limit {
+            Some(_) => {
+                let (store, id) = (&self.store, &self.item.id);
+                let asked = store.limited(&self.session, id, &request, &self.caps, PATIENCE);
+                asked.await.map(Some)
+            }
+            None => Ok(None),
         };
+        let (stream, limited) = match limited {
+            Ok(Some(stream)) => (stream.take(), limit),
+            otherwise => {
+                if let Err(why) = otherwise
+                    && let Some(text) = why.message()
+                {
+                    (level, news) = (None, Some(text));
+                }
+                request.max_bitrate = None;
+                let stream = self
+                    .store
+                    .negotiate(
+                        self.generation,
+                        &self.server_id,
+                        &self.session,
+                        &self.item.id,
+                        &request,
+                        &self.caps,
+                    )
+                    .await?;
+                (stream, None)
+            }
+        };
+        // Should playback have stopped meanwhile, the reporter ends the stream.
+        self.reporter.rebind(Rebind::from(&stream));
+        let mut now = locked(&self.now);
+        now.stream = stream.clone();
+        now.level = level;
+        now.limited = limited;
+        now.news = news.or(now.news);
+        now.burn_in = pick.burn_in;
+        now.convert = convert;
         Ok(stream)
     }
 
@@ -548,7 +726,7 @@ impl Playback {
             source_id: self.source.id.clone(),
             play_session_id: self.stream().play_session_id,
             position_secs,
-            duration_secs: self.item.total_duration_seconds.unwrap_or(0) as f64,
+            duration_secs: self.runtime_secs(),
             was_played: self.item.is_played.unwrap_or(false),
             noted: chrono::Utc::now().timestamp(),
             stage,
@@ -566,7 +744,7 @@ impl Playback {
         let duration = if duration_secs > 0.0 {
             duration_secs
         } else {
-            self.item.total_duration_seconds.unwrap_or(0) as f64
+            self.runtime_secs()
         };
         let pos =
             effective_playback_stop_secs(position_secs, duration, seen, ended, self.start_secs);
@@ -646,7 +824,7 @@ impl Playback {
         let (chapters, duration) = noted(chapters, "the chapters").unwrap_or_default();
         if self.item.series_id.is_some() {
             // Another copy of the episode can be longer or shorter.
-            let duration = duration.unwrap_or(self.item.total_duration_seconds.unwrap_or(0) as f64);
+            let duration = duration.unwrap_or(self.runtime_secs());
             chapters::add_skips(&mut segments, &chapters, duration);
         }
         *locked(&self.chapters) = chapters;
@@ -735,7 +913,13 @@ impl Playback {
         let pool = self.store.pool_at(self.generation)?;
         let choice = self.store.choose_file(next, same.as_ref(), &pool)?;
         let (tracks, caps) = (TrackOverrides::default(), self.caps.clone());
-        self.store.open(choice, self.generation, tracks, caps).await
+        let quality = Quality {
+            picked: locked(&self.now).picked,
+            ..Quality::default()
+        };
+        self.store
+            .open(choice, self.generation, tracks, caps, quality)
+            .await
     }
 
     /// What to show and do at `position_secs`. Ask a few times a second.

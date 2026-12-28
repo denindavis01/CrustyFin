@@ -5,6 +5,7 @@ pub mod gl_offscreen;
 pub mod gl_policy;
 pub mod inbuilt_player;
 pub mod mpv_runner;
+pub mod lower_quality;
 pub mod track_map;
 pub mod wake_lock;
 

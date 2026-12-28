@@ -10,6 +10,7 @@ import io.github.denindavis01.crustyfin.core.PlayChange
 import io.github.denindavis01.crustyfin.core.PlayChapter
 import io.github.denindavis01.crustyfin.core.PlayCue
 import io.github.denindavis01.crustyfin.core.PlayMoment
+import io.github.denindavis01.crustyfin.core.PlayQuality
 import io.github.denindavis01.crustyfin.core.PlayStream
 import io.github.denindavis01.crustyfin.core.PlayTrack
 import io.github.denindavis01.crustyfin.core.Playback
@@ -30,7 +31,7 @@ open class FakePlayback(val name: String = "a", private val start: Double = 0.0)
     var converted = false
     var extras = false
     protected var picked = PlayStream(
-        "$name/file", false, 1, null, false,
+        "$name/file", false, null, 1, null, false,
         listOf(SubtitleSource(3, SubtitleWay.InFile), SubtitleSource(4, SubtitleWay.Separate("$name/4.srt", "text/srt"))),
     )
 
@@ -48,6 +49,8 @@ open class FakePlayback(val name: String = "a", private val start: Double = 0.0)
         key(name), "Title $name", "2020", start, 100.0,
         listOf(PlayTrack(1, "English", "Dolby Digital • 5.1", "eng", 0u), PlayTrack(2, "Dutch", "", "nld", 1u)),
         listOf(PlayTrack(3, "English text", "", "eng", 0u), PlayTrack(4, "Dutch text", "", "nld", null)),
+        listOf(PlayQuality(null, "Original"), PlayQuality(5_000_000u, "5 Mbit/s")),
+        onlyOriginal = false,
         SubtitleLook(1f, 0xFFFFFFFFu, 0u, false, true),
         withoutSubtitle = false,
         withoutAudioFile = false,
@@ -68,6 +71,23 @@ open class FakePlayback(val name: String = "a", private val start: Double = 0.0)
         picked = picked.copy(url = "$name/converted", converted = true)
         return picked
     }
+
+    override suspend fun setQuality(limit: UInt?, positionSecs: Double): PlayStream {
+        told += "quality $limit"
+        picked = picked.copy(url = if (limit == null) "$name/file" else "$name/$limit", converted = limit != null, limit = limit)
+        return picked
+    }
+
+    override suspend fun giveUpLimit(positionSecs: Double): PlayStream? {
+        if (picked.limit == null) return null
+        told += "give up"
+        news = "The original plays"
+        picked = picked.copy(url = "$name/file", converted = false, limit = null)
+        return picked
+    }
+
+    private var news: String? = null
+    override fun takeNews() = news.also { news = null }
 
     override fun started(positionSecs: Double, paused: Boolean) {
         told += "started ${positionSecs.at()}"

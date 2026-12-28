@@ -21,6 +21,7 @@ pub struct ValidatedMember {
     pub tag: OriginTag,
     pub session: JellyfinSession,
     pub is_admin: Option<bool>,
+    pub can_convert: Option<bool>,
     pub info: PublicServerInfo,
     pub ping_ms: u64,
     pub next_up_limit: usize,
@@ -64,6 +65,7 @@ pub async fn validate_member(
         tag,
         session,
         is_admin: user.is_administrator(),
+        can_convert: user.can_convert(),
         info: endpoint.info,
         ping_ms: endpoint.ping_ms,
         next_up_limit,
@@ -246,6 +248,7 @@ impl ValidatedMember {
         MemberSnapshot {
             loaded_url: self.session.server_url.clone(),
             is_admin: self.is_admin,
+            can_convert: self.can_convert,
             views_err: home.views.as_ref().err().map(user_facing_error),
             views: home.views.unwrap_or_default(),
             continue_watching: home.continue_watching.unwrap_or_default(),

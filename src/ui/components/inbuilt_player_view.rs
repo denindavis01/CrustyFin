@@ -20,8 +20,11 @@ use image::{Frame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
 
 use crate::backend::inbuilt_player::{
-    InbuiltMpvPlayer, PlayerSnapshot, PlayerTrack, RawVideoFrame, RendererKind,
+    InbuiltMpvPlayer, InbuiltPlaybackRequest, PlayerSnapshot, PlayerTrack, RawVideoFrame,
+    RendererKind,
 };
+use crate::backend::jellyfin::PlaybackSessionReporter;
+use crate::backend::lower_quality::track_name;
 use crate::backend::metadata::{format_date_ymd, truncate_text_at_word};
 use crate::backend::models::{
     JellyfinSession, MediaItem, MediaSegment, MediaSegmentKind, SeasonItem, SubtitleBgStyle,
@@ -30,10 +33,12 @@ use crate::backend::models::{
     next_episode_after, up_next_window,
 };
 use crate::backend::{chapters, federation};
+use crustyfin_core::quality;
 use crate::backend::models::FederatedItemRef;
 use crate::backend::normalizer::build_image_url;
 use crate::ui::app_state::CrustyFinState;
 use crate::ui::icons::{IconName, icon, spinner};
+use crate::ui::stream_change::{self, AskedStream};
 use crate::ui::theme::{
     self, format_bytes, format_kbps, format_runtime_hm, hover_pill_layer, lerp_hsla,
     player_colors as colors, radii,
@@ -104,13 +109,61 @@ pub struct InbuiltPlaybackSession {
     pub player: Arc<InbuiltMpvPlayer>,
     pub item: MediaItem,
     pub source_id: Option<String>,
-    pub stream_url: String,
-    pub stream_method_label: String,
     pub server_is_local: bool,
     pub title: String,
-    pub reporter: crate::backend::jellyfin::PlaybackSessionReporter,
+    pub reporter: PlaybackSessionReporter,
     /// A report a remote waits for.
     pub awaited: AwaitedReport,
+    pub asked: AskedStream,
+}
+
+impl InbuiltPlaybackSession {
+    pub fn start(
+        mut req: InbuiltPlaybackRequest,
+        item: MediaItem,
+        source_id: Option<String>,
+        server_is_local: bool,
+        reporter: PlaybackSessionReporter,
+        asked: AskedStream,
+    ) -> anyhow::Result<Self> {
+        let title = req.title.clone();
+        if let Some(question) = &mut req.limited {
+            question.reporter = Some(reporter.clone());
+        }
+        Ok(Self {
+            player: Arc::new(InbuiltMpvPlayer::start(req)?),
+            item,
+            source_id,
+            server_is_local,
+            title,
+            reporter,
+            awaited: AwaitedReport::default(),
+            asked,
+        })
+    }
+
+    /// The same playback in a new player, which plays `req`.
+    pub fn with_stream(&self, req: InbuiltPlaybackRequest) -> anyhow::Result<Self> {
+        let old = self.clone();
+        let mut next = Self::start(
+            req, old.item, old.source_id, old.server_is_local, old.reporter, old.asked,
+        )?;
+        next.awaited = old.awaited;
+        Ok(next)
+    }
+
+    /// Whether it plays something the server keeps, so that its quality can be chosen. A Live TV
+    /// channel isn't.
+    fn has_quality(&self) -> bool {
+        let media_type = self.item.media_type.as_deref().unwrap_or_default();
+        !media_type.eq_ignore_ascii_case("TvChannel")
+    }
+
+    fn bitrate(&self) -> Option<i64> {
+        let sources = self.item.media_sources.as_deref()?;
+        let playing = sources.iter().find(|s| Some(&s.id) == self.source_id.as_ref());
+        playing.or(sources.first())?.bitrate
+    }
 }
 
 /// What reports say about the sound and the tracks.
@@ -124,7 +177,7 @@ pub struct Heard {
 
 impl Heard {
     fn from(player: &InbuiltMpvPlayer, snap: &PlayerSnapshot) -> Self {
-        let (audio, subtitle) = player.track_map().playing(snap);
+        let (audio, subtitle) = player.stream().track_map.playing(snap);
         Self {
             volume: snap.volume.round() as i64,
             muted: snap.muted,
@@ -441,6 +494,43 @@ impl InbuiltPlayerView {
         view
     }
 
+    /// The same playback goes on with another stream, in a new player. Its last picture stays
+    /// until the first of the new one.
+    pub fn go_on_with(&mut self, next: InbuiltPlaybackSession, cx: &mut Context<Self>) {
+        self.snapshot = next.player.snapshot();
+        self.session = Some(next);
+        self.last_frame_seq = 0;
+        self.watch_frames(cx);
+        cx.notify();
+    }
+
+    /// Redraw with each new picture.
+    fn watch_frames(&mut self, cx: &mut Context<Self>) {
+        let token = self.session_token;
+        let Some(sess) = self.session.as_ref() else { return };
+        let mut frames = sess.player.subscribe_frames();
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            while frames.next().await.is_some() {
+                let alive = this
+                    .update(cx, |this, cx| {
+                        let alive = !this.is_closed
+                            && !this.transferred_to_pip
+                            && this.session_token == token;
+                        if alive {
+                            cx.notify();
+                        }
+                        alive
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn start_poll_loop(&mut self, load_drawer: bool, cx: &mut Context<Self>) {
         self.session_token = self.session_token.wrapping_add(1);
         let token = self.session_token;
@@ -450,29 +540,7 @@ impl InbuiltPlayerView {
             .map(|s| s.reporter.initial_position_secs())
             .unwrap_or(0.0);
 
-        if let Some(sess) = self.session.as_ref() {
-            let mut frames = sess.player.subscribe_frames();
-            cx.spawn(async move |this, cx| {
-                use futures::StreamExt;
-                while frames.next().await.is_some() {
-                    let alive = this
-                        .update(cx, |this, cx| {
-                            let alive = !this.is_closed
-                                && !this.transferred_to_pip
-                                && this.session_token == token;
-                            if alive {
-                                cx.notify();
-                            }
-                            alive
-                        })
-                        .unwrap_or(false);
-                    if !alive {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
+        self.watch_frames(cx);
 
         cx.spawn(async move |this, cx| {
             let mut ticks: u64 = 0;
@@ -536,6 +604,9 @@ impl InbuiltPlayerView {
                     let auto_skip = this.auto_skip_intros_enabled(cx);
                     let prompt_changed = this.refresh_skip_prompt(auto_skip);
                     throttle.tick(&sess, &snap, &this.app_state, cx);
+                    if snap.broke_off {
+                        stream_change::recover(&this.app_state, &sess, cx);
+                    }
 
                     if snap.eof_reached {
                         if this.up_next_will_autoplay(cx) {
@@ -715,14 +786,18 @@ impl InbuiltPlayerView {
                 .find(|s| Some(&s.id) == cur.source_id.as_ref())?;
             matching_source(playing, ep.media_sources.as_deref()?).map(|s| s.key())
         });
-        let req_opt = self.app_state.read(cx).build_inbuilt_playback_request(
+        // The quality picked in the player holds until it closes.
+        let asked = self.session.as_ref().map(|s| s.asked.next_title()).unwrap_or_default();
+        let state = self.app_state.read(cx);
+        let req_opt = state.build_inbuilt_playback_request(
             &ep,
             same_version.as_ref(),
             None,
             None,
             true,
+            asked.picked().unwrap_or(state.media_prefs.max_bitrate),
         );
-        let Some((req, source_id, is_local, method_label, played)) = req_opt else {
+        let Some((req, source_id, is_local, played)) = req_opt else {
             self.app_state.update(cx, |s, cx| {
                 s.show_toast(
                     tr("Cannot build playback request for selected episode"),
@@ -741,8 +816,6 @@ impl InbuiltPlayerView {
                 state.stop_inbuilt_session(prev, &live_snap, false, cx);
             });
         }
-        let stream_url = req.stream_url.clone();
-        let title = req.title.clone();
         let reporter = self.app_state.read(cx).create_playback_reporter(
             &played,
             source_id.clone(),
@@ -750,19 +823,8 @@ impl InbuiltPlayerView {
             req.play_session_id.clone(),
         );
 
-        match InbuiltMpvPlayer::start(req) {
-            Ok(player) => {
-                let next_sess = InbuiltPlaybackSession {
-                    player: Arc::new(player),
-                    item: played,
-                    source_id,
-                    stream_url,
-                    stream_method_label: method_label,
-                    server_is_local: is_local,
-                    title,
-                    reporter,
-                    awaited: AwaitedReport::default(),
-                };
+        match InbuiltPlaybackSession::start(req, played, source_id, is_local, reporter, asked) {
+            Ok(next_sess) => {
                 self.snapshot = next_sess.player.snapshot();
                 self.session = Some(next_sess);
                 self.last_frame_seq = 0;
@@ -826,7 +888,11 @@ impl InbuiltPlayerView {
         };
         let jf = self.app_state.read(cx).jellyfin.clone();
         let is_episode = item.series_id.is_some();
-        let duration = item.total_duration_seconds.unwrap_or(0) as f64;
+        let mut versions = item.media_sources.iter().flatten();
+        let duration = versions
+            .find(|s| Some(&s.id) == source_id.as_ref())
+            .map(|s| s.runtime_secs(&item))
+            .unwrap_or(item.total_duration_seconds.unwrap_or(0) as f64);
         let server = item.origin_server_id;
         let item_id = item.id;
 
@@ -1371,7 +1437,9 @@ impl InbuiltPlayerView {
                     });
                 }
             }
-            command => crate::ui::media_controls::command_player(&sess.player, command),
+            command => {
+                crate::ui::media_controls::command_player(&self.app_state, sess, command, cx);
+            }
         }
         cx.notify();
     }
@@ -1679,8 +1747,9 @@ impl InbuiltPlayerView {
             .preferred_subtitle_language
             .clone();
         if let Some(sess) = self.session.as_ref()
-            && let Some(said) =
-                playback_key(&sess.player, &event.keystroke, &mut self.last_sub, &sub_lang)
+            && let Some(said) = playback_key(
+                &self.app_state, sess, &event.keystroke, &mut self.last_sub, &sub_lang, cx,
+            )
         {
             self.quiet_pause = true;
             if let Some(text) = said {
@@ -2068,7 +2137,7 @@ impl Render for InbuiltPlayerView {
                     }),
             )
             // Loading / buffering spinner overlay for PiP (suppressed on error)
-            .when(snap.error.is_none() && (snap.buffering || !snap.file_loaded), |root| {
+            .when(snap.error.is_none() && (snap.buffering || !snap.file_loaded || awaits_picture(&self.session)), |root| {
                 root.child(
                     div()
                         .absolute()
@@ -2100,7 +2169,7 @@ impl Render for InbuiltPlayerView {
                 )
             })
             // Initial loading / buffering spinner overlay (suppressed on error)
-            .when(snap.error.is_none() && (snap.buffering || !snap.file_loaded), |root| {
+            .when(snap.error.is_none() && (snap.buffering || !snap.file_loaded || awaits_picture(&self.session)), |root| {
                 root.child(
                     div()
                         .absolute()
@@ -3209,14 +3278,10 @@ impl InbuiltPlayerView {
         metrics: &theme::DisplayMetrics,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let sub_tracks: Vec<PlayerTrack> = tracks
-            .iter()
-            .filter(|t| t.track_type == "sub")
-            .cloned()
-            .collect();
         // A hidden track counts as off: "Off" hides the track rather than switching it off, so
         // turning it back on is instant.
-        let sub_off = !sub_visible || sub_tracks.iter().all(|t| !t.selected);
+        let sub_tracks = self.menu_tracks("sub", tracks, sub_visible);
+        let sub_off = sub_tracks.iter().all(|t| !t.active);
         let sub_pop_max_h = (metrics.vh - metrics.s(102.) - metrics.s(76.))
             .max(200.)
             .min(metrics.s(540.));
@@ -3329,7 +3394,7 @@ impl InbuiltPlayerView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.touch_activity();
                                 if let Some(sess) = this.session.as_ref() {
-                                    sess.player.set_subtitles_visible(false);
+                                    stream_change::choose_subtitle(&this.app_state, sess, None, cx);
                                 }
                                 cx.notify();
                             }))
@@ -3339,12 +3404,9 @@ impl InbuiltPlayerView {
                             }),
                     )
                     .children(sub_tracks.into_iter().map(|t| {
-                        let active = t.selected && sub_visible;
-                        let already_selected = t.selected;
-                        let tid = t.id.to_string();
-                        let label = format_track_label(tr("Subtitle"), &t);
+                        let MenuTrack { active, selected, label, pick } = t;
                         div()
-                            .id(SharedString::from(format!("ip-sid-{}", t.id)))
+                            .id(SharedString::from(format!("ip-sid-{pick:?}")))
                             .cursor(CursorStyle::PointingHand)
                             .px(px(10.))
                             .py(px(7.))
@@ -3377,12 +3439,21 @@ impl InbuiltPlayerView {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.touch_activity();
-                                if let Some(sess) = this.session.as_ref() {
-                                    // Showing the hidden track needs no switch (and no rebuffer).
-                                    if !already_selected {
-                                        sess.player.set_subtitle_track(&tid);
+                                match (this.session.as_ref(), &pick) {
+                                    (Some(sess), TrackPick::Server(index)) => {
+                                        let index = Some(*index);
+                                        stream_change::choose_subtitle(&this.app_state, sess, index, cx);
                                     }
-                                    sess.player.set_subtitles_visible(true);
+                                    (Some(sess), TrackPick::Mpv(id)) => {
+                                        // Showing the hidden track needs no switch (and no rebuffer).
+                                        if !selected {
+                                            sess.player.set_subtitle_track(id);
+                                        }
+                                        sess.player.set_subtitles_visible(true);
+                                        let state = &this.app_state;
+                                        stream_change::file_track_picked(state, sess, "sub", Some(id), cx);
+                                    }
+                                    _ => {}
                                 }
                                 cx.notify();
                             }))
@@ -3573,18 +3644,104 @@ impl InbuiltPlayerView {
             )
     }
 
+    /// The tracks of a kind to choose from: mpv's own of a file, the server's of a converted
+    /// stream.
+    fn menu_tracks(&self, kind: &str, tracks: &[PlayerTrack], shown: bool) -> Vec<MenuTrack> {
+        let Some(sess) = self.session.as_ref() else {
+            return Vec::new();
+        };
+        let (name, server_kind) = match kind {
+            "sub" => (tr("Subtitle"), "Subtitle"),
+            _ => (tr("Audio"), "Audio"),
+        };
+        let stream = sess.player.stream();
+        // While a stream is being asked for, what it will have is marked. A file shows what it is
+        // told to at once.
+        if stream.limit.is_none() {
+            let tracks = tracks.iter().filter(|t| t.track_type == kind);
+            return tracks
+                .map(|t| MenuTrack {
+                    active: t.selected && shown,
+                    selected: t.selected,
+                    label: format_track_label(name, t),
+                    pick: TrackPick::Mpv(t.id.to_string()),
+                })
+                .collect();
+        }
+        let wanted = stream_change::wanted_now(sess);
+        let on = if kind == "sub" { wanted.subtitle } else { wanted.audio };
+        let tracks = stream.tracks.iter();
+        tracks
+            .filter(|t| t.stream_type.eq_ignore_ascii_case(server_kind))
+            .map(|t| MenuTrack {
+                active: on == Some(t.index),
+                selected: on == Some(t.index),
+                label: track_name(t),
+                pick: TrackPick::Server(t.index),
+            })
+            .collect()
+    }
+
+    /// "Original" and the lower qualities the server can make of this file, if there are any.
+    fn render_quality_choice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let sess = self.session.as_ref().filter(|s| s.has_quality())?;
+        let levels: Vec<u32> = quality::levels_for(sess.bitrate()).collect();
+        if levels.is_empty() {
+            return None;
+        }
+        let allowed = self.app_state.read(cx).can_convert_for(&sess.item) != Some(false);
+        let now = stream_change::wanted_now(sess).limit;
+        let choices = std::iter::once(None).chain(levels.into_iter().map(Some));
+        let pills = choices.map(|limit| {
+            let active = now == limit;
+            let usable = allowed || limit.is_none();
+            div()
+                .id(SharedString::from(format!("ip-quality-{}", limit.unwrap_or(0))))
+                .py(px(6.))
+                .rounded(px(8.))
+                .bg(if active { colors::white() } else { colors::pill_surface() })
+                .border_1()
+                .border_color(if active { colors::white() } else { colors::border_faint() })
+                .text_center()
+                .text_size(px(crate::ui::theme::ft(11.)))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(if active { colors::black() } else { colors::text_secondary() })
+                .when(!usable, |d| d.opacity(0.4))
+                .when(usable, |d| {
+                    d.cursor(CursorStyle::PointingHand).on_click(cx.listener(move |this, _, _, cx| {
+                        this.touch_activity();
+                        if let Some(sess) = this.session.as_ref() {
+                            stream_change::pick_quality(&this.app_state, sess, limit, cx);
+                        }
+                        cx.notify();
+                    }))
+                })
+                .child(quality::level_name(limit))
+        });
+        let choice = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(section_label(tr("QUALITY")))
+            .child(div().grid().grid_cols(3).gap(px(5.)).children(pills))
+            .when(!allowed, |d| {
+                d.child(
+                    div()
+                        .text_size(px(crate::ui::theme::ft(11.5)))
+                        .text_color(colors::text_muted())
+                        .child(tr("This server doesn't let your account convert video")),
+                )
+            });
+        Some(choice)
+    }
+
     fn render_audio_speed_popover(
         &self,
         snap: &PlayerSnapshot,
         metrics: &theme::DisplayMetrics,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let audio_tracks: Vec<PlayerTrack> = snap
-            .tracks
-            .iter()
-            .filter(|t| t.track_type == "audio")
-            .cloned()
-            .collect();
+        let audio_tracks = self.menu_tracks("audio", &snap.tracks, true);
 
         div()
             .id("ip-audio-popover")
@@ -3693,6 +3850,7 @@ impl InbuiltPlayerView {
                             })),
                     ),
             )
+            .children(self.render_quality_choice(cx))
             // Audio Tracks
             .child(
                 div()
@@ -3709,11 +3867,9 @@ impl InbuiltPlayerView {
                         )
                     })
                     .children(audio_tracks.into_iter().map(|t| {
-                        let active = t.selected;
-                        let tid = t.id.to_string();
-                        let label = format_track_label(tr("Audio"), &t);
+                        let MenuTrack { active, label, pick, .. } = t;
                         div()
-                            .id(SharedString::from(format!("ip-aid-{}", t.id)))
+                            .id(SharedString::from(format!("ip-aid-{pick:?}")))
                             .cursor(CursorStyle::PointingHand)
                             .px(px(10.))
                             .py(px(7.))
@@ -3746,8 +3902,16 @@ impl InbuiltPlayerView {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.touch_activity();
-                                if let Some(sess) = this.session.as_ref() {
-                                    sess.player.set_audio_track(&tid);
+                                match (this.session.as_ref(), &pick) {
+                                    (Some(sess), TrackPick::Server(index)) => {
+                                        stream_change::choose_audio(&this.app_state, sess, *index, cx);
+                                    }
+                                    (Some(sess), TrackPick::Mpv(id)) => {
+                                        sess.player.set_audio_track(id);
+                                        let state = &this.app_state;
+                                        stream_change::file_track_picked(state, sess, "audio", Some(id), cx);
+                                    }
+                                    _ => {}
                                 }
                                 cx.notify();
                             }))
@@ -4443,6 +4607,9 @@ fn render_stream_info_popover(
     cx: &mut Context<InbuiltPlayerView>,
 ) -> impl IntoElement {
     let item = &s_info.item;
+    let stream = s_info.player.stream();
+    // Of a converted stream, only what mpv sees of it is true.
+    let converted = stream.limit.is_some();
     let src = item
         .media_sources
         .as_ref()
@@ -4457,19 +4624,21 @@ fn render_stream_info_popover(
         .map(|s| s.media_streams.as_slice())
         .or(item.media_streams.as_deref())
         .unwrap_or(&[]);
-    let vid_track = tracks
-        .iter()
-        .find(|t| t.stream_type.eq_ignore_ascii_case("Video"));
-    let aud_track = tracks
-        .iter()
-        .find(|t| t.stream_type.eq_ignore_ascii_case("Audio"));
+    let file_track = |kind: &str| {
+        let mut tracks = tracks.iter().filter(|_| !converted);
+        tracks.find(|t| t.stream_type.eq_ignore_ascii_case(kind))
+    };
+    let (vid_track, aud_track) = (file_track("Video"), file_track("Audio"));
 
     let st = &snap.stats;
     let container = st
         .file_format
         .as_deref()
         .map(|f| f.split(',').next().unwrap_or(f).to_uppercase())
-        .or_else(|| src.and_then(|s| s.container.as_ref()).map(|c| c.to_uppercase()))
+        .or_else(|| {
+            let file = src.filter(|_| !converted);
+            file.and_then(|s| s.container.as_ref()).map(|c| c.to_uppercase())
+        })
         .unwrap_or_else(|| "—".into());
     let video_codec = st
         .video_codec
@@ -4482,7 +4651,7 @@ fn render_stream_info_popover(
         st.video_height.or_else(|| vid_track.and_then(|v| v.height.map(|h| h as i64))),
     ) {
         (Some(w), Some(h)) => format!("{}×{}", w, h),
-        _ if !item.resolution.is_empty() => item.resolution.clone(),
+        _ if !converted && !item.resolution.is_empty() => item.resolution.clone(),
         _ => "—".into(),
     };
     let fps_str = st
@@ -4498,6 +4667,7 @@ fn render_stream_info_popover(
                 format!("SDR ({} / {})", p.to_uppercase(), g.to_uppercase())
             }
         }
+        _ if converted => "—".into(),
         _ if item.resolution.contains("HDR") => "HDR -> sRGB".into(),
         _ => "SDR".into(),
     };
@@ -4511,16 +4681,19 @@ fn render_stream_info_popover(
         .as_deref()
         .map(|c| c.to_uppercase())
         .or_else(|| aud_track.map(|a| a.codec.to_uppercase()))
-        .unwrap_or_else(|| item.audio_codec.clone());
+        .unwrap_or_else(|| if converted { "—".into() } else { item.audio_codec.clone() });
     let audio_detail = match (st.audio_channels, st.audio_samplerate) {
         (Some(ch), Some(sr)) => format!("{} • {}ch • {} Hz", audio_codec, ch, sr),
         (Some(ch), None) => format!("{} • {}ch", audio_codec, ch),
         _ => audio_codec,
     };
-    let file_size_str = format_bytes(st.file_size_bytes.or_else(|| src.and_then(|s| s.size)));
+    let file_size_str = format_bytes(
+        // Of a converted stream, mpv says how big the playlist is.
+        st.file_size_bytes.filter(|_| !converted).or_else(|| src.and_then(|s| s.size)),
+    );
     let bitrate_str = format_kbps(
         st.video_bitrate
-            .or_else(|| src.and_then(|s| s.bitrate))
+            .or_else(|| src.filter(|_| !converted).and_then(|s| s.bitrate))
             .or_else(|| vid_track.and_then(|v| v.bit_rate)),
     );
     let cache_ahead = trf("{}s buffered", &[&format!("{:.1}", snap.cache_duration_secs)]);
@@ -4597,10 +4770,12 @@ fn render_stream_info_popover(
     } else {
         tr("Remote HTTPS")
     };
-    let file_path = src
-        .and_then(|s| s.path.clone())
-        .unwrap_or_else(|| crate::backend::normalizer::redact_url_token(&s_info.stream_url));
+    let original = src.and_then(|s| s.path.clone());
+    let is_original = converted && original.is_some();
+    let file_path = original
+        .unwrap_or_else(|| crate::backend::normalizer::redact_url_token(&stream.url));
     let path_copy = file_path.clone();
+    let file_path = if is_original { trf("Original file: {}", &[&file_path]) } else { file_path };
     let max_pop_h = (metrics.vh - metrics.s(78.) - metrics.s(112.))
         .max(200.)
         .min(metrics.s(560.));
@@ -4662,7 +4837,7 @@ fn render_stream_info_popover(
                                 .text_size(px(crate::ui::theme::ft(10.)))
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(colors::emerald_light())
-                                .child(s_info.stream_method_label.clone()),
+                                .child(stream.method()),
                         )
                         .child(
                             div()
@@ -4693,7 +4868,7 @@ fn render_stream_info_popover(
                 .grid()
                 .grid_cols(2)
                 .gap(px(10.))
-                .child(info_cell(tr("PLAYBACK METHOD"), s_info.stream_method_label.clone()))
+                .child(info_cell(tr("PLAYBACK METHOD"), stream.method()))
                 .child(info_cell(tr("ENDPOINT"), network_tag.to_string()))
                 // The video's size, and the size the player draws it at.
                 .child(info_cell(tr("RESOLUTION"), resolution))
@@ -4707,7 +4882,10 @@ fn render_stream_info_popover(
                 .child(info_cell(tr("VIDEO BITRATE"), bitrate_str))
                 .child(info_cell(tr("CACHE AHEAD"), cache_ahead))
                 .child(info_cell(tr("BUFFER MEMORY"), cache_mem))
-                .child(info_cell(tr("FILE SIZE"), file_size_str))
+                .child(info_cell(
+                    if converted { tr("ORIGINAL FILE SIZE") } else { tr("FILE SIZE") },
+                    file_size_str,
+                ))
                 .child(info_cell(tr("DROPPED FRAMES"), drops))
                 .child(info_cell(tr("RELEASE / AIRED"), premiere))
                 .child(info_cell(tr("ADDED TO SERVER"), date_added))
@@ -4830,25 +5008,7 @@ impl InbuiltPipView {
         let focus_handle = cx.focus_handle();
         let initial_pos = session.reporter.initial_position_secs();
 
-        let mut frames = session.player.subscribe_frames();
-        cx.spawn(async move |this, cx| {
-            use futures::StreamExt;
-            while frames.next().await.is_some() {
-                let alive = this
-                    .update(cx, |this, cx| {
-                        let alive = !this.is_closed && !this.transferred_back;
-                        if alive {
-                            cx.notify();
-                        }
-                        alive
-                    })
-                    .unwrap_or(false);
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
+        Self::watch_frames(&session, cx);
 
         cx.spawn(async move |this, cx| {
             let mut ticks: u64 = 0;
@@ -4878,7 +5038,7 @@ impl InbuiltPipView {
                         should_stop = true;
                         return;
                     }
-                    if sess.player.is_stopped() {
+                    if sess.player.is_stopped() && !sess.player.snapshot().broke_off {
                         this.close_pip(None, cx);
                         should_stop = true;
                         return;
@@ -4893,7 +5053,13 @@ impl InbuiltPipView {
                         || snap.error != this.snapshot.error;
                     this.snapshot = snap.clone();
 
+                    if let Some(notice) = sess.player.take_notice() {
+                        this.app_state.update(cx, |state, cx| state.show_toast(notice, true, cx));
+                    }
                     throttle.tick(&sess, &snap, &this.app_state, cx);
+                    if snap.broke_off {
+                        stream_change::recover(&this.app_state, &sess, cx);
+                    }
 
                     if snap.eof_reached {
                         this.close_pip(None, cx);
@@ -4954,6 +5120,40 @@ impl InbuiltPipView {
             message: None,
             _bounds_sub: None,
         }
+    }
+
+    /// Redraw with each new picture.
+    fn watch_frames(session: &InbuiltPlaybackSession, cx: &mut Context<Self>) {
+        let mut frames = session.player.subscribe_frames();
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            while frames.next().await.is_some() {
+                let alive = this
+                    .update(cx, |this, cx| {
+                        let alive = !this.is_closed && !this.transferred_back;
+                        if alive {
+                            cx.notify();
+                        }
+                        alive
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// As in the full player.
+    pub fn go_on_with(&mut self, next: InbuiltPlaybackSession, cx: &mut Context<Self>) {
+        // The small window has no room to lift subtitles over its controls.
+        next.player.set_subtitle_position(100);
+        Self::watch_frames(&next, cx);
+        self.snapshot = next.player.snapshot();
+        self.session = Some(next);
+        self.last_frame_seq = 0;
+        cx.notify();
     }
 
     /// A media key (the system's media controls) worked the player: like a key, it doesn't bring
@@ -5234,8 +5434,9 @@ impl InbuiltPipView {
             .preferred_subtitle_language
             .clone();
         if let Some(sess) = self.session.as_ref()
-            && let Some(said) =
-                playback_key(&sess.player, &ev.keystroke, &mut self.last_sub, &sub_lang)
+            && let Some(said) = playback_key(
+                &self.app_state, sess, &ev.keystroke, &mut self.last_sub, &sub_lang, cx,
+            )
         {
             self.quiet_pause = true;
             if let Some(text) = said {
@@ -5383,7 +5584,7 @@ impl Render for InbuiltPipView {
                     }),
             )
             // Loading / buffering spinner overlay for PiP (suppressed on error)
-            .when(snap.error.is_none() && (snap.buffering || !snap.file_loaded), |root| {
+            .when(snap.error.is_none() && (snap.buffering || !snap.file_loaded || awaits_picture(&self.session)), |root| {
                 root.child(
                     div()
                         .absolute()
@@ -6202,12 +6403,15 @@ impl PlaybackKey {
 /// for it, if any. `last_sub` is the subtitle track `V` last turned off, and `sub_lang` the
 /// language to turn on when there is none.
 fn playback_key(
-    player: &InbuiltMpvPlayer,
+    state: &Entity<CrustyFinState>,
+    sess: &InbuiltPlaybackSession,
     keystroke: &gpui::Keystroke,
     last_sub: &mut Option<String>,
     sub_lang: &str,
+    cx: &mut App,
 ) -> Option<Option<String>> {
     let key = PlaybackKey::of(keystroke)?;
+    let player = &sess.player;
     // The player's own state, not the view's copy, which lags while keys repeat.
     let snap = player.snapshot();
     let said = match key {
@@ -6229,7 +6433,14 @@ fn playback_key(
                 tr("Muted").to_string()
             })
         }
-        PlaybackKey::Subtitles => Some(toggle_subtitles(player, &snap, last_sub, sub_lang)),
+        PlaybackKey::Subtitles if player.stream().limit.is_some() => {
+            Some(toggle_offered_subtitles(state, sess, last_sub, sub_lang, cx))
+        }
+        PlaybackKey::Subtitles => {
+            let (said, on) = toggle_subtitles(player, &snap, last_sub, sub_lang);
+            stream_change::file_track_picked(state, sess, "sub", on.as_deref(), cx);
+            Some(said)
+        }
         PlaybackKey::JumpToTenth(tenth) => {
             (snap.duration_secs > 0.0).then(|| {
                 let to = snap.duration_secs * f64::from(tenth) / 10.0;
@@ -6353,38 +6564,64 @@ fn toggle_subtitles(
     snap: &PlayerSnapshot,
     last_sub: &mut Option<String>,
     sub_lang: &str,
-) -> String {
+) -> (String, Option<String>) {
     let subs: Vec<&PlayerTrack> = snap.tracks.iter().filter(|t| t.track_type == "sub").collect();
     if let Some(on) = subs.iter().find(|t| t.selected) {
         *last_sub = Some(on.id.to_string());
         if snap.sub_visible {
             player.set_subtitles_visible(false);
-            return tr("Subtitles off").to_string();
+            return (tr("Subtitles off").to_string(), None);
         }
         player.set_subtitles_visible(true);
-        return trf("Subtitles: {}", &[&format_track_label(tr("Subtitle"), on)]);
+        let said = trf("Subtitles: {}", &[&format_track_label(tr("Subtitle"), on)]);
+        return (said, last_sub.clone());
     }
     let remembered = last_sub
         .as_deref()
         .and_then(|id| subs.iter().find(|t| t.id.to_string() == id));
-    let in_language = || {
-        subs.iter().find(|t| {
-            t.lang
-                .as_deref()
-                .is_some_and(|lang| {
-                    crate::backend::audio_ranker::normalize_language_code(lang)
-                        == crate::backend::audio_ranker::normalize_language_code(sub_lang)
-                })
-        })
-    };
+    let in_language = || subs.iter().find(|t| is_language(t.lang.as_deref(), sub_lang));
     match remembered.or_else(in_language).or(subs.first()) {
         Some(track) => {
-            player.set_subtitle_track(&track.id.to_string());
+            let id = track.id.to_string();
+            player.set_subtitle_track(&id);
             player.set_subtitles_visible(true);
-            trf("Subtitles: {}", &[&format_track_label(tr("Subtitle"), track)])
+            (trf("Subtitles: {}", &[&format_track_label(tr("Subtitle"), track)]), Some(id))
         }
-        None => tr("No subtitles").to_string(),
+        None => (tr("No subtitles").to_string(), None),
     }
+}
+
+fn is_language(lang: Option<&str>, wanted: &str) -> bool {
+    use crate::backend::audio_ranker::normalize_language_code;
+    lang.is_some_and(|lang| normalize_language_code(lang) == normalize_language_code(wanted))
+}
+
+/// The same on a converted stream, where the choice is among the file's subtitles and mpv knows
+/// only those loaded so far. `last_sub` holds the server's number, marked as such.
+fn toggle_offered_subtitles(
+    state: &Entity<CrustyFinState>,
+    sess: &InbuiltPlaybackSession,
+    last_sub: &mut Option<String>,
+    sub_lang: &str,
+    cx: &mut App,
+) -> String {
+    let mark = |index: i32| format!("server {index}");
+    if let Some(on) = stream_change::wanted_now(sess).subtitle {
+        *last_sub = Some(mark(on));
+        stream_change::choose_subtitle(state, sess, None, cx);
+        return tr("Subtitles off").to_string();
+    }
+    let stream = sess.player.stream();
+    let subs = || stream.tracks.iter().filter(|t| t.stream_type.eq_ignore_ascii_case("Subtitle"));
+    let track = subs()
+        .find(|t| Some(mark(t.index)) == *last_sub)
+        .or_else(|| subs().find(|t| is_language(t.language.as_deref(), sub_lang)))
+        .or_else(|| subs().next());
+    let Some(track) = track else {
+        return tr("No subtitles").to_string();
+    };
+    stream_change::choose_subtitle(state, sess, Some(track.index), cx);
+    trf("Subtitles: {}", &[&track_name(track)])
 }
 
 /// Redraws once a player message has had its time, when no video frame would.
@@ -6650,6 +6887,23 @@ fn info_cell_div(label: &'static str) -> gpui::Div {
         )
 }
 
+/// A line in the sound or subtitle menu.
+struct MenuTrack {
+    active: bool,
+    /// mpv has it selected, though it may be hidden.
+    selected: bool,
+    label: String,
+    pick: TrackPick,
+}
+
+#[derive(Debug, Clone)]
+enum TrackPick {
+    /// By mpv's id.
+    Mpv(String),
+    /// By the server's number.
+    Server(i32),
+}
+
 fn format_track_label(kind: &str, t: &PlayerTrack) -> String {
     match (&t.title, &t.lang) {
         (Some(title), Some(lang)) => format!("{} ({})", title, lang.to_uppercase()),
@@ -6706,6 +6960,12 @@ pub fn subtitle_pos_above(viewport_h: f32, controls_top: f32) -> i64 {
     }
     // Round the lift up so the subtitle never ends up behind the bar.
     (100.0 - (lift / viewport_h * 100.0).ceil()).clamp(50.0, 100.0) as i64
+}
+
+/// Whether a converted stream has yet to show something. After a change of quality the last picture
+/// of the stream before stands still until then.
+fn awaits_picture(session: &Option<InbuiltPlaybackSession>) -> bool {
+    session.as_ref().is_some_and(|s| s.player.frame_seq() == 0 && s.player.stream().limit.is_some())
 }
 
 pub fn compute_seek_fractions(

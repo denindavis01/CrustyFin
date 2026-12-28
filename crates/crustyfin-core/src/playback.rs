@@ -50,6 +50,8 @@ pub struct StreamRequest {
     pub burn_in: bool,
     /// Have the video converted: the file itself didn't play.
     pub convert: bool,
+    /// The most bits per second it may have, when the viewer picked a limit.
+    pub max_bitrate: Option<u32>,
 }
 
 /// How the player gets one subtitle track.
@@ -175,8 +177,36 @@ pub fn device_profile(caps: &DeviceCaps, burn_in: bool) -> Value {
     })
 }
 
+/// What the desktop's player takes when the viewer picked a limit. It plays any file, and every
+/// computer decodes H.264.
+pub fn desktop_profile() -> Value {
+    let subtitles = ["srt", "subrip", "vtt", "webvtt", "ass", "ssa"];
+    json!({
+        "Name": "CrustyFin",
+        "MaxStreamingBitrate": MAX_BITRATE,
+        "MaxStaticBitrate": MAX_BITRATE,
+        "DirectPlayProfiles": [{ "Type": "Video" }],
+        "TranscodingProfiles": [{
+            "Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "ts",
+            "VideoCodec": "h264", "AudioCodec": "aac,ac3,eac3", "MaxAudioChannels": "6",
+            "MinSegments": 1, "BreakOnNonKeyFrames": false,
+        }],
+        "CodecProfiles": [],
+        "SubtitleProfiles": subtitles.map(|f| json!({ "Format": f, "Method": "External" })),
+        "ContainerProfiles": [],
+    })
+}
+
 /// The body of a `PlaybackInfo` request.
 pub fn playback_info_body(user_id: &str, request: &StreamRequest, caps: &DeviceCaps) -> Value {
+    playback_body(user_id, request, device_profile(caps, request.burn_in))
+}
+
+/// The same for a player that `profile` describes.
+pub(crate) fn playback_body(user_id: &str, request: &StreamRequest, mut profile: Value) -> Value {
+    if let Some(limit) = request.max_bitrate {
+        profile["MaxStreamingBitrate"] = limit.into();
+    }
     let direct = !request.convert;
     json!({
         "UserId": user_id,
@@ -193,7 +223,7 @@ pub fn playback_info_body(user_id: &str, request: &StreamRequest, caps: &DeviceC
         "AllowVideoStreamCopy": direct,
         "AllowAudioStreamCopy": direct,
         "AutoOpenLiveStream": false,
-        "DeviceProfile": device_profile(caps, request.burn_in),
+        "DeviceProfile": profile,
     })
 }
 
