@@ -1,127 +1,144 @@
 # Plan: choosing a lower, server-converted quality
 
-Branch `feat/playback-quality`, based on main at 182ed9f. Revision 1, 2026-12-28. Nothing is built yet.
+Branch `feat/playback-quality`, based on main at 182ed9f. Revision 2, 2026-12-28, after council round 1 and trials against a local Jellyfin 12.4 (section 3). Nothing is built yet.
 
 ## 1. Goal and rules
 
 The viewer can pick a lower quality for a video. The Jellyfin server then sends a converted stream instead of the file. Suggested in [#19](https://github.com/denindavis01/CrustyFin/issues/19#issuecomment-8151034613). It helps slow computers and connections, and is not a cure for the judder in #19.
 
-1. **The original file stays the default.** Someone who never touches the setting sees no change: on the desktop the same address, the same mpv options, and no `PlaybackInfo` request (except the one that exists today for a sound file next to the video).
-2. **A quality choice never costs the video.** If the server doesn't convert, the original plays and the viewer is told once. No error page, no black screen.
+1. **The original file stays the default.** Someone who never touches the setting sees no change: on the desktop the same address, the same mpv options, and no `PlaybackInfo` request (except the one that exists today for a sound file next to the video). Nobody gets a limit they didn't choose, a new profile included.
+2. **A quality choice never costs the video.** If the server doesn't convert, or stops halfway, the original plays from the same place and the viewer is told. No error page, no black screen, and nothing is marked watched that wasn't.
 3. Reports say what is true: `PlayMethod`, `PlaySessionId`, tracks.
-4. The server stops converting when playback stops, the quality changes or the app closes.
+4. The server stops converting when playback stops, the quality changes, the question is overtaken or the app closes.
 5. The user's home server is never written to and never converts anything for a test.
 
-Two choices are the user's. This plan assumes the recommended answer to each, and is written so that the other answer only removes a part:
-
-- **Where the choice appears:** a default in Settings *and* a choice in the player.
-- **Android:** included, as the last step.
+Decided by the user: the choice appears in Settings *and* in the player; Android gets it too; it ships in 1.0.1.
 
 ## 2. What the viewer sees
 
-Levels: **Original**, 40, 20, 10, 5 and 3 Mbit/s, the most the stream may use. Jellyfin picks the picture size from the limit, so no size is promised in the menu; the info panel shows the real one.
+Levels: **Original**, 40, 20, 10, 5 and 3 Mbit/s: what the server aims for, not a promise. Jellyfin picks the picture size to suit, so the menu names no size; the info panel shows the real one.
 
-- **Player (desktop):** a QUALITY section in the "Audio & Playback" menu. Levels at or above the file's own bitrate are left out, since they would play the original. A choice there lasts until the player closes, next episodes included. It doesn't change the default.
-- **Settings (desktop):** "Video quality" on the Audio & Subtitles page, saved per profile on this device. It says that lower qualities make the server convert, and names the servers that don't allow it for this account.
-- **Account that may not convert:** the levels show greyed with "This server doesn't let your account convert video". Greyed, not hidden, so that the feature doesn't seem to be missing.
-- **Info panel:** the method reads "Converted by the server, up to 10 Mbit/s". Size, codec and bitrate come from the stream only; where mpv doesn't know one it shows "—" and never the file's value. The file's size and path are labelled as the original's.
+- **Player:** a QUALITY section in the "Audio & Playback" menu (Android: a Quality tab in the player's card). Levels at or above the file's bitrate are left out, since they would play the original; with an unknown bitrate all are there. A choice lasts until the player closes, next episodes included, "Original" as a choice too. It doesn't change the default.
+- **Settings:** "Video quality" on the Audio & Subtitles page (Android: Playback), per profile on this device. It says that lower qualities make the server convert. The selector stays usable as long as one server may convert, and names the servers that don't for this account.
+- **Account that may not convert:** the player's levels are greyed with "This server doesn't let your account convert video". Greyed, not hidden, so that the feature doesn't seem to be missing.
+- **Being told:** a toast, once per playback, and only when a limit was asked for and the original plays instead.
+- **Info panel:** the method reads "Converted by the server, up to 10 Mbit/s". On a converted stream every value (container, codec, size, HDR, bitrate, sound) comes from the stream; where mpv doesn't know one it shows "—", never the file's value. The file's size and path are labelled as the original's.
 
 | What | Behaviour |
 |---|---|
-| Picture-in-picture | keeps the stream it has; no menu there |
-| Next episode, "Up next" | the level chosen in the player, else the default |
-| Title sent from a phone | this computer's default; the remote's sound and subtitle buttons work on converted streams too |
+| Picture-in-picture | keeps the stream it has, or gets the one being asked for; no menu there |
+| Next episode, "Up next" | the player's choice, else the default; its own bitrate and server decide anew |
+| Title sent from a phone | this computer's default; the remote's sound and subtitle buttons work on converted streams, a few seconds slower when they need a new stream |
 | Live TV, music, "Copy stream URL" | unchanged |
-| External players | always the original. Their own menus can't ask the server for another track, and some can't be followed, so nothing would tell the server to stop. Settings says so |
+| External players | always the original. Their menus can't ask the server for another track, and some can't be followed, so nothing would tell the server to stop. Settings says so |
 | Downloads | the app has none |
 
-## 3. What the server does (Jellyfin source, read 2026-12-28)
+## 3. What the server and mpv do
 
-- The permission is `Policy.EnableVideoPlaybackTranscoding` on the user, on by default. The app already reads `Policy.IsAdministrator` from the same answer (`jellyfin.rs` `JellyfinUserPolicy`, `library/staged.rs`).
-- **`SupportsTranscoding` and `TranscodingUrl` don't show it.** `MediaInfoHelper.SetDeviceSpecificData` clears `SupportsTranscoding` only when video transcoding, audio transcoding *and* remuxing are all off. With just video off, the server hands out an address, and `TranscodeManager.StartFfMpeg` refuses when the first segment is fetched.
-- ffmpeg's HLS reader skips a segment it can't open and tries the next. mpv could then walk through a whole film of refusals, or reach the "end" and count it as watched. To be confirmed in step 1.
-- A limit counts against the file's whole bitrate (40 Mbit/s is assumed when unknown). Above it, the picture is copied only if its own bitrate is under the target, otherwise converted, and made smaller to suit.
+Tried on 2026-12-28 against the sandbox (`tools/test-servers/sandbox.py`, a real Jellyfin 12.4) with a throwaway account, and read in the sources.
+
+- **An account that may not convert gets no refusal.** With `Policy.EnableVideoPlaybackTranscoding` off, `PlaybackInfo` still says `SupportsTranscoding: true` and gives an address. The playlist claims the asked bitrate (`BANDWIDTH=1000000`), but `EncodingHelper` forces the picture to be *copied*: the full-size video arrives, HEVC included. Status 200 throughout. Only the policy tells. Just with video, sound *and* remuxing off is no address given.
+- The limit counts against the file's whole bitrate (40 Mbit/s is assumed when unknown). Above it, the picture is copied if its codec fits and its own bitrate is under the target, otherwise converted and made smaller.
 - An HLS conversion holds one sound track and no image subtitles. Text subtitles come as separate files, others are drawn into the picture.
+- The address names no start position. mpv fetches the first segment, then seeks: 2.5 s to a picture at 5:00 of a 10 minute 1080p file.
+- **Segments that fail are skipped, not reported.** With every segment after the second refused, mpv was at `eof-reached` after 6 of 599 seconds. With all refused it reads the playlist as a list of files.
+- Jellyfin may end a conversion nobody fetches from, as in a long pause; progress reports don't prevent that. The next segment request starts it again.
 - HDR becomes SDR in H.264. How good that looks depends on tone mapping being set up on the server; the app can't tell. The README says so.
 
 ## 4. Design
 
 ### 4.1 Shared core (`crates/crustyfin-core`)
 
-- `playback.rs`: `QUALITY_LEVELS` and `StreamRequest.max_bitrate: Option<u32>`. `None` gives today's body byte for byte (the goldens prove it). `Some` sets `MaxStreamingBitrate`.
-- A desktop profile for a limited request: any file plays directly; the conversion is HLS/ts with H.264 and AAC, may copy AC-3 and E-AC-3, up to 6 channels; subtitles in srt, vtt and ass come separately. H.264 only: every computer decodes it.
-- `JellyfinService::limited_stream(...)`: the one way to get a limited stream. In order:
-  1. File bitrate known and within the limit: original, without asking.
-  2. The account is known not to convert: original, reason `NotAllowed`, without asking.
-  3. `PlaybackInfo`, read with `choose_stream`. No address or an `ErrorCode`: original, reason `Refused`.
-  4. **Check:** fetch the playlist and its first segment, up to its first bytes. An HTTP error, or nothing in 30 s: end the conversion and play the original, reason `Refused`. mpv asks for the same segment next, so the work isn't wasted.
+`playback.rs`:
 
-  It returns the stream, or the original with a reason to show.
-- `can_convert: Option<bool>` next to `is_admin` in the member data, from the policy. Unknown counts as "maybe": it goes through steps 3 and 4. A permission changed since sign-in is caught by them too.
-- `UserMediaPreferences.max_bitrate: Option<u32>`, `serde(default)`. A value that isn't a level counts as Original.
+- `QUALITY_LEVELS` and `StreamRequest.max_bitrate: Option<u32>`. `None` gives today's body. `Some` sets `MaxStreamingBitrate` in the device profile.
+- `desktop_profile()` for limited requests: any file plays directly; the conversion is HLS/ts, H.264, AAC, may copy AC-3 and E-AC-3, up to 6 channels; srt, subrip, vtt, webvtt, ass and ssa come separately.
+- `limited_stream(jf, sign-in, item, request, profile, patience) -> Result<LimitedStream, KeepOriginal>`: the one way to a limited stream, for both apps.
+  1. The account's policy (`/Users/Me`, read now, so a permission changed since sign-in counts) and `PlaybackInfo`, together. Conversion not allowed: `KeepOriginal::NotAllowed`, and the address isn't touched, so the server starts nothing.
+  2. `choose_stream`. `DirectPlay`: `KeepOriginal::WithinLimit`, nothing to tell. An error, no address, another source than the one asked for, or no session id: `Refused`.
+  3. **Check:** the playlist, its variant and the first segment's first bytes, as mpv is about to do. Links are resolved against their parent, must stay on this server and lose their token; sizes are capped. This catches a server whose ffmpeg doesn't work. It is no proof for the rest of the film: 4.2 covers that.
+  4. All within `patience`: 20 s, or 8 s for a title a phone sent, whose sender gives up after 15. `TooSlow` otherwise.
+- `Conversion`: a guard like `ChannelHold`, made as soon as the session id is known and part of `LimitedStream`. Dropped, it ends the conversion; `hand_over()` when a reporter takes it. So a closed player, an overtaken question and a cancelled task all end it without a rule of their own.
+- A file known to be within the limit, or a limit of `None`, is never asked about; the caller decides that with `needs_limit(bitrate, limit)`.
 
-### 4.2 Desktop: the running player loads another stream
+Elsewhere:
 
-mpv keeps running and is told to load another address (`loadfile … replace`) from a position. Volume, mute, speed, pause and subtitle style are mpv's own state and stay. The `Arc<InbuiltMpvPlayer>` stays the same, so the player view, picture-in-picture, the remote and the system's media controls need no hand-over. The alternative, a new player for each change, would need all of that carried over by hand in two views.
+- `can_convert: Option<bool>` next to `is_admin` in the member data, only to grey out menus. The policy's field is an `Option`: a server that leaves it out counts as "maybe".
+- `UserMediaPreferences.max_bitrate`, `serde(default)`; a value that isn't a level counts as Original. **It is left out of the global copy** that `cache.rs` writes for profiles without preferences of their own, when writing and when reading.
+- `reporter.rs`: `Rebind` after a stop ends the new conversion and changes nothing. Ending the old one doesn't hold up later reports. A sound file streamed under a `DirectPlay` report is ended on `rebind` too.
 
-New file `src/backend/stream_choice.rs` holds a `StreamChoice` per playback: the level, the tracks by the server's numbers, how the stream is made, its `TrackMap`, and what is needed to ask again. `inbuilt_player.rs` gets only:
+### 4.2 Desktop: a new stream is a new player, in the same playback
 
-- `PlayerCmd::Load { url, start, audio, subtitle, files }`: sets `start`, `aid`, `sid`, resets `file_loaded` and the added files, and loads. The last picture stays up meanwhile.
-- An error, or an end well before the end (more than 30 s and 2 %), on a converted stream: load the original once from the last known position and say so. It never counts as watched.
+"Next episode" already ends one mpv and starts another in the same view. Changing the stream does the same for the same title:
 
-**Start:** as with `AudioFile::ask` today, the question runs on the player's thread before the first load, behind the usual loading screen.
-**Change while playing:** the question runs in the background and the old stream plays on. Only an answer that works is loaded, at the position of that moment. A second change while one is asked for replaces it: the older answer is dropped and its conversion ended.
+- **Kept:** the view with its menus, episode list, fullscreen and last picture; the reporter, so the server sees one playback, not a stop and a start (each start counts as a play).
+- **Carried over:** position, pause, speed, volume, mute. The new request gets `initial_paused` and `initial_speed` next to the existing `initial_volume` and `initial_muted`.
+- **Fixed for a player's life:** its address, method, limit, track map and end flag. A late event of an old stream can't touch the new one.
 
-### 4.3 Tracks
+Revision 1 loaded the new stream into the running mpv (`loadfile … replace`). That works, but round 1 showed the price: a reset list for some ten fields, telling old events from new ones, swapping the track map under four readers, all inside `inbuilt_player.rs`, which `feat/linux-gl-renderer` rewrites by 2,300 lines. "Next episode" is proven, and costs a few hundred milliseconds more per change, with the last picture on screen.
 
-- On a converted stream the menus list the *server's* tracks of the file, not mpv's.
-- Text subtitles: loaded separately when chosen, by `sub-add` without blocking the player's thread. Not all at once: the server has to read the whole file to extract each.
-- Image subtitles, and anything the server can only draw: a new stream with them drawn in, and another when they are switched off (`V` too).
-- Another sound track: a new stream. A dub stored as its own file is joined by the server.
-- `TrackMap` gains the drawn subtitle, so that reports name it.
-- The remote's and keyboard's track commands go through `StreamChoice` as the menus do.
+**`InbuiltPlaybackSession`** gains `wanted: StreamWanted` (the player's level choice: none, Original or a level; sound and subtitle by the server's numbers) and an ask counter that all clones share. Its `stream_url` and `stream_method_label` go: they and the track map come from `player.stream()`, a `StreamInfo { url, limit, track_map, drawn_subtitle, subtitles }`.
 
-### 4.4 Reports and ending the conversion
+**Start.** The request carries the whole original, as today, plus an optional `limited` question. The player's thread settles it before the first load, where it settles `AudioFile` now:
+- a stream: it replaces the address and tracks, `StreamInfo` is set, and `rebind` is sent to the reporter *before* the load. Reports only begin once a file is loaded.
+- `KeepOriginal`: the request goes on unchanged, the sound file's own question included, except after `NotAllowed`, when that answer is known.
 
-- `PlaybackSessionReporter::rebind` exists, is used by Android and ends the old conversion when the session changes. It is called before the new stream loads, so a stop right after names the right session.
-- Going from the original with a separately streamed sound file: that stream is a conversion under a `DirectPlay` report. `rebind` must end it too.
-- Closed while the server is still being asked: the conversion found is ended at once.
-- The app closing uses the existing blocking stop. After a crash the server ends the conversion itself when nothing asks for segments.
-- Reports keep going every 5 s while paused, which keeps the conversion alive.
+Waiting for either question ends at once when the player is shut down: `shutdown()` signals the wait, so closing never hangs on a slow server. (Today's sound-file question gets that too.)
+
+**Change while playing.** `CrustyFinState::change_stream(session, wanted)` counts up the ask counter, asks in the background while the old stream plays on, and then:
+- counter moved on, or the playback stopped: the answer is dropped, and its guard ends the conversion;
+- otherwise whoever holds the playback *now*, the player view or picture-in-picture, gets `adopt(new session)`: shut the old player down, `rebind`, start the new one from the old one's last position. The last picture stays until the first new frame;
+- `KeepOriginal` and a lower quality was asked for: the current stream goes on, with the toast. If the current one is converted and can't show what was asked (a track), the original takes over.
+
+**Breaking off.** In `inbuilt_player.rs`, on a converted stream only, one function decides at the two places that set `eof_reached` and the one that sets `error`: an error, or an end more than 10 s before the known runtime, sets `broke_off` instead. So does a stall: 30 s without progress while not paused, loading included. The view and picture-in-picture answer `broke_off` with the original from the last position, once per playback; since `eof_reached` and `error` were never set, nothing is marked watched, no next episode starts and no error shows. A viewer at the real end is not affected.
+
+### 4.3 Tracks on a converted stream
+
+- The menus list the *server's* tracks of the file.
+- The stream's `TrackMap` holds its one sound track under the server's number, the subtitle files added so far, and the drawn subtitle. `Heard::from`, the remote and the info panel read it as they do today.
+- One pure function decides what a wanted track needs: nothing, show or hide, add a file, or a new stream. The menus, `V` and `media_controls` (the remote, also in picture-in-picture) all go through it.
+  - Text subtitles: added when chosen, by `mpv_command_async("sub-add")`, which mpv runs beside playback and drops when it ends. The server may need a while to extract one from a big file. It is added unselected and shown on arrival only if it is still the one wanted.
+  - Image subtitles: a new stream with them drawn in; another to switch them off.
+  - Another sound track: a new stream. The server joins a dub stored as its own file.
+- Styled subtitles loaded apart lose fonts attached to the file. Accepted.
+
+### 4.4 Ending the conversion
+
+Before the hand-over the guard ends it. Afterwards the reporter does: `rebind` to another stream, or the stop report, also the blocking one when the app closes. After a crash the server ends it when nobody fetches segments.
 
 ### 4.5 Android
 
-- `LibraryStore::open` and `Playback::ask_again` pass the limit and use `limited_stream`. `Playback` gets `set_quality(level, position)`. When the limited stream isn't given, they ask again without a limit, which is today's path, conversions for files the device can't decode included.
-- Kotlin: a Quality tab in the player's existing card, a row in Settings → Playback, the same texts.
-- "Original" means what it means today.
-- No emulators may be used for this work, so it is covered by core tests, JVM tests and a build, then by the user's phone. This is said plainly in the PR.
+The same `limited_stream` with the device's own profile.
+
+- `LibraryStore::open` and `Playback::ask_again` take the limit; when they get `KeepOriginal` they ask again without one, which is today's path, with the conversions a device needs for files it can't decode. `Playback` gets `set_quality(level, position)` and remembers whether its stream is limited by *choice*. `play_next` carries the player's choice.
+- An answer that comes after the playback was stopped isn't taken over; its guard ends the conversion.
+- `PlayerModel.onStopped` and the end of the film: on a stream limited by choice, any error, or an end more than 10 s early, asks once without the limit and goes on from there. Only then do today's error pages apply.
+- Kotlin: the Quality tab, the Settings row, the same texts.
+- No emulators may be used for this work: covered by core tests, JVM tests and a build, then by the user's phone. The PR says so.
 
 ## 5. Steps
 
-1. **Try the unknowns** against the local sandbox (`tools/test-servers/sandbox.py`, a real Jellyfin 12.4 with test clips, not the home server): what fetching a segment answers with the permission off, what mpv does with refused segments, seeking and resuming in the HLS stream, `loadfile replace` with `start`.
+1. Done: the trials in section 3.
 2. Core, with tests.
-3. Fake server: `PlaybackInfo` that obeys limits and permissions, a small HLS stream, conversions it counts as running or ended, faults (`no_url`, `segments_refused`, `segments_stop`).
-4. Desktop player, menu, info panel, settings.
+3. Fake server: `PlaybackInfo` that obeys limit and policy with a new session id each time, a small HLS stream, conversions counted as running or ended, faults (`no_url`, `segments_refused`, `segments_stop`, `slow`).
+4. Desktop: player, menu, info panel, settings.
 5. Android.
 6. Texts in French, Portuguese and Ukrainian; README; CHANGELOG under a new [Unreleased].
-7. Release build copied to `D:\Projects\CrustyFin\CrustyFin-quality.exe`.
-
-`feat/linux-gl-renderer` rewrites much of `inbuilt_player.rs`, so edits there stay small and main is merged in once it lands.
+7. Release build copied to `D:\Projects\CrustyFin\CrustyFin-quality.exe`. Merge main (`feat/linux-gl-renderer` when it is in), test again, PR.
 
 ## 6. Tests
 
 Only behaviour that would hurt a viewer if it broke:
 
-- Original: the request is as before and the fake server's log has no `PlaybackInfo`.
-- A file within the limit isn't asked about.
-- Permission off: nothing is asked, the original plays. Unknown permission with refused segments, and no address: the original plays, with the reason.
-- Two servers, one of which doesn't convert, with a saved default: each does its own thing.
-- Quality change: old conversion ended, new session and `Transcode` reported, position and tracks kept; the same back to Original.
-- Closed while asking: no conversion left running.
-- Segments that stop halfway: the original goes on from there, and the title isn't marked watched.
-- Track numbers on a converted stream, drawn subtitles included.
+- Without a limit: the request body is as before, and the fake server's log shows no `PlaybackInfo` from the desktop.
+- `limited_stream`, one table: within the limit, not allowed (no segment fetched), no address, wrong source, refused segment, too slow. Each leaves no conversion running.
+- An unused or late answer ends its conversion; `rebind` after stop does too.
+- A limit saved in one profile doesn't reach a new one.
+- An early end, an error and a stall break off; a real end doesn't; the original is never judged.
+- What a wanted track needs, and the track numbers reported on a converted stream, drawn subtitles included.
+- Android: a limited stream that fails goes on as the original; the player's choice reaches the next episode.
 
-By hand on the hidden desktop with real mpv: start, seek, pause, change up and down, picture-in-picture, sound track, text and image subtitles, next episode, closing.
+By hand on the hidden desktop with real mpv against the fake server and the sandbox: start, resume, seek, pause, change up and down, two changes in a row, picture-in-picture during a change, sound track, text and image subtitles, next episode, breaking off, closing while asking.
 
 ## 7. Left out
 
