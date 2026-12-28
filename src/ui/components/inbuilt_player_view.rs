@@ -20,7 +20,7 @@ use image::{Frame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
 
 use crate::backend::inbuilt_player::{
-    InbuiltMpvPlayer, PlayerSnapshot, PlayerTrack, RawVideoFrame,
+    InbuiltMpvPlayer, PlayerSnapshot, PlayerTrack, RawVideoFrame, RendererKind,
 };
 use crate::backend::metadata::{format_date_ymd, truncate_text_at_word};
 use crate::backend::models::{
@@ -35,8 +35,8 @@ use crate::backend::normalizer::build_image_url;
 use crate::ui::app_state::CrustyFinState;
 use crate::ui::icons::{IconName, icon, spinner};
 use crate::ui::theme::{
-    self, colors, format_bytes, format_kbps, format_runtime_hm, hover_pill_layer, lerp_hsla,
-    radii,
+    self, format_bytes, format_kbps, format_runtime_hm, hover_pill_layer, lerp_hsla,
+    player_colors as colors, radii,
 };
 use crate::ui::transitions;
 
@@ -294,7 +294,7 @@ impl LiveReportThrottle {
 
 fn merge_player_snapshot(view_snap: &PlayerSnapshot, sess: &InbuiltPlaybackSession) -> PlayerSnapshot {
     let mut live = sess.player.snapshot();
-    if view_snap.eof_reached {
+    if view_snap.eof_reached && live.error.is_none() {
         live.eof_reached = true;
     }
     if live.duration_secs <= 0.0 && view_snap.duration_secs > 0.0 {
@@ -526,7 +526,8 @@ impl InbuiltPlayerView {
                         || snap.sid != this.snapshot.sid
                         || snap.sub_visible != this.snapshot.sub_visible
                         || snap.muted != this.snapshot.muted
-                        || (snap.volume - this.snapshot.volume).abs() >= 0.5;
+                        || (snap.volume - this.snapshot.volume).abs() >= 0.5
+                        || snap.error != this.snapshot.error;
 
                     this.snapshot = snap.clone();
                     if let Some(notice) = sess.player.take_notice() {
@@ -1277,6 +1278,7 @@ impl InbuiltPlayerView {
         let credits_countdown = window.autoplay_at_secs < duration - 0.5;
         if credits_countdown
             && !self.snapshot.paused
+            && self.snapshot.error.is_none()
             && !self.dragging_seek
             && pos >= window.autoplay_at_secs - 0.25
             && self.auto_play_next_enabled(cx)
@@ -1442,6 +1444,8 @@ impl InbuiltPlayerView {
         };
         // The small window has no room to lift subtitles over its controls.
         sess.player.set_subtitle_position(100);
+        // PiP has no info panel. Left on, the GPU renderer would time each frame apart for it.
+        sess.player.set_stats_enabled(false);
         if window.is_fullscreen() {
             window.toggle_fullscreen();
         }
@@ -2060,6 +2064,7 @@ impl Render for InbuiltPlayerView {
                     .child(VideoFrameElement {
                         frame: self.current_frame.clone(),
                         viewport_px: self.viewport_px.clone(),
+                        player: self.session.as_ref().and_then(timed_player),
                     }),
             )
             // Loading / buffering spinner overlay for PiP (suppressed on error)
@@ -4545,7 +4550,47 @@ fn render_stream_info_popover(
     let drops = match (st.dropped_frames, st.decoder_dropped_frames) {
         (Some(vo), Some(dec)) => format!("{} vo / {} dec", vo, dec),
         (Some(vo), None) => trf("{} frames", &[&vo]),
-        _ => tr("0 frames").into(),
+        // mpv hasn't said (yet): not the same as none dropped.
+        _ => "—".into(),
+    };
+    let r = &snap.renderer;
+    let renderer = {
+        let name = match r.kind {
+            Some(RendererKind::OpenGl) => match r.gl_renderer.as_deref().filter(|g| !g.is_empty()) {
+                Some(gpu) => format!("OpenGL • {gpu}"),
+                None => "OpenGL".into(),
+            },
+            Some(RendererKind::Direct3D11) => "Direct3D 11".into(),
+            Some(RendererKind::Software) => tr("Software").into(),
+            None => "—".into(),
+        };
+        if r.fence_workaround {
+            format!("{name} • {}", tr("mpv 0.40/0.41 fence workaround"))
+        } else {
+            name
+        }
+    };
+    let output_size = r
+        .output_size
+        .map(|(w, h)| format!("{w}×{h}"))
+        .unwrap_or_else(|| "—".into());
+    let ms = |v: f64| format!("{v:.1}");
+    let frame_time = match (r.frame_ms_avg, r.frame_ms_max) {
+        (Some(avg), Some(max)) => trf("{} ms average • {} ms longest", &[&ms(avg), &ms(max)]),
+        (Some(avg), None) => trf("{} ms average", &[&ms(avg)]),
+        _ => "—".into(),
+    };
+    let split_time = match (r.render_ms_avg, r.readback_ms_avg) {
+        (Some(render), Some(read)) => trf("{} ms GPU • {} ms read-back", &[&ms(render), &ms(read)]),
+        _ => "—".into(),
+    };
+    let frames = if r.frames_rendered > 0 {
+        trf(
+            "{} rendered • {} taken by the window • {} replaced before it took them",
+            &[&r.frames_rendered, &r.frames_taken, &r.frames_replaced],
+        )
+    } else {
+        "—".into()
     };
     let network_tag = if s_info.server_is_local {
         tr("Local LAN")
@@ -4650,8 +4695,10 @@ fn render_stream_info_popover(
                 .gap(px(10.))
                 .child(info_cell(tr("PLAYBACK METHOD"), s_info.stream_method_label.clone()))
                 .child(info_cell(tr("ENDPOINT"), network_tag.to_string()))
-                .child(info_cell(tr("CONTAINER"), container))
+                // The video's size, and the size the player draws it at.
                 .child(info_cell(tr("RESOLUTION"), resolution))
+                .child(info_cell(tr("OUTPUT SIZE"), output_size))
+                .child(info_cell(tr("CONTAINER"), container))
                 .child(info_cell(tr("VIDEO CODEC"), video_codec))
                 .child(info_cell(tr("FRAME RATE"), fps_str))
                 .child(info_cell(tr("COLOR & RANGE"), hdr_str))
@@ -4663,7 +4710,14 @@ fn render_stream_info_popover(
                 .child(info_cell(tr("FILE SIZE"), file_size_str))
                 .child(info_cell(tr("DROPPED FRAMES"), drops))
                 .child(info_cell(tr("RELEASE / AIRED"), premiere))
-                .child(info_cell(tr("ADDED TO SERVER"), date_added)),
+                .child(info_cell(tr("ADDED TO SERVER"), date_added))
+                .child(wide_info_cell(tr("RENDERER"), renderer))
+                .child(wide_info_cell(tr("FRAME TIME"), frame_time))
+                .child(wide_info_cell(tr("FRAMES"), frames))
+                // Only the GPU renderer on Linux times the two apart.
+                .when(r.kind == Some(RendererKind::OpenGl), |grid| {
+                    grid.child(wide_info_cell(tr("GPU / READ-BACK"), split_time))
+                }),
         )
         // Media File Path + Copy button
         .child(
@@ -4835,7 +4889,8 @@ impl InbuiltPipView {
                         >= 0.25
                         || snap.paused != this.snapshot.paused
                         || snap.muted != this.snapshot.muted
-                        || snap.eof_reached != this.snapshot.eof_reached;
+                        || snap.eof_reached != this.snapshot.eof_reached
+                        || snap.error != this.snapshot.error;
                     this.snapshot = snap.clone();
 
                     throttle.tick(&sess, &snap, &this.app_state, cx);
@@ -5324,6 +5379,7 @@ impl Render for InbuiltPipView {
                     .child(VideoFrameElement {
                         frame: self.current_frame.clone(),
                         viewport_px: self.viewport_px.clone(),
+                        player: self.session.as_ref().and_then(timed_player),
                     }),
             )
             // Loading / buffering spinner overlay for PiP (suppressed on error)
@@ -5355,6 +5411,35 @@ impl Render for InbuiltPipView {
                                 } else {
                                     tr("Opening...")
                                 }),
+                        ),
+                )
+            })
+            // Why the video stopped, such as a failed GPU renderer holding it paused.
+            .when_some(snap.error.clone(), |root, err| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .p(px(12.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w_full()
+                                .px(px(12.))
+                                .py(px(10.))
+                                .rounded(radii::control())
+                                .bg(gpui::rgba(0x0B0B0EE8))
+                                .border_1()
+                                .border_color(colors::red_border())
+                                .flex()
+                                .items_start()
+                                .gap(px(8.))
+                                .text_size(px(crate::ui::theme::ft(12.)))
+                                .text_color(colors::text_secondary())
+                                .child(icon(IconName::AlertCircle, 14., colors::red_light()))
+                                .child(div().flex_1().min_w_0().child(err)),
                         ),
                 )
             })
@@ -6529,6 +6614,29 @@ fn section_label(txt: &'static str) -> impl IntoElement {
 }
 
 fn info_cell(label: &'static str, value: String) -> impl IntoElement {
+    info_cell_div(label).child(
+        info_value()
+            .truncate()
+            .child(ellipsis(value)),
+    )
+}
+
+/// A cell as wide as the grid whose value wraps, for diagnostics too long for half of it.
+fn wide_info_cell(label: &'static str, value: String) -> impl IntoElement {
+    info_cell_div(label)
+        .col_span_full()
+        .child(info_value().child(value))
+}
+
+fn info_value() -> gpui::Div {
+    div()
+        .font_family(theme::FONT_MONO)
+        .text_size(px(crate::ui::theme::ft(11.5)))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(colors::white())
+}
+
+fn info_cell_div(label: &'static str) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -6539,15 +6647,6 @@ fn info_cell(label: &'static str, value: String) -> impl IntoElement {
                 .text_size(px(crate::ui::theme::ft(9.5)))
                 .text_color(colors::text_muted())
                 .child(label),
-        )
-        .child(
-            div()
-                .font_family(theme::FONT_MONO)
-                .text_size(px(crate::ui::theme::ft(11.5)))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(colors::white())
-                .truncate()
-                .child(ellipsis(value)),
         )
 }
 
@@ -6777,6 +6876,8 @@ impl Element for TrickplayFrame {
 struct VideoFrameElement {
     frame: Option<Arc<RenderImage>>,
     viewport_px: Rc<Cell<(u32, u32)>>,
+    /// Told when the frame is painted, with `CRUSTYFIN_PLAYER_STATS=1`.
+    player: Option<Arc<InbuiltMpvPlayer>>,
 }
 
 impl IntoElement for VideoFrameElement {
@@ -6846,8 +6947,30 @@ impl Element for VideoFrameElement {
                 window.scale_factor(),
             );
             let _ = window.paint_image(fit_bounds, Corners::default(), img, 0, false);
+            if let Some(stats) = self.player.as_ref().and_then(|p| p.window_stats()) {
+                stats.painted(Instant::now());
+            }
         }
     }
+}
+
+/// Times the window's refreshes for `CRUSTYFIN_PLAYER_STATS=1`, until another window takes the
+/// player over or it is gone. A frame callback doesn't redraw anything by itself.
+fn time_window_refreshes(player: std::sync::Weak<InbuiltMpvPlayer>, watcher: u64, window: &Window) {
+    window.on_next_frame(move |window, _| {
+        let watching = player.upgrade().is_some_and(|p| {
+            p.window_stats()
+                .is_some_and(|stats| stats.refreshed(watcher, Instant::now()))
+        });
+        if watching {
+            time_window_refreshes(player, watcher, window);
+        }
+    });
+}
+
+/// The player, if it times its window (`CRUSTYFIN_PLAYER_STATS=1`).
+fn timed_player(sess: &InbuiltPlaybackSession) -> Option<Arc<InbuiltMpvPlayer>> {
+    sess.player.window_stats().map(|_| sess.player.clone())
 }
 
 fn pull_frame_for_session(
@@ -6864,6 +6987,13 @@ fn pull_frame_for_session(
     let vp_h = (f32::from(vp.height) * scale).round().max(180.0) as u32;
     viewport_px.set((vp_w, vp_h));
     sess.player.set_target_size(vp_w, vp_h);
+    if let Some(watcher) = sess
+        .player
+        .window_stats()
+        .and_then(|stats| stats.watch(window.window_handle().window_id().as_u64()))
+    {
+        time_window_refreshes(Arc::downgrade(&sess.player), watcher, window);
+    }
     let seq = sess.player.frame_seq();
     if seq != *last_frame_seq
         && let Some(RawVideoFrame {
@@ -6877,6 +7007,15 @@ fn pull_frame_for_session(
             release_frame(prev, Some(window), cx);
         }
         *last_frame_seq = seq;
+        if sess.player.window_stats().is_some() {
+            // Deferred from a draw, this runs once the window has presented it.
+            let player = sess.player.clone();
+            cx.defer(move |_| {
+                if let Some(stats) = player.window_stats() {
+                    stats.presented(Instant::now());
+                }
+            });
+        }
     }
 }
 
