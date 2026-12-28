@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use crustyfin_core::i18n::trf;
 use crustyfin_core::playback::{SubtitleDelivery, VideoStream};
-use crustyfin_core::quality::{KeepOriginal, LimitedStream, PATIENCE_WHEN_SENT, level_name};
+use crustyfin_core::quality::{
+    KeepOriginal, LimitedStream, PATIENCE_WHEN_SENT, first_from, level_name,
+};
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{BoxFuture, Either, select};
@@ -183,18 +185,6 @@ pub(super) fn settle_limit(
     Some(watch)
 }
 
-/// Whether nothing from `server` was kept from being converted since the app started. With a saved
-/// limit, being told with every film would be tiresome.
-fn first_from(server: &str) -> bool {
-    static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
-    let first = !told.iter().any(|t| t == server);
-    if first {
-        told.push(server.to_owned());
-    }
-    first
-}
-
 fn converted(stream: &VideoStream, limit: u32, mut tracks: Vec<MediaStreamTrack>) -> StreamInfo {
     let delivery = |index: i32| {
         let mut all = stream.subtitles.iter();
@@ -233,11 +223,27 @@ pub(super) struct Watch {
     over: Option<f64>,
     /// How far it last had played and loaded, and since when that is so.
     at: Option<(f64, f64, Instant)>,
+    /// Up to where mpv has the film, as it says itself.
+    pub loaded_secs: f64,
 }
 
 impl Watch {
     fn over(runtime_secs: f64) -> Self {
-        Self { over: Some(runtime_secs), at: None }
+        Self { over: Some(runtime_secs), ..Self::default() }
+    }
+
+    /// Whether `secs` is well before the end.
+    fn is_early(runtime: f64, secs: f64, snap: &PlayerSnapshot) -> bool {
+        let whole = if runtime > 0.0 { runtime } else { snap.duration_secs };
+        secs < whole - EARLY_SECS.min(whole * EARLY_PART)
+    }
+
+    /// Whether the viewer is at `secs`. When the rest can't be loaded, mpv goes to the end by
+    /// itself and then back to the last picture it has.
+    pub fn is_there(&self, secs: f64, snap: &PlayerSnapshot) -> bool {
+        self.over.is_none_or(|runtime| {
+            !snap.broke_off && (secs <= self.loaded_secs + 1.0 || Self::is_early(runtime, secs, snap))
+        })
     }
 
     pub fn is_on(&self) -> bool {
@@ -247,8 +253,8 @@ impl Watch {
     /// Whether the end that came isn't the film's.
     pub fn ended_early(&self, snap: &PlayerSnapshot) -> bool {
         self.over.is_some_and(|runtime| {
-            let whole = if runtime > 0.0 { runtime } else { snap.duration_secs };
-            !snap.file_loaded || snap.position_secs < whole - EARLY_SECS.min(whole * EARLY_PART)
+            let reached = snap.position_secs.min(self.loaded_secs);
+            !snap.file_loaded || Self::is_early(runtime, reached, snap)
         })
     }
 
@@ -283,14 +289,24 @@ mod tests {
 
     #[test]
     fn a_converted_stream_that_ends_early_or_stands_still_broke_off() {
-        let watch = Watch::over(600.0);
+        let over = |runtime| Watch { loaded_secs: 598.0, ..Watch::over(runtime) };
+        let watch = over(600.0);
         assert!(watch.ended_early(&at(6.0)), "the rest of the pieces were refused");
         assert!(!watch.ended_early(&at(598.0)));
         assert!(watch.ended_early(&PlayerSnapshot::default()), "it never began");
-        let clip = Watch::over(9.0);
+        let clip = over(9.0);
         assert!(clip.ended_early(&at(3.0)) && !clip.ended_early(&at(8.9)));
-        assert!(Watch::over(0.0).ended_early(&at(6.0)), "the server didn't say how long it is");
+        assert!(over(0.0).ended_early(&at(6.0)), "the server didn't say how long it is");
         assert!(!Watch::default().ended_early(&at(6.0)), "a file ends where it ends");
+
+        // Nothing came after 18 s. mpv goes to the end of its own accord.
+        let stuck = Watch { loaded_secs: 18.0, ..Watch::over(600.0) };
+        assert!(!stuck.is_there(599.0, &at(60.0)) && stuck.ended_early(&at(599.0)));
+        assert!(stuck.is_there(100.0, &at(17.0)), "the viewer went there");
+        let broken = PlayerSnapshot { broke_off: true, ..at(100.0) };
+        assert!(!stuck.is_there(18.0, &broken));
+        assert!(over(600.0).is_there(599.0, &at(598.0)));
+        assert!(Watch::default().is_there(599.0, &at(1.0)));
 
         let start = Instant::now();
         let after = |secs| start + Duration::from_secs(secs);

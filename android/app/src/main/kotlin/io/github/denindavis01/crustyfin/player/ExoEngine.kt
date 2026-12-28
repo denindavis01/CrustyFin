@@ -216,7 +216,9 @@ class ExoEngine(private val context: Context, http: OkHttpClient) : VideoEngine,
 
     override fun onTracksChanged(tracks: Tracks) {
         select(tracks)
-        if (stream?.converted != false || tracks.isEmpty) return
+        val stream = stream ?: return
+        // When a stream of the usual quality doesn't play either, nothing will.
+        if ((stream.converted && stream.limit == null) || tracks.isEmpty) return
         // The player would go on without a picture, or without sound.
         val cannot = listOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO).any { type ->
             val groups = tracks.groups.filter { it.type == type }

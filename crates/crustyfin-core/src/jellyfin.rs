@@ -1333,6 +1333,8 @@ impl JellyfinService {
             .get(url)
             .headers(Self::auth_headers(url, Some(token)))
             .header(reqwest::header::USER_AGENT, agent)
+            // Those who ask don't wait this long.
+            .timeout(Duration::from_secs(30))
             .send_tracked()
             .await?;
         if !resp.status().is_success() {

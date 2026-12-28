@@ -1,6 +1,7 @@
 //! A lower quality than the file's: the server converts the video while it is watched. Nothing
 //! here happens unless the viewer picked a limit, and whatever goes wrong, the file itself plays.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
@@ -77,6 +78,18 @@ impl KeepOriginal {
             )),
         }
     }
+}
+
+/// Whether nothing from `server` was kept from being converted since the app started. With a saved
+/// limit, being told with every film would be tiresome.
+pub fn first_from(server: &str) -> bool {
+    static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let first = !told.iter().any(|t| t == server);
+    if first {
+        told.push(server.to_owned());
+    }
+    first
 }
 
 /// A conversion no playback has taken over yet. Dropped, it ends: the player was closed

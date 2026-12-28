@@ -23,7 +23,9 @@ use crate::playback::{
     device_profile, playback_info_body,
 };
 use crate::player_prefs::PlayerPreferences;
-use crate::quality::{KeepOriginal, LimitedStream, PATIENCE, limit_for, limited_stream};
+use crate::quality::{
+    KeepOriginal, LimitedStream, PATIENCE, first_from, limit_for, limited_stream,
+};
 use crate::reporter::{
     PlayMethod, PlaybackReportMeta, PlaybackSessionReporter, Rebind, ReporterPolicy,
     effective_playback_stop_secs,
@@ -296,6 +298,9 @@ impl LibraryStore {
                     limited = None;
                     news = why.message();
                     level = level.filter(|_| news.is_none());
+                    if why == KeepOriginal::NotAllowed && !first_from(&session.server_url) {
+                        news = None;
+                    }
                 }
             }
             ensure!(generation == self.generation(), super::another_profile());
@@ -559,6 +564,14 @@ impl Playback {
         locked(&self.now).limited
     }
 
+    /// Whether the server converts video for this account, when it said.
+    pub fn can_convert(&self) -> Option<bool> {
+        let mut members = self.store.members().into_iter();
+        members
+            .find(|m| m.tag.server_id == self.server_id)?
+            .can_convert
+    }
+
     /// Why the original plays although a limit was asked for. Said once.
     pub fn take_news(&self) -> Option<&'static str> {
         locked(&self.now).news.take()
@@ -582,13 +595,22 @@ impl Playback {
     /// The stream broke off or ended early. If it was one the viewer limited, returns the original
     /// to go on with.
     pub async fn give_up_limit(&self, position_secs: f64) -> anyhow::Result<Option<VideoStream>> {
+        let why = tr("The server stopped converting this video, so the original plays");
+        self.give_up(Some(why), position_secs).await
+    }
+
+    async fn give_up(
+        &self,
+        why: Option<&'static str>,
+        position_secs: f64,
+    ) -> anyhow::Result<Option<VideoStream>> {
         let convert = {
             let mut now = locked(&self.now);
             if now.limited.is_none() {
                 return Ok(None);
             }
             now.level = None;
-            now.news = KeepOriginal::Refused.message();
+            now.news = why;
             now.convert
         };
         let stream = self.ask_again(self.tracks(), convert, position_secs);
@@ -599,7 +621,8 @@ impl Playback {
     /// what failed.
     pub async fn convert(&self, position_secs: f64) -> anyhow::Result<Option<VideoStream>> {
         if self.limited().is_some() {
-            return self.give_up_limit(position_secs).await;
+            let why = KeepOriginal::Refused.message();
+            return self.give_up(why, position_secs).await;
         }
         let pick = self.tracks();
         if self.stream().method == PlayMethod::Transcode {

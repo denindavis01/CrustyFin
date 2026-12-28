@@ -2010,7 +2010,8 @@ fn run_mpv_session(
                     1 if prop.format == MPV_FORMAT_DOUBLE => {
                         let val = unsafe { *(prop.data as *const c_double) };
                         if val.is_finite()
-                            && let Ok(mut s) = snapshot.lock() {
+                            && let Ok(mut s) = snapshot.lock()
+                            && watch.is_there(val, &s) {
                                 s.position_secs = val.max(0.0);
                             }
                     }
@@ -2091,6 +2092,9 @@ fn run_mpv_session(
                     }
                     12 if prop.format == MPV_FORMAT_DOUBLE => {
                         let val = unsafe { *(prop.data as *const c_double) };
+                        if val.is_finite() {
+                            watch.loaded_secs = val;
+                        }
                         if val.is_finite()
                             && let Ok(mut s) = snapshot.lock() {
                                 s.cache_end_secs = val.max(s.position_secs);

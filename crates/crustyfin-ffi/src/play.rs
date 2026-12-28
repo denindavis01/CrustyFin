@@ -12,6 +12,7 @@ use crustyfin_core::models::{
 };
 use crustyfin_core::playback;
 use crustyfin_core::player_prefs::{self, PlayerPreferences};
+use crustyfin_core::quality::{QUALITY_LEVELS, known_level, level_name, levels_for};
 use crustyfin_core::reporter::PlayMethod;
 use crustyfin_core::store::{self, LibraryStore, PlayRequest, TrackPick};
 
@@ -67,6 +68,14 @@ pub struct PlayTrack {
     pub place: Option<u32>,
 }
 
+/// How good the video can be.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PlayQuality {
+    /// The most bits per second. `None`: the file itself.
+    pub limit: Option<u32>,
+    pub name: String,
+}
+
 /// How subtitles look.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct SubtitleLook {
@@ -91,6 +100,10 @@ pub struct NowPlaying {
     pub duration_secs: f64,
     pub audio: Vec<PlayTrack>,
     pub subtitles: Vec<PlayTrack>,
+    /// The original first. There are no others when the file is small enough.
+    pub qualities: Vec<PlayQuality>,
+    /// The server converts no video for this account, so only the original plays.
+    pub only_original: bool,
     pub look: SubtitleLook,
     /// The subtitles the settings ask for can't be shown, so it plays without them.
     pub without_subtitle: bool,
@@ -122,6 +135,8 @@ pub struct PlayStream {
     pub url: String,
     /// The server makes it from the file, as HLS with one sound track. Otherwise it is the file.
     pub converted: bool,
+    /// The most bits per second it may have, if the viewer chose that.
+    pub limit: Option<u32>,
     pub audio: Option<i32>,
     /// `None`: they are off.
     pub subtitle: Option<i32>,
@@ -203,6 +218,7 @@ impl Playback {
         PlayStream {
             url: stream.url,
             converted: stream.method == PlayMethod::Transcode,
+            limit: self.playing.limited(),
             audio: stream.audio,
             subtitle: stream.subtitle,
             drawn: stream.subtitle.is_some_and(|index| {
@@ -262,7 +278,9 @@ impl CrustyCore {
 impl Playback {
     pub fn now(&self) -> NowPlaying {
         let item = self.playing.item();
-        let tracks = |kind| tracks(&self.playing.source().media_streams, kind);
+        let source = self.playing.source();
+        let tracks = |kind| tracks(&source.media_streams, kind);
+        let limits = std::iter::once(None).chain(levels_for(source.bitrate).map(Some));
         NowPlaying {
             item: store::ItemRef::of(item).into(),
             title: item.title.clone(),
@@ -271,6 +289,13 @@ impl Playback {
             duration_secs: item.total_duration_seconds.unwrap_or(0) as f64,
             audio: tracks("Audio"),
             subtitles: tracks("Subtitle"),
+            qualities: limits
+                .map(|limit| PlayQuality {
+                    limit,
+                    name: level_name(limit),
+                })
+                .collect(),
+            only_original: self.playing.can_convert() == Some(false),
             look: look(self.store.cache().get_subtitle_settings()),
             without_subtitle: self.playing.without_subtitle(),
             without_audio_file: self.playing.without_audio_file(),
@@ -299,6 +324,27 @@ impl Playback {
         // Once asked, the server and what is reported to it must agree.
         let stream = finish(async move { playing.pick(pick, position_secs).await }).await?;
         Ok(self.describe(stream))
+    }
+
+    /// Go on in another quality, also in the episodes after this. `None` is the file itself. Play
+    /// the answer from `position_secs`.
+    pub async fn set_quality(&self, limit: Option<u32>, position_secs: f64) -> Result<PlayStream> {
+        let playing = self.playing.clone();
+        let stream = finish(async move { playing.set_quality(limit, position_secs).await }).await?;
+        Ok(self.describe(stream))
+    }
+
+    /// The stream broke off. When it was one the viewer limited, the answer is the original to go
+    /// on with.
+    pub async fn give_up_limit(&self, position_secs: f64) -> Result<Option<PlayStream>> {
+        let playing = self.playing.clone();
+        let stream = finish(async move { playing.give_up_limit(position_secs).await }).await?;
+        Ok(stream.map(|s| self.describe(s)))
+    }
+
+    /// Why the original plays although the viewer limited the quality. Said once.
+    pub fn take_news(&self) -> Option<String> {
+        self.playing.take_news().map(str::to_owned)
     }
 
     /// The file didn't play here. The answer is a stream the server converts for this device, or
@@ -598,6 +644,10 @@ impl Choice {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PlaybackSettings {
+    /// The original first.
+    pub quality: Choice,
+    /// The servers that convert no video for this account, by name.
+    pub only_original: Vec<String>,
     pub audio_language: Choice,
     pub subtitle_mode: Choice,
     pub subtitle_language: Choice,
@@ -747,10 +797,24 @@ fn subtitle_modes() -> [(&'static str, &'static str); 3] {
     ]
 }
 
+/// Every quality to choose from in the settings.
+fn limits() -> Vec<Option<u32>> {
+    let levels = QUALITY_LEVELS.into_iter().map(Some);
+    std::iter::once(None).chain(levels).collect()
+}
+
 impl PlaybackSettings {
     fn of(prefs: &UserMediaPreferences, style: &SubtitleStyleSettings) -> Self {
         let language = |all, code| Choice::by_code(all, code, language_name);
+        let limits = limits();
+        let chosen = known_level(prefs.max_bitrate);
         Self {
+            quality: Choice {
+                options: limits.iter().map(|l| level_name(*l)).collect(),
+                chosen: limits.iter().position(|l| *l == chosen).unwrap_or(0) as u32,
+                kept: None,
+            },
+            only_original: Vec::new(),
             audio_language: language(AUDIO_LANGS, &prefs.preferred_audio_language),
             subtitle_mode: Choice::by_code(
                 &subtitle_modes(),
@@ -792,6 +856,12 @@ impl PlaybackSettings {
             SUB_LANGS,
             &mut prefs.preferred_subtitle_language,
         );
+        // One this version doesn't know stays until another is chosen.
+        if let Some(limit) = self.quality.of(&limits())
+            && limit != known_level(prefs.max_bitrate)
+        {
+            prefs.max_bitrate = limit;
+        }
         prefs.auto_skip_intros = self.skip_intros;
         prefs.auto_play_next = self.play_next;
         SubtitleStyleSettings {
@@ -817,7 +887,12 @@ impl CrustyCore {
         let store = self.store.clone();
         blocking(move || {
             let style = store.cache().get_subtitle_settings();
-            Ok(PlaybackSettings::of(&store.media_prefs(), &style))
+            let members = store.members().into_iter();
+            let refuse = members.filter(|m| m.can_convert == Some(false));
+            Ok(PlaybackSettings {
+                only_original: refuse.map(|m| m.tag.server_name).collect(),
+                ..PlaybackSettings::of(&store.media_prefs(), &style)
+            })
         })
         .await
     }
@@ -957,6 +1032,7 @@ mod tests {
             preferred_audio_language: "lat".into(),
             default_subtitle_mode: "smart".into(),
             preferred_subtitle_language: "xyz".into(),
+            max_bitrate: Some(7),
             ..Default::default()
         };
         let shown = PlaybackSettings::of(&prefs, &Default::default());
@@ -976,6 +1052,8 @@ mod tests {
         };
         assert_eq!(saved(&prefs), ("lat".into(), "smart".into(), "xyz".into()));
         assert_eq!(prefs.auto_play_next, next.play_next);
+        assert_eq!(prefs.max_bitrate, Some(7));
+        assert_eq!(shown.quality.chosen, 0);
 
         // The picker shows it after the others, by its name if CrustyFin knows the language.
         let name = |c: &Choice| c.options[c.chosen as usize].clone();
@@ -994,8 +1072,10 @@ mod tests {
             audio_language: english,
             ..next.clone()
         };
+        picked.quality.chosen = 3;
         picked.save_into(&mut prefs);
         assert_eq!(prefs.preferred_audio_language, "eng");
+        assert_eq!(prefs.max_bitrate, Some(10_000_000));
         picked.audio_language = next.audio_language.clone();
         picked.save_into(&mut prefs);
         assert_eq!(prefs.preferred_audio_language, "lat");
