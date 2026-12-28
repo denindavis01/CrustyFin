@@ -195,6 +195,33 @@ pub fn choose_subtitle(
     }
 }
 
+/// The viewer picked another track of the file that plays, by mpv's id, or turned its subtitles
+/// off. A stream on its way is to have that too.
+pub fn file_track_picked(
+    state: &Entity<CrustyFinState>,
+    sess: &InbuiltPlaybackSession,
+    kind: &str,
+    id: Option<&str>,
+    cx: &mut App,
+) {
+    let Some(wanted) = sess.asked.wanted() else {
+        return;
+    };
+    let (map, tracks) = (&sess.player.stream().track_map, sess.player.snapshot().tracks);
+    let mut picked = tracks.iter().filter(|t| t.track_type == kind);
+    let picked = id.and_then(|id| picked.find(|t| t.id.to_string() == id));
+    let index = picked.and_then(|t| map.server_index(t));
+    if id.is_some() && index.is_none() {
+        // The server doesn't have it.
+        return;
+    }
+    let wanted = match kind {
+        "sub" => Wanted { subtitle: index, ..wanted },
+        _ => Wanted { audio: index, ..wanted },
+    };
+    change_stream(state, sess, wanted, cx);
+}
+
 /// The converted stream broke off: go on with the file, unless something is on its way already.
 pub fn recover(state: &Entity<CrustyFinState>, sess: &InbuiltPlaybackSession, cx: &mut App) {
     if sess.asked.wanted().is_some() {
@@ -251,9 +278,15 @@ fn change_stream(
             match answer {
                 Ok(stream) => question.ask = answered(Ok(stream)),
                 Err(why) => {
-                    let stays = stays_after(why, &sess.player.stream(), &wanted);
+                    let current = sess.player.stream();
+                    let stays = stays_after(why, &current, &wanted);
                     let _ = cx.update(|cx| {
-                        if let Some(text) = why.message() {
+                        let text = if stays && current.limit.is_some() {
+                            Some(tr("The server couldn't change the quality, so it stays as it is"))
+                        } else {
+                            why.message()
+                        };
+                        if let Some(text) = text {
                             state.update(cx, |state, cx| state.show_toast(text, true, cx));
                         }
                         cx.refresh_windows();

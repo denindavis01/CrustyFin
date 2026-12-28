@@ -3446,6 +3446,8 @@ impl InbuiltPlayerView {
                                             sess.player.set_subtitle_track(id);
                                         }
                                         sess.player.set_subtitles_visible(true);
+                                        let state = &this.app_state;
+                                        stream_change::file_track_picked(state, sess, "sub", Some(id), cx);
                                     }
                                     _ => {}
                                 }
@@ -3900,7 +3902,11 @@ impl InbuiltPlayerView {
                                     (Some(sess), TrackPick::Server(index)) => {
                                         stream_change::choose_audio(&this.app_state, sess, *index, cx);
                                     }
-                                    (Some(sess), TrackPick::Mpv(id)) => sess.player.set_audio_track(id),
+                                    (Some(sess), TrackPick::Mpv(id)) => {
+                                        sess.player.set_audio_track(id);
+                                        let state = &this.app_state;
+                                        stream_change::file_track_picked(state, sess, "audio", Some(id), cx);
+                                    }
                                     _ => {}
                                 }
                                 cx.notify();
@@ -4760,11 +4766,12 @@ fn render_stream_info_popover(
     } else {
         tr("Remote HTTPS")
     };
-    let file_path = src
-        .and_then(|s| s.path.clone())
+    let original = src.and_then(|s| s.path.clone());
+    let is_original = converted && original.is_some();
+    let file_path = original
         .unwrap_or_else(|| crate::backend::normalizer::redact_url_token(&stream.url));
     let path_copy = file_path.clone();
-    let file_path = if converted { trf("Original file: {}", &[&file_path]) } else { file_path };
+    let file_path = if is_original { trf("Original file: {}", &[&file_path]) } else { file_path };
     let max_pop_h = (metrics.vh - metrics.s(78.) - metrics.s(112.))
         .max(200.)
         .min(metrics.s(560.));
@@ -6425,7 +6432,11 @@ fn playback_key(
         PlaybackKey::Subtitles if player.stream().limit.is_some() => {
             Some(toggle_offered_subtitles(state, sess, last_sub, sub_lang, cx))
         }
-        PlaybackKey::Subtitles => Some(toggle_subtitles(player, &snap, last_sub, sub_lang)),
+        PlaybackKey::Subtitles => {
+            let (said, on) = toggle_subtitles(player, &snap, last_sub, sub_lang);
+            stream_change::file_track_picked(state, sess, "sub", on.as_deref(), cx);
+            Some(said)
+        }
         PlaybackKey::JumpToTenth(tenth) => {
             (snap.duration_secs > 0.0).then(|| {
                 let to = snap.duration_secs * f64::from(tenth) / 10.0;
@@ -6549,16 +6560,17 @@ fn toggle_subtitles(
     snap: &PlayerSnapshot,
     last_sub: &mut Option<String>,
     sub_lang: &str,
-) -> String {
+) -> (String, Option<String>) {
     let subs: Vec<&PlayerTrack> = snap.tracks.iter().filter(|t| t.track_type == "sub").collect();
     if let Some(on) = subs.iter().find(|t| t.selected) {
         *last_sub = Some(on.id.to_string());
         if snap.sub_visible {
             player.set_subtitles_visible(false);
-            return tr("Subtitles off").to_string();
+            return (tr("Subtitles off").to_string(), None);
         }
         player.set_subtitles_visible(true);
-        return trf("Subtitles: {}", &[&format_track_label(tr("Subtitle"), on)]);
+        let said = trf("Subtitles: {}", &[&format_track_label(tr("Subtitle"), on)]);
+        return (said, last_sub.clone());
     }
     let remembered = last_sub
         .as_deref()
@@ -6566,11 +6578,12 @@ fn toggle_subtitles(
     let in_language = || subs.iter().find(|t| is_language(t.lang.as_deref(), sub_lang));
     match remembered.or_else(in_language).or(subs.first()) {
         Some(track) => {
-            player.set_subtitle_track(&track.id.to_string());
+            let id = track.id.to_string();
+            player.set_subtitle_track(&id);
             player.set_subtitles_visible(true);
-            trf("Subtitles: {}", &[&format_track_label(tr("Subtitle"), track)])
+            (trf("Subtitles: {}", &[&format_track_label(tr("Subtitle"), track)]), Some(id))
         }
-        None => tr("No subtitles").to_string(),
+        None => (tr("No subtitles").to_string(), None),
     }
 }
 

@@ -3860,12 +3860,13 @@ fn show_subtitle_file(
     let lang = sub.lang.as_deref().unwrap_or("");
     // Not selected yet: something else may be wanted by the time it is here.
     let parts = ["sub-add", sub.url.as_str(), "auto", sub.title.as_str(), lang];
-    let Ok(cstrs) = parts.iter().map(|p| CString::new(*p)).collect::<Result<Vec<_>, _>>() else {
-        return;
-    };
-    let mut args: Vec<*const c_char> = cstrs.iter().map(|c| c.as_ptr()).collect();
-    args.push(ptr::null());
-    if unsafe { (api.command_async)(mpv, loading.len() as u64, args.as_ptr()) } >= 0 {
+    let cstrs = parts.iter().map(|p| CString::new(*p)).collect::<Result<Vec<_>, _>>();
+    let asked = cstrs.is_ok_and(|cstrs| {
+        let mut args: Vec<*const c_char> = cstrs.iter().map(|c| c.as_ptr()).collect();
+        args.push(ptr::null());
+        unsafe { (api.command_async)(mpv, loading.len() as u64, args.as_ptr()) >= 0 }
+    });
+    if asked {
         loading.push(Some(sub));
     } else if let Ok(mut s) = snapshot.lock() {
         s.sub_wanted = None;

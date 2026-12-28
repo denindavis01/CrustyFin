@@ -26,6 +26,8 @@ const EARLY_SECS: f64 = 10.0;
 const EARLY_PART: f64 = 0.1;
 /// How long a converted stream may stand still.
 const STALLED: Duration = Duration::from_secs(30);
+/// It is looked at several times a second. After a gap like this the computer was asleep.
+const ASLEEP: Duration = Duration::from_secs(5);
 
 /// What a player plays. Settled before it loads, and then the same for as long as it lives.
 #[derive(Debug, Clone, Default)]
@@ -223,6 +225,7 @@ pub(super) struct Watch {
     over: Option<f64>,
     /// How far it last had played and loaded, and since when that is so.
     at: Option<(f64, f64, Instant)>,
+    looked: Option<Instant>,
     /// Up to where mpv has the film, as it says itself.
     pub loaded_secs: f64,
 }
@@ -266,7 +269,8 @@ impl Watch {
 
     /// Whether nothing has come for too long.
     pub fn stalled(&mut self, snap: &PlayerSnapshot, now: Instant) -> bool {
-        if !self.is_on() || snap.paused || snap.eof_reached {
+        let slept = self.looked.replace(now).is_some_and(|last| now - last > ASLEEP);
+        if !self.is_on() || snap.paused || snap.eof_reached || slept {
             self.at = None;
             return false;
         }
@@ -318,15 +322,15 @@ mod tests {
         let start = Instant::now();
         let after = |secs| start + Duration::from_secs(secs);
         let mut watch = Watch::over(600.0);
-        assert!(!watch.stalled(&at(6.0), start));
-        assert!(!watch.stalled(&at(6.0), after(29)));
+        assert!((0..30).all(|secs| !watch.stalled(&at(6.0), after(secs))));
         assert!(watch.stalled(&at(6.0), after(30)));
         let loading = PlayerSnapshot { cache_end_secs: 8.0, ..at(6.0) };
         assert!(!watch.stalled(&loading, after(31)), "a slow connection");
         assert!(!watch.stalled(&at(6.5), after(32)), "it goes on");
         let paused = PlayerSnapshot { paused: true, ..at(6.5) };
-        assert!(!watch.stalled(&paused, after(100)));
-        assert!(!watch.stalled(&at(6.5), after(101)), "just resumed");
+        assert!((33..100).all(|secs| !watch.stalled(&paused, after(secs))));
+        assert!(!watch.stalled(&at(6.5), after(100)), "just resumed");
+        assert!(!watch.stalled(&at(6.5), after(900)), "the computer slept");
         assert!(!Watch::default().stalled(&at(6.0), after(200)));
     }
 

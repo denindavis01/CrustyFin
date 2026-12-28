@@ -401,7 +401,10 @@ class PlayerModel(
     private val runtime get() = playing?.durationSecs?.millis() ?: 0
 
     /** A stream that ends well before the title does broke off. */
-    private fun endsEarly() = engine.position < runtime - minOf(EARLY, runtime / 10)
+    private fun endsEarly(): Boolean {
+        val whole = if (runtime > 0) runtime else engine.duration
+        return engine.position < whole - minOf(EARLY, whole / 10)
+    }
 
     override fun onStopped(trouble: Trouble) {
         val playback = playback ?: return

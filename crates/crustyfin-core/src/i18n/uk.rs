@@ -1258,6 +1258,7 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("The server couldn't convert this video, so the original plays", "Серверу не вдалося перетворити це відео, тому відтворюється оригінал"),
     ("The server took too long to convert this video, so the original plays", "Сервер надто довго перетворював це відео, тому відтворюється оригінал"),
     ("The server stopped converting this video, so the original plays", "Сервер припинив перетворювати це відео, тому відтворюється оригінал"),
+    ("The server couldn't change the quality, so it stays as it is", "Серверу не вдалося змінити якість, тому вона залишається такою самою"),
     ("Converted by the server, up to {}", "Перетворено сервером, до {}"),
     ("ORIGINAL FILE SIZE", "РОЗМІР ОРИГІНАЛЬНОГО ФАЙЛУ"),
     ("Original file: {}", "Оригінальний файл: {}"),

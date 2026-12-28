@@ -74,7 +74,7 @@ impl TrackMap {
         files.find(|(u, _)| u == url).map(|(_, index)| *index)
     }
 
-    fn server_index(&self, track: &PlayerTrack) -> Option<i32> {
+    pub fn server_index(&self, track: &PlayerTrack) -> Option<i32> {
         if let Some(file) = &track.external_file {
             return self.file_index(file);
         }

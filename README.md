@@ -214,7 +214,7 @@ Good to know:
 - Converting is work for the server. If it can't convert a video, takes too long, or stops halfway, the original goes on from the same place and CrustyFin says so.
 - Your account needs permission: **Allow video playback that requires transcoding**, in the user's settings on the Jellyfin dashboard. Without it, the lower qualities are greyed out and the original always plays.
 - HDR becomes SDR. Colours look right only if **tone mapping** is turned on in the server's playback settings.
-- On the desktop, changing the sound track, or subtitles that are pictures (PGS, DVD), takes a few seconds, because the server has to make a new stream.
+- While a lower quality plays on the desktop, changing the sound track, or subtitles that are pictures (PGS, DVD), takes a few seconds, because the server has to make a new stream.
 - [External players](#external-players) always get the original.
 
 ## External Players
