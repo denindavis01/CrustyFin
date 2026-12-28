@@ -228,6 +228,7 @@ impl LibraryStore {
             m.session = member.session.clone();
             m.session.server_id = Some(member.info.id.clone());
             m.is_admin = member.is_admin;
+            m.can_convert = member.can_convert;
             m.ping_ms = Some(member.ping_ms);
             m.version = Some(member.info.version.clone());
             m.last_error = None;
@@ -252,6 +253,7 @@ impl LibraryStore {
         snap.tag = member.tag.clone();
         snap.loaded_url = member.session.server_url.clone();
         snap.is_admin = member.is_admin;
+        snap.can_convert = member.can_convert;
         snap.ping = Ok((member.info.clone(), member.ping_ms));
         snap.views = views;
         st.snapshots.insert(id.to_owned(), snap);
@@ -778,6 +780,7 @@ impl Member {
                 ping_ms: None,
                 version: None,
                 is_admin: None,
+                can_convert: None,
                 last_error: None,
                 local_url,
                 remote_url,

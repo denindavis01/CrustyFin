@@ -1170,8 +1170,13 @@ impl CacheManager {
             .unwrap_or_default()
     }
 
+    /// New profiles start from this copy, except that each viewer decides for themselves whether
+    /// the server converts video.
     pub fn set_media_prefs(&self, prefs: &UserMediaPreferences) -> Result<()> {
-        let json = serde_json::to_string(prefs)?;
+        let json = serde_json::to_string(&UserMediaPreferences {
+            max_bitrate: None,
+            ..prefs.clone()
+        })?;
         self.set_setting("media_preferences", &json)
     }
 
@@ -1766,6 +1771,7 @@ mod tests {
 
         let denin_media = UserMediaPreferences {
             preferred_audio_language: "mal".into(),
+            max_bitrate: Some(5_000_000),
             ..Default::default()
         };
         cache
@@ -1774,6 +1780,10 @@ mod tests {
         let loaded_media =
             cache.get_user_media_prefs("http://192.168.2.104:8096/", "user-denin");
         assert_eq!(loaded_media.preferred_audio_language, "mal");
+        assert_eq!(loaded_media.max_bitrate, Some(5_000_000));
+        let newcomer = cache.get_user_media_prefs("http://192.168.2.104:8096", "user-new");
+        assert_eq!(newcomer.preferred_audio_language, "mal");
+        assert_eq!(newcomer.max_bitrate, None, "nobody inherits a limit");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

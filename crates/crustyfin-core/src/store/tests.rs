@@ -46,6 +46,8 @@ struct Fake {
     dub: AtomicBool,
     /// The account may have nothing converted.
     no_converting: AtomicBool,
+    /// It may have no video converted. Jellyfin offers it all the same, and sends the full size.
+    no_video_converting: AtomicBool,
     /// The first rule whose text a request's "METHOD path" contains applies.
     rules: Mutex<Vec<(String, Rule)>>,
     /// The devices it lists.
@@ -135,6 +137,7 @@ impl Fake {
             no_drawing: AtomicBool::new(false),
             dub: AtomicBool::new(false),
             no_converting: AtomicBool::new(false),
+            no_video_converting: AtomicBool::new(false),
             rules: Mutex::default(),
             sessions: Mutex::new(json!([])),
             reacts: Mutex::default(),
@@ -176,10 +179,10 @@ impl Fake {
                         Some(Rule::Hold(gate)) => gate.notified().await,
                         None => {}
                     }
-                    let body = if body.is_null() {
-                        String::new()
-                    } else {
-                        body.to_string()
+                    let body = match body {
+                        Value::Null => String::new(),
+                        Value::String(playlist) => playlist,
+                        body => body.to_string(),
                     };
                     let head = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -237,7 +240,23 @@ impl Fake {
             _ if !request.contains(&format!("Token=\"tok-{key}\"")) => {
                 return ("401 Unauthorized", Value::Null);
             }
-            "/Users/Me" => user,
+            "/Users/Me" => {
+                let converts = !self.no_video_converting.load(Ordering::Relaxed);
+                let mut user = user;
+                user["Policy"] = json!({ "EnableVideoPlaybackTranscoding": converts });
+                user
+            }
+            _ if route.ends_with("/master.m3u8") => {
+                json!(format!(
+                    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8?{query}\n"
+                ))
+            }
+            _ if route.ends_with("/main.m3u8") => {
+                json!(format!(
+                    "#EXTM3U\n#EXTINF:3,\nhls1/main/0.ts?{query}\n#EXTINF:3,\nhls1/main/1.ts\n"
+                ))
+            }
+            _ if route.ends_with(".ts") => json!("video"),
             "/Sessions" => self.sessions.lock().unwrap().clone(),
             "/Shows/NextUp" if query.contains(&format!("{key}-show")) => {
                 json!({ "Items": [episode(key, 1, 2)] })
@@ -363,7 +382,10 @@ impl Fake {
             .trim_end_matches("/PlaybackInfo");
         let burn = asked["DeviceProfile"]["SubtitleProfiles"] == json!([]);
         let dub = self.dub.load(Ordering::Relaxed) && asked["AudioStreamIndex"] == 5;
+        // Its files are bigger than any limit.
+        let limited = asked["DeviceProfile"]["MaxStreamingBitrate"].as_i64() < Some(1_000_000_000);
         let direct = asked["EnableDirectPlay"] == true
+            && !limited
             && !burn
             && !dub
             && !self.convert.load(Ordering::Relaxed);

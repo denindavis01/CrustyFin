@@ -500,3 +500,163 @@ async fn a_film_that_played_when_the_app_was_ended_is_not_lost() {
     assert!(a.saw("/Items/Resume") > resumes && listed.unwrap() > told);
     wait_for("[]").await;
 }
+
+/// Waits until `count` conversions were ended. Those nobody took over are ended in the background.
+async fn ended(server: &Fake, count: usize) {
+    for _ in 0..200 {
+        if server.saw("DELETE /Videos/ActiveEncodings") >= count {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.saw("DELETE /Videos/ActiveEncodings"), count);
+}
+
+const FIVE: Option<u32> = Some(5_000_000);
+
+#[tokio::test]
+async fn a_limit_is_kept_until_the_original_is_wanted_again() {
+    let a = Fake::start("a", "/jf", 0).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let show = store.with_library(|lib| ItemRef::of(&lib.shows[0]));
+    let playing = play(&store, show).await;
+    playing.load_extras().await;
+    assert_eq!(playing.stream().method, PlayMethod::DirectPlay);
+    assert_eq!((playing.limited(), a.saw(".ts")), (None, 0));
+    playing.started(0.0, false);
+
+    let stream = playing.set_quality(FIVE, 50.0).await.unwrap();
+    assert_eq!(stream.method, PlayMethod::Transcode);
+    assert_eq!((playing.limited(), playing.take_news()), (FIVE, None));
+    let asked = a.sent("/PlaybackInfo").pop().unwrap();
+    assert_eq!(asked["DeviceProfile"]["MaxStreamingBitrate"], 5_000_000);
+    assert_eq!(a.saw("0.ts"), 1, "it was seen to work");
+    assert_eq!(a.saw("ApiKey"), 0, "the sign-in is in no address");
+
+    // Another sound within the limit replaces the conversion.
+    let pick = TrackPick {
+        audio: Some(2),
+        ..playing.tracks()
+    };
+    playing.pick(pick, 60.0).await.unwrap();
+    assert_eq!((playing.limited(), playing.tracks().audio), (FIVE, Some(2)));
+    ended(&a, 1).await;
+
+    // The episode after it is limited too, and the settings stay as they are.
+    let next = playing.play_next().await.unwrap();
+    assert_eq!(next.limited(), FIVE);
+    next.stop(0.0, 0.0, false, false).await;
+    assert_eq!(store.media_prefs().max_bitrate, None);
+    ended(&a, 2).await;
+
+    let stream = playing.set_quality(None, 70.0).await.unwrap();
+    assert_eq!(
+        (stream.method, playing.limited()),
+        (PlayMethod::DirectPlay, None)
+    );
+    ended(&a, 3).await;
+    playing.stop(80.0, 7200.0, false, false).await;
+    let stopped = a.sent("/Stopped").pop().unwrap();
+    assert_eq!(stopped["PlaySessionId"], stream.play_session_id.as_str());
+}
+
+#[tokio::test]
+async fn whatever_becomes_of_the_limit_the_film_plays() {
+    type Case = (&'static str, fn(&Fake), &'static str, usize);
+    let cases: [Case; 4] = [
+        // It would get the full size from the server while being told otherwise.
+        (
+            "not allowed",
+            |a| a.no_video_converting.store(true, Ordering::Relaxed),
+            "doesn't let your account",
+            0,
+        ),
+        (
+            "no address",
+            |a| a.no_converting.store(true, Ordering::Relaxed),
+            "couldn't convert",
+            0,
+        ),
+        (
+            "no video",
+            |a| a.set(&[(".ts", Rule::Status("500 Internal Server Error"))]),
+            "couldn't convert",
+            1,
+        ),
+        (
+            "no playlist",
+            |a| a.set(&[("master.m3u8", Rule::Drop)]),
+            "couldn't convert",
+            1,
+        ),
+    ];
+    for (name, prepare, told, conversions) in cases {
+        let a = Fake::start("a", "", 1).await;
+        let (store, mut events) = new_store();
+        sign_in(&store, &a, false).await;
+        until_store(&store, &mut events, loaded).await;
+        let mut prefs = store.media_prefs();
+        prefs.max_bitrate = FIVE;
+        store.set_media_prefs(&prefs).unwrap();
+        prepare(&a);
+        let playing = play(&store, ItemRef::of(&shared(&store))).await;
+        assert_eq!(playing.stream().method, PlayMethod::DirectPlay, "{name}");
+        assert_eq!(playing.limited(), None, "{name}");
+        let news = playing.take_news().unwrap_or_default();
+        assert!(news.contains(told), "{name}: {news}");
+        assert_eq!(playing.take_news(), None, "{name}: said once");
+        ended(&a, conversions).await;
+        // It isn't tried again with each change of track.
+        let asked = a.saw("/PlaybackInfo");
+        let pick = TrackPick {
+            audio: Some(2),
+            ..playing.tracks()
+        };
+        playing.pick(pick, 60.0).await.unwrap();
+        assert_eq!(a.saw("/PlaybackInfo"), asked + 1, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_limited_stream_that_breaks_off_goes_on_as_the_original() {
+    let a = Fake::start("a", "", 1).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let playing = play(&store, ItemRef::of(&shared(&store))).await;
+    playing.started(0.0, false);
+    assert!(
+        playing.give_up_limit(1.0).await.unwrap().is_none(),
+        "nothing to give up"
+    );
+
+    for error in [false, true] {
+        playing.set_quality(FIVE, 50.0).await.unwrap();
+        let other = match error {
+            true => playing.convert(60.0).await,
+            false => playing.give_up_limit(60.0).await,
+        };
+        assert_eq!(other.unwrap().unwrap().method, PlayMethod::DirectPlay);
+        assert!(playing.take_news().is_some() && playing.limited().is_none());
+    }
+    ended(&a, 2).await;
+
+    // Playback stops while the server is asked: the answer's conversion is ended.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    a.set(&[("0.ts", Rule::Hold(gate.clone()))]);
+    let change = playing.set_quality(FIVE, 70.0);
+    let stop = async {
+        while a.saw("0.ts") < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        playing.stop(70.0, 7200.0, false, false).await;
+        gate.notify_one();
+    };
+    let before = playing.stream().play_session_id;
+    let _ = tokio::join!(change, stop);
+    ended(&a, 3).await;
+    let stopped = a.sent("/Stopped").pop().unwrap();
+    assert_eq!(stopped["PlaySessionId"], before.as_str());
+}

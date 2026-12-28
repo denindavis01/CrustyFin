@@ -61,6 +61,8 @@ pub struct PlaybackReportMeta {
     /// 0 to 100, when known.
     pub volume: Option<i32>,
     pub muted: bool,
+    /// The file plays as it is, with a sound file the server streams beside it.
+    pub streams_sound: bool,
     pub policy: ReporterPolicy,
 }
 
@@ -89,6 +91,7 @@ impl PlaybackReportMeta {
             subtitle_stream_index: None,
             volume: None,
             muted: false,
+            streams_sound: false,
             policy: ReporterPolicy::default(),
         }
     }
@@ -134,6 +137,17 @@ pub struct Rebind {
     pub play_method: PlayMethod,
     pub audio_stream_index: Option<i32>,
     pub subtitle_stream_index: Option<i32>,
+}
+
+impl From<&crate::playback::VideoStream> for Rebind {
+    fn from(stream: &crate::playback::VideoStream) -> Self {
+        Self {
+            play_session_id: stream.play_session_id.clone(),
+            play_method: stream.method,
+            audio_stream_index: stream.audio,
+            subtitle_stream_index: Some(stream.subtitle.unwrap_or(-1)),
+        }
+    }
 }
 
 /// How long a new playback lets an earlier one's stop go first.
@@ -302,9 +316,18 @@ impl Worker {
                     self.meta.muted = muted;
                 }
                 Command::Rebind(to) => {
-                    if self.meta.play_session_id != to.play_session_id {
+                    let replaced = self.meta.play_session_id != to.play_session_id;
+                    if self.stopped {
+                        // Playback ended while the server was asked for this one.
+                        if replaced && to.play_method == PlayMethod::Transcode {
+                            self.end(&to.play_session_id).await;
+                        }
+                        continue;
+                    }
+                    if replaced {
                         self.end_encoding().await;
                     }
+                    self.meta.streams_sound = false;
                     self.meta.play_session_id = to.play_session_id;
                     self.meta.play_method = to.play_method;
                     self.meta.audio_stream_index = to.audio_stream_index;
@@ -375,12 +398,18 @@ impl Worker {
 
     /// Have the server stop making the stream. A reported stop does that too.
     async fn end_encoding(&self) {
-        if self.meta.play_method == PlayMethod::Transcode {
-            let session = &self.meta.play_session_id;
-            let sent = self
-                .jf
-                .stop_encoding(&self.server_url, session, &self.token);
-            self.check(sent.await);
+        if self.meta.play_method == PlayMethod::Transcode || self.meta.streams_sound {
+            self.end(&self.meta.play_session_id).await;
+        }
+    }
+
+    /// Later reports don't wait long for it.
+    async fn end(&self, session: &str) {
+        let sent = self
+            .jf
+            .stop_encoding(&self.server_url, session, &self.token);
+        if let Ok(sent) = tokio::time::timeout(STOP_FIRST, sent).await {
+            self.check(sent);
         }
     }
 

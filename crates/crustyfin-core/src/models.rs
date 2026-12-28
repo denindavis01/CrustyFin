@@ -1371,6 +1371,10 @@ pub struct UserMediaPreferences {
     /// Keep the picture-in-picture window above other windows.
     #[serde(default = "default_true")]
     pub pip_on_top: bool,
+    /// The most bits per second a video may have before the server is asked to convert it, one of
+    /// [`crate::quality::QUALITY_LEVELS`]. `None`: the file itself plays.
+    #[serde(default)]
+    pub max_bitrate: Option<u32>,
 }
 
 /// Where the picture-in-picture window was last left, to open it there again. The bounds are the
@@ -1437,6 +1441,7 @@ impl Default for UserMediaPreferences {
             auto_play_next: true,
             hide_title_bar_during_playback: false,
             pip_on_top: true,
+            max_bitrate: None,
         }
     }
 }

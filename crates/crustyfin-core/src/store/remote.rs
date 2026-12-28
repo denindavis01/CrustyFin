@@ -4,13 +4,14 @@
 use anyhow::Context as _;
 use futures::future::join_all;
 
-use super::play::Playback;
+use super::play::{Playback, Quality};
 use super::{Health, ItemRef, LibraryStore, State, StoreEvent};
 use crate::federation;
 use crate::i18n::tr;
 use crate::library::UserChange;
 use crate::models::MediaStreamTrack;
 use crate::playback::DeviceCaps;
+use crate::quality::PATIENCE_WHEN_SENT;
 pub use crate::remote::TitleAt;
 use crate::remote::control::{self, DeviceSession};
 use crate::remote::{
@@ -176,7 +177,12 @@ impl LibraryStore {
         }
         let mut choice = self.choose_file(found.item, Some(&found.source), &pool)?;
         choice.start_secs = title.start_secs;
-        self.open(choice, generation, found.tracks, caps).await
+        let quality = Quality {
+            patience: PATIENCE_WHEN_SENT,
+            ..Quality::default()
+        };
+        self.open(choice, generation, found.tracks, caps, quality)
+            .await
     }
 }
 

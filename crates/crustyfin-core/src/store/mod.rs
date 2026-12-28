@@ -126,6 +126,8 @@ pub struct Member {
     pub ping_ms: Option<u64>,
     pub version: Option<String>,
     pub is_admin: Option<bool>,
+    /// Whether it converts video for this account, when it said.
+    pub can_convert: Option<bool>,
     pub last_error: Option<String>,
     local_url: Option<String>,
     remote_url: Option<String>,
