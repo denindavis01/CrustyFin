@@ -1391,6 +1391,8 @@ fn run_mpv_session(
             }
             if watch.is_on() {
                 let _ = api.set_opt(mpv, "user-agent", PLAYER_AGENT);
+                // Should it end early, the original goes on, which isn't to be paused then.
+                let _ = api.set_opt(mpv, "keep-open-pause", "no");
             }
 
             api.set_opt(mpv, "osc", "no")?;

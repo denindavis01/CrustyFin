@@ -2127,7 +2127,7 @@ impl Render for InbuiltPlayerView {
                     }),
             )
             // Loading / buffering spinner overlay for PiP (suppressed on error)
-            .when(snap.error.is_none() && (snap.buffering || !snap.file_loaded), |root| {
+            .when(snap.error.is_none() && (snap.buffering || !snap.file_loaded || awaits_picture(&self.session)), |root| {
                 root.child(
                     div()
                         .absolute()
@@ -2159,7 +2159,7 @@ impl Render for InbuiltPlayerView {
                 )
             })
             // Initial loading / buffering spinner overlay (suppressed on error)
-            .when(snap.error.is_none() && (snap.buffering || !snap.file_loaded), |root| {
+            .when(snap.error.is_none() && (snap.buffering || !snap.file_loaded || awaits_picture(&self.session)), |root| {
                 root.child(
                     div()
                         .absolute()
@@ -5516,7 +5516,7 @@ impl Render for InbuiltPipView {
                     }),
             )
             // Loading / buffering spinner overlay for PiP (suppressed on error)
-            .when(snap.error.is_none() && (snap.buffering || !snap.file_loaded), |root| {
+            .when(snap.error.is_none() && (snap.buffering || !snap.file_loaded || awaits_picture(&self.session)), |root| {
                 root.child(
                     div()
                         .absolute()
@@ -6843,6 +6843,12 @@ pub fn subtitle_pos_above(viewport_h: f32, controls_top: f32) -> i64 {
     }
     // Round the lift up so the subtitle never ends up behind the bar.
     (100.0 - (lift / viewport_h * 100.0).ceil()).clamp(50.0, 100.0) as i64
+}
+
+/// Whether a converted stream has yet to show something. After a change of quality the last picture
+/// of the stream before stands still until then.
+fn awaits_picture(session: &Option<InbuiltPlaybackSession>) -> bool {
+    session.as_ref().is_some_and(|s| s.player.frame_seq() == 0 && s.player.stream().limit.is_some())
 }
 
 pub fn compute_seek_fractions(
