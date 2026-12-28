@@ -388,6 +388,7 @@ Changing `hwdec` reinitialises the decoder and seeks exactly (`command.c:7861-78
   - `CRUSTYFIN_GPU_RENDERER=0|off|no|false` turns the renderer off. Only under rule 4 of the fence-leak decision does `1|on|yes|true` turn it on for API 2.5.
   - `CRUSTYFIN_GL_SCALERS=light|mpv` is described above.
   - `CRUSTYFIN_GL_FENCE_STUB=0` exists only in the test build.
+  - `CRUSTYFIN_PLAYER_STATS=1` writes the stats panel's numbers to the terminal every 5 s, with the time between frames as mpv gives them and as the window takes them. The line holds no title, path or address.
   - All of them are parsed in pure functions.
 
 ### What the session reports

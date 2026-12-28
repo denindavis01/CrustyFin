@@ -491,6 +491,78 @@ struct RenderCounters {
     frame_us_max: AtomicU64,
     render_us_avg: AtomicU64,
     readback_us_avg: AtomicU64,
+    /// Set for a session started with `CRUSTYFIN_PLAYER_STATS=1`.
+    log: Option<StatsLog>,
+}
+
+/// What `CRUSTYFIN_PLAYER_STATS=1` writes to the terminal beside the overlay's numbers: how evenly
+/// frames come from mpv, and how evenly the window takes them.
+#[derive(Default)]
+struct StatsLog {
+    /// Microseconds, since the last line.
+    frame_us_max: AtomicU64,
+    published: Mutex<FrameGaps>,
+    taken: Mutex<FrameGaps>,
+}
+
+impl StatsLog {
+    const EVERY: Duration = Duration::from_secs(5);
+
+    fn from_env() -> Option<Self> {
+        std::env::var("CRUSTYFIN_PLAYER_STATS")
+            .is_ok_and(|v| v.trim() == "1")
+            .then(Self::default)
+    }
+
+    /// The numbers since the last call, which start afresh. Holds no title, path or address.
+    fn line(&self, s: &PlayerSnapshot) -> String {
+        let or_dash = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+        let ms = |v: Option<f64>| or_dash(v.map(|v| format!("{v:.1}")));
+        let count = |v: Option<i64>| or_dash(v.map(|v| v.to_string()));
+        let gaps = |g: &Mutex<FrameGaps>| g.lock().map(|mut g| g.take()).unwrap_or_default();
+        let (r, st) = (&s.renderer, &s.stats);
+        format!(
+            "Player stats: {} | {} | hwdec {} | {} fps | dropped vo {} dec {} | frame ms avg {} max {:.1} | gpu {} read-back {} | rendered {} taken {} replaced {} | gaps from mpv [{}] | gaps at window [{}]",
+            or_dash(r.kind.map(|k| format!("{k:?}"))),
+            or_dash(r.output_size.map(|(w, h)| format!("{w}x{h}"))),
+            st.hwdec_current.as_deref().unwrap_or("-"),
+            or_dash(st.video_fps.map(|f| format!("{f:.3}"))),
+            count(st.dropped_frames),
+            count(st.decoder_dropped_frames),
+            ms(r.frame_ms_avg),
+            self.frame_us_max.swap(0, Ordering::Relaxed) as f64 / 1000.0,
+            ms(r.render_ms_avg),
+            ms(r.readback_ms_avg),
+            r.frames_rendered,
+            r.frames_taken,
+            r.frames_replaced,
+            gaps(&self.published),
+            gaps(&self.taken),
+        )
+    }
+}
+
+/// The time between one frame and the next, counted to the nearest 5 ms.
+#[derive(Default)]
+struct FrameGaps {
+    last: Option<Instant>,
+    counts: std::collections::BTreeMap<u64, u32>,
+}
+
+impl FrameGaps {
+    fn frame(&mut self, now: Instant) {
+        if let Some(last) = self.last.replace(now) {
+            let us = now.saturating_duration_since(last).as_micros() as u64;
+            *self.counts.entry((us + 2_500) / 5_000 * 5).or_default() += 1;
+        }
+    }
+
+    /// `35ms x60, 50ms x59`, emptied for the next line.
+    fn take(&mut self) -> String {
+        let counts = std::mem::take(&mut self.counts);
+        let parts: Vec<_> = counts.iter().map(|(ms, n)| format!("{ms}ms x{n}")).collect();
+        parts.join(", ")
+    }
 }
 
 impl RenderCounters {
@@ -563,6 +635,9 @@ impl FrameTimes {
         counters
             .frame_us_max
             .store(self.max.as_micros() as u64, Ordering::Relaxed);
+        if let Some(log) = &counters.log {
+            log.frame_us_max.fetch_max(total.as_micros() as u64, Ordering::Relaxed);
+        }
         self.sum += total;
         self.frames += 1;
         if let Some((render, readback)) = split {
@@ -607,6 +682,11 @@ fn publish_frame(
         counters.replaced.fetch_add(1, Ordering::Relaxed);
     }
     counters.published.fetch_add(1, Ordering::Relaxed);
+    if let Some(log) = &counters.log
+        && let Ok(mut gaps) = log.published.lock()
+    {
+        gaps.frame(Instant::now());
+    }
     seq.publish();
 }
 
@@ -1041,7 +1121,10 @@ impl InbuiltMpvPlayer {
         let render_signal = Arc::new(RenderSignal::new());
         let mpv_cell = Arc::new(MpvHandleCell(Mutex::new(None)));
         let renderer_failed = Arc::new(AtomicBool::new(false));
-        let counters = Arc::new(RenderCounters::default());
+        let counters = Arc::new(RenderCounters {
+            log: StatsLog::from_env(),
+            ..RenderCounters::default()
+        });
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<PlayerCmd>();
         let session = SessionShared {
@@ -1118,6 +1201,8 @@ impl InbuiltMpvPlayer {
     }
 
     pub fn set_stats_enabled(&self, enabled: bool) {
+        // The terminal's stats need the same numbers with the overlay closed.
+        let enabled = enabled || self.counters.log.is_some();
         let prev = self.stats_enabled.swap(enabled, Ordering::Relaxed);
         if enabled && !prev {
             let _ = self.cmd_tx.send(PlayerCmd::RefreshStats);
@@ -1142,6 +1227,11 @@ impl InbuiltMpvPlayer {
         let frame = self.latest_frame.lock().ok().and_then(|mut g| g.take());
         if frame.is_some() {
             self.counters.taken.fetch_add(1, Ordering::Relaxed);
+            if let Some(log) = &self.counters.log
+                && let Ok(mut gaps) = log.taken.lock()
+            {
+                gaps.frame(Instant::now());
+            }
         }
         frame
     }
@@ -2151,6 +2241,7 @@ fn run_mpv_session(
 
     // Control + event loop on mpv core handle
     let mut next_stats = Instant::now();
+    let mut next_stats_line = Instant::now() + StatsLog::EVERY;
     // Keeps the screen awake while this session plays; released when the loop ends.
     let mut wake_lock = WakeLockGuard::new();
     let mut external_subs_added = false;
@@ -2350,6 +2441,15 @@ fn run_mpv_session(
             refresh_stream_stats(&api, mpv, &snapshot);
             refresh_renderer_stats(&counters, &snapshot);
             next_stats = Instant::now() + STATS_REFRESH;
+        }
+        if let Some(log) = &counters.log
+            && Instant::now() >= next_stats_line
+        {
+            next_stats_line = Instant::now() + StatsLog::EVERY;
+            let line = snapshot.lock().ok().map(|s| (s.file_loaded && !s.paused, log.line(&s)));
+            if let Some((true, line)) = line {
+                log::info!("{line}");
+            }
         }
         if ev_ptr.is_null() {
             continue;
@@ -3563,6 +3663,25 @@ fn refresh_stream_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stats_line_counts_frame_gaps_and_starts_afresh() {
+        let log = StatsLog::default();
+        let start = Instant::now();
+        for ms in [0, 33, 83, 116, 166, 233] {
+            log.taken.lock().unwrap().frame(start + Duration::from_millis(ms));
+        }
+        log.frame_us_max.store(12_340, Ordering::Relaxed);
+        let mut snap = PlayerSnapshot { title: "Secret title".into(), ..Default::default() };
+        snap.renderer.kind = Some(RendererKind::OpenGl);
+        let line = log.line(&snap);
+        assert!(line.contains("OpenGl | -") && line.contains("max 12.3"), "{line}");
+        assert!(line.contains("gaps from mpv []"), "{line}");
+        assert!(line.contains("gaps at window [35ms x2, 50ms x2, 65ms x1]"), "{line}");
+        assert!(!line.contains("Secret"), "{line}");
+        let next = log.line(&snap);
+        assert!(next.contains("max 0.0") && next.contains("gaps at window []"), "{next}");
+    }
 
     fn video_request(url: &str) -> InbuiltPlaybackRequest {
         InbuiltPlaybackRequest {
