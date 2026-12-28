@@ -1,17 +1,24 @@
 """A fake Jellyfin with a large library and switchable faults. Standard library only, loopback only.
 
     python fake_jellyfin.py [--port 18096] [--twin 18097] [--movies 5000] [--shows 1000] [--log requests.jsonl]
-                            [--video clip.mkv]
+                            [--video clip.mkv] [--hls folder] [--runtime 600]
 
 --twin starts a second server that shares every second movie with the first (same provider ids, different
 item ids), for the Unified Library. Sign in with any name and any password.
 --video is the file every title plays; without it nothing plays.
+--hls holds 0.ts, 1.ts and so on, 6 seconds each, which every title is "converted" to when a request sets a
+limit under its 9 Mbit/s. --runtime is then how long they are together. To make them from a file:
+    ffmpeg -i clip.mkv -map 0:v:0 -map 0:a:0 -c:v libx264 -force_key_frames "expr:gte(t,n_forced*6)" -c:a aac
+           -f hls -hls_time 6 -hls_list_size 0 -hls_segment_filename "folder/%d.ts" folder/unused.m3u8
 
 Test control, on each server:
     POST /__fault {"mode": "none" | "offline" | "slow" | "unauthorized" | "unauthorized_page2" |
                            "expires_on_page2",
                    "path": "regex", "delay": 2.0, "redirect_images": "http://10.0.2.2:9999/",
-                   "redirect_socket": "http://10.0.2.2:9999/"}
+                   "redirect_socket": "http://10.0.2.2:9999/",
+                   "convert": "not_allowed" | "no_url" | "segments_refused" | "segments_stop" | "slow"}
+         "segments_stop" refuses every segment after the third; "slow" sends none for "delay" seconds
+    GET  /__conversions   {"play session id": "running" | "ended"}
     GET  /__log      requests so far, with bodies and whether a token was in the URL
     POST /__reset    clear the log, the faults and all watched state
     GET  /__redirect?to=URL
@@ -65,16 +72,18 @@ def streams(number):
          "IsTextSubtitleStream": True, "IsDefault": number % 3 == 0, "DisplayTitle": "English - SUBRIP"},
         {"Type": "Subtitle", "Index": 4, "Codec": "ass", "Language": "spa", "IsExternal": False,
          "IsTextSubtitleStream": True, "IsDefault": False, "DisplayTitle": "Spanish - ASS"},
+        {"Type": "Subtitle", "Index": 5, "Codec": "PGSSUB", "Language": "fre", "IsExternal": False,
+         "IsTextSubtitleStream": False, "IsDefault": False, "DisplayTitle": "French - PGSSUB"},
     ]
 
 
 class Library:
     """Items are built on demand from their number, so a large library costs no memory here."""
 
-    def __init__(self, server, name, movies, shows, shared_every):
+    def __init__(self, server, name, movies, shows, shared_every, runtime=None):
         self.server, self.name, self.movies, self.shows, self.shared_every = server, name, movies, shows, shared_every
         self.id = f"{server:032x}"
-        self.user_data = {}
+        self.user_data, self.runtime = {}, runtime
 
     def views(self):
         rows = [(1, "Movies", "movies"), (2, "Shows", "tvshows"), (3, "YouTube", "homevideos")]
@@ -83,7 +92,7 @@ class Library:
 
     def item(self, kind, number):
         item_id = make_id(self.server, kind, number)
-        minutes = 24 if kind in ("episode", "youtube") else 90 + number % 60
+        seconds = self.runtime or 60 * (24 if kind in ("episode", "youtube") else 90 + number % 60)
         item = {
             "Id": item_id, "ServerId": self.id, "ProductionYear": 1980 + number % 45, "CommunityRating": 5 + number % 50 / 10,
             "OfficialRating": "PG-13", "Overview": OVERVIEW * 2, "Genres": [GENRES[number % 7], GENRES[(number + 3) % 7]],
@@ -91,10 +100,10 @@ class Library:
             "DateCreated": f"2026-{1 + number % 12:02d}-{1 + number % 28:02d}T08:00:00.0000000Z",
             "UserData": self.state(item_id)}
         if kind in ("movie", "youtube", "episode"):
-            item.update(MediaType="Video", RunTimeTicks=minutes * 60 * TICK, MediaStreams=streams(number), MediaSources=[{
+            item.update(MediaType="Video", RunTimeTicks=seconds * TICK, MediaStreams=streams(number), MediaSources=[{
                 "Id": item_id, "Container": "mkv", "Name": "1080p", "Size": 5_000_000_000 + number, "Bitrate": 9_000_000,
                 "Path": f"/media/{kind}/{number}/file.mkv", "Protocol": "File", "Type": "Default", "SupportsDirectPlay": True,
-                "SupportsDirectStream": True, "SupportsTranscoding": True, "RunTimeTicks": minutes * 60 * TICK,
+                "SupportsDirectStream": True, "SupportsTranscoding": True, "RunTimeTicks": seconds * TICK,
                 "DefaultAudioStreamIndex": 1, "MediaStreams": streams(number)}])
         if kind == "movie":
             shared = self.shared_every and number % self.shared_every == 0
@@ -252,8 +261,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(srv.fault)
             if path == "/__log":
                 return self.json(srv.log)
+            if path == "/__conversions":
+                return self.json(srv.conversions)
             if path == "/__reset":
                 srv.log.clear()
+                srv.conversions.clear()
                 srv.fault = {}
                 srv.library.user_data.clear()
                 return self.empty()
@@ -276,7 +288,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def route(self, lib, path, query, body):
         user = {"Id": USER, "Name": "tester", "ServerId": lib.id, "HasPassword": True, "Configuration": {},
-                "Policy": {"IsAdministrator": False, "IsDisabled": False}}
+                "Policy": {"IsAdministrator": False, "IsDisabled": False,
+                           "EnableVideoPlaybackTranscoding": self.server.fault.get("convert") != "not_allowed"}}
         session = {"AccessToken": TOKEN, "ServerId": lib.id, "User": user, "SessionInfo": {"Id": "1" * 32}}
         info = {"Id": lib.id, "ServerName": lib.name, "Version": "12.4.0", "ProductName": "Jellyfin Server",
                 "LocalAddress": f"http://127.0.0.1:{self.server.server_port}", "StartupWizardCompleted": True}
@@ -306,7 +319,7 @@ class Handler(BaseHTTPRequestHandler):
             rows = [("movie", n) for n in range(1, min(9, lib.movies + 1))] if lib.movies else []
             page = self.page(lib, rows, query)
             for item in page["Items"]:
-                item["UserData"]["PlaybackPositionTicks"] = item["UserData"]["PlaybackPositionTicks"] or 1200 * TICK
+                item["UserData"]["PlaybackPositionTicks"] = item["UserData"]["PlaybackPositionTicks"] or min(1200, (lib.runtime or 6000) // 5) * TICK
             return self.json(page)
         if path == "/Items/Latest":
             types = query.get("includeitemtypes", "")
@@ -334,7 +347,20 @@ class Handler(BaseHTTPRequestHandler):
         found = re.fullmatch(r"/Items/([^/]+)/PlaybackInfo", path)
         if found:
             item = lib.item(*parse_id(found.group(1)))
-            return self.json({"MediaSources": item["MediaSources"], "PlaySessionId": "2" * 32})
+            return self.json(self.playback_info(item, body or {}))
+        found = re.fullmatch(r"/videos/([^/]+)/(master\.m3u8|main\.m3u8|hls1/main/(\d+)\.ts)", path)
+        if found and self.server.hls:
+            return self.send_converted(found.group(2), found.group(3), query)
+        if re.fullmatch(r"/Videos/[^/]+/[^/]+/Subtitles/\d+/\d+/Stream\.\w+", path):
+            lines = [f"{n + 1}\n00:{n // 60:02d}:{n % 60:02d},000 --> 00:{n // 60:02d}:{n % 60:02d},900\nSubtitle at {n} s\n"
+                     for n in range(1200)]
+            return self.send_text("application/x-subrip", "\n".join(lines))
+        if path in ("/Videos/ActiveEncodings", "/Sessions/Playing/Stopped"):
+            ended = query.get("playsessionid") or (body or {}).get("PlaySessionId")
+            with self.server.lock:
+                if ended in self.server.conversions:
+                    self.server.conversions[ended] = "ended"
+            return self.empty()
         found = re.fullmatch(r"/(?:User)?(PlayedItems|FavoriteItems)/([^/]+)", path)
         if found:
             field = "Played" if found.group(1) == "PlayedItems" else "IsFavorite"
@@ -355,7 +381,57 @@ class Handler(BaseHTTPRequestHandler):
         self.json({"Items": [], "TotalRecordCount": 0, "StartIndex": 0})
 
 
-    def send_video(self, file):
+    def playback_info(self, item, body):
+        """As Jellyfin answers: a file over the limit gets the address of a conversion, also for an account that may
+        not have one."""
+        srv, source = self.server, item["MediaSources"][0]
+        limit = (body.get("DeviceProfile") or {}).get("MaxStreamingBitrate") or 1 << 40
+        with srv.lock:
+            srv.sessions += 1
+            session = f"{srv.sessions:032x}"
+        if srv.hls and (limit < source["Bitrate"] or body.get("EnableDirectPlay") is False):
+            source["SupportsDirectPlay"] = source["SupportsDirectStream"] = False
+            if srv.fault.get("convert") != "no_url":
+                source["TranscodingUrl"] = (
+                    f"/videos/{item['Id']}/master.m3u8?PlaySessionId={session}&MediaSourceId={source['Id']}"
+                    f"&AudioStreamIndex={body.get('AudioStreamIndex')}&SubtitleStreamIndex={body.get('SubtitleStreamIndex')}"
+                    f"&VideoBitrate={limit}&ApiKey={TOKEN}")
+            for track in source["MediaStreams"]:
+                if track["Type"] == "Subtitle":
+                    drawn = not track["IsTextSubtitleStream"]
+                    track["DeliveryMethod"] = "Encode" if drawn else "External"
+                    if not drawn:
+                        track["DeliveryUrl"] = (f"/Videos/{item['Id']}/{source['Id']}/Subtitles/{track['Index']}/0/"
+                                                f"Stream.{'ass' if track['Codec'] == 'ass' else 'srt'}?ApiKey={TOKEN}")
+        return {"MediaSources": [source], "PlaySessionId": session}
+
+    def send_text(self, kind, text):
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(text)))
+        self.end_headers()
+        self.wfile.write(text.encode())
+
+    def send_converted(self, name, number, query):
+        srv, args = self.server, urlsplit(self.path).query
+        if number is None:
+            if name == "master.m3u8":
+                text = f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH={query.get('videobitrate')}\nmain.m3u8?{args}\n"
+            else:
+                count = len([f for f in os.listdir(srv.hls) if f.endswith(".ts")])
+                text = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n" + "".join(
+                    f"#EXTINF:6.0,\nhls1/main/{n}.ts?{args}\n" for n in range(count)) + "#EXT-X-ENDLIST\n"
+            return self.send_text("application/vnd.apple.mpegurl", text)
+        fault = srv.fault.get("convert")
+        if fault == "slow":
+            time.sleep(float(srv.fault.get("delay", 30)))
+        with srv.lock:
+            srv.conversions[query.get("playsessionid")] = "running"
+        if fault == "segments_refused" or (fault == "segments_stop" and int(number) > 2):
+            return self.empty(500)
+        self.send_video(os.path.join(srv.hls, f"{number}.ts"), "video/mp2t")
+
+    def send_video(self, file, kind="video/x-matroska"):
         size = os.path.getsize(file)
         wanted = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
         start, end = (int(wanted[1]), int(wanted[2] or size - 1)) if wanted else (0, size - 1)
@@ -363,7 +439,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.empty(416, **{"Content-Range": f"bytes */{size}"})
         end = min(end, size - 1)
         self.send_response(206 if wanted else 200)
-        self.send_header("Content-Type", "video/x-matroska")
+        self.send_header("Content-Type", kind)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(end - start + 1))
         if wanted:
@@ -382,10 +458,11 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, port, library, log_file, video=None):
+    def __init__(self, port, library, log_file, video=None, hls=None):
         super().__init__(("127.0.0.1", port), Handler)
         self.library, self.log_file, self.video = library, log_file, video
         self.lock, self.log, self.fault = threading.Lock(), [], {}
+        self.hls, self.sessions, self.conversions = hls, 0, {}
 
     def handle_error(self, request, client_address):
         if not isinstance(sys.exc_info()[1], (ConnectionError, OSError)):
@@ -400,11 +477,15 @@ def main():
     args.add_argument("--shows", type=int, default=1000)
     args.add_argument("--log")
     args.add_argument("--video")
+    args.add_argument("--hls")
+    args.add_argument("--runtime", type=int)
     args = args.parse_args()
     log = open(args.log, "a", encoding="utf-8") if args.log else None
-    servers = [Server(args.port, Library(1, "Fake A", args.movies, args.shows, 2 if args.twin else 0), log, args.video)]
+    servers = [Server(args.port, Library(1, "Fake A", args.movies, args.shows, 2 if args.twin else 0, args.runtime), log,
+                      args.video, args.hls)]
     if args.twin:
-        servers.append(Server(args.twin, Library(2, "Fake B", args.movies // 2, args.shows // 2, 2), log, args.video))
+        servers.append(Server(args.twin, Library(2, "Fake B", args.movies // 2, args.shows // 2, 2, args.runtime), log,
+                              args.video, args.hls))
     for server in servers[1:]:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     print("fake servers on", ", ".join(str(s.server_port) for s in servers), flush=True)

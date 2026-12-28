@@ -5,6 +5,7 @@ pub mod components;
 pub mod icons;
 pub mod media_controls;
 pub mod modals;
+mod stream_change;
 pub mod theme;
 pub mod transitions;
 pub mod widgets;

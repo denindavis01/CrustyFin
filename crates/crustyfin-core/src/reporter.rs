@@ -137,6 +137,8 @@ pub struct Rebind {
     pub play_method: PlayMethod,
     pub audio_stream_index: Option<i32>,
     pub subtitle_stream_index: Option<i32>,
+    /// The file plays as it is, with a sound file the server streams beside it.
+    pub streams_sound: bool,
 }
 
 impl From<&crate::playback::VideoStream> for Rebind {
@@ -146,6 +148,7 @@ impl From<&crate::playback::VideoStream> for Rebind {
             play_method: stream.method,
             audio_stream_index: stream.audio,
             subtitle_stream_index: Some(stream.subtitle.unwrap_or(-1)),
+            streams_sound: false,
         }
     }
 }
@@ -327,7 +330,7 @@ impl Worker {
                     if replaced {
                         self.end_encoding().await;
                     }
-                    self.meta.streams_sound = false;
+                    self.meta.streams_sound = to.streams_sound;
                     self.meta.play_session_id = to.play_session_id;
                     self.meta.play_method = to.play_method;
                     self.meta.audio_stream_index = to.audio_stream_index;
@@ -349,6 +352,10 @@ impl Worker {
                     let _ = ack.send(arrived);
                 }
             }
+        }
+        // Dropped without a stop: prepared, but never played.
+        if !self.stopped {
+            self.end_encoding().await;
         }
     }
 

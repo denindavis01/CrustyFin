@@ -532,7 +532,7 @@ async fn a_limit_is_kept_until_the_original_is_wanted_again() {
     assert_eq!((playing.limited(), playing.take_news()), (FIVE, None));
     let asked = a.sent("/PlaybackInfo").pop().unwrap();
     assert_eq!(asked["DeviceProfile"]["MaxStreamingBitrate"], 5_000_000);
-    assert_eq!(a.saw("0.ts"), 1, "it was seen to work");
+    assert_eq!(a.saw("1.ts"), 1, "it was seen to work from there");
     assert_eq!(a.saw("ApiKey"), 0, "the sign-in is in no address");
 
     // Another sound within the limit replaces the conversion.
@@ -645,10 +645,10 @@ async fn a_limited_stream_that_breaks_off_goes_on_as_the_original() {
 
     // Playback stops while the server is asked: the answer's conversion is ended.
     let gate = Arc::new(tokio::sync::Notify::new());
-    a.set(&[("0.ts", Rule::Hold(gate.clone()))]);
+    a.set(&[("1.ts", Rule::Hold(gate.clone()))]);
     let change = playing.set_quality(FIVE, 70.0);
     let stop = async {
-        while a.saw("0.ts") < 3 {
+        while a.saw("1.ts") < 3 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         playing.stop(70.0, 7200.0, false, false).await;

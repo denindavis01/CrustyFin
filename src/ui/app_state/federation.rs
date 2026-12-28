@@ -40,6 +40,8 @@ pub struct FederatedEndpointState {
     pub version: Option<String>,
     pub last_error: Option<String>,
     pub is_admin: Option<bool>,
+    /// Whether the server converts video for this account. `None`: not known.
+    pub can_convert: Option<bool>,
     pub auth_failed: bool,
     last_probe: Option<Instant>,
     probe_in_flight: bool,
@@ -88,6 +90,10 @@ impl CrustyFinState {
             .collect();
         let primary_tag = self.origin_tag_for_session(&primary);
         let (pl, pr) = self.endpoints_for_session(&primary);
+        let can_convert = previous
+            .get(&primary_tag.server_id)
+            .filter(|m| m.session.user_id == primary.user_id)
+            .and_then(|m| m.can_convert);
         let mut pool = vec![FederatedEndpointState {
             tag: primary_tag.clone(),
             session: primary,
@@ -99,6 +105,7 @@ impl CrustyFinState {
             version: self.server_version.clone(),
             last_error: None,
             is_admin: self.user_is_admin,
+            can_convert,
             auth_failed: self.session_auth_failed,
             last_probe: None,
             probe_in_flight: false,
@@ -145,6 +152,7 @@ impl CrustyFinState {
                         version: srv.version.clone(),
                         last_error: None,
                         is_admin: None,
+                        can_convert: None,
                         auth_failed: false,
                         last_probe: None,
                         probe_in_flight: false,
@@ -195,6 +203,22 @@ impl CrustyFinState {
             })
             .filter(|m| m.is_online && !m.auth_failed)?
             .is_admin
+    }
+
+    /// The names of the servers that don't convert video for this account.
+    pub fn servers_not_converting(&self) -> Vec<String> {
+        let members = self.federated_sessions.iter();
+        let refuse = members.filter(|m| m.can_convert == Some(false));
+        refuse.map(|m| m.tag.server_name.clone()).collect()
+    }
+
+    /// Whether the server `item` plays from converts video for this account, when known.
+    pub fn can_convert_for(&self, item: &MediaItem) -> Option<bool> {
+        let origin = item.origin_server_id.as_deref().filter(|s| !s.is_empty());
+        let mut members = self.federated_sessions.iter();
+        members
+            .find(|m| origin.map_or(m.is_primary, |id| m.tag.server_id == id))?
+            .can_convert
     }
 
     pub fn admin_session(&self, origin: Option<&str>) -> Option<JellyfinSession> {
@@ -361,6 +385,7 @@ impl CrustyFinState {
         m.auth_failed = snap.auth_unauthorized;
         m.is_online = snap.ping.is_ok() && snap.views_err.is_none() && !m.auth_failed;
         m.is_admin = snap.is_admin;
+        m.can_convert = snap.can_convert;
         m.ping_ms = snap.ping.as_ref().ok().map(|(_, ms)| *ms);
         m.last_error = snap.views_err.clone();
         if let Ok((info, ms)) = &snap.ping {

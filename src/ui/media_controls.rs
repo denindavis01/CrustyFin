@@ -22,6 +22,7 @@ use crate::backend::inbuilt_player::{InbuiltMpvPlayer, PlayerSnapshot};
 use crate::backend::models::MediaItem;
 use crate::ui::components::inbuilt_player_view::{InbuiltPipView, InbuiltPlaybackSession};
 use crate::ui::app_state::{CrustyFinState, compute_next_music_index};
+use crate::ui::stream_change;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -403,7 +404,7 @@ pub(crate) fn run_command(state: &Entity<CrustyFinState>, command: MediaCommand,
                     let _ = pip.update(cx, |view, window, cx| view.expand_to_full(window, cx));
                 }
             }
-            command => command_player(&session.player, command),
+            command => command_player(state, &session, command, cx),
         }
         cx.refresh_windows();
         return;
@@ -430,7 +431,13 @@ pub(crate) fn run_command(state: &Entity<CrustyFinState>, command: MediaCommand,
 
 /// The commands that work on any video alike. The others do nothing here: picture-in-picture, for
 /// one, has no next episode to go to.
-pub(crate) fn command_player(player: &InbuiltMpvPlayer, command: MediaCommand) {
+pub(crate) fn command_player(
+    state: &Entity<CrustyFinState>,
+    session: &InbuiltPlaybackSession,
+    command: MediaCommand,
+    cx: &mut App,
+) {
+    let player = &session.player;
     match command {
         MediaCommand::Play => player.set_paused(false),
         MediaCommand::Pause => player.set_paused(true),
@@ -453,21 +460,8 @@ pub(crate) fn command_player(player: &InbuiltMpvPlayer, command: MediaCommand) {
         }
         MediaCommand::Mute(Some(muted)) => player.set_muted(muted),
         MediaCommand::Mute(None) => player.toggle_mute(),
-        MediaCommand::Audio(index) => {
-            let tracks = player.snapshot().tracks;
-            if let Some(id) = player.track_map().mpv_id("audio", index, &tracks) {
-                player.set_audio_track(&id);
-            }
-        }
-        // Hidden rather than off, as in the subtitle menu: turning them on again is instant.
-        MediaCommand::Subtitle(None) => player.set_subtitles_visible(false),
-        MediaCommand::Subtitle(Some(index)) => {
-            let tracks = player.snapshot().tracks;
-            if let Some(id) = player.track_map().mpv_id("sub", index, &tracks) {
-                player.set_subtitle_track(&id);
-                player.set_subtitles_visible(true);
-            }
-        }
+        MediaCommand::Audio(index) => stream_change::choose_audio(state, session, index, cx),
+        MediaCommand::Subtitle(index) => stream_change::choose_subtitle(state, session, index, cx),
         MediaCommand::Next
         | MediaCommand::Stop
         | MediaCommand::Raise

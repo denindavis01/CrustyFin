@@ -127,7 +127,9 @@ impl LimitedStream {
     }
 }
 
-/// Ask the server for a stream within `request.max_bitrate`, and make sure it sends one.
+/// Ask the server for a stream within `request.max_bitrate`, and make sure it sends one, from the
+/// place the player loads first: `request.start_secs`. (mpv loads the beginning wherever it is to
+/// start.)
 ///
 /// `player_agent` is the `User-Agent` of the player that will fetch it. Jellyfin tells
 /// conversions apart by it, so checking under another one would start a second conversion.
@@ -168,9 +170,10 @@ async fn ask(
     );
     // Without this permission Jellyfin offers a stream all the same, says it is within the limit,
     // and sends the picture at its full size.
-    if let Ok(Some(user)) = user
-        && user.can_convert() == Some(false)
-    {
+    let user = user
+        .and_then(|user| user.context("the sign-in was refused"))
+        .map_err(refused)?;
+    if user.can_convert() == Some(false) {
         return Err(KeepOriginal::NotAllowed);
     }
     let answer = answer.map_err(refused)?;
@@ -196,36 +199,35 @@ async fn ask(
         },
         stream,
     };
-    sends_video(jf, session, &limited.stream.url, player_agent)
+    let from = request.start_secs;
+    sends_video(jf, session, &limited.stream.url, player_agent, from)
         .await
         .map_err(refused)?;
     Ok(limited)
 }
 
 /// Fetch what the player is about to: the list of qualities, the list of pieces and the start of
-/// the first piece. Players skip a piece that fails, and so would run through the whole film.
+/// the piece at `from_secs`. Players skip a piece that fails, and so would run through the whole film.
 async fn sends_video(
     jf: &JellyfinService,
     session: &JellyfinSession,
     url: &str,
     agent: &str,
+    from_secs: f64,
 ) -> anyhow::Result<()> {
     let mut url = url.to_owned();
-    for _ in 0..2 {
+    for from_secs in [0.0, from_secs] {
         let list = jf.get_media(&url, agent, &session.token).await?;
-        url = next_url(&session.server_url, &url, &first_link(list).await?)?;
+        url = next_url(&session.server_url, &url, &link_at(list, from_secs).await?)?;
     }
     let mut piece = jf.get_media(&url, agent, &session.token).await?;
     let start = piece.chunk().await?;
-    ensure!(
-        start.is_some_and(|c| !c.is_empty()),
-        "the first piece is empty"
-    );
+    ensure!(start.is_some_and(|c| !c.is_empty()), "the piece is empty");
     Ok(())
 }
 
-/// The first address in a playlist. The rest isn't waited for: a long film has thousands.
-async fn first_link(mut list: reqwest::Response) -> anyhow::Result<String> {
+/// The address in a playlist of what plays at `secs`. What comes after it isn't waited for.
+async fn link_at(mut list: reqwest::Response, secs: f64) -> anyhow::Result<String> {
     let mut text = Vec::new();
     loop {
         let chunk = list.chunk().await?;
@@ -236,12 +238,29 @@ async fn first_link(mut list: reqwest::Response) -> anyhow::Result<String> {
         } else {
             text.iter().rposition(|b| *b == b'\n').unwrap_or(0)
         };
-        let mut lines = std::str::from_utf8(&text[..whole])?.lines().map(str::trim);
-        if let Some(link) = lines.find(|l| !l.is_empty() && !l.starts_with('#')) {
+        let list = std::str::from_utf8(&text[..whole])?;
+        let last = || list.lines().map(str::trim).rfind(|line| is_link(line));
+        if let Some(link) = piece_at(list, secs).or_else(|| ended.then(last)?) {
             return Ok(link.to_owned());
         }
-        ensure!(!ended && text.len() < 1 << 20, "a playlist without entries");
+        ensure!(!ended && text.len() < 1 << 24, "a playlist without entries");
     }
+}
+
+fn is_link(line: &str) -> bool {
+    !line.is_empty() && !line.starts_with('#')
+}
+
+fn piece_at(list: &str, secs: f64) -> Option<&str> {
+    let mut end = 0.0;
+    list.lines().map(str::trim).find(|line| {
+        if let Some(length) = line.strip_prefix("#EXTINF:") {
+            let length = length.split(',').next().and_then(|l| l.parse::<f64>().ok());
+            end += length.unwrap_or(0.0);
+        }
+        // A list of qualities has no lengths.
+        is_link(line) && (secs <= 0.0 || end > secs)
+    })
 }
 
 /// `link` as found in the playlist at `from`. It has to stay on the server, and the sign-in goes
@@ -271,6 +290,21 @@ mod tests {
         let offered: Vec<_> = levels_for(Some(12_000_000)).collect();
         assert_eq!(offered, [10_000_000, 5_000_000, 3_000_000]);
         assert_eq!(levels_for(None).count(), QUALITY_LEVELS.len());
+    }
+
+    #[test]
+    fn the_piece_the_player_starts_with_is_the_one_checked() {
+        let list = "#EXTM3U\n#EXTINF:6.0,\n0.ts\n#EXTINF:6.0,\n1.ts\n#EXTINF:2.5, nodesc\n2.ts\n";
+        let at = |secs| piece_at(list, secs);
+        assert_eq!(
+            [at(0.0), at(5.9), at(6.0), at(13.0)],
+            ["0.ts", "0.ts", "1.ts", "2.ts"].map(Some)
+        );
+        assert_eq!(at(20.0), None, "not in this part of the list");
+        assert_eq!(
+            piece_at("#EXT-X-STREAM-INF:A=1\nmain.m3u8", 0.0),
+            Some("main.m3u8")
+        );
     }
 
     #[test]

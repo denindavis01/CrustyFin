@@ -5,6 +5,7 @@ use gpui::{
     prelude::*, px,
 };
 use crate::i18n::{tr, trf};
+use crustyfin_core::quality;
 use crate::ui::widgets::ellipsis_text::ellipsis;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -2819,6 +2820,7 @@ impl Render for SettingsModal {
         let fed_best_only = st.federation_settings.best_copy_only;
         let remote_on = st.remote.is_on();
         let remote_blocked = st.remote_blocked();
+        let no_converting = st.servers_not_converting();
         let vp = window.viewport_size();
         let metrics = DisplayMetrics::compute_for(vp.width.into(), vp.height.into(), &home_prefs);
         let ui_scale = metrics.scale;
@@ -3116,6 +3118,54 @@ impl Render for SettingsModal {
                                                         )
                                                     })),
                                             ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(crate::ui::theme::ft(12.)))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(colors::text_muted())
+                                                    .child(tr("VIDEO QUALITY")),
+                                            )
+                                            .child(
+                                                div().flex().flex_wrap().gap(px(8.)).children(
+                                                    std::iter::once(None)
+                                                        .chain(quality::QUALITY_LEVELS.into_iter().map(Some))
+                                                        .map(|limit| {
+                                                            let picked = quality::known_level(prefs.max_bitrate);
+                                                            option_pill(
+                                                                SharedString::from(format!("st-quality-{}", limit.unwrap_or(0))),
+                                                                quality::level_name(limit),
+                                                                picked == limit,
+                                                                ui_scale,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    this.app_state.update(cx, |s, cx| {
+                                                                        s.media_prefs.max_bitrate = limit;
+                                                                        s.save_media_prefs();
+                                                                        cx.notify();
+                                                                    });
+                                                                    this.flash_saved(cx);
+                                                                }),
+                                                            )
+                                                        }),
+                                                ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(crate::ui::theme::ft(11.)))
+                                                    .text_color(colors::text_muted())
+                                                    .child(tr("Original plays the file as it is. With a lower quality, the server converts bigger videos while you watch, which takes a fast enough server. Applies to the built-in player, where you can also change it while watching.")),
+                                            )
+                                            .children(no_converting.iter().map(|server| {
+                                                div()
+                                                    .text_size(px(crate::ui::theme::ft(11.)))
+                                                    .text_color(colors::text_muted())
+                                                    .child(trf("{} doesn't let your account convert video, so the original plays from there.", &[server]))
+                                            })),
                                     )
                                     .child(
                                         div()

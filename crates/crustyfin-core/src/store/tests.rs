@@ -253,7 +253,7 @@ impl Fake {
             }
             _ if route.ends_with("/main.m3u8") => {
                 json!(format!(
-                    "#EXTM3U\n#EXTINF:3,\nhls1/main/0.ts?{query}\n#EXTINF:3,\nhls1/main/1.ts\n"
+                    "#EXTM3U\n#EXTINF:3,\nhls1/main/0.ts?{query}\n#EXTINF:3,\nhls1/main/1.ts?{query}\n"
                 ))
             }
             _ if route.ends_with(".ts") => json!("video"),
