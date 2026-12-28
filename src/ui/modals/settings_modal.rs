@@ -5285,6 +5285,63 @@ impl Render for SettingsModal {
                                                     }),
                                             ),
                                     )
+                                    // Only Linux has a choice (#19): Windows always draws with
+                                    // Direct3D 11, and macOS always in software.
+                                    .when(
+                                        cfg!(target_os = "linux")
+                                            && mpv.playback_mode == PlaybackEngineMode::Inbuilt,
+                                        |body| {
+                                            body.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(10.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(crate::ui::theme::ft(12.)))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(colors::text_muted())
+                                                            .child(tr("VIDEO RENDERER")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .gap(px(8.))
+                                                            .children([(true, tr("GPU (OpenGL)")), (false, tr("Software"))].map(
+                                                                |(gpu, label)| {
+                                                                    option_pill(
+                                                                        SharedString::from(if gpu {
+                                                                            "st-renderer-gpu"
+                                                                        } else {
+                                                                            "st-renderer-sw"
+                                                                        }),
+                                                                        label,
+                                                                        mpv.gpu_renderer == gpu,
+                                                                        ui_scale,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            this.app_state.update(cx, |s, cx| {
+                                                                                s.mpv_settings.gpu_renderer = gpu;
+                                                                                let _ = s.cache.set_mpv_settings(&s.mpv_settings);
+                                                                                cx.notify();
+                                                                            });
+                                                                            this.flash_saved(cx);
+                                                                        }),
+                                                                    )
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(metrics.t(11.)))
+                                                            .text_color(colors::text_muted())
+                                                            .child(tr(
+                                                                "GPU tone-maps HDR and uses less CPU. Software works everywhere, and always draws with Software (CPU) decoding.",
+                                                            )),
+                                                    ),
+                                            )
+                                        },
+                                    )
                                     .child(
                                         div()
                                             .flex()

@@ -3625,6 +3625,7 @@ impl CrustyFinState {
             initial_paused: false,
             initial_speed: None,
             initial_duration: 0.0,
+            gpu_renderer: mpv_cfg.gpu_renderer,
         };
         let is_local = is_probable_local_url(&sess.server_url);
         Some((req, resolved_source_id, is_local, target))

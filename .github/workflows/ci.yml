@@ -74,6 +74,21 @@ jobs:
       - name: Run unit tests
         run: cargo test --workspace --locked
 
+      # The built-in player's GPU renderer (#19), with Ubuntu's libmpv on Mesa's software EGL
+      # device: the runner has no graphics card. One test at a time: its failure switches are
+      # global.
+      - name: Render through OpenGL with the distribution's libmpv
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y libmpv2 libegl1 libegl-mesa0 libgl1-mesa-dri
+          LIB=$(dpkg -L libmpv2 | awk '/\/libmpv\.so\.2$/ && !p { p = $0 } END { print p }')
+          test -n "$LIB"
+          out=$(CRUSTYFIN_TEST_LIBMPV="$LIB" cargo test --locked -p crustyfin -- inbuilt_player::tests::gl_renderer:: --test-threads=1 --nocapture 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          # Without the library the tests return at once and pass; require that they drew.
+          echo "$out" | grep "GL renderer: llvmpipe"
+          echo "$out" | grep "test result: ok. 6 passed"
+
       # Alone, the core is built without the features GPUI switches on in shared crates, as it is
       # for Android.
       - name: Run the core's tests on their own

@@ -1639,6 +1639,10 @@ pub struct MpvEngineSettings {
     /// mpv's IPC. Only for executables not recognised by name, which get their own options.
     #[serde(default)]
     pub custom_player_takes_mpv_options: bool,
+    /// The built-in player draws video with OpenGL on the graphics card (Linux only), instead of
+    /// mpv's software renderer.
+    #[serde(default = "default_true")]
+    pub gpu_renderer: bool,
 }
 
 impl Default for MpvEngineSettings {
@@ -1652,6 +1656,7 @@ impl Default for MpvEngineSettings {
             external_player_id: default_external_player_id(),
             custom_player_path: String::new(),
             custom_player_takes_mpv_options: false,
+            gpu_renderer: true,
         }
     }
 }
@@ -3325,6 +3330,13 @@ mod tests {
         assert_eq!(parsed.external_player_id, "auto");
         assert!(parsed.custom_player_path.is_empty());
         assert!(!parsed.custom_player_takes_mpv_options);
+        // Saved before the setting existed: the GPU renderer, like a new install.
+        assert!(parsed.gpu_renderer);
+        assert!(MpvEngineSettings::default().gpu_renderer);
+        let off = MpvEngineSettings { gpu_renderer: false, ..MpvEngineSettings::default() };
+        let round_trip: MpvEngineSettings =
+            serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!round_trip.gpu_renderer);
     }
 
     #[test]
