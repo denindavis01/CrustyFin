@@ -116,6 +116,19 @@ The rules:
      - Until the cause is known, the GL renderer starts off on API 2.5 as the interim default, and `CRUSTYFIN_GPU_RENDERER=1|on|yes|true` turns it on.
    - A three-way setting (Auto / GPU / Software) would be a follow-up.
 
+**Result (2026-12-28, UHD 630, mpv 0.40, build `d6f4b5f`): A passes, so the stub stays.** Medians in kB:
+
+| Run | Fds: before, 10 min, 20 min, after closing | `VmRSS` at 0 / 10 / 20 min | `SReclaimable` at 0 / 10 / 20 min | `SUnreclaim` at 0 / 10 / 20 min |
+| --- | --- | --- | --- | --- |
+| A | 67, 86, 86, 67 | 2629352 / 2776312 / 2795856 | 1138392 / 1138384 / 1138384 | 357740 / 357648 / 357728 |
+| C | 65, 81, 81, 63 | 2706632 / 2962480 / 3013916 | 1138376 / 1138376 / 1138376 | 357844 / 357820 / 357708 |
+| L | 68, 85, 85, 67 | 2647672 / 2781836 / 2777668 | 1138724 / 1148676 / 1158756 | 357604 / 360580 / 363608 |
+
+- **Memory over 10→20 min** (`VmRSS + SUnreclaim`): A +19.2 MiB, C +50.1 MiB, so A minus C is −31 MiB, under the 7 MiB limit.
+- **C is a weaker baseline than planned:** the software renderer dropped about half its frames, so the two runs didn't draw at the same rate. L supports the result: it is the same GPU renderer, and its sum fell by 1.1 MiB.
+- **Rule 3's metric was wrong.** The leak is in slab, mostly `SReclaimable`, which that metric leaves out. Over both slab counters, L minus A is 25.4 MiB in 20 minutes: about 0.9 kB per frame at 23.976 fps, or 80 MB an hour. It was measured once, and the counters cover the whole system.
+- **The window took few of the frames in these runs** (A 37 %, C 46 %, L 75 %, where the short runs had 94–99 %). The cause isn't known yet.
+
 ## Design
 
 ### When the GL renderer is tried
