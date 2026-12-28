@@ -3065,8 +3065,7 @@ mod gl_backend {
         // wakes an NVIDIA card.
         let decoding = gl_policy::gl_decoding(resolved_hwdec);
         let interop = unsafe { set_interop(api, mpv, decoding.interop) };
-        let fence_stub = gl_policy::leaks_gl_fences(version)
-            && !gl_policy::env_says_off(env("CRUSTYFIN_GL_FENCE_STUB").as_deref());
+        let fence_stub = gl_policy::leaks_gl_fences(version);
 
         let abandoned = Arc::new(AtomicBool::new(false));
         let (result_tx, result_rx) = mpsc::sync_channel(1);

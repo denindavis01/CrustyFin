@@ -82,7 +82,7 @@ The direction is already promised in public on #19: OpenGL render API, a context
   - `vd-lavc-dr=no` is set alongside the stub. It changes nothing today.
   - A comment at the parameter list says `ADVANCED_CONTROL` must never be passed while the stub is active. Parking the render thread relies on that too.
 - **Why the stub is the default on API 2.5, not a fallback:** the leak is certain from the source, its size on AMD can't be measured here, and the stub has no other effect.
-- **For the test build only,** `CRUSTYFIN_GL_FENCE_STUB=0` turns it off, so the reporter can measure the leak itself. The variable is removed before merge.
+- **In the test builds only,** `CRUSTYFIN_GL_FENCE_STUB=0` turned it off, so the reporter could measure the leak itself. The variable was removed before merge (2026-12-28).
 
 ### The decision rule, from runs A and C (before merge)
 
@@ -391,7 +391,7 @@ Changing `hwdec` reinitialises the decoder and seeks exactly (`command.c:7861-78
 - **Environment variables:**
   - `CRUSTYFIN_GPU_RENDERER=0|off|no|false` turns the renderer off. Only under rule 4 of the fence-leak decision does `1|on|yes|true` turn it on for API 2.5.
   - `CRUSTYFIN_GL_SCALERS=light|mpv` is described above.
-  - `CRUSTYFIN_GL_FENCE_STUB=0` exists only in the test build.
+  - `CRUSTYFIN_GL_FENCE_STUB=0` existed only in the test builds, up to d6f4b5f.
   - `CRUSTYFIN_GL_PRIORITY=0` leaves the context at the driver's normal priority, to compare with the low one.
   - `CRUSTYFIN_GL_PACING=0` shows frames as soon as they are drawn, to compare with the pacing.
   - `CRUSTYFIN_PLAYER_STATS=1` writes the stats panel's numbers to the terminal every 5 s, with the time between frames as they are drawn, as they are shown and as the window takes them. The line holds no title, path or address. It also says what the window does, to the nearest 5 ms:
