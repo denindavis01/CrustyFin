@@ -2944,12 +2944,12 @@ mod gl_backend {
                     }
                 }
             }
-            // mpv never fills two floats in each row of a 6-tap scaler's weight table, such as
-            // spline36's when it upscales (`reinit_scaler` in video/out/gpu/video.c), so they
-            // hold whatever the memory held. GPUs evidently give them no weight: mpv's own
-            // default upscaler, lanczos, has the same gaps. llvmpipe, which the tests draw with,
-            // let them blacken about half the runs, whole frames or thin lines (#19), so the
-            // tests upscale with spline64, whose table has no gaps.
+            // Before 0.42, mpv left two floats in each row of a 6-tap scaler's weight table unset,
+            // such as spline36's when it upscales (fixed by mpv's commit 72d43dc). GPUs evidently
+            // give them no weight: mpv's own default upscaler, lanczos, had the same gaps. On
+            // llvmpipe, which the tests draw with, they blackened about half the runs with
+            // Ubuntu 24.04's mpv 0.37, whole frames or thin lines (#19), so the tests upscale
+            // with spline64, whose table has no gaps.
             #[cfg(test)]
             set("scale", "spline64");
             set("tone-mapping", "bt.2390");
