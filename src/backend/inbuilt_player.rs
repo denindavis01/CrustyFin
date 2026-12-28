@@ -10,11 +10,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use futures::channel::oneshot;
 use libloading::{Library, Symbol};
 
 use super::gl_policy::{self, CopyBackSwitch, GlLog, SwitchAction};
 use super::models::SubtitleStyleSettings;
 use super::mpv_runner::libmpv_candidates;
+use super::lower_quality::{LimitedQuestion, PLAYER_AGENT, StreamInfo, settle_limit, unless_closed};
 use super::track_map::{StartTracks, TrackMap};
 use crate::i18n::tr;
 use super::wake_lock::{WakeLockGuard, wake_mode_for};
@@ -29,6 +31,7 @@ const MPV_FORMAT_DOUBLE: c_int = 5;
 const MPV_EVENT_NONE: c_int = 0;
 const MPV_EVENT_SHUTDOWN: c_int = 1;
 const MPV_EVENT_LOG_MESSAGE: c_int = 2;
+const MPV_EVENT_COMMAND_REPLY: c_int = 5;
 const MPV_EVENT_END_FILE: c_int = 7;
 const MPV_EVENT_FILE_LOADED: c_int = 8;
 const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
@@ -155,6 +158,8 @@ type FnMpvTerminateDestroy = unsafe extern "C" fn(*mut MpvHandle);
 type FnMpvSetOptionString =
     unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int;
 type FnMpvCommand = unsafe extern "C" fn(*mut MpvHandle, *const *const c_char) -> c_int;
+type FnMpvCommandAsync =
+    unsafe extern "C" fn(*mut MpvHandle, u64, *const *const c_char) -> c_int;
 type FnMpvSetProperty =
     unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int;
 type FnMpvSetPropertyString =
@@ -196,6 +201,7 @@ struct LibMpvApi {
     terminate_destroy: FnMpvTerminateDestroy,
     set_option_string: FnMpvSetOptionString,
     command: FnMpvCommand,
+    command_async: FnMpvCommandAsync,
     set_property: FnMpvSetProperty,
     set_property_string: FnMpvSetPropertyString,
     get_property: FnMpvGetProperty,
@@ -302,6 +308,7 @@ impl LibMpvApi {
                 terminate_destroy: sym!(b"mpv_terminate_destroy\0", FnMpvTerminateDestroy),
                 set_option_string: sym!(b"mpv_set_option_string\0", FnMpvSetOptionString),
                 command: sym!(b"mpv_command\0", FnMpvCommand),
+                command_async: sym!(b"mpv_command_async\0", FnMpvCommandAsync),
                 set_property: sym!(b"mpv_set_property\0", FnMpvSetProperty),
                 set_property_string: sym!(b"mpv_set_property_string\0", FnMpvSetPropertyString),
                 get_property: sym!(b"mpv_get_property\0", FnMpvGetProperty),
@@ -858,6 +865,10 @@ pub struct PlayerSnapshot {
     pub video_rotate: i64,
     /// Something to tell the viewer once, such as why another sound track plays than the one chosen.
     pub notice: Option<String>,
+    /// The address of a subtitle file that is shown as soon as it has loaded.
+    pub sub_wanted: Option<String>,
+    /// The converted stream failed, ended early or stands still: time to go on with the file.
+    pub broke_off: bool,
     pub renderer: RendererStats,
 }
 
@@ -887,6 +898,8 @@ impl Default for PlayerSnapshot {
             video_aspect: None,
             video_rotate: 0,
             notice: None,
+            sub_wanted: None,
+            broke_off: false,
             renderer: RendererStats::default(),
         }
     }
@@ -988,9 +1001,17 @@ pub struct InbuiltPlaybackRequest {
     /// (the sound file is streamed under it). Reports then use it too.
     pub play_session_id: Option<String>,
     pub track_map: TrackMap,
+    /// The sound and subtitles it starts with, by the server's numbers.
+    pub starts_with: (Option<i32>, Option<i32>),
+    /// The lower quality that plays instead of all this, if the server makes it.
+    pub limited: Option<LimitedQuestion>,
     pub audio_only: bool,
     pub initial_volume: Option<f64>,
     pub initial_muted: bool,
+    pub initial_paused: bool,
+    pub initial_speed: Option<f64>,
+    /// The film's length, when another player already played it.
+    pub initial_duration: f64,
     /// Draw video with OpenGL on the graphics card where that works (Linux only).
     pub gpu_renderer: bool,
 }
@@ -1049,6 +1070,7 @@ enum PlayerCmd {
     FrameStep(bool),
     SetPropertyStr(&'static str, String),
     SetPropertyDouble(&'static str, f64),
+    ShowSubtitleFile(ExternalSubtitle),
     RefreshStats,
     Stop,
 }
@@ -1127,7 +1149,9 @@ pub struct InbuiltMpvPlayer {
     mpv_cell: Arc<MpvHandleCell>,
     cmd_tx: Sender<PlayerCmd>,
     ctrl_thread: Mutex<Option<JoinHandle<()>>>,
-    track_map: TrackMap,
+    stream: Arc<Mutex<Arc<StreamInfo>>>,
+    /// Dropped when the player closes, so that it doesn't wait for the server's answers.
+    open: Mutex<Option<oneshot::Sender<()>>>,
     /// The GPU renderer failed: the session holds paused at the last position mpv reported.
     renderer_failed: Arc<AtomicBool>,
     counters: Arc<RenderCounters>,
@@ -1244,9 +1268,13 @@ impl InbuiltMpvPlayer {
             aid: req.audio_id.clone().unwrap_or_else(|| "auto".into()),
             sid: req.subtitle_id.clone().unwrap_or_else(|| "no".into()),
             sub_visible: !req.subtitle_hidden,
+            paused: req.initial_paused,
+            speed: req.initial_speed.unwrap_or(1.0),
+            duration_secs: req.initial_duration,
             ..PlayerSnapshot::default()
         }));
-        let track_map = req.track_map.clone();
+        let stream = Arc::new(Mutex::new(Arc::new(StreamInfo::of(&req))));
+        let (open, closed) = oneshot::channel();
 
         let latest_frame = Arc::new(Mutex::new(None));
         let frame_seq = Arc::new(FrameSignal::new());
@@ -1278,6 +1306,7 @@ impl InbuiltMpvPlayer {
         };
         let snap_t = snapshot.clone();
         let stop_t = stop_flag.clone();
+        let stream_t = stream.clone();
 
         // Linux shows thread names of 15 characters.
         let ctrl_thread = thread::Builder::new()
@@ -1290,12 +1319,18 @@ impl InbuiltMpvPlayer {
                     if stop_t.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    run_mpv_session(req, api, session, cmd_rx)
+                    run_mpv_session(req, api, session, cmd_rx, stream_t.clone(), closed)
                 });
                 if let Err(err) = result {
+                    let converted = stream_t.lock().is_ok_and(|s| s.limit.is_some());
                     if let Ok(mut snap) = snap_t.lock() {
                         snap.buffering = false;
-                        snap.error = Some(super::jellyfin::user_facing_error(&err));
+                        if converted {
+                            log::warn!("The converted stream didn't start: {err:#}");
+                            snap.broke_off = true;
+                        } else {
+                            snap.error = Some(super::jellyfin::user_facing_error(&err));
+                        }
                     }
                     stop_t.store(true, Ordering::Release);
                 }
@@ -1314,7 +1349,8 @@ impl InbuiltMpvPlayer {
             mpv_cell,
             cmd_tx,
             ctrl_thread: Mutex::new(Some(ctrl_thread)),
-            track_map,
+            stream,
+            open: Mutex::new(Some(open)),
             renderer_failed,
             counters,
         })
@@ -1394,6 +1430,8 @@ impl InbuiltMpvPlayer {
                     snap.paused = true;
                     snap.buffering = false;
                     snap.eof_reached = false;
+                    // Not the server's doing, on a converted stream either.
+                    snap.broke_off = false;
                     if snap.error.is_none() {
                         snap.error = Some(gpu_renderer_failed_message());
                     }
@@ -1403,9 +1441,17 @@ impl InbuiltMpvPlayer {
             .unwrap_or_default()
     }
 
-    /// Which of the server's tracks its own are.
-    pub fn track_map(&self) -> &TrackMap {
-        &self.track_map
+    pub fn stream(&self) -> Arc<StreamInfo> {
+        self.stream.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Nothing can take over from it: say so. Playing on, it would only break off again.
+    pub fn give_up(&self, error: String) {
+        self.shutdown();
+        if let Ok(mut s) = self.snapshot.lock() {
+            s.broke_off = false;
+            s.error = Some(error);
+        }
     }
 
     /// What there is to tell the viewer, once.
@@ -1487,6 +1533,9 @@ impl InbuiltMpvPlayer {
         // Noted at once, so a second `V` straight after reads the new state rather than the old.
         if let Ok(mut s) = self.snapshot.lock() {
             s.sub_visible = visible;
+            if !visible {
+                s.sub_wanted = None;
+            }
         }
         self.send_cmd(PlayerCmd::SetPropertyStr(
             "sub-visibility",
@@ -1496,6 +1545,15 @@ impl InbuiltMpvPlayer {
 
     pub fn set_subtitle_track(&self, sid: &str) {
         self.send_cmd(PlayerCmd::SetPropertyStr("sid", sid.to_string()));
+    }
+
+    /// Shows a subtitle file the server sends beside the stream. It is loaded while the film goes
+    /// on: the server may need a while to get one out of a big file.
+    pub fn show_subtitle_file(&self, sub: ExternalSubtitle) {
+        if let Ok(mut s) = self.snapshot.lock() {
+            s.sub_wanted = Some(sub.url.clone());
+        }
+        self.send_cmd(PlayerCmd::ShowSubtitleFile(sub));
     }
 
     /// Raises subtitles: mpv's `sub-pos`, where 100 is the normal spot at the bottom and lower
@@ -1526,6 +1584,7 @@ impl InbuiltMpvPlayer {
             .and_then(|mut g| g.take());
         if let Some(handle) = handle {
             self.stop_flag.store(true, Ordering::SeqCst);
+            drop(self.open.lock().unwrap_or_else(|e| e.into_inner()).take());
             self.send_cmd(PlayerCmd::Stop);
             self.render_signal.signal();
             let _ = handle.join();
@@ -1903,6 +1962,8 @@ fn run_mpv_session(
     api: Arc<LibMpvApi>,
     shared: SessionShared,
     cmd_rx: mpsc::Receiver<PlayerCmd>,
+    stream: Arc<Mutex<Arc<StreamInfo>>>,
+    mut closed: oneshot::Receiver<()>,
 ) -> Result<()> {
     let gl_shared = shared.clone();
     let SessionShared {
@@ -1919,7 +1980,10 @@ fn run_mpv_session(
         counters,
     } = shared;
     let mut req = req;
-    let mut added_audio = settle_audio_file(&mut req, &snapshot);
+    let Some(mut watch) = settle_limit(&mut req, &snapshot, &stream, &mut closed) else {
+        return Ok(());
+    };
+    let mut added_audio = settle_audio_file(&mut req, &snapshot, &mut closed);
     if stop_flag.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -1986,6 +2050,17 @@ fn run_mpv_session(
                 if let Ok(mut s) = snapshot.lock() {
                     s.muted = true;
                 }
+            }
+            if req.initial_paused {
+                let _ = api.set_opt(mpv, "pause", "yes");
+            }
+            if let Some(speed) = req.initial_speed {
+                let _ = api.set_opt(mpv, "speed", &speed.to_string());
+            }
+            if watch.is_on() {
+                let _ = api.set_opt(mpv, "user-agent", PLAYER_AGENT);
+                // Should it end early, the original goes on, which isn't to be paused then.
+                let _ = api.set_opt(mpv, "keep-open-pause", "no");
             }
 
             api.set_opt(mpv, "osc", "no")?;
@@ -2389,6 +2464,9 @@ fn run_mpv_session(
     // Keeps the screen awake while this session plays; released when the loop ends.
     let mut wake_lock = WakeLockGuard::new();
     let mut external_subs_added = false;
+    let mut loading_subs: Vec<Option<ExternalSubtitle>> = Vec::new();
+    // Chosen before there was a film to show them on.
+    let mut early_sub: Option<ExternalSubtitle> = None;
     // Only the GL renderer watches mpv's log for frames it fails to show.
     let mut switch = gl.as_ref().map(|gl| CopyBackSwitch::new(gl.zero_copy()));
     let mut held = false;
@@ -2413,7 +2491,10 @@ fn run_mpv_session(
                 continue;
             }
         }
-        if let Ok(s) = snapshot.lock() {
+        if let Ok(mut s) = snapshot.lock() {
+            if watch.stalled(&s, Instant::now()) {
+                s.broke_off = true;
+            }
             wake_lock.set(wake_mode_for(
                 s.file_loaded,
                 s.paused,
@@ -2567,6 +2648,13 @@ fn run_mpv_session(
                         };
                     }
                 }
+                PlayerCmd::ShowSubtitleFile(sub) => {
+                    if snapshot.lock().is_ok_and(|s| s.file_loaded) {
+                        show_subtitle_file(&api, mpv, sub, &snapshot, &mut loading_subs);
+                    } else {
+                        early_sub = Some(sub);
+                    }
+                }
                 PlayerCmd::RefreshStats => {
                     refresh_stream_stats(&api, mpv, &snapshot);
                     refresh_renderer_stats(&counters, &snapshot);
@@ -2688,13 +2776,49 @@ fn run_mpv_session(
                 }
                 refresh_tracks(&api, mpv, &snapshot);
                 refresh_stream_stats(&api, mpv, &snapshot);
+                let info = stream.lock().map(|s| s.clone()).unwrap_or_default();
+                let first = || info.starts_with.1.and_then(|i| info.subtitle_file(i));
+                if info.limit.is_some()
+                    && let Some(sub) = early_sub.take().or_else(first)
+                {
+                    // Not if something else was chosen, or none, while the film was loading.
+                    let wanted = snapshot.lock().is_ok_and(|s| s.sub_wanted.as_ref() == Some(&sub.url));
+                    if wanted {
+                        show_subtitle_file(&api, mpv, sub, &snapshot, &mut loading_subs);
+                    }
+                }
+            }
+            MPV_EVENT_COMMAND_REPLY => {
+                let place = usize::try_from(ev.reply_userdata).ok();
+                let loaded = place.and_then(|p| loading_subs.get_mut(p)).and_then(Option::take);
+                if let Some(sub) = loaded {
+                    refresh_tracks(&api, mpv, &snapshot);
+                    let wanted = snapshot.lock().is_ok_and(|s| s.sub_wanted.as_ref() == Some(&sub.url));
+                    if wanted
+                        && !(ev.error >= 0 && show_loaded_subtitle(&api, mpv, &sub.url, &snapshot))
+                        && let Ok(mut s) = snapshot.lock()
+                    {
+                        s.sub_wanted = None;
+                        s.notice = Some(tr("The subtitles didn't load").to_string());
+                    }
+                }
             }
             MPV_EVENT_END_FILE => {
                 if !ev.data.is_null() {
                     let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
                     let failed = renderer_failed.load(Ordering::Acquire);
                     if let Ok(mut s) = snapshot.lock() {
-                        apply_end_file(&mut s, end.reason, || api.err_msg(end.error), failed);
+                        let broke_off = match end.reason {
+                            MPV_END_FILE_REASON_EOF => watch.ended_early(&s),
+                            MPV_END_FILE_REASON_ERROR => watch.is_on(),
+                            _ => false,
+                        };
+                        if broke_off && !failed {
+                            s.buffering = false;
+                            s.broke_off = true;
+                        } else {
+                            apply_end_file(&mut s, end.reason, || api.err_msg(end.error), failed);
+                        }
                     }
                 }
             }
@@ -2710,7 +2834,8 @@ fn run_mpv_session(
                     1 if prop.format == MPV_FORMAT_DOUBLE => {
                         let val = unsafe { *(prop.data as *const c_double) };
                         if val.is_finite()
-                            && let Ok(mut s) = snapshot.lock() {
+                            && let Ok(mut s) = snapshot.lock()
+                            && watch.is_there(val, &s) {
                                 s.position_secs = val.max(0.0);
                                 s.confirmed_position_secs = s.position_secs;
                             }
@@ -2719,7 +2844,7 @@ fn run_mpv_session(
                         let val = unsafe { *(prop.data as *const c_double) };
                         if val.is_finite()
                             && let Ok(mut s) = snapshot.lock() {
-                                s.duration_secs = val.max(0.0);
+                                s.duration_secs = watch.length(val.max(0.0));
                             }
                     }
                     3 if prop.format == MPV_FORMAT_FLAG => {
@@ -2795,6 +2920,9 @@ fn run_mpv_session(
                     }
                     12 if prop.format == MPV_FORMAT_DOUBLE => {
                         let val = unsafe { *(prop.data as *const c_double) };
+                        if val.is_finite() {
+                            watch.loaded_secs = val;
+                        }
                         if val.is_finite()
                             && let Ok(mut s) = snapshot.lock() {
                                 s.cache_end_secs = val.max(s.position_secs);
@@ -2809,7 +2937,11 @@ fn run_mpv_session(
                         if val
                             && let Ok(mut s) = snapshot.lock()
                                 && s.file_loaded {
-                                    s.eof_reached = true;
+                                    if watch.ended_early(&s) {
+                                        s.broke_off = true;
+                                    } else {
+                                        s.eof_reached = true;
+                                    }
                                 }
                     }
                     14 if prop.format == MPV_FORMAT_DOUBLE => {
@@ -3666,10 +3798,10 @@ mod gl_backend {
 fn settle_audio_file(
     req: &mut InbuiltPlaybackRequest,
     snapshot: &Mutex<PlayerSnapshot>,
+    closed: &mut oneshot::Receiver<()>,
 ) -> Option<AddedAudio> {
     let AudioFile { url, title, lang, ask, otherwise, .. } = req.audio_file.take()?;
-    let streamed = futures::executor::block_on(crate::tokio_rt::try_run_tokio(ask));
-    if streamed.unwrap_or(false) {
+    if unless_closed(closed, ask)?.unwrap_or(false) {
         return Some(AddedAudio { url, title, lang, otherwise: otherwise.audio_id });
     }
     log::info!("The server doesn't stream the sound file {title:?} to this account");
@@ -3678,9 +3810,68 @@ fn settle_audio_file(
         s.aid = req.audio_id.clone().unwrap_or_else(|| "auto".into());
         s.sid = req.subtitle_id.clone().unwrap_or_else(|| "no".into());
         s.sub_visible = !req.subtitle_hidden;
-        s.notice = Some(audio_file_refused());
+        // Why the file plays, if it wasn't to, is just as new to the viewer.
+        s.notice = Some(match s.notice.take() {
+            Some(first) => format!("{first}. {}", audio_file_refused()),
+            None => audio_file_refused(),
+        });
     }
     None
+}
+
+/// Shows the subtitle file at `url` if mpv has it.
+fn show_loaded_subtitle(
+    api: &LibMpvApi,
+    mpv: *mut MpvHandle,
+    url: &str,
+    snapshot: &Arc<Mutex<PlayerSnapshot>>,
+) -> bool {
+    let is_it = |t: &&PlayerTrack| t.track_type == "sub" && t.external_file.as_deref() == Some(url);
+    let loaded = snapshot.lock().ok().and_then(|s| s.tracks.iter().find(is_it).map(|t| t.id));
+    let Some(id) = loaded else {
+        return false;
+    };
+    for (name, value) in [("sid", id.to_string()), ("sub-visibility", "yes".into())] {
+        if let (Ok(name), Ok(value)) = (CString::new(name), CString::new(value)) {
+            unsafe { (api.set_property_string)(mpv, name.as_ptr(), value.as_ptr()) };
+        }
+    }
+    if let Ok(mut s) = snapshot.lock() {
+        s.sub_wanted = None;
+    }
+    refresh_tracks(api, mpv, snapshot);
+    true
+}
+
+/// Shows a subtitle file, loading it first if mpv doesn't have it. mpv says when it is in, and
+/// `loading` keeps which one its answer is about.
+fn show_subtitle_file(
+    api: &LibMpvApi,
+    mpv: *mut MpvHandle,
+    sub: ExternalSubtitle,
+    snapshot: &Arc<Mutex<PlayerSnapshot>>,
+    loading: &mut Vec<Option<ExternalSubtitle>>,
+) {
+    if show_loaded_subtitle(api, mpv, &sub.url, snapshot)
+        || loading.iter().flatten().any(|l| l.url == sub.url)
+    {
+        return;
+    }
+    let lang = sub.lang.as_deref().unwrap_or("");
+    // Not selected yet: something else may be wanted by the time it is here.
+    let parts = ["sub-add", sub.url.as_str(), "auto", sub.title.as_str(), lang];
+    let cstrs = parts.iter().map(|p| CString::new(*p)).collect::<Result<Vec<_>, _>>();
+    let asked = cstrs.is_ok_and(|cstrs| {
+        let mut args: Vec<*const c_char> = cstrs.iter().map(|c| c.as_ptr()).collect();
+        args.push(ptr::null());
+        unsafe { (api.command_async)(mpv, loading.len() as u64, args.as_ptr()) >= 0 }
+    });
+    if asked {
+        loading.push(Some(sub));
+    } else if let Ok(mut s) = snapshot.lock() {
+        s.sub_wanted = None;
+        s.notice = Some(tr("The subtitles didn't load").to_string());
+    }
 }
 
 /// Adds the sound file the server streams as a track of its own, and plays it. It comes like the
@@ -3949,9 +4140,14 @@ mod tests {
             audio_file: None,
             play_session_id: None,
             track_map: TrackMap::default(),
+            starts_with: (None, None),
+            limited: None,
             audio_only: false,
             initial_volume: None,
             initial_muted: true,
+            initial_paused: false,
+            initial_speed: None,
+            initial_duration: 0.0,
             // These tests are about the software renderer; the GL tests ask for the GPU.
             gpu_renderer: false,
         }
@@ -4202,14 +4398,15 @@ mod tests {
 
         req.audio_file = Some(sound_file(url, true, otherwise.clone()));
         let snapshot = Mutex::new(PlayerSnapshot::default());
-        let added = settle_audio_file(&mut req, &snapshot).expect("the server streams it");
+        let (_open, mut closed) = oneshot::channel();
+        let added = settle_audio_file(&mut req, &snapshot, &mut closed).expect("the server streams it");
         assert_eq!((added.url.as_str(), added.otherwise.as_deref()), (url, Some("2")));
         assert_eq!(req.audio_id.as_deref(), Some("no"), "until it is added");
         assert!(req.external_subtitles[0].select);
         assert!(snapshot.lock().unwrap().notice.is_none());
 
         req.audio_file = Some(sound_file(url, false, otherwise));
-        assert!(settle_audio_file(&mut req, &snapshot).is_none());
+        assert!(settle_audio_file(&mut req, &snapshot, &mut closed).is_none());
         assert_eq!(
             (req.audio_id.as_deref(), req.subtitle_id.as_deref(), req.subtitle_hidden),
             (Some("2"), Some("1"), true)

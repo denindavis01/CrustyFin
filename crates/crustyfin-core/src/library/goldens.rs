@@ -189,6 +189,7 @@ fn snapshot(server: &str) -> MemberSnapshot {
         loaded_url: format!("http://{server}.example.test"),
         auth_unauthorized: false,
         is_admin: Some(server == "a"),
+        can_convert: None,
         views_err: None,
         views,
         continue_watching: (0..12)

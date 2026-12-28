@@ -502,6 +502,10 @@ fn sources_of(item: &MediaItem) -> Vec<MediaSourceItem> {
             if src.origin_item_title.is_none() && !item.title.trim().is_empty() {
                 src.origin_item_title = Some(item.title.clone());
             }
+            // Another copy's length says nothing about this one.
+            if src.total_duration_seconds.is_none() {
+                src.total_duration_seconds = item.total_duration_seconds;
+            }
         }
         return out;
     }
@@ -520,6 +524,7 @@ fn sources_of(item: &MediaItem) -> Vec<MediaSourceItem> {
         container: None,
         size: None,
         bitrate: None,
+        total_duration_seconds: item.total_duration_seconds,
         video_type: None,
         media_streams: item.media_streams.clone().unwrap_or_default(),
         origin_server_id: item.origin_server_id.clone(),
@@ -1868,6 +1873,18 @@ mod tests {
         let best = merge_group_with(vec![m], MergeBase::First, true);
         let ids: Vec<&str> = best.media_sources.iter().flatten().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["x-uhd"]);
+    }
+
+    #[test]
+    fn each_servers_version_keeps_its_own_length() {
+        let ids = serde_json::json!({"Tmdb": "603"});
+        let mut long = movie("nas", "a", "The Matrix", 1999, ids.clone(), 1080);
+        long.total_duration_seconds = Some(9000);
+        let mut cut = movie("cloud", "b", "The Matrix", 1999, ids, 1080);
+        cut.total_duration_seconds = Some(7200);
+        let card = merge_group_with(vec![long, cut], MergeBase::First, false);
+        let lengths: Vec<_> = card.media_sources.iter().flatten().map(|s| s.runtime_secs(&card)).collect();
+        assert_eq!(lengths, [9000.0, 7200.0]);
     }
 
     #[test]

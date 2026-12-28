@@ -965,6 +965,10 @@ pub fn normalize_jellyfin_item(item: &Value, server_url: &str) -> MediaItem {
                 container: src_container,
                 size: src_size,
                 bitrate: src_bitrate,
+                total_duration_seconds: src["RunTimeTicks"]
+                    .as_i64()
+                    .map(|ticks| ticks / 10_000_000)
+                    .filter(|secs| *secs > 0),
                 video_type: src_video_type,
                 media_streams: src_streams,
                 origin_server_id: None,
@@ -1206,6 +1210,19 @@ mod tests {
         .unwrap();
         assert_eq!(hls.url, "http://h:8096/videos/c1/master.m3u8?x=1");
         assert!(live_stream_from_playback_info("http://h", "c1", &serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn a_version_has_its_own_length() {
+        let item = normalize_jellyfin_item(
+            &serde_json::json!({
+                "Id": "m1", "Name": "Film", "Type": "Movie", "RunTimeTicks": 90_000_000_000_i64,
+                "MediaSources": [{ "Id": "m1" }, { "Id": "cut", "RunTimeTicks": 72_000_000_000_i64 }]
+            }),
+            "http://h",
+        );
+        let lengths: Vec<_> = item.media_sources.iter().flatten().map(|s| s.runtime_secs(&item)).collect();
+        assert_eq!(lengths, [9000.0, 7200.0]);
     }
 
     #[test]

@@ -14,6 +14,8 @@ pub struct TrackMap {
     /// and a sound file the server streams. A file that doesn't load gets no number from mpv, so
     /// their order says nothing.
     pub files: Vec<(String, i32)>,
+    /// The subtitles the server draws into the picture. mpv has no track for them.
+    pub drawn: Option<i32>,
 }
 
 /// What mpv plays when it starts, by its own ids.
@@ -31,10 +33,7 @@ pub struct StartTracks {
 impl TrackMap {
     /// mpv's ids for the tracks of `choice`. A track the map doesn't know is mpv's first.
     pub fn start_tracks(&self, choice: &TrackChoice) -> StartTracks {
-        let file = |index: i32| {
-            let mut files = self.files.iter();
-            files.find(|(_, i)| *i == index).map(|(url, _)| url.clone())
-        };
+        let file = |index: i32| self.file(index).map(str::to_owned);
         let inside = |list: &[i32], index: i32| {
             let place = list.iter().position(|&i| i == index);
             place.map(|p| (p + 1).to_string())
@@ -64,10 +63,20 @@ impl TrackMap {
         }
     }
 
-    fn server_index(&self, track: &PlayerTrack) -> Option<i32> {
+    /// Where the file with the server's track `index` is loaded from, if it is one.
+    pub fn file(&self, index: i32) -> Option<&str> {
+        let mut files = self.files.iter();
+        files.find(|(_, i)| *i == index).map(|(url, _)| url.as_str())
+    }
+
+    pub fn file_index(&self, url: &str) -> Option<i32> {
+        let mut files = self.files.iter();
+        files.find(|(u, _)| u == url).map(|(_, index)| *index)
+    }
+
+    pub fn server_index(&self, track: &PlayerTrack) -> Option<i32> {
         if let Some(file) = &track.external_file {
-            let mut files = self.files.iter();
-            return files.find(|(url, _)| url == file).map(|(_, index)| *index);
+            return self.file_index(file);
         }
         let inside = match track.track_type.as_str() {
             "audio" => &self.audio,
@@ -87,7 +96,7 @@ impl TrackMap {
         };
         let subtitle = match selected("sub").filter(|_| snap.sub_visible) {
             Some(track) => self.server_index(track),
-            None => Some(-1),
+            None => Some(self.drawn.unwrap_or(-1)),
         };
         (selected("audio").and_then(|t| self.server_index(t)), subtitle)
     }
@@ -121,6 +130,7 @@ mod tests {
             audio: vec![3, 4],
             subtitles: vec![5, 6],
             files: vec![("http://s/0.srt".into(), 0), ("http://s/1.srt".into(), 1)],
+            drawn: None,
         }
     }
 
@@ -194,6 +204,7 @@ mod tests {
             audio: vec![2],
             subtitles: vec![],
             files: vec![("http://s/Audio/f/master.m3u8".into(), 0)],
+            drawn: None,
         };
         let start = map.start_tracks(&choice(Some(0), None, None));
         assert_eq!(start.audio_id.as_deref(), Some("no"), "not the English sound meanwhile");

@@ -216,7 +216,7 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
 
     override suspend fun playbackSettings(): PlaybackSettings {
         val one = Choice(listOf("One", "Two"), 0u)
-        return PlaybackSettings(one, one, one, skipIntros = false, playNext = true, one, one, one)
+        return PlaybackSettings(one, emptyList(), one, one, one, skipIntros = false, playNext = true, one, one, one)
     }
 
     override suspend fun remoteSetting() = RemoteSetting(on = true, blocked = emptyList())

@@ -280,6 +280,7 @@ async fn going_on_with_another_stream_changes_all_it_reports() {
         play_method: PlayMethod::DirectPlay,
         audio_stream_index: Some(2),
         subtitle_stream_index: Some(4),
+        streams_sound: false,
     });
     r.report_progress(10.0, false, "timeupdate");
     r.tracks_changed(Some(3), Some(-1));
@@ -290,6 +291,7 @@ async fn going_on_with_another_stream_changes_all_it_reports() {
         play_method: PlayMethod::Transcode,
         audio_stream_index: Some(3),
         subtitle_stream_index: None,
+        streams_sound: false,
     });
     r.stop_with(21.0, false).unwrap().await;
     assert_eq!(
