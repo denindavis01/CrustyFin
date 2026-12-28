@@ -87,7 +87,7 @@ jobs:
           echo "$out"
           # Without the library the tests return at once and pass; require that they drew.
           echo "$out" | grep "GL renderer: llvmpipe"
-          echo "$out" | grep "test result: ok. 5 passed"
+          echo "$out" | grep "test result: ok. 6 passed"
 
       # Alone, the core is built without the features GPUI switches on in shared crates, as it is
       # for Android.

@@ -1,4 +1,5 @@
 pub mod app_updater;
+pub mod frame_pacer;
 #[cfg(target_os = "linux")]
 pub mod gl_offscreen;
 pub mod gl_policy;

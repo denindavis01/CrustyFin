@@ -14,6 +14,7 @@ After round 7, the two changes Astra and Helium listed as what would make it a 1
 - The tests have other names: `shows_the_picture_the_right_way_up_at_any_size`, `a_failure_once_the_render_context_exists_falls_back_to_software`, `a_failure_while_the_video_plays_holds_it_paused_with_the_reason` and `two_videos_can_use_the_gpu_renderer_at_once`. A fifth, `the_next_video_starts_while_the_last_one_closes`, starts a video while the last one closes.
 - `gl_renderer_tone_maps_pq` was cut, as this plan allows.
 - The render thread's `GlInfo` carries the renderer's name and whether the context is robust. The control thread already knows the node and the fence stub.
+- GL frames are paced (`src/backend/frame_pacer.rs`). mpv hands a frame over up to 50 ms early, and the first version showed it as soon as it was read back. On the reporter's UHD 630 that takes 25 ms on average and 35 ms at most, so frames reached the window unevenly and hitched, at 60 and at 75 Hz. A thread now keeps each frame until 10 ms before mpv's `NEXT_FRAME_INFO.target_time`; the 10 ms cover the window's own delay. `render.h` calls that time microseconds, but every mpv from 0.37 on gives nanoseconds, so both are read.
 - Both render loops redraw once after a pass of 150 ms or more: mpv gives up waiting for a frame after 200 ms and doesn't flag it, so the last frame before a pause or the end could stay undrawn.
 - The tests upscale with `spline64`, not `spline36`. Before 0.42, mpv left two floats in each row of a 6-tap scaler's weight table unset (`reinit_scaler` in `video/out/gpu/video.c`; filled since mpv's commit `72d43dc`, in 0.42.0). On llvmpipe with Ubuntu 24.04's mpv 0.37, what those floats held blackened about half the CI runs, whole frames or thin lines. With new memory zero-filled (glibc's `MALLOC_PERTURB_=255`), every run passed, and so did every run with `spline16`, whose table has no gaps. GPUs evidently ignore the gaps: mpv's own default upscaler, `lanczos`, has them too. Users keep `spline36`.
 
@@ -258,7 +259,7 @@ Steps 2–5 run only when our context is current. On a lost context, GL calls in
   It's synchronous. PBOs come only if the numbers call for them.
 - **Reset check:** with robustness, `glGetGraphicsResetStatus` after each frame.
 - **Timing:** while the stats overlay is open, a `glFinish()` between render and read-back separates GPU render time from read-back time. Otherwise, only the combined time per frame is recorded. Without the split, the read-back time would include shader time.
-- **A/V timing is unchanged from `sw` and `d3d11`:** no `video-timing-offset=0`.
+- **A/V timing** (this list describes the first version; GL frames are now paced, see "Where the code differs from this plan"): unchanged from `sw` and `d3d11`, no `video-timing-offset=0`.
   - `draw_frame` fires the update callback as soon as a frame is queued (`vo_libmpv.c:500`), up to `video-timing-offset` (0.05 s) before its target time, and only then waits (`vo.c:1010-1017`).
   - That head start absorbs CrustyFin's extra hop: read-back, UI wake, GPUI's next frame and the compositor. Setting the offset to 0 would turn the whole delay into video lag.
   - Proper timing from `NEXT_FRAME_INFO.target_time`, for all three paths, is a follow-up.
@@ -388,7 +389,8 @@ Changing `hwdec` reinitialises the decoder and seeks exactly (`command.c:7861-78
   - `CRUSTYFIN_GPU_RENDERER=0|off|no|false` turns the renderer off. Only under rule 4 of the fence-leak decision does `1|on|yes|true` turn it on for API 2.5.
   - `CRUSTYFIN_GL_SCALERS=light|mpv` is described above.
   - `CRUSTYFIN_GL_FENCE_STUB=0` exists only in the test build.
-  - `CRUSTYFIN_PLAYER_STATS=1` writes the stats panel's numbers to the terminal every 5 s, with the time between frames as mpv gives them and as the window takes them. The line holds no title, path or address.
+  - `CRUSTYFIN_GL_PACING=0` shows frames as soon as they are drawn, to compare with the pacing.
+  - `CRUSTYFIN_PLAYER_STATS=1` writes the stats panel's numbers to the terminal every 5 s, with the time between frames as they are drawn, as they are shown and as the window takes them. The line holds no title, path or address.
   - All of them are parsed in pure functions.
 
 ### What the session reports
@@ -513,7 +515,7 @@ The Windows build and tests run locally; the Linux code is built and tested only
 - A render-quality setting and automatic restart.
 - PBOs, until the numbers ask for them.
 - HDR output.
-- A/V timing from `NEXT_FRAME_INFO` for all paths: a follow-up.
+- A/V timing from `NEXT_FRAME_INFO` for `sw` and `d3d11`: a follow-up. The GL path has it.
 - The hybrid default: a question for the user.
 - A three-way renderer setting, needed only if rule 4 of the fence-leak decision applies.
 

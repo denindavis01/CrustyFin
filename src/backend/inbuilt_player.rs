@@ -41,6 +41,8 @@ const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
 const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 const MPV_RENDER_PARAM_OPENGL_FBO: c_int = 3;
 const MPV_RENDER_PARAM_FLIP_Y: c_int = 4;
+#[cfg(target_os = "linux")]
+const MPV_RENDER_PARAM_NEXT_FRAME_INFO: c_int = 11;
 const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
 const MPV_RENDER_PARAM_DRM_DISPLAY_V2: c_int = 16;
 const MPV_RENDER_PARAM_SW_SIZE: c_int = 17;
@@ -119,6 +121,14 @@ struct MpvEventProperty {
     data: *mut c_void,
 }
 
+/// `mpv_render_frame_info`.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct MpvRenderFrameInfo {
+    flags: u64,
+    target_time: i64,
+}
+
 #[repr(C)]
 struct MpvEventLogMessage {
     prefix: *const c_char,
@@ -167,6 +177,11 @@ type FnMpvRenderContextCreate = unsafe extern "C" fn(
 type FnMpvRenderContextSetUpdateCallback =
     unsafe extern "C" fn(*mut MpvRenderContext, MpvRenderUpdateFn, *mut c_void);
 type FnMpvRenderContextUpdate = unsafe extern "C" fn(*mut MpvRenderContext) -> u64;
+#[cfg(target_os = "linux")]
+type FnMpvRenderContextGetInfo =
+    unsafe extern "C" fn(*mut MpvRenderContext, MpvRenderParam) -> c_int;
+#[cfg(target_os = "linux")]
+type FnMpvGetTimeUs = unsafe extern "C" fn(*mut MpvHandle) -> i64;
 type FnMpvRenderContextRender =
     unsafe extern "C" fn(*mut MpvRenderContext, *mut MpvRenderParam) -> c_int;
 type FnMpvRenderContextFree = unsafe extern "C" fn(*mut MpvRenderContext);
@@ -192,6 +207,10 @@ struct LibMpvApi {
     render_context_create: FnMpvRenderContextCreate,
     render_context_set_update_callback: FnMpvRenderContextSetUpdateCallback,
     render_context_update: FnMpvRenderContextUpdate,
+    #[cfg(target_os = "linux")]
+    render_context_get_info: FnMpvRenderContextGetInfo,
+    #[cfg(target_os = "linux")]
+    get_time_us: FnMpvGetTimeUs,
     render_context_render: FnMpvRenderContextRender,
     render_context_free: FnMpvRenderContextFree,
 }
@@ -306,6 +325,13 @@ impl LibMpvApi {
                     b"mpv_render_context_update\0",
                     FnMpvRenderContextUpdate
                 ),
+                #[cfg(target_os = "linux")]
+                render_context_get_info: sym!(
+                    b"mpv_render_context_get_info\0",
+                    FnMpvRenderContextGetInfo
+                ),
+                #[cfg(target_os = "linux")]
+                get_time_us: sym!(b"mpv_get_time_us\0", FnMpvGetTimeUs),
                 render_context_render: sym!(
                     b"mpv_render_context_render\0",
                     FnMpvRenderContextRender
@@ -491,16 +517,21 @@ struct RenderCounters {
     frame_us_max: AtomicU64,
     render_us_avg: AtomicU64,
     readback_us_avg: AtomicU64,
+    /// Frames the GL renderer finished before their time, and after it.
+    held: AtomicU64,
+    late: AtomicU64,
     /// Set for a session started with `CRUSTYFIN_PLAYER_STATS=1`.
     log: Option<StatsLog>,
 }
 
 /// What `CRUSTYFIN_PLAYER_STATS=1` writes to the terminal beside the overlay's numbers: how evenly
-/// frames come from mpv, and how evenly the window takes them.
+/// frames are drawn, how evenly they are shown, and how evenly the window takes them.
 #[derive(Default)]
 struct StatsLog {
     /// Microseconds, since the last line.
     frame_us_max: AtomicU64,
+    /// Finished by the GL renderer, before they wait for their time.
+    drawn: Mutex<FrameGaps>,
     published: Mutex<FrameGaps>,
     taken: Mutex<FrameGaps>,
 }
@@ -515,14 +546,14 @@ impl StatsLog {
     }
 
     /// The numbers since the last call, which start afresh. Holds no title, path or address.
-    fn line(&self, s: &PlayerSnapshot) -> String {
+    fn line(&self, s: &PlayerSnapshot, held: u64, late: u64) -> String {
         let or_dash = |v: Option<String>| v.unwrap_or_else(|| "-".into());
         let ms = |v: Option<f64>| or_dash(v.map(|v| format!("{v:.1}")));
         let count = |v: Option<i64>| or_dash(v.map(|v| v.to_string()));
         let gaps = |g: &Mutex<FrameGaps>| g.lock().map(|mut g| g.take()).unwrap_or_default();
         let (r, st) = (&s.renderer, &s.stats);
         format!(
-            "Player stats: {} | {} | hwdec {} | {} fps | dropped vo {} dec {} | frame ms avg {} max {:.1} | gpu {} read-back {} | rendered {} taken {} replaced {} | gaps from mpv [{}] | gaps at window [{}]",
+            "Player stats: {} | {} | hwdec {} | {} fps | dropped vo {} dec {} | frame ms avg {} max {:.1} | gpu {} read-back {} | rendered {} taken {} replaced {} | held {held} late {late} | gaps drawn [{}] | gaps shown [{}] | gaps at window [{}]",
             or_dash(r.kind.map(|k| format!("{k:?}"))),
             or_dash(r.output_size.map(|(w, h)| format!("{w}x{h}"))),
             st.hwdec_current.as_deref().unwrap_or("-"),
@@ -536,6 +567,7 @@ impl StatsLog {
             r.frames_rendered,
             r.frames_taken,
             r.frames_replaced,
+            gaps(&self.drawn),
             gaps(&self.published),
             gaps(&self.taken),
         )
@@ -2446,7 +2478,11 @@ fn run_mpv_session(
             && Instant::now() >= next_stats_line
         {
             next_stats_line = Instant::now() + StatsLog::EVERY;
-            let line = snapshot.lock().ok().map(|s| (s.file_loaded && !s.paused, log.line(&s)));
+            let line = snapshot.lock().ok().map(|s| {
+                let (held, late) = (&counters.held, &counters.late);
+                let line = log.line(&s, held.load(Ordering::Relaxed), late.load(Ordering::Relaxed));
+                (s.file_loaded && !s.paused, line)
+            });
             if let Some((true, line)) = line {
                 log::info!("{line}");
             }
@@ -2775,6 +2811,7 @@ mod gl_backend {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::backend::frame_pacer::{self, FramePacer};
     use crate::backend::gl_offscreen::{GlErrors, GlOffscreen, GlTarget, TARGET_INTERNAL_FORMAT};
     use crate::backend::gl_policy::{FrameResult, GlScalers, RenderFailures};
 
@@ -3367,6 +3404,41 @@ mod gl_backend {
         }
     }
 
+    /// When mpv's next frame should go to the window. None for a redraw, which has no time of its own.
+    fn next_frame_due(session: &GlSession, mpv: *mut MpvHandle) -> Option<Instant> {
+        let mut info = MpvRenderFrameInfo { flags: 0, target_time: 0 };
+        let param = MpvRenderParam {
+            param_type: MPV_RENDER_PARAM_NEXT_FRAME_INFO,
+            data: (&mut info as *mut MpvRenderFrameInfo) as *mut c_void,
+        };
+        if unsafe { (session.api.render_context_get_info)(session.render_ctx, param) } < 0 {
+            return None;
+        }
+        let now = Instant::now();
+        // Only reads the clock: safe on the render thread, where calls that wait for the core
+        // aren't.
+        let now_us = unsafe { (session.api.get_time_us)(mpv) };
+        let us = frame_pacer::until_target_us(info.target_time, now_us)?;
+        let by = Duration::from_micros(us.unsigned_abs());
+        let target = if us >= 0 { now.checked_add(by) } else { now.checked_sub(by) };
+        target?.checked_sub(frame_pacer::SHOW_LEAD)
+    }
+
+    /// Shows frames at their time. `CRUSTYFIN_GL_PACING=0` shows them as soon as they are drawn,
+    /// to compare the two.
+    fn start_pacer(shared: &SessionShared) -> Option<FramePacer<RawVideoFrame>> {
+        if gl_policy::env_says_off(env("CRUSTYFIN_GL_PACING").as_deref()) {
+            log::info!("CRUSTYFIN_GL_PACING turns frame pacing off");
+            return None;
+        }
+        let to = shared.clone();
+        FramePacer::new(move |frame| {
+            publish_frame(frame, &to.latest_frame, &to.frame_seq, &to.counters)
+        })
+        .inspect_err(|e| log::warn!("Couldn't start frame pacing: {e}"))
+        .ok()
+    }
+
     fn render_loop(session: &mut GlSession, args: &GlThreadArgs) {
         let shared = &args.shared;
         let mut failures = RenderFailures::default();
@@ -3374,6 +3446,7 @@ mod gl_backend {
         let mut last_size: (u32, u32) = (0, 0);
         let mut rendered_any = false;
         let mut catch_up = false;
+        let pacer = start_pacer(shared);
         #[cfg(test)]
         let mut shown: u64 = 0;
         loop {
@@ -3408,6 +3481,8 @@ mod gl_backend {
             }
 
             let overlay_open = shared.stats_enabled.load(Ordering::Relaxed);
+            // Before the render, which takes the frame.
+            let due = if needs_frame { next_frame_due(session, args.mpv.0) } else { None };
             let started = Instant::now();
             #[allow(unused_mut)]
             let mut result = render_frame(session, w, h, overlay_open);
@@ -3429,7 +3504,21 @@ mod gl_backend {
                     rendered_any = true;
                     shared.counters.rendered.fetch_add(1, Ordering::Relaxed);
                     times.record(started.elapsed(), split, overlay_open, &shared.counters);
-                    publish_frame(frame, &shared.latest_frame, &shared.frame_seq, &shared.counters);
+                    if let Some(log) = &shared.counters.log
+                        && let Ok(mut gaps) = log.drawn.lock()
+                    {
+                        gaps.frame(Instant::now());
+                    }
+                    if let Some(pacer) = &pacer {
+                        if let Some(due) = due {
+                            let early = due > Instant::now();
+                            let count = if early { &shared.counters.held } else { &shared.counters.late };
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        pacer.push(frame, due);
+                    } else {
+                        publish_frame(frame, &shared.latest_frame, &shared.frame_seq, &shared.counters);
+                    }
                     catch_up = woke.elapsed() >= MPV_MAY_GIVE_UP_AFTER;
                 }
                 Err(result) => {
@@ -3674,12 +3763,12 @@ mod tests {
         log.frame_us_max.store(12_340, Ordering::Relaxed);
         let mut snap = PlayerSnapshot { title: "Secret title".into(), ..Default::default() };
         snap.renderer.kind = Some(RendererKind::OpenGl);
-        let line = log.line(&snap);
+        let line = log.line(&snap, 7, 2);
         assert!(line.contains("OpenGl | -") && line.contains("max 12.3"), "{line}");
-        assert!(line.contains("gaps from mpv []"), "{line}");
+        assert!(line.contains("held 7 late 2 | gaps drawn [] | gaps shown []"), "{line}");
         assert!(line.contains("gaps at window [35ms x2, 50ms x2, 65ms x1]"), "{line}");
         assert!(!line.contains("Secret"), "{line}");
-        let next = log.line(&snap);
+        let next = log.line(&snap, 7, 2);
         assert!(next.contains("max 0.0") && next.contains("gaps at window []"), "{next}");
     }
 
@@ -4683,6 +4772,28 @@ mod tests {
             let snap = player.snapshot();
             assert_eq!(snap.renderer.kind, Some(RendererKind::OpenGl));
             eprintln!("GL renderer: {}", snap.renderer.gl_renderer.unwrap_or_default());
+            player.shutdown();
+        }
+
+        /// The time each frame is due comes from mpv in a unit its header gets wrong, so this
+        /// checks it with a real one: this small, nearly every frame is drawn before its time.
+        #[tokio::test]
+        async fn frames_wait_for_the_time_mpv_gives_them() {
+            let Some(lib) = std::env::var_os("CRUSTYFIN_TEST_LIBMPV") else { return };
+            let _hooks = software_device();
+            let url = serve(quarters_video(75)).await;
+            let player = start(&url, &lib);
+            player.set_target_size(320, 180);
+            let counters = player.counters.clone();
+            let count = |c: &AtomicU64| c.load(Ordering::Relaxed);
+            let began = Instant::now();
+            while count(&counters.held) + count(&counters.late) < 50 {
+                assert!(began.elapsed() < Duration::from_secs(30), "{:?}", player.snapshot());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (held, late) = (count(&counters.held), count(&counters.late));
+            eprintln!("GL pacing: {held} frames held, {late} late");
+            assert!(held > late * 2, "{held} frames held, {late} late");
             player.shutdown();
         }
 
