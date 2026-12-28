@@ -2997,6 +2997,7 @@ mod gl_backend {
         renderer: String,
         /// A GPU reset is reported as a lost context.
         robust: bool,
+        priority: &'static str,
     }
 
     fn env(name: &str) -> Option<String> {
@@ -3104,9 +3105,10 @@ mod gl_backend {
                     unsafe { (api.request_log_messages)(mpv, level.as_ptr()) };
                 }
                 log::info!(
-                    "Video renderer: OpenGL on {node_name} ({}{})",
+                    "Video renderer: OpenGL on {node_name} ({}{}, GPU priority {})",
                     info.renderer,
-                    if info.robust { ", robust context" } else { "" }
+                    if info.robust { ", robust context" } else { "" },
+                    info.priority
                 );
                 if fence_stub {
                     log::info!("mpv 0.40/0.41 fence workaround on");
@@ -3296,9 +3298,12 @@ mod gl_backend {
             #[cfg(test)]
             TargetSpec::Software => (GlTarget::SoftwareForTests, -1),
         };
-        let gl = GlOffscreen::create(&target, args.fence_stub)?;
+        // The window and the desktop share the GPU, and must not wait for a whole video frame.
+        let low_priority = !gl_policy::env_says_off(env("CRUSTYFIN_GL_PRIORITY").as_deref());
+        let gl = GlOffscreen::create(&target, args.fence_stub, low_priority)?;
         let renderer = gl.renderer().to_string();
         let robust = gl.robust();
+        let priority = gl.priority();
         let mut session = GlSession {
             api: args.api.clone(),
             gl: ManuallyDrop::new(gl),
@@ -3371,7 +3376,7 @@ mod gl_backend {
         };
         session.callback = callback;
         test_render(&mut session)?;
-        Ok((session, GlInfo { renderer, robust }))
+        Ok((session, GlInfo { renderer, robust, priority }))
     }
 
     /// One frame into a 64 × 64 target cleared to magenta. With no file loaded mpv draws its

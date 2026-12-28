@@ -166,6 +166,7 @@ Otherwise: `sw`, exactly as today.
   - `eglBindAPI(EGL_OPENGL_API)` on this thread.
   - `EGL_KHR_no_config_context` if available, otherwise a config with `EGL_RENDERABLE_TYPE = EGL_OPENGL_BIT` and `EGL_SURFACE_TYPE = 0`.
   - `EGL_KHR_surfaceless_context` is required.
+  - **Low priority,** with `EGL_IMG_context_priority`: `EGL_CONTEXT_PRIORITY_LEVEL_IMG = EGL_CONTEXT_PRIORITY_LOW_IMG`, so that the window and the desktop draw first. On the reporter's UHD 630 the window got only about 231 of 300 refreshes in 5 s while mpv's 17 ms jobs ran (2026-12-28). The driver may ignore it, so the log names the priority the context really has. If creation fails with it, retry without.
   - Desktop GL core 3.3 first, then any desktop GL.
   - **Robustness, for desktop GL:** on EGL 1.5, `EGL_CONTEXT_OPENGL_ROBUST_ACCESS = TRUE` with `EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY = EGL_LOSE_CONTEXT_ON_RESET`. On EGL 1.4 with `EGL_KHR_create_context`, the `_KHR` flag bit and attribute. (The `EXT_create_context_robustness` strategy attribute formally covers GLES only.) If creation fails with them, retry without.
     - With robustness, a GPU reset reports `GL_CONTEXT_LOST` and `glGetGraphicsResetStatus` (core 4.5, or the `ARB`/`KHR` form) turns non-zero. Without it, a reset during playback is reported only through the counted failures. The context is made current once, so `eglMakeCurrent` can't detect a reset during playback.
@@ -391,6 +392,7 @@ Changing `hwdec` reinitialises the decoder and seeks exactly (`command.c:7861-78
   - `CRUSTYFIN_GPU_RENDERER=0|off|no|false` turns the renderer off. Only under rule 4 of the fence-leak decision does `1|on|yes|true` turn it on for API 2.5.
   - `CRUSTYFIN_GL_SCALERS=light|mpv` is described above.
   - `CRUSTYFIN_GL_FENCE_STUB=0` exists only in the test build.
+  - `CRUSTYFIN_GL_PRIORITY=0` leaves the context at the driver's normal priority, to compare with the low one.
   - `CRUSTYFIN_GL_PACING=0` shows frames as soon as they are drawn, to compare with the pacing.
   - `CRUSTYFIN_PLAYER_STATS=1` writes the stats panel's numbers to the terminal every 5 s, with the time between frames as they are drawn, as they are shown and as the window takes them. The line holds no title, path or address. It also says what the window does, to the nearest 5 ms:
     - `window refreshes`: the time between one chance to draw and the next.

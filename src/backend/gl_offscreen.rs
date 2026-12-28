@@ -49,6 +49,11 @@ const EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY: EglInt = 0x31BD;
 /// EGL 1.5.
 const EGL_CONTEXT_OPENGL_ROBUST_ACCESS: EglInt = 0x31B2;
 const EGL_LOSE_CONTEXT_ON_RESET: EglInt = 0x31BF;
+/// `EGL_IMG_context_priority`.
+const EGL_CONTEXT_PRIORITY_LEVEL_IMG: EglInt = 0x3100;
+const EGL_CONTEXT_PRIORITY_HIGH_IMG: EglInt = 0x3101;
+const EGL_CONTEXT_PRIORITY_MEDIUM_IMG: EglInt = 0x3102;
+const EGL_CONTEXT_PRIORITY_LOW_IMG: EglInt = 0x3103;
 
 const EGL_NO_DISPLAY: EglDisplay = ptr::null_mut();
 const EGL_NO_CONTEXT: EglContext = ptr::null_mut();
@@ -68,6 +73,7 @@ type FnChooseConfig =
     unsafe extern "C" fn(EglDisplay, *const EglInt, *mut EglConfig, EglInt, *mut EglInt) -> EglBoolean;
 type FnCreateContext =
     unsafe extern "C" fn(EglDisplay, EglConfig, EglContext, *const EglInt) -> EglContext;
+type FnQueryContext = unsafe extern "C" fn(EglDisplay, EglContext, EglInt, *mut EglInt) -> EglBoolean;
 type FnMakeCurrent =
     unsafe extern "C" fn(EglDisplay, EglSurface, EglSurface, EglContext) -> EglBoolean;
 type FnGetCurrentContext = unsafe extern "C" fn() -> EglContext;
@@ -86,6 +92,7 @@ struct Egl {
     bind_api: FnBindApi,
     choose_config: FnChooseConfig,
     create_context: FnCreateContext,
+    query_context: FnQueryContext,
     make_current: FnMakeCurrent,
     get_current_context: FnGetCurrentContext,
     destroy_context: FnDestroyContext,
@@ -140,6 +147,7 @@ impl Egl {
                 bind_api: sym!("eglBindAPI"),
                 choose_config: sym!("eglChooseConfig"),
                 create_context: sym!("eglCreateContext"),
+                query_context: sym!("eglQueryContext"),
                 make_current: sym!("eglMakeCurrent"),
                 get_current_context: sym!("eglGetCurrentContext"),
                 destroy_context: sym!("eglDestroyContext"),
@@ -462,6 +470,7 @@ pub struct GlOffscreen {
     gl: Gl,
     renderer: String,
     robust: bool,
+    priority: &'static str,
     lookup: Box<ProcLookup>,
     fbo: GlUint,
     tex: GlUint,
@@ -470,13 +479,15 @@ pub struct GlOffscreen {
 
 impl GlOffscreen {
     /// Makes a context on `target` and makes it current on this thread, where it stays until
-    /// drop. Refuses software rendering.
-    pub fn create(target: &GlTarget, fence_stub: bool) -> Result<Self> {
+    /// drop. Refuses software rendering. `low_priority`: let the GPU draw other work first, such
+    /// as the window, where the driver can.
+    pub fn create(target: &GlTarget, fence_stub: bool, low_priority: bool) -> Result<Self> {
         let egl = egl()?;
         let display = display_for(egl, target)?;
         let dpy = display.handle as EglDisplay;
         unsafe {
-            let (context, robust) = create_context(egl, dpy, display.version)?;
+            let (context, robust, priority) =
+                create_context(egl, dpy, display.version, low_priority)?;
             if (egl.make_current)(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, context) == EGL_FALSE {
                 let err = (egl.get_error)();
                 (egl.destroy_context)(dpy, context);
@@ -499,6 +510,7 @@ impl GlOffscreen {
                 },
                 renderer: String::new(),
                 robust,
+                priority,
                 lookup: Box::new(ProcLookup {
                     get_proc_address: egl.get_proc_address,
                     fence_stub,
@@ -531,6 +543,11 @@ impl GlOffscreen {
     /// The driver's name for the GPU, such as "Mesa Intel(R) UHD Graphics 630 (CFL GT2)".
     pub fn renderer(&self) -> &str {
         &self.renderer
+    }
+
+    /// The priority the driver gave the context, for the log: it may ignore the one asked for.
+    pub fn priority(&self) -> &'static str {
+        self.priority
     }
 
     /// Whether a GPU reset is reported as a lost context.
@@ -781,14 +798,29 @@ impl Drop for GlOffscreen {
     }
 }
 
+/// The priority a context really has, on a display with `EGL_IMG_context_priority`.
+unsafe fn context_priority(egl: &Egl, dpy: EglDisplay, ctx: EglContext) -> &'static str {
+    let mut level = 0;
+    let ok = unsafe { (egl.query_context)(dpy, ctx, EGL_CONTEXT_PRIORITY_LEVEL_IMG, &mut level) };
+    match level {
+        _ if ok == EGL_FALSE => "unknown",
+        EGL_CONTEXT_PRIORITY_LOW_IMG => "low",
+        EGL_CONTEXT_PRIORITY_MEDIUM_IMG => "medium",
+        EGL_CONTEXT_PRIORITY_HIGH_IMG => "high",
+        _ => "unknown",
+    }
+}
+
 /// A desktop OpenGL context: core 3.3 first, then any version, each robust first. A robust
 /// context reports a GPU reset as a lost context instead of carrying on with broken frames; Mesa
 /// might have recovered from some of those hangs, which this gives up for a clear failure.
+/// Returns whether it is robust, and the priority it got.
 unsafe fn create_context(
     egl: &Egl,
     dpy: EglDisplay,
     version: (EglInt, EglInt),
-) -> Result<(EglContext, bool)> {
+    low_priority: bool,
+) -> Result<(EglContext, bool, &'static str)> {
     unsafe {
         if (egl.bind_api)(EGL_OPENGL_API) == EGL_FALSE {
             bail!("eglBindAPI(OpenGL) failed (0x{:x})", (egl.get_error)());
@@ -838,6 +870,7 @@ unsafe fn create_context(
             None
         };
         let versioned = egl15 || khr_create_context;
+        let has_priority = has_word(&exts, "EGL_IMG_context_priority");
         for core in [true, false] {
             if core && !versioned {
                 continue;
@@ -846,7 +879,7 @@ unsafe fn create_context(
                 if robust && robust_attrs.is_none() {
                     continue;
                 }
-                let mut attrs = Vec::with_capacity(11);
+                let mut attrs = Vec::with_capacity(13);
                 if core {
                     attrs.extend([
                         EGL_CONTEXT_MAJOR_VERSION,
@@ -860,10 +893,24 @@ unsafe fn create_context(
                 if robust && let Some(robust_attrs) = robust_attrs {
                     attrs.extend(robust_attrs);
                 }
-                attrs.push(EGL_NONE);
-                let ctx = (egl.create_context)(dpy, config, EGL_NO_CONTEXT, attrs.as_ptr());
-                if !ctx.is_null() {
-                    return Ok((ctx, robust));
+                for low in [true, false] {
+                    if low && !(low_priority && has_priority) {
+                        continue;
+                    }
+                    let mut attrs = attrs.clone();
+                    if low {
+                        attrs.extend([EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_LOW_IMG]);
+                    }
+                    attrs.push(EGL_NONE);
+                    let ctx = (egl.create_context)(dpy, config, EGL_NO_CONTEXT, attrs.as_ptr());
+                    if !ctx.is_null() {
+                        let priority = if has_priority {
+                            context_priority(egl, dpy, ctx)
+                        } else {
+                            "fixed by the driver"
+                        };
+                        return Ok((ctx, robust, priority));
+                    }
                 }
             }
         }
