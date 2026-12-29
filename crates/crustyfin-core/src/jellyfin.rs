@@ -2209,11 +2209,44 @@ impl JellyfinService {
         collection_type: Option<&str>,
         limit: Option<u32>,
     ) -> Result<Vec<MediaItem>> {
+        self.fetch_library_media_with(server_url, user_id, token, parent_id, collection_type, limit, &[])
+            .await
+    }
+
+    /// The newest titles, by a `recently_added…` kind, of one library or all of them.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_recent_media(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        token: &str,
+        library_id: Option<&str>,
+        kind: &str,
+        limit: u32,
+        unwatched_only: bool,
+    ) -> Result<Vec<MediaItem>> {
+        let only: &[(&str, &str)] = if unwatched_only { &[("IsPlayed", "false")] } else { &[] };
+        self.fetch_library_media_with(server_url, user_id, token, library_id, Some(kind), Some(limit), only)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_library_media_with(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        token: &str,
+        parent_id: Option<&str>,
+        collection_type: Option<&str>,
+        limit: Option<u32>,
+        only: &[(&'static str, &str)],
+    ) -> Result<Vec<MediaItem>> {
         let clean = normalize_server_url(server_url);
         let mut query_params = vec![
             ("Recursive", "true".to_string()),
             ("Fields", Self::RICH_FIELDS.to_string()),
         ];
+        query_params.extend(only.iter().map(|(name, value)| (*name, value.to_string())));
 
         if let Some(pid) = parent_id {
             let stripped = pid.replace('-', "");
@@ -2235,6 +2268,11 @@ impl JellyfinService {
             }
             Some("recently_added_shows") => {
                 query_params.push(("IncludeItemTypes", "Series".to_string()));
+                query_params.push(("SortBy", "DateCreated".to_string()));
+                query_params.push(("SortOrder", "Descending".to_string()));
+            }
+            Some("recently_added_any") => {
+                query_params.push(("IncludeItemTypes", "Movie,Series,Video,MusicVideo".to_string()));
                 query_params.push(("SortBy", "DateCreated".to_string()));
                 query_params.push(("SortOrder", "Descending".to_string()));
             }

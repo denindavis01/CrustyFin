@@ -36,7 +36,7 @@ use crate::backend::{
     },
 };
 use crate::library::{
-    MemberSnapshot, TrackChoice, TrackOverrides, UserChange, collect_sorted_genres_uncached,
+    LibraryRow, MemberSnapshot, RecentChoices, TrackChoice, TrackOverrides, UserChange, collect_sorted_genres_uncached,
     filter_and_sort_catalog_uncached, playback_selection,
 };
 // The UI has always taken these from here.
@@ -310,6 +310,7 @@ pub struct CrustyFinState {
     pub recently_added: Vec<MediaItem>,
     pub recently_added_movies: Vec<MediaItem>,
     pub recently_added_shows: Vec<MediaItem>,
+    pub recent_libraries: Vec<LibraryRow>,
     pub movies_catalog: Vec<MediaItem>,
     pub shows_catalog: Vec<MediaItem>,
     pub youtube_catalog: Vec<MediaItem>,
@@ -525,6 +526,7 @@ impl CrustyFinState {
             recently_added: Vec::new(),
             recently_added_movies: Vec::new(),
             recently_added_shows: Vec::new(),
+            recent_libraries: Vec::new(),
             movies_catalog: Vec::new(),
             shows_catalog: Vec::new(),
             youtube_catalog: Vec::new(),
@@ -856,6 +858,7 @@ impl CrustyFinState {
         self.recently_added.clear();
         self.recently_added_movies.clear();
         self.recently_added_shows.clear();
+        self.recent_libraries.clear();
         self.movies_catalog.clear();
         self.shows_catalog.clear();
         self.youtube_catalog.clear();
@@ -1993,12 +1996,36 @@ impl CrustyFinState {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        let loaded = RecentChoices::of(&self.home_prefs);
         self.home_prefs = self.home_prefs.normalized();
         if let Some(sec) = self.home_prefs.sections.iter_mut().find(|s| s.kind == kind) {
             sec.enabled = enabled;
         }
         self.save_home_prefs();
+        self.load_what_recent_lacks(loaded, cx);
         cx.notify();
+    }
+
+    pub fn set_hide_watched_recent(&mut self, hide: bool, cx: &mut Context<Self>) {
+        let loaded = RecentChoices::of(&self.home_prefs);
+        self.home_prefs.hide_watched_recent = hide;
+        self.save_home_prefs();
+        self.load_what_recent_lacks(loaded, cx);
+        cx.notify();
+    }
+
+    /// Give a library its row under Recently Added by Library, or take it away.
+    pub fn set_recent_library(&mut self, view: &LibraryView, shown: bool, cx: &mut Context<Self>) {
+        self.home_prefs.set_recent_library(view, shown);
+        self.save_home_prefs();
+        cx.notify();
+    }
+
+    /// Load Home again if the settings now want titles that weren't asked for with `loaded`.
+    fn load_what_recent_lacks(&mut self, loaded: RecentChoices, cx: &mut Context<Self>) {
+        if RecentChoices::of(&self.home_prefs).needs_reload(loaded) {
+            self.load_content(cx);
+        }
     }
 
     pub fn set_shows_next_up_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -2037,6 +2064,7 @@ impl CrustyFinState {
         let keep_card_size = self.home_prefs.home_card_size_pct;
         let keep_hidden = self.home_prefs.hidden_nav_views.clone();
         let keep_order = self.home_prefs.nav_view_order.clone();
+        let loaded = RecentChoices::of(&self.home_prefs);
         self.home_prefs = UserHomePreferences::default();
         self.home_prefs.ui_scale = keep_scale;
         self.home_prefs.font_scale = keep_font;
@@ -2047,6 +2075,7 @@ impl CrustyFinState {
         self.home_prefs.nav_view_order = keep_order;
         crate::ui::theme::set_active_font_scale(keep_font.factor());
         self.save_home_prefs();
+        self.load_what_recent_lacks(loaded, cx);
         cx.notify();
     }
 
@@ -3011,6 +3040,7 @@ impl CrustyFinState {
             &mut self.playlists_catalog,
         ]
         .into_iter()
+        .chain(self.recent_libraries.iter_mut().map(|row| &mut row.items))
         .chain(self.library_items.values_mut())
         {
             items.iter_mut().for_each(update);

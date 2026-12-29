@@ -385,6 +385,7 @@ impl CrustyFinState {
             &self.recently_added_shows,
         ];
         let tabs = self.library_items.values();
-        lists.into_iter().chain(tabs).flatten().find(here)
+        let libraries = self.recent_libraries.iter().map(|row| &row.items);
+        lists.into_iter().chain(libraries).chain(tabs).flatten().find(here)
     }
 }

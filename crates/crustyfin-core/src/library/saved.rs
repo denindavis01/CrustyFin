@@ -18,6 +18,7 @@ pub struct SavedHome {
     recent: Vec<MediaItem>,
     recent_movies: Vec<MediaItem>,
     recent_shows: Vec<MediaItem>,
+    recent_libraries: Vec<(String, Vec<MediaItem>)>,
     /// The next launch's spotlight, in its order.
     spotlight: Vec<MediaItem>,
 }
@@ -31,6 +32,7 @@ impl SavedHome {
             recent: snapshot.recent.clone(),
             recent_movies: snapshot.recent_movies.clone(),
             recent_shows: snapshot.recent_shows.clone(),
+            recent_libraries: snapshot.recent_libraries.clone(),
             spotlight,
         }
     }
@@ -46,7 +48,10 @@ impl SavedHome {
             &mut self.recent_movies,
             &mut self.recent_shows,
             &mut self.spotlight,
-        ] {
+        ]
+        .into_iter()
+        .chain(self.recent_libraries.iter_mut().map(|(_, items)| items))
+        {
             federation::tag_items(items, tag);
         }
         let snapshot = MemberSnapshot {
@@ -56,6 +61,7 @@ impl SavedHome {
             recent: self.recent,
             recent_movies: self.recent_movies,
             recent_shows: self.recent_shows,
+            recent_libraries: self.recent_libraries,
             ..MemberSnapshot::empty(tag)
         };
         (snapshot, self.spotlight)

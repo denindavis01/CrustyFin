@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use super::catalog::build_hero_spotlight;
 use super::pool::{MemberSnapshot, RECENT_KIND_LIMIT, RECENT_LIMIT, RESUME_LIMIT};
+use super::recent::{LibraryRow, library_rows};
 use crate::federation;
 use crate::models::{HiddenNextUp, LibraryView, MediaItem, visible_next_up};
 
@@ -29,6 +30,8 @@ pub struct MergedLibrary {
     pub recent: Vec<MediaItem>,
     pub recent_movies: Vec<MediaItem>,
     pub recent_shows: Vec<MediaItem>,
+    /// One for each library, empty unless Home has rows for them.
+    pub recent_libraries: Vec<LibraryRow>,
     pub movies: Vec<MediaItem>,
     pub shows: Vec<MediaItem>,
     pub youtube: Vec<MediaItem>,
@@ -95,6 +98,7 @@ pub fn merge_library(inputs: MergeInputs) -> MergedLibrary {
     }
     out.continue_watching.truncate(RESUME_LIMIT);
     out.next_up.truncate(RESUME_LIMIT);
+    out.recent_libraries = library_rows(order, snapshots);
     out.hero = build_hero_spotlight(&out.recent, &out.movies, &out.shows, launch_seed);
     out
 }

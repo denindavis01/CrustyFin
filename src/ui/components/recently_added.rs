@@ -11,7 +11,7 @@ use crate::ui::widgets::scroll_controls::horizontal_scroll_arrows;
 pub fn render_recently_added_feed(
     title: &str,
     id_prefix: &str,
-    items: &[MediaItem],
+    items: &[&MediaItem],
     entity: Entity<CrustyFinState>,
     scroll_handle: &ScrollHandle,
     metrics: &DisplayMetrics,
@@ -93,7 +93,7 @@ pub fn render_recently_added_feed(
                     gap,
                     |i| {
                         render_poster_card_with_info(
-                            &items[i],
+                            items[i],
                             id_prefix,
                             Some(card_w),
                             card_h,
