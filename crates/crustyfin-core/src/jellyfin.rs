@@ -89,6 +89,9 @@ pub struct JellyfinUserPolicy {
     /// Whether the server converts video for this account.
     #[serde(rename = "EnableVideoPlaybackTranscoding", default)]
     pub converts_video: Option<bool>,
+    /// Whether this account may download files.
+    #[serde(rename = "EnableContentDownloading", default)]
+    pub downloads: Option<bool>,
 }
 
 impl JellyfinUser {
@@ -100,6 +103,11 @@ impl JellyfinUser {
     /// `None` when the server didn't say.
     pub fn can_convert(&self) -> Option<bool> {
         self.policy.as_ref().and_then(|p| p.converts_video)
+    }
+
+    /// `None` when the server didn't say.
+    pub fn can_download(&self) -> Option<bool> {
+        self.policy.as_ref().and_then(|p| p.downloads)
     }
 }
 
@@ -1347,6 +1355,36 @@ impl JellyfinService {
             ));
         }
         Ok(resp)
+    }
+
+    /// A small file of the server at `server_url`, such as a picture or a subtitle file.
+    pub(crate) async fn get_file(
+        &self,
+        server_url: &str,
+        url: &str,
+        token: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let mut resp = self
+            .client
+            .get(url)
+            .headers(Self::auth_headers(server_url, Some(token)))
+            // The server may have to convert it first.
+            .timeout(Duration::from_secs(120))
+            .send_tracked()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(status_error(
+                resp.status(),
+                format!("Fetching a file failed (HTTP {})", resp.status()),
+            ));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            anyhow::ensure!(body.len() + chunk.len() <= max_bytes, "the file is too large");
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     }
 
     /// Fetch full item details including MediaStreams, People, MediaSources

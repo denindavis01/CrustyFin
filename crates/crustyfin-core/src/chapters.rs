@@ -1,6 +1,7 @@
 //! The chapters of a title. An episode's often say where its intro and credits are, which stands
 //! in for the server when it doesn't know.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::i18n::trf;
@@ -8,7 +9,7 @@ use crate::models::{MediaSegment, MediaSegmentKind};
 
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Chapter {
     pub name: String,
     pub start_secs: f64,

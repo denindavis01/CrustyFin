@@ -6,6 +6,7 @@ pub mod cache;
 pub mod chapters;
 pub mod credits;
 pub mod cues;
+pub mod downloads;
 pub mod federation;
 pub mod host_policy;
 pub mod http;

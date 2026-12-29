@@ -55,7 +55,7 @@ fn address_key(server_id: &str) -> String {
 }
 
 /// The addresses that were chosen for `servers`, by server id.
-pub(super) fn chosen_addresses(
+pub(crate) fn chosen_addresses(
     cache: &CacheManager,
     servers: &[JellyfinServer],
 ) -> HashMap<String, String> {

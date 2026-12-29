@@ -129,6 +129,8 @@ pub struct CacheManager {
     db: Arc<Mutex<Connection>>,
     secrets: Arc<dyn SecretStore>,
     pub cache_dir: PathBuf,
+    /// Whether what is saved is still there at the next launch.
+    persistent: bool,
     home_turns: Arc<Mutex<HomeTurns>>,
 }
 
@@ -149,8 +151,13 @@ impl HomeTurns {
 }
 
 impl CacheManager {
-    fn db_lock(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn db_lock(&self) -> MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// False when the database couldn't be opened and a temporary one stands in for it.
+    pub fn is_persistent(&self) -> bool {
+        self.persistent
     }
 
     pub fn cache_dir(&self) -> &Path {
@@ -182,7 +189,7 @@ impl CacheManager {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
         }
-        Self::init_connection(conn, dir, secrets)
+        Self::init_connection(conn, dir, secrets, true)
     }
 
     /// Fallback cache that lives only for this run, used when the on-disk database can't be opened
@@ -192,7 +199,7 @@ impl CacheManager {
         secrets: Arc<dyn SecretStore>,
     ) -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::init_connection(conn, cache_dir.as_ref().to_path_buf(), secrets)
+        Self::init_connection(conn, cache_dir.as_ref().to_path_buf(), secrets, false)
     }
 
     #[cfg(test)]
@@ -204,6 +211,7 @@ impl CacheManager {
         conn: Connection,
         dir: PathBuf,
         secrets: Arc<dyn SecretStore>,
+        persistent: bool,
     ) -> Result<Self> {
         let mmap_bytes = crate::platform().sqlite_mmap_bytes;
         conn.execute_batch(&format!(
@@ -259,6 +267,7 @@ impl CacheManager {
                  PRIMARY KEY (server_id, user_id)
              );"
         ))?;
+        conn.execute_batch(crate::downloads::TABLES)?;
 
         ensure_column(&conn, "server_profiles", "local_url", "TEXT");
         ensure_column(&conn, "server_profiles", "remote_url", "TEXT");
@@ -275,6 +284,7 @@ impl CacheManager {
             db: Arc::new(Mutex::new(conn)),
             secrets,
             cache_dir: dir,
+            persistent,
             home_turns: Arc::default(),
         })
     }

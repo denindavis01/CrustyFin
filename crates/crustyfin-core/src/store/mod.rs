@@ -5,7 +5,7 @@
 //! One lock guards the state. It is never held across a request, and events are sent after it is
 //! released, so a listener can call straight back in.
 
-mod accounts;
+pub(crate) mod accounts;
 mod handover;
 mod items;
 mod load;

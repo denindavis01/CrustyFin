@@ -329,7 +329,7 @@ pub struct MediaSourceItem {
 
 /// The skippable kinds of Jellyfin media segment (`MediaSegmentType`). Plugins such as Intro
 /// Skipper detect these and publish them through the server's `/MediaSegments` API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MediaSegmentKind {
     Intro,
     Outro,
@@ -384,7 +384,7 @@ impl MediaSegmentKind {
 }
 
 /// A span of an item's timeline the player offers to skip.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MediaSegment {
     pub kind: MediaSegmentKind,
     pub start_secs: f64,
@@ -423,7 +423,7 @@ pub fn parse_media_segments(data: &serde_json::Value) -> Vec<MediaSegment> {
 
 /// One trickplay resolution of a media source: `thumbnail_count` frames of `width` × `height`,
 /// one every `interval_ms`, packed row by row into JPEG sheets of `tile_width` × `tile_height`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrickplayInfo {
     pub width: u32,
     pub height: u32,
