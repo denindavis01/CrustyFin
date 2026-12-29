@@ -2151,8 +2151,9 @@ impl JellyfinService {
         Ok(items)
     }
 
-    /// Home asks for all shows. Play on a series asks only for that show's
-    /// next episode, even when it is far down the account's Next Up list.
+    /// Home asks for all shows, without the episodes that are partly watched. Play on a series
+    /// asks only for that show's next episode, partly watched or not, even when it is far down
+    /// the account's Next Up list.
     pub async fn fetch_next_up(
         &self,
         server_url: &str,
@@ -2172,6 +2173,10 @@ impl JellyfinService {
         if let Some(series) = series_id {
             url.push_str("&seriesId=");
             url.push_str(&urlencoding::encode(series));
+        } else {
+            // A partly watched episode is in Continue Watching. Jellyfin's own web app leaves it
+            // out here too; the server lists it unless told not to.
+            url.push_str("&enableResumable=false");
         }
         let resp = self
             .client
@@ -2209,11 +2214,44 @@ impl JellyfinService {
         collection_type: Option<&str>,
         limit: Option<u32>,
     ) -> Result<Vec<MediaItem>> {
+        self.fetch_library_media_with(server_url, user_id, token, parent_id, collection_type, limit, &[])
+            .await
+    }
+
+    /// The newest titles, by a `recently_added…` kind, of one library or all of them.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_recent_media(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        token: &str,
+        library_id: Option<&str>,
+        kind: &str,
+        limit: u32,
+        unwatched_only: bool,
+    ) -> Result<Vec<MediaItem>> {
+        let only: &[(&str, &str)] = if unwatched_only { &[("IsPlayed", "false")] } else { &[] };
+        self.fetch_library_media_with(server_url, user_id, token, library_id, Some(kind), Some(limit), only)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_library_media_with(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        token: &str,
+        parent_id: Option<&str>,
+        collection_type: Option<&str>,
+        limit: Option<u32>,
+        only: &[(&'static str, &str)],
+    ) -> Result<Vec<MediaItem>> {
         let clean = normalize_server_url(server_url);
         let mut query_params = vec![
             ("Recursive", "true".to_string()),
             ("Fields", Self::RICH_FIELDS.to_string()),
         ];
+        query_params.extend(only.iter().map(|(name, value)| (*name, value.to_string())));
 
         if let Some(pid) = parent_id {
             let stripped = pid.replace('-', "");
@@ -2235,6 +2273,11 @@ impl JellyfinService {
             }
             Some("recently_added_shows") => {
                 query_params.push(("IncludeItemTypes", "Series".to_string()));
+                query_params.push(("SortBy", "DateCreated".to_string()));
+                query_params.push(("SortOrder", "Descending".to_string()));
+            }
+            Some("recently_added_any") => {
+                query_params.push(("IncludeItemTypes", "Movie,Series,Video,MusicVideo".to_string()));
                 query_params.push(("SortBy", "DateCreated".to_string()));
                 query_params.push(("SortOrder", "Descending".to_string()));
             }
@@ -2498,6 +2541,33 @@ impl JellyfinService {
         }
         self.query_user_items(server_url, user_id, token, &extra, limit)
             .await
+    }
+
+    /// What was put in a collection, in the collection's own order. Not recursive: that would
+    /// list the seasons and episodes of its shows too.
+    pub async fn fetch_collection_titles(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        token: &str,
+        collection_id: &str,
+    ) -> Result<Vec<MediaItem>> {
+        let clean = normalize_server_url(server_url);
+        let url = format!(
+            "{}/Users/{}/Items",
+            clean,
+            crate::normalizer::encode_path_segment(user_id)
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .query(&[("ParentId", collection_id), ("Fields", Self::RICH_FIELDS)])
+            .headers(Self::auth_headers(server_url, Some(token)))
+            .send_tracked()
+            .await?;
+        let res: serde_json::Value = Self::send_json(resp, "Fetch collection").await?;
+        let items = res["Items"].as_array().map(Vec::as_slice).unwrap_or_default();
+        Ok(items.iter().map(|v| normalize_jellyfin_item(v, &clean)).collect())
     }
 
     /// Fetch tracks for an album, playlist, collection, or audio suggestion reliably.
@@ -3648,9 +3718,12 @@ mod tests {
                 if scoped {
                     assert!(path.contains("&Limit=1&"));
                     assert!(path.ends_with("&seriesId=a%26b"));
+                    // Play on a show goes on with the episode that was left halfway.
+                    assert!(!path.contains("enableResumable"));
                 } else {
                     assert!(path.contains("&Limit=16&"));
                     assert!(!path.contains("seriesId"));
+                    assert!(path.contains("&enableResumable=false"));
                 }
                 let body = r#"{"Items":[{"Id":"ep","SeriesId":"a&b","Type":"Episode","Name":"Pilot"}]}"#;
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());

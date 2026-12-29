@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use crate::i18n::{tr, trf};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -9,7 +10,8 @@ use gpui::{
     ScrollHandle, SharedUri, Subscription, Window, div, image_cache, point, prelude::*, px,
 };
 
-use crate::backend::models::HomeSectionKind;
+use crate::backend::models::{HomeSectionKind, MediaItem};
+use crate::library::recent_shown;
 use crate::ui::app_state::{ActiveModal, CrustyFinState, SettingsTab, ToastAction, ViewCategory};
 use crate::ui::components::{
     catalog_live_tv::render_live_tv_catalog,
@@ -64,6 +66,14 @@ enum MountedModal {
     MediaInfo(Entity<MediaInfoModal>),
 }
 
+/// One of Home's Recently Added rows.
+struct RecentFeed<'a> {
+    title: String,
+    id: String,
+    items: Vec<&'a MediaItem>,
+    scroll: ScrollHandle,
+}
+
 pub struct CrustyFinApp {
     state: Entity<CrustyFinState>,
     focus_handle: FocusHandle,
@@ -78,6 +88,8 @@ pub struct CrustyFinApp {
     rec_all_scroll: ScrollHandle,
     rec_mov_scroll: ScrollHandle,
     rec_shw_scroll: ScrollHandle,
+    /// One for each library's Recently Added row, by library id.
+    rec_library_scrolls: std::cell::RefCell<HashMap<String, ScrollHandle>>,
     rec_nextup_scroll: ScrollHandle,
     cast_scroll: ScrollHandle,
     /// The top nav's view pills.
@@ -249,6 +261,7 @@ impl CrustyFinApp {
             rec_all_scroll: ScrollHandle::new(),
             rec_mov_scroll: ScrollHandle::new(),
             rec_shw_scroll: ScrollHandle::new(),
+            rec_library_scrolls: Default::default(),
             rec_nextup_scroll: ScrollHandle::new(),
             cast_scroll: ScrollHandle::new(),
             nav_scroll: ScrollHandle::new(),
@@ -1364,6 +1377,7 @@ impl Render for CrustyFinApp {
                                     && state.recently_added.is_empty()
                                     && state.recently_added_movies.is_empty()
                                     && state.recently_added_shows.is_empty()
+                                    && state.recent_libraries.iter().all(|row| row.items.is_empty())
                                 {
                                     return scroll_body.child(
                                         crate::ui::components::loading_skeleton::render_home_loading_screen(
@@ -1407,28 +1421,75 @@ impl Render for CrustyFinApp {
                                     );
                                 }
 
-                                let enabled_sections: Vec<_> =
-                                    home_prefs.sections.iter().filter(|s| s.enabled).collect();
-                                for (sec_idx, sec) in enabled_sections.into_iter().enumerate() {
-                                    let item_count = match sec.kind {
+                                let hide_watched = home_prefs.hide_watched_recent;
+                                let mut entries: Vec<(HomeSectionKind, Option<RecentFeed>)> = Vec::new();
+                                for sec in home_prefs.sections.iter().filter(|s| s.enabled) {
+                                    let feed = |title: String, id: String, items, scroll: &ScrollHandle| RecentFeed {
+                                        title,
+                                        id,
+                                        items: recent_shown(items, hide_watched),
+                                        scroll: scroll.clone(),
+                                    };
+                                    let one = match sec.kind {
+                                        HomeSectionKind::RecentlyAddedMovies => feed(
+                                            tr("Recently Added Movies").into(),
+                                            "rec-mov".into(),
+                                            &state.recently_added_movies,
+                                            &self.rec_mov_scroll,
+                                        ),
+                                        HomeSectionKind::RecentlyAddedShows => feed(
+                                            tr("Recently Added Shows").into(),
+                                            "rec-shw".into(),
+                                            &state.recently_added_shows,
+                                            &self.rec_shw_scroll,
+                                        ),
+                                        HomeSectionKind::RecentlyAddedAll => feed(
+                                            tr("Recently Added").into(),
+                                            "rec-all".into(),
+                                            &state.recently_added,
+                                            &self.rec_all_scroll,
+                                        ),
+                                        HomeSectionKind::RecentlyAddedLibraries => {
+                                            let mut scrolls = self.rec_library_scrolls.borrow_mut();
+                                            let rows = state.recent_libraries.iter();
+                                            for row in rows.filter(|r| home_prefs.shows_recent_library(&r.view)) {
+                                                let feed = feed(
+                                                    trf("Recently Added in {}", &[&row.view.name]),
+                                                    format!("rec-lib-{}", row.view.id),
+                                                    &row.items,
+                                                    scrolls.entry(row.view.id.clone()).or_default(),
+                                                );
+                                                if !feed.items.is_empty() {
+                                                    entries.push((sec.kind, Some(feed)));
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        kind => {
+                                            entries.push((kind, None));
+                                            continue;
+                                        }
+                                    };
+                                    entries.push((sec.kind, Some(one)));
+                                }
+                                for (sec_idx, (kind, feed)) in entries.into_iter().enumerate() {
+                                    let item_count = match kind {
                                         HomeSectionKind::HeroSpotlight => state.hero_items.len(),
                                         HomeSectionKind::ContinueWatching => state.continue_watching.len(),
-                                        HomeSectionKind::RecentlyAddedMovies => state.recently_added_movies.len(),
-                                        HomeSectionKind::RecentlyAddedShows => state.recently_added_shows.len(),
-                                        HomeSectionKind::RecentlyAddedAll => state.recently_added.len(),
                                         HomeSectionKind::NextUpEpisodes => state.next_up_shows.len(),
+                                        _ => feed.as_ref().map_or(0, |f| f.items.len()),
                                     };
                                     // Everything that sizes the section, apart from the window
                                     // size, which lazy_section checks itself.
                                     let key = gpui::SharedString::from(format!(
-                                        "home-{:?}-{sec_idx}-{item_count}-{hero_is_top}-{}-{}-{}",
-                                        sec.kind,
+                                        "home-{kind:?}-{}-{sec_idx}-{item_count}-{hero_is_top}-{}-{}-{}",
+                                        feed.as_ref().map_or("", |f| f.id.as_str()),
                                         metrics.scale,
                                         metrics.text_scale,
                                         metrics.hero_height
                                     ));
                                     let build = || {
-                                    let sec_el = match sec.kind {
+                                    let sec_el = match kind {
                                         HomeSectionKind::HeroSpotlight => {
                                             if hero_is_top && sec_idx == 0 {
                                                 render_hero_foreground_sized(
@@ -1452,42 +1513,6 @@ impl Render for CrustyFinApp {
                                             )
                                             .into_any_element()
                                         }
-                                        HomeSectionKind::RecentlyAddedMovies => {
-                                            render_recently_added_feed(
-                                                tr("Recently Added Movies"),
-                                                "rec-mov",
-                                                &state.recently_added_movies,
-                                                entity.clone(),
-                                                &self.rec_mov_scroll,
-                                                &metrics,
-                                                crate::ui::widgets::hover_info::HoverInfo::for_home(state, &metrics).as_ref(),
-                                            )
-                                            .into_any_element()
-                                        }
-                                        HomeSectionKind::RecentlyAddedShows => {
-                                            render_recently_added_feed(
-                                                tr("Recently Added Shows"),
-                                                "rec-shw",
-                                                &state.recently_added_shows,
-                                                entity.clone(),
-                                                &self.rec_shw_scroll,
-                                                &metrics,
-                                                crate::ui::widgets::hover_info::HoverInfo::for_home(state, &metrics).as_ref(),
-                                            )
-                                            .into_any_element()
-                                        }
-                                        HomeSectionKind::RecentlyAddedAll => {
-                                            render_recently_added_feed(
-                                                tr("Recently Added"),
-                                                "rec-all",
-                                                &state.recently_added,
-                                                entity.clone(),
-                                                &self.rec_all_scroll,
-                                                &metrics,
-                                                crate::ui::widgets::hover_info::HoverInfo::for_home(state, &metrics).as_ref(),
-                                            )
-                                            .into_any_element()
-                                        }
                                         HomeSectionKind::NextUpEpisodes => render_next_up(
                                             state,
                                             entity.clone(),
@@ -1495,6 +1520,19 @@ impl Render for CrustyFinApp {
                                             &metrics,
                                         )
                                         .into_any_element(),
+                                        _ => match &feed {
+                                            Some(feed) => render_recently_added_feed(
+                                                &feed.title,
+                                                &feed.id,
+                                                &feed.items,
+                                                entity.clone(),
+                                                &feed.scroll,
+                                                &metrics,
+                                                crate::ui::widgets::hover_info::HoverInfo::for_home(state, &metrics).as_ref(),
+                                            )
+                                            .into_any_element(),
+                                            None => div().into_any_element(),
+                                        },
                                     };
                                     let top_pad = if hero_is_top && sec_idx == 0 {
                                         0.0

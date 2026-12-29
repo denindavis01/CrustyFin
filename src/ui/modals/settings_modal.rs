@@ -2677,6 +2677,51 @@ impl SettingsModal {
             )
     }
 
+    /// Which libraries have a row under Recently Added by Library, while Home has that section.
+    fn render_recent_libraries(
+        &self,
+        metrics: &DisplayMetrics,
+        ui_scale: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let state = self.app_state.read(cx);
+        let prefs = &state.home_prefs;
+        let by_library = |s: &crate::backend::models::HomeSectionConfig| {
+            s.enabled && s.kind == HomeSectionKind::RecentlyAddedLibraries
+        };
+        if !prefs.sections.iter().any(by_library) || state.recent_libraries.is_empty() {
+            return None;
+        }
+        let views = state.recent_libraries.iter().map(|row| &row.view);
+        let views: Vec<_> = views.map(|v| (v.clone(), prefs.shows_recent_library(v))).collect();
+        let pills = views.into_iter().map(|(view, shown)| {
+            option_pill(
+                SharedString::from(format!("st-recent-lib-{}", view.id)),
+                view.name.clone(),
+                shown,
+                ui_scale,
+                cx.listener(move |this, _, _, cx| {
+                    this.app_state.update(cx, |s, cx| s.set_recent_library(&view, !shown, cx));
+                    this.flash_saved(cx);
+                }),
+            )
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(metrics.s(10.)))
+                .child(
+                    div()
+                        .text_size(px(metrics.t(12.)))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(colors::text_muted())
+                        .child(tr("LIBRARIES WITH A RECENTLY ADDED ROW")),
+                )
+                .child(div().flex().flex_wrap().gap(px(metrics.s(8.))).children(pills)),
+        )
+    }
+
     fn render_switch_row(
         &self,
         heading: &'static str,
@@ -3246,6 +3291,33 @@ impl Render for SettingsModal {
                                                     .child(tr("Applies to the built-in player. Up next appears when the credits start (if your server has their timestamps) or near the end. Press N or the next button to skip ahead any time.")),
                                             ),
                                     )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(crate::ui::theme::ft(12.)))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(colors::text_muted())
+                                                    .child(tr("PLAYER WINDOW")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .grid()
+                                                    .grid_cols(2)
+                                                    .gap(px(10.))
+                                                    .child(full_screen_card(false, tr("Open in the Window"), tr("Videos start in the window as it is"), prefs.start_in_full_screen, cx))
+                                                    .child(full_screen_card(true, tr("Open in Full Screen"), tr("Videos fill the screen as soon as they start"), prefs.start_in_full_screen, cx)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(crate::ui::theme::ft(11.)))
+                                                    .text_color(colors::text_muted())
+                                                    .child(tr("Applies to the built-in player. Press F or Esc to leave full screen; closing the player leaves it too.")),
+                                            ),
+                                    )
                                     .when(cfg!(target_os = "windows") || crate::ui::widgets::window_frame::can_take_over_title_bar(), |col| {
                                         col.child(
                                             div()
@@ -3506,6 +3578,7 @@ impl Render for SettingsModal {
                                                                 HomeSectionKind::RecentlyAddedMovies => "rec-mov",
                                                                 HomeSectionKind::RecentlyAddedShows => "rec-shw",
                                                                 HomeSectionKind::RecentlyAddedAll => "rec-all",
+                                                                HomeSectionKind::RecentlyAddedLibraries => "rec-lib",
                                                                 HomeSectionKind::NextUpEpisodes => "nextup",
                                                             };
                                                             let grip_dot = || {
@@ -3838,6 +3911,19 @@ impl Render for SettingsModal {
                                                         })),
                                                 ),
                                         )
+                                        .child(self.render_switch_row(
+                                            tr("RECENTLY ADDED"),
+                                            "st-recent-hide-watched-tog",
+                                            tr("Hide watched"),
+                                            tr("Leave what you have watched out of Home's Recently Added rows"),
+                                            home_prefs.hide_watched_recent,
+                                            (tr("On"), tr("Off")),
+                                            CrustyFinState::set_hide_watched_recent,
+                                            &metrics,
+                                            ui_scale,
+                                            cx,
+                                        ))
+                                        .children(self.render_recent_libraries(&metrics, ui_scale, cx))
                                         .child(self.render_switch_row(
                                             tr("HOME CARDS"),
                                             "st-home-hover-info-tog",
@@ -5769,6 +5855,29 @@ fn next_episode_card(
         cx.listener(move |this, _, _, cx| {
             this.app_state.update(cx, |s, cx| {
                 s.media_prefs.auto_play_next = auto_play;
+                s.save_media_prefs();
+                cx.notify();
+            });
+            this.flash_saved(cx);
+        }),
+    )
+}
+
+fn full_screen_card(
+    full: bool,
+    title: &'static str,
+    desc: &'static str,
+    cur_full: bool,
+    cx: &mut Context<SettingsModal>,
+) -> impl IntoElement {
+    choice_card(
+        format!("st-player-{}", if full { "full" } else { "window" }),
+        title,
+        desc,
+        cur_full == full,
+        cx.listener(move |this, _, _, cx| {
+            this.app_state.update(cx, |s, cx| {
+                s.media_prefs.start_in_full_screen = full;
                 s.save_media_prefs();
                 cx.notify();
             });

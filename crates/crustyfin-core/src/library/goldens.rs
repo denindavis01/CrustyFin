@@ -214,6 +214,7 @@ fn snapshot(server: &str) -> MemberSnapshot {
             .collect(),
         recent_movies: movies.iter().skip(2).take(28).cloned().collect(),
         recent_shows: (0..26).map(|n| show(server, n)).collect(),
+        recent_libraries: Vec::new(),
         movies,
         shows: (0..8).rev().map(|n| show(server, n + offset / 5)).collect(),
         youtube: (0..3)

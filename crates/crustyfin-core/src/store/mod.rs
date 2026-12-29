@@ -30,7 +30,9 @@ use crate::federation::{self, OriginTag};
 use crate::host_policy::is_under;
 use crate::i18n::{self, tr};
 use crate::jellyfin::JellyfinService;
-use crate::library::{MemberSnapshot, MergedLibrary, PoolView, origin_tag_for_session};
+use crate::library::{
+    MemberSnapshot, MergedLibrary, PoolView, RecentChoices, origin_tag_for_session,
+};
 use crate::models::{
     FederationSettings, HiddenNextUp, JellyfinServer, JellyfinSession, MediaItem, SourceKey,
     UserHomePreferences, UserMediaPreferences,
@@ -172,6 +174,8 @@ struct State {
     /// The address chosen for a server, by its id. Without one the first that answers is used.
     addresses: HashMap<String, String>,
     lib: MergedLibrary,
+    /// What Recently Added is loaded with.
+    recent: RecentChoices,
     /// Items of the tabs that need their own request, by library id.
     tabs: HashMap<String, Vec<MediaItem>>,
     /// Details pages opened lately, the newest last.
@@ -338,6 +342,10 @@ impl LibraryStore {
         let session = self.active_session().context(sign_in_first())?;
         let cache = &self.0.cache;
         cache.set_user_home_prefs(&session.server_url, &session.user_id, prefs)?;
+        let loaded = self.lock().recent;
+        if RecentChoices::of(prefs).needs_reload(loaded) {
+            self.refresh();
+        }
         // Home is drawn again.
         self.update(|st, events| {
             events.push(StoreEvent::LibraryUpdated {
@@ -486,7 +494,7 @@ impl State {
         self.pages
             .iter()
             .rev()
-            .flat_map(|page| std::iter::once(&page.item).chain(&page.episodes))
+            .flat_map(|page| std::iter::once(&page.item).chain(&page.episodes).chain(&page.titles))
             .chain(&lib.movies)
             .chain(&lib.shows)
             .chain(&lib.youtube)
@@ -496,6 +504,7 @@ impl State {
             .chain(&lib.recent)
             .chain(&lib.recent_movies)
             .chain(&lib.recent_shows)
+            .chain(lib.recent_libraries.iter().flat_map(|row| &row.items))
             .chain(&lib.hero)
             .chain(self.people.iter().rev().flat_map(|(_, page)| &page.titles))
     }

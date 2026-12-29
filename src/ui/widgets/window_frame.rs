@@ -490,6 +490,10 @@ mod tests {
                     ("fullscreen again", true, Press::Fullscreen, Expect::Fullscreen, false),
                     ("player closes in fullscreen", false, Nothing, Expect::Fullscreen, false),
                     ("back to a window", false, Press::Fullscreen, Desktop, false),
+                    // Both asked for at once, as with **Open in Full Screen** on.
+                    ("player opens in fullscreen", true, Press::Fullscreen, Expect::Fullscreen, false),
+                    ("out of it, still playing", true, Press::Fullscreen, App, false),
+                    ("player closes", false, Nothing, Desktop, false),
                     ("maximized", false, Maximize, Desktop, true),
                     ("player opens maximized", true, Nothing, Desktop, true),
                     ("restored, still playing", true, Maximize, App, false),

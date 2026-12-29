@@ -361,6 +361,17 @@ impl Fake {
                         "Id": format!("{key}-ana"), "Name": "Ana", "Type": "Person", "Overview": "An actor.",
                     }),
                     _ if path == format!("/Items/{key}-short") => short(key),
+                    _ if path == format!("/Items/{key}-set") => {
+                        json!({ "Id": format!("{key}-set"), "Name": "The Set", "Type": "BoxSet" })
+                    }
+                    // Asked recursively, Jellyfin lists the show's episodes too.
+                    "/Items" if query.contains(&format!("ParentId={key}-set")) => {
+                        assert!(!query.contains("Recursive"));
+                        let mut seen = short(key);
+                        seen["UserData"] = json!({ "Played": true });
+                        json!({ "Items": [seen, self.movies[0],
+                            { "Id": format!("{key}-show"), "Name": "The Show", "Type": "Series" }] })
+                    }
                     _ => match path.strip_prefix("/Items/") {
                         Some(id) => match self.movies.iter().find(|m| m["Id"] == id) {
                             Some(film) => film.clone(),
@@ -809,6 +820,41 @@ async fn a_late_refusal_for_the_previous_profile_changes_nothing() {
 }
 
 #[tokio::test]
+async fn a_collections_page_lists_what_is_in_it() {
+    let (a, b) = (
+        Fake::start("a", "", 0).await,
+        Fake::start("b", "/jf", 0).await,
+    );
+    let (store, _events, [first, _]) = unified(&a, &b).await;
+    let mut set = copy_on(&shared(&store), &first);
+    set.item_id = "a-set".into();
+
+    let page = store.details(&set, None, false).await.unwrap();
+    assert!(page.item.is_collection());
+    let titles = |page: &DetailsPage| -> Vec<_> {
+        let titles = page.titles.iter();
+        titles
+            .map(|m| (m.title.clone(), m.is_played.unwrap_or(false)))
+            .collect()
+    };
+    let named = |played: [bool; 3]| {
+        let names = ["The Short", "Arrival", "The Show"];
+        names.map(String::from).into_iter().zip(played).collect::<Vec<_>>()
+    };
+    assert_eq!(titles(&page), named([true, false, false]));
+    assert!(page.titles.iter().all(|m| m.origin_server_id == Some(first.clone())));
+
+    // Its titles can be opened, though the short is in no list.
+    let short = store.known_details(&ItemRef::of(&page.titles[0])).unwrap();
+    assert_eq!(short.item.title, "The Short");
+
+    // Marking the collection marks what is in it, as the server does.
+    store.set_watched(&set, true).await;
+    let page = store.known_details(&set).unwrap();
+    assert_eq!(titles(&page), named([true, true, true]));
+}
+
+#[tokio::test]
 async fn a_page_opens_on_one_copy_then_adds_the_others() {
     let (a, b) = (
         Fake::start("a", "", 0).await,
@@ -1058,6 +1104,50 @@ async fn a_choice_for_home_is_kept_and_home_is_drawn_again() {
     assert_eq!(store.home_prefs().home_card_size_pct, 70);
     let event = events.try_recv().unwrap();
     assert!(matches!(event, StoreEvent::LibraryUpdated { .. }));
+}
+
+#[tokio::test]
+async fn rows_for_libraries_are_loaded_once_home_has_them() {
+    let a = Fake::start("a", "", 0).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let rows = || store.with_library(|lib| lib.recent_libraries.len());
+    assert_eq!(rows(), 1, "settings can list it already");
+    let asked = || a.saw("SortBy=DateCreated&");
+    assert_eq!(asked(), 3);
+    let mut prefs = store.home_prefs();
+    let set = |prefs: &mut UserHomePreferences, on: bool| {
+        for s in &mut prefs.sections {
+            if s.kind == crate::models::HomeSectionKind::RecentlyAddedLibraries {
+                s.enabled = on;
+            }
+        }
+        store.set_home_prefs(prefs).unwrap();
+    };
+    set(&mut prefs, true);
+    until_store(&store, &mut events, |s| loaded(s) && asked() == 7).await;
+    set(&mut prefs, false);
+    assert!(loaded(&store), "nothing is missing");
+    prefs.hide_watched_recent = true;
+    store.set_home_prefs(&prefs).unwrap();
+    until_store(&store, &mut events, |s| loaded(s) && asked() == 10).await;
+}
+
+#[test]
+fn a_library_that_fails_keeps_its_row() {
+    let film = |id: &str| crate::normalizer::normalize_jellyfin_item(&movie(id, id, "1"), "");
+    let mut rows = vec![
+        ("films".to_owned(), vec![film("old")]),
+        ("gone".to_owned(), vec![film("other")]),
+    ];
+    let arrived = vec![
+        ("new".to_owned(), Ok(vec![film("new")])),
+        ("films".to_owned(), Err(anyhow::anyhow!("HTTP 500"))),
+    ];
+    assert!(!load::keep_rows(&mut rows, arrived));
+    let shown: Vec<_> = rows.iter().map(|(id, l)| (&**id, &*l[0].id)).collect();
+    assert_eq!(shown, [("new", "new"), ("films", "old")]);
 }
 
 #[tokio::test]

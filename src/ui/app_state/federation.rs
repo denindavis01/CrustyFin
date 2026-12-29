@@ -21,7 +21,7 @@ use crate::backend::models::{
 };
 use crate::backend::normalizer::normalize_server_url;
 use crate::library::{
-    MemberSnapshot, MemberTarget, MergeInputs, PoolView, RESUME_LIMIT, linked_profile,
+    MemberSnapshot, MemberTarget, MergeInputs, PoolView, RESUME_LIMIT, RecentChoices, linked_profile,
     load_member_snapshot, merge_library, renew_spotlight,
 };
 
@@ -349,6 +349,7 @@ impl CrustyFinState {
                     local_url,
                     remote_url,
                     next_up_limit: RESUME_LIMIT + hidden.min(RESUME_LIMIT * 2),
+                    recent: RecentChoices::of(&self.home_prefs),
                 }
             })
             .collect()
@@ -489,6 +490,7 @@ impl CrustyFinState {
         self.recently_added = merged.recent;
         self.recently_added_movies = merged.recent_movies;
         self.recently_added_shows = merged.recent_shows;
+        self.recent_libraries = merged.recent_libraries;
         self.movies_catalog = merged.movies;
         self.shows_catalog = merged.shows;
         self.youtube_catalog = merged.youtube;

@@ -222,7 +222,9 @@ impl CrustyFinState {
         let rows = self.continue_watching.iter().chain(&self.next_up_shows);
         let catalogs = self.movies_catalog.iter().chain(&self.shows_catalog);
         let recent = self.recently_added.iter();
-        let recent = recent.chain(&self.recently_added_movies);
+        let recent = recent
+            .chain(&self.recently_added_movies)
+            .chain(self.recent_libraries.iter().flat_map(|row| &row.items));
         let mut cards = rows
             .chain(catalogs)
             .chain(recent)

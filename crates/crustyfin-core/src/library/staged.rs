@@ -7,8 +7,11 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use futures::future::join_all;
+
 use super::catalog::{ViewCategory, classify_library};
-use super::pool::{MemberSnapshot, MemberTarget};
+use super::pool::{MemberSnapshot, MemberTarget, RECENT_KIND_LIMIT};
+use super::recent::{RecentChoices, recent_kind};
 use crate::federation::{self, OriginTag};
 use crate::i18n::tr;
 use crate::jellyfin::{JellyfinService, PublicServerInfo, user_facing_error};
@@ -25,6 +28,7 @@ pub struct ValidatedMember {
     pub info: PublicServerInfo,
     pub ping_ms: u64,
     pub next_up_limit: usize,
+    pub recent: RecentChoices,
 }
 
 #[derive(Debug)]
@@ -46,6 +50,7 @@ pub async fn validate_member(
         local_url,
         remote_url,
         next_up_limit,
+        recent,
     } = target;
     let Some(expected) = session.server_id.as_deref().filter(|s| !s.is_empty()) else {
         return Err(MemberUnavailable::NeedsSignIn);
@@ -69,6 +74,7 @@ pub async fn validate_member(
         info: endpoint.info,
         ping_ms: endpoint.ping_ms,
         next_up_limit,
+        recent,
     })
 }
 
@@ -86,6 +92,8 @@ pub struct HomeLists {
     pub recent: Loaded<MediaItem>,
     pub recent_movies: Loaded<MediaItem>,
     pub recent_shows: Loaded<MediaItem>,
+    /// By library id. Empty unless Home has rows for them.
+    pub recent_libraries: Vec<(String, Loaded<MediaItem>)>,
     /// Empty without a YouTube library. Its videos are left out of the other lists.
     pub youtube: Loaded<MediaItem>,
 }
@@ -100,7 +108,11 @@ pub struct CatalogLists {
 /// The first stage: everything Home shows.
 pub async fn load_home_snapshot(jf: &JellyfinService, member: &ValidatedMember) -> HomeLists {
     let (url, uid, tok) = member.credentials();
-    let recent = |kind, limit| jf.fetch_library_media(url, uid, tok, None, Some(kind), Some(limit));
+    let recent_in = |library, kind, limit| {
+        let unwatched = member.recent.hide_watched;
+        jf.fetch_recent_media(url, uid, tok, library, kind, limit, unwatched)
+    };
+    let recent = |kind, limit| recent_in(None, kind, limit);
     let (views, continue_watching, next_up, recent, recent_movies, recent_shows) = tokio::join!(
         jf.get_user_views(url, uid, tok),
         jf.fetch_continue_watching(url, uid, tok),
@@ -128,13 +140,25 @@ pub async fn load_home_snapshot(jf: &JellyfinService, member: &ValidatedMember) 
         .iter()
         .flatten()
         .find(|v| classify_library(v) == ViewCategory::YouTube);
-    let youtube = match youtube_view {
-        Some(view) => {
-            jf.fetch_library_media(url, uid, tok, Some(&view.id), Some("youtube"), None)
-                .await
+    let youtube = async {
+        match youtube_view {
+            Some(view) => {
+                jf.fetch_library_media(url, uid, tok, Some(&view.id), Some("youtube"), None)
+                    .await
+            }
+            None => Ok(Vec::new()),
         }
-        None => Ok(Vec::new()),
     };
+    let rows = views
+        .iter()
+        .flatten()
+        .filter(|_| member.recent.by_library)
+        .filter_map(|view| Some((view.id.as_str(), recent_kind(view)?)))
+        .map(|(id, kind)| async move {
+            let items = recent_in(Some(id), kind, RECENT_KIND_LIMIT as u32).await;
+            (id.to_owned(), member.tagged(items))
+        });
+    let (youtube, recent_libraries) = tokio::join!(youtube, join_all(rows));
     let youtube_ids = item_ids(&youtube);
     HomeLists {
         views,
@@ -143,6 +167,7 @@ pub async fn load_home_snapshot(jf: &JellyfinService, member: &ValidatedMember) 
         recent: member.tagged(without(recent, &youtube_ids)),
         recent_movies: member.tagged(without(recent_movies, &youtube_ids)),
         recent_shows: member.tagged(recent_shows),
+        recent_libraries,
         youtube: member.tagged(youtube),
     }
 }
@@ -155,7 +180,14 @@ pub async fn load_spotlight(
 ) -> anyhow::Result<Vec<MediaItem>> {
     let (url, uid, tok) = member.credentials();
     let picks = jf
-        .fetch_library_media(url, uid, tok, None, Some("spotlight"), Some(SPOTLIGHT_PICKS))
+        .fetch_library_media(
+            url,
+            uid,
+            tok,
+            None,
+            Some("spotlight"),
+            Some(SPOTLIGHT_PICKS),
+        )
         .await;
     member.tagged(picks)
 }
@@ -256,6 +288,11 @@ impl ValidatedMember {
             recent: home.recent.unwrap_or_default(),
             recent_movies: home.recent_movies.unwrap_or_default(),
             recent_shows: home.recent_shows.unwrap_or_default(),
+            recent_libraries: home
+                .recent_libraries
+                .into_iter()
+                .map(|(id, items)| (id, items.unwrap_or_default()))
+                .collect(),
             youtube: home.youtube.unwrap_or_default(),
             ping: Ok((self.info.clone(), self.ping_ms)),
             ..MemberSnapshot::empty(&self.tag)
@@ -291,6 +328,7 @@ mod tests {
 
     /// Library ids are only sent on when they look like Jellyfin's.
     const YOUTUBE_VIEW: &str = "0123456789abcdef0123456789abcdef";
+    const MOVIES_VIEW: &str = "fedcba9876543210fedcba9876543210";
 
     /// A server with a YouTube library whose videos also turn up among the movies. Requests whose
     /// path contains `failing` get a 500, and the sign-in check is refused if `signed_out`.
@@ -318,7 +356,7 @@ mod tests {
                 json!({ "Id": "u-a", "Name": "viewer", "Policy": { "IsAdministrator": true } })
             } else if path.starts_with("/Users/u-a/Views") {
                 json!({ "Items": [
-                    { "Id": "movies-view", "Name": "Movies", "CollectionType": "movies" },
+                    { "Id": MOVIES_VIEW, "Name": "Movies", "CollectionType": "movies" },
                     { "Id": YOUTUBE_VIEW, "Name": "YouTube" },
                 ] })
             } else if path.contains(YOUTUBE_VIEW) {
@@ -454,6 +492,41 @@ mod tests {
                 assert_eq!(whole.movies.len(), 2);
                 assert_eq!(whole.youtube.len(), 2);
                 assert!(asked.iter().any(|p| p.contains(YOUTUBE_VIEW)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recent_rows_are_asked_for_as_home_wants_them() {
+        let (url, seen) = library("", false).await;
+        let jf = JellyfinService::new();
+        let mut target = target(&member("a", &url));
+        for (hide_watched, by_library) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            target.recent = RecentChoices {
+                hide_watched,
+                by_library,
+            };
+            let member = validate_member(&jf, target.clone()).await.unwrap();
+            let home = load_home_snapshot(&jf, &member).await;
+            let asked = requests(&seen);
+            let recent: Vec<&String> = asked
+                .iter()
+                .filter(|p| p.contains("SortBy=DateCreated&"))
+                .collect();
+            let rows = if by_library { 2 } else { 0 };
+            assert_eq!(recent.len(), 3 + rows, "{recent:?}");
+            let unwatched = |p: &&String| p.contains("IsPlayed=false");
+            assert_eq!(asked.iter().all(|p| !unwatched(&p)), !hide_watched);
+            assert_eq!(recent.iter().all(unwatched), hide_watched);
+            let in_youtube = recent.iter().filter(|p| p.contains(YOUTUBE_VIEW));
+            assert_eq!(in_youtube.count(), rows / 2);
+            let ids: Vec<&str> = home.recent_libraries.iter().map(|(id, _)| &**id).collect();
+            assert_eq!(ids, [MOVIES_VIEW, YOUTUBE_VIEW][..rows]);
+            for (_, items) in &home.recent_libraries {
+                let items = items.as_ref().unwrap();
+                assert!(items.iter().all(|m| m.origin_server_id.is_some()));
             }
         }
     }

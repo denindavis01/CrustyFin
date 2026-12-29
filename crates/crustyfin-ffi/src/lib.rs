@@ -16,13 +16,15 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context as _;
 use crustyfin_core::cache::CacheManager;
 use crustyfin_core::host_policy::HostPolicy;
-use crustyfin_core::i18n::{self, tr};
+use crustyfin_core::i18n::{self, tr, trf};
 use crustyfin_core::jellyfin::{
     HttpStatusError, JellyfinService, is_unauthorized, user_facing_error,
 };
-use crustyfin_core::library::{collect_sorted_genres_uncached, filter_and_sort_catalog_uncached};
+use crustyfin_core::library::{
+    LibraryRow, collect_sorted_genres_uncached, filter_and_sort_catalog_uncached, recent_shown,
+};
 use crustyfin_core::models::{
-    HOME_CARD_PCT_DEFAULT, HOME_CARD_PCT_MAX, HomeSectionConfig, HomeSectionKind,
+    HOME_CARD_PCT_DEFAULT, HOME_CARD_PCT_MAX, HomeSectionConfig, HomeSectionKind, MediaItem,
     built_in_theme_presets,
 };
 use crustyfin_core::normalizer::{build_user_avatar_url, set_client_device_id, strip_url_api_key};
@@ -523,6 +525,7 @@ impl CrustyCore {
         let store = self.store.clone();
         blocking(move || {
             let settings = home_settings(&store);
+            let prefs = store.home_prefs();
             let shows_servers = store.shows_servers();
             let loading = store.home_loading();
             let next_launch = store.next_launch_title();
@@ -534,9 +537,10 @@ impl CrustyCore {
                     next_launch: None,
                 };
                 for section in settings.sections.into_iter().filter(|s| s.enabled) {
-                    let list = match section.section {
+                    let recent = |list| recent_shown(list, prefs.hide_watched_recent);
+                    let list: Vec<&MediaItem> = match section.section {
                         HomeSection::Spotlight => {
-                            let spotlight = |m: &crustyfin_core::models::MediaItem| Spotlight {
+                            let spotlight = |m: &MediaItem| Spotlight {
                                 card: card(m, shows_servers),
                                 facts: facts(m),
                             };
@@ -544,17 +548,33 @@ impl CrustyCore {
                             home.next_launch = next_launch.as_ref().map(spotlight);
                             continue;
                         }
-                        HomeSection::ContinueWatching => &lib.continue_watching,
-                        HomeSection::RecentMovies => &lib.recent_movies,
-                        HomeSection::RecentShows => &lib.recent_shows,
-                        HomeSection::Recent => &lib.recent,
-                        HomeSection::NextUp => &lib.next_up,
+                        HomeSection::ContinueWatching => lib.continue_watching.iter().collect(),
+                        HomeSection::RecentMovies => recent(&lib.recent_movies),
+                        HomeSection::RecentShows => recent(&lib.recent_shows),
+                        HomeSection::Recent => recent(&lib.recent),
+                        HomeSection::RecentLibraries => {
+                            let rows = lib.recent_libraries.iter();
+                            for row in rows.filter(|r| prefs.shows_recent_library(&r.view)) {
+                                let list = recent(&row.items);
+                                if !list.is_empty() {
+                                    home.rows.push(CardRow {
+                                        section: section.section,
+                                        title: trf("Recently Added in {}", &[&row.view.name]),
+                                        cards: cards(list, shows_servers),
+                                        library_id: Some(row.view.id.clone()),
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        HomeSection::NextUp => lib.next_up.iter().collect(),
                     };
                     if !list.is_empty() {
                         home.rows.push(CardRow {
                             section: section.section,
                             title: section.title,
                             cards: cards(list, shows_servers),
+                            library_id: None,
                         });
                     }
                 }
@@ -762,6 +782,15 @@ impl CrustyCore {
             let percent = |p: u32| p.min(u8::MAX.into()) as u8;
             prefs.home_card_size_pct = percent(settings.card_percent);
             prefs.home_hero_height_pct = percent(settings.spotlight_percent);
+            prefs.hide_watched_recent = settings.hide_watched_recent;
+            store.with_library(|lib| {
+                for choice in &settings.recent_libraries {
+                    let mut rows = lib.recent_libraries.iter();
+                    if let Some(row) = rows.find(|r| r.view.id == choice.id) {
+                        prefs.set_recent_library(&row.view, choice.shown);
+                    }
+                }
+            });
             prefs.sections = settings
                 .sections
                 .into_iter()
@@ -790,7 +819,17 @@ fn home_settings(store: &LibraryStore) -> HomeSettings {
             enabled,
         }
     };
+    let recent_libraries = store.with_library(|lib| {
+        let choice = |row: &LibraryRow| RecentLibraryChoice {
+            id: row.view.id.clone(),
+            name: row.view.name.clone(),
+            shown: prefs.shows_recent_library(&row.view),
+        };
+        lib.recent_libraries.iter().map(choice).collect()
+    });
     HomeSettings {
+        hide_watched_recent: prefs.hide_watched_recent,
+        recent_libraries,
         sections: prefs.sections.into_iter().map(section).collect(),
         card_percent: prefs.home_card_size_pct.into(),
         spotlight_percent: prefs.home_hero_height_pct.into(),
