@@ -994,6 +994,8 @@ pub struct InbuiltPlaybackRequest {
     pub audio_lang: Option<String>,
     pub subtitle_lang: Option<String>,
     pub subtitle_style: SubtitleStyleSettings,
+    /// The font for text subtitles, whatever font they name. `None`: their own.
+    pub subtitle_font: Option<String>,
     pub external_subtitles: Vec<ExternalSubtitle>,
     /// The sound file next to the video that plays, if the sound isn't one inside the stream.
     pub audio_file: Option<AudioFile>,
@@ -1070,6 +1072,7 @@ enum PlayerCmd {
     FrameStep(bool),
     SetPropertyStr(&'static str, String),
     SetPropertyDouble(&'static str, f64),
+    SetSubtitleFont(Option<String>),
     ShowSubtitleFile(ExternalSubtitle),
     RefreshStats,
     Stop,
@@ -1570,6 +1573,11 @@ impl InbuiltMpvPlayer {
         self.send_cmd(PlayerCmd::SetPropertyStr("sub-back-color", back_color.to_string()));
         self.send_cmd(PlayerCmd::SetPropertyStr("sub-border-size", border_size.to_string()));
         self.send_cmd(PlayerCmd::SetPropertyStr("sub-shadow-offset", shadow_off.to_string()));
+    }
+
+    /// Show text subtitles in `font`, or again in their own.
+    pub fn set_subtitle_font(&self, font: Option<String>) {
+        self.send_cmd(PlayerCmd::SetSubtitleFont(font));
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -2115,6 +2123,11 @@ fn run_mpv_session(
             let _ = api.set_opt(mpv, "sub-back-color", sub_back);
             let _ = api.set_opt(mpv, "sub-border-size", sub_bsize);
             let _ = api.set_opt(mpv, "sub-shadow-offset", sub_shadow);
+            if req.subtitle_font.is_some() {
+                set_subtitle_font(req.subtitle_font.as_deref(), |name, value| {
+                    api.set_opt(mpv, name, value).is_ok()
+                });
+            }
             if let Some(tok) = req.token.as_deref()
                 && let Some(headers) = build_mpv_http_header_fields(tok) {
                     let _ = api.set_opt(mpv, "http-header-fields", &headers);
@@ -2459,6 +2472,9 @@ fn run_mpv_session(
     };
 
     // Control + event loop on mpv core handle
+    // Until when a paused picture is drawn again for subtitles that are on their way.
+    let mut redraw_until: Option<Instant> = None;
+    let mut next_redraw = Instant::now();
     let mut next_stats = Instant::now();
     let mut next_stats_line = Instant::now() + StatsLog::EVERY;
     // Keeps the screen awake while this session plays; released when the loop ends.
@@ -2635,6 +2651,23 @@ fn run_mpv_session(
                         refresh_stream_stats(&api, mpv, &snapshot);
                     }
                 }
+                PlayerCmd::SetSubtitleFont(font) => {
+                    let set = |name: &str, value: &str| match (CString::new(name), CString::new(value)) {
+                        (Ok(cp), Ok(cv)) => unsafe {
+                            (api.set_property_string)(mpv, cp.as_ptr(), cv.as_ptr()) >= 0
+                        },
+                        _ => false,
+                    };
+                    set_subtitle_font(font.as_deref(), set);
+                    // For new ASS styles mpv starts the track over and keeps only the last line it
+                    // read. Choosing the track again brings back the others that are on screen.
+                    let sid = unsafe { api.get_prop_str(mpv, "sid") };
+                    if let Some(sid) = sid.filter(|sid| sid.parse::<i64>().is_ok()) {
+                        set("sid", "no");
+                        set("sid", &sid);
+                        redraw_until = Some(Instant::now() + SUBTITLE_REDRAWS);
+                    }
+                }
                 PlayerCmd::SetPropertyDouble(prop, val) => {
                     let mut v: c_double = val;
                     if let Ok(cp) = CString::new(prop) {
@@ -2667,6 +2700,15 @@ fn run_mpv_session(
         }
 
         let ev_ptr = unsafe { (api.wait_event)(mpv, 0.25) };
+        if let Some(until) = redraw_until
+            && Instant::now() >= next_redraw
+        {
+            next_redraw = Instant::now() + Duration::from_millis(200);
+            if snapshot.lock().is_ok_and(|s| s.paused) {
+                redraw_paused(&api, mpv);
+            }
+            redraw_until = redraw_until.filter(|_| Instant::now() < until);
+        }
         // On a clock: a steady stream of events (time-pos alone changes every frame) would
         // otherwise hold back a refresh that waits for a quiet moment.
         if stats_enabled.load(Ordering::Acquire) && Instant::now() >= next_stats {
@@ -4059,6 +4101,38 @@ fn refresh_stream_stats(
     }
 }
 
+/// Put text subtitles in `font`, or back in their own, with `set` giving mpv an option and saying
+/// whether it took it. Plain text takes `sub-font`. ASS brings its own styles, so theirs are
+/// overridden, and only their font: sizes, colors and places stay. A font that a line switches to
+/// halfway (`\fn`) stays too, as mpv has no way to override it.
+fn set_subtitle_font(font: Option<&str>, mut set: impl FnMut(&str, &str) -> bool) {
+    set("sub-font", font.unwrap_or(MPV_SUB_FONT));
+    let style = font.map(ass_font_override).unwrap_or_default();
+    // Older mpv knows it by its old name.
+    if !set("sub-ass-style-overrides", &style) {
+        set("sub-ass-force-style", &style);
+    }
+}
+
+/// How long a server may take to send the subtitles on screen again.
+const SUBTITLE_REDRAWS: Duration = Duration::from_secs(3);
+
+/// Have mpv draw a paused picture again. It doesn't by itself when subtitles arrive late, but it
+/// does for a new size of its own messages, which this player never shows.
+fn redraw_paused(api: &LibMpvApi, mpv: *mut MpvHandle) {
+    let now = unsafe { api.get_prop_f64(mpv, "osd-scale") }.unwrap_or(1.0);
+    let next = if now > 1.0 { c"1.0" } else { c"1.01" };
+    unsafe { (api.set_property_string)(mpv, c"osd-scale".as_ptr(), next.as_ptr()) };
+}
+
+/// mpv's own `sub-font`.
+const MPV_SUB_FONT: &str = "sans-serif";
+
+/// `FontName` for every ASS style. mpv splits the list at commas, so a name with one isn't offered.
+fn ass_font_override(font: &str) -> String {
+    format!("FontName={font}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4136,6 +4210,7 @@ mod tests {
             audio_lang: None,
             subtitle_lang: None,
             subtitle_style: Default::default(),
+            subtitle_font: None,
             external_subtitles: vec![],
             audio_file: None,
             play_session_id: None,
@@ -4847,6 +4922,19 @@ mod tests {
                 assert_eq!(got_style.as_deref(), Some(border_style));
             }
 
+            for font in [Some("Comic Sans MS"), Some("游ゴシック"), None] {
+                let mut taken = Vec::new();
+                set_subtitle_font(font, |name, value| {
+                    let (cp, cv) = (CString::new(name).unwrap(), CString::new(value).unwrap());
+                    let ok = (api.set_property_string)(mpv, cp.as_ptr(), cv.as_ptr()) >= 0;
+                    taken.push(ok);
+                    ok
+                });
+                assert_eq!(taken.last(), Some(&true), "{font:?}: {taken:?}");
+                let got = api.get_prop_str(mpv, "sub-font");
+                assert_eq!(got.as_deref(), Some(font.unwrap_or(MPV_SUB_FONT)));
+            }
+
             for col in SubtitleColorPreset::all() {
                 let cp = CString::new("sub-color").unwrap();
                 let cv = CString::new(col.mpv_hex()).unwrap();
@@ -4862,6 +4950,31 @@ mod tests {
 
             (api.terminate_destroy)(mpv);
         }
+    }
+
+    #[test]
+    fn a_subtitle_font_goes_to_plain_and_to_ass_subtitles() {
+        let given = |font: Option<&str>, old_mpv: bool| {
+            let mut given = Vec::new();
+            set_subtitle_font(font, |name, value| {
+                let known = !(old_mpv && name == "sub-ass-style-overrides");
+                if known {
+                    given.push(format!("{name}={value}"));
+                }
+                known
+            });
+            given
+        };
+        assert_eq!(
+            given(Some("Segoe UI"), false),
+            ["sub-font=Segoe UI", "sub-ass-style-overrides=FontName=Segoe UI"]
+        );
+        assert_eq!(
+            given(Some("Segoe UI"), true),
+            ["sub-font=Segoe UI", "sub-ass-force-style=FontName=Segoe UI"]
+        );
+        // Their own fonts again.
+        assert_eq!(given(None, false), ["sub-font=sans-serif", "sub-ass-style-overrides="]);
     }
 
     #[test]

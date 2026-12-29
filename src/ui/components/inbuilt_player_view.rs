@@ -377,6 +377,9 @@ pub struct InbuiltPlayerView {
     /// Preview frames for the seek bar, when the server generated trickplay for this version.
     trickplay: Option<Trickplay>,
     subtitles_menu_open: bool,
+    /// The installed fonts to choose from, while the subtitle menu shows them.
+    subtitle_fonts: Option<std::rc::Rc<Vec<SharedString>>>,
+    subtitle_fonts_scroll: gpui::UniformListScrollHandle,
     audio_menu_open: bool,
     info_panel_open: bool,
     episodes_drawer_open: bool,
@@ -458,6 +461,8 @@ impl InbuiltPlayerView {
             hover_seek_secs: None,
             trickplay: None,
             subtitles_menu_open: false,
+            subtitle_fonts: None,
+            subtitle_fonts_scroll: gpui::UniformListScrollHandle::new(),
             audio_menu_open: false,
             info_panel_open: false,
             episodes_drawer_open: false,
@@ -1850,6 +1855,127 @@ impl InbuiltPlayerView {
         cx.stop_propagation();
     }
 
+    /// Open or close the list of fonts, with the one in use in sight.
+    fn toggle_subtitle_fonts(&mut self, cx: &mut Context<Self>) {
+        self.touch_activity();
+        self.subtitle_fonts = if self.subtitle_fonts.is_some() {
+            None
+        } else {
+            let fonts = subtitle_font_choices(cx.text_system().all_font_names());
+            let at = self.app_state.read(cx).subtitle_font.as_ref().and_then(|font| {
+                fonts.iter().position(|name| name.as_ref() == font.as_str())
+            });
+            // The first line is for the subtitles' own.
+            self.subtitle_fonts_scroll
+                .scroll_to_item(at.map_or(0, |i| i + 1), gpui::ScrollStrategy::Center);
+            Some(std::rc::Rc::new(fonts))
+        };
+        cx.notify();
+    }
+
+    fn choose_subtitle_font(&mut self, font: Option<String>, cx: &mut Context<Self>) {
+        self.touch_activity();
+        if let Some(sess) = self.session.as_ref() {
+            sess.player.set_subtitle_font(font.clone());
+        }
+        self.app_state.update(cx, |s, cx| s.set_subtitle_font(font, cx));
+        cx.notify();
+    }
+
+    /// The font of text subtitles, and under it the ones to choose from once it is clicked.
+    fn render_subtitle_font_choice(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        const LINE: f32 = 28.;
+        const SHOWN: usize = 7;
+        let chosen = self.app_state.read(cx).subtitle_font.clone().map(SharedString::from);
+        let own = SharedString::from(tr("The subtitles' own"));
+        let open = self.subtitle_fonts.is_some();
+        let list = self.subtitle_fonts.clone().map(|fonts| {
+            let (chosen, own) = (chosen.clone(), own.clone());
+            let count = fonts.len() + 1;
+            let lines = gpui::uniform_list(
+                "ip-sub-fonts",
+                count,
+                cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|i| {
+                            let font = i.checked_sub(1).and_then(|i| fonts.get(i).cloned());
+                            let active = font == chosen;
+                            let name = font.clone().unwrap_or_else(|| own.clone());
+                            div()
+                                .id(i)
+                                .cursor(CursorStyle::PointingHand)
+                                .w_full()
+                                .h(px(LINE))
+                                .px(px(10.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .text_size(px(crate::ui::theme::ft(12.)))
+                                .text_color(if active { colors::white() } else { colors::text_secondary() })
+                                .when(active, |d| {
+                                    d.bg(gpui::rgba(0xFFFFFF1E)).font_weight(gpui::FontWeight::BOLD)
+                                })
+                                .hover(|s| s.bg(gpui::rgba(0xFFFFFF14)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.choose_subtitle_font(font.as_ref().map(|f| f.to_string()), cx);
+                                }))
+                                .child(div().min_w_0().truncate().child(ellipsis(name.to_string())))
+                                .when(active, |d| d.child(icon(IconName::Check, 13., colors::white())))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(self.subtitle_fonts_scroll.clone())
+            .h(px(LINE * count.min(SHOWN) as f32));
+            div()
+                .p(px(4.))
+                .rounded(px(8.))
+                .bg(gpui::rgba(0x09090CB8))
+                .border_1()
+                .border_color(colors::border_faint())
+                // The menu around it stays put while this scrolls.
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .child(lines)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(section_label(tr("FONT")))
+            .child(
+                div()
+                    .id("ip-sub-font")
+                    .cursor(CursorStyle::PointingHand)
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(8.))
+                    .bg(colors::pill_surface())
+                    .border_1()
+                    .border_color(if open { colors::border_medium() } else { colors::border_faint() })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .text_size(px(crate::ui::theme::ft(12.)))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(colors::white())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_subtitle_fonts(cx)))
+                    .child(div().min_w_0().truncate().child(ellipsis(chosen.unwrap_or(own).to_string())))
+                    .child(icon(IconName::ChevronDown, 13., colors::text_muted())),
+            )
+            .children(list)
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .text_size(px(crate::ui::theme::ft(11.)))
+                        .text_color(colors::text_muted())
+                        .child(tr("Also replaces the fonts that ASS subtitles set. Subtitles made of pictures (PGS, DVD) can't change.")),
+                )
+            })
+    }
+
     fn has_series_episodes(&self) -> bool {
         self.session
             .as_ref()
@@ -1920,6 +2046,10 @@ impl Render for InbuiltPlayerView {
         } else {
             (snap.volume / 100.0).clamp(0.0, 1.0) as f32
         };
+
+        if !self.subtitles_menu_open {
+            self.subtitle_fonts = None;
+        }
 
         let is_fullscreen = window.is_fullscreen();
         let vp = window.viewport_size();
@@ -3619,6 +3749,7 @@ impl InbuiltPlayerView {
                             })),
                     ),
             )
+            .child(self.render_subtitle_font_choice(cx))
             // Visual mini preview
             .child(
                 div()
@@ -3639,6 +3770,9 @@ impl InbuiltPlayerView {
                             .text_size(px(preview_sz))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(preview_text_col)
+                            .when_some(self.app_state.read(cx).subtitle_font.clone(), |d, font| {
+                                d.font_family(font)
+                            })
                             .child(tr("Sample subtitle preview")),
                     ),
             )
@@ -6841,6 +6975,20 @@ fn pip_mini_button(
         .child(icon(ic, icon_sz, colors::white()))
 }
 
+/// The installed fonts by name. Leaves out the system's hidden ones (`.SystemUIFont`), the ones for
+/// vertical writing (`@MS Gothic`), names mpv would split (at a comma), and the two that come
+/// inside CrustyFin, which mpv can't see.
+fn subtitle_font_choices(names: Vec<String>) -> Vec<SharedString> {
+    let mut names: Vec<String> = names
+        .into_iter()
+        .filter(|n| !n.trim().is_empty() && !n.starts_with(['.', '@']) && !n.contains(','))
+        .filter(|n| n != "Outfit" && n != theme::FONT_MONO)
+        .collect();
+    names.sort_by_cached_key(|n| n.to_lowercase());
+    names.dedup();
+    names.into_iter().map(SharedString::from).collect()
+}
+
 fn section_label(txt: &'static str) -> impl IntoElement {
     div()
         .font_family(theme::FONT_MONO)
@@ -7448,6 +7596,13 @@ mod tests {
         video_scroll_step, volume_message,
     };
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn subtitle_fonts_are_the_ones_mpv_can_use_in_order() {
+        let names = ["Verdana", ".SystemUIFont", "arial", "@MS Gothic", "Outfit", "Bahnschrift", "", "Odd, name", "Verdana"];
+        let fonts = super::subtitle_font_choices(names.map(String::from).to_vec());
+        assert_eq!(fonts, ["arial", "Bahnschrift", "Verdana"]);
+    }
 
     #[test]
     fn a_video_frame_reaches_the_renderer_without_a_copy() {

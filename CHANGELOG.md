@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Choose the font of subtitles** (desktop): the built-in player's **Subtitles & Style** menu (`C`) has a **Font** list with the fonts installed on your computer. The one you pick shows at once, is kept for the next videos, and replaces the fonts that ASS subtitles set in their styles; their sizes, colors and positions stay. A font that a line switches to partway through, as some signs do, stays too. **The subtitles' own** is the default. ([#42](https://github.com/denindavis01/CrustyFin/issues/42))
+
 ### Fixed
 - **The Linux AppImage opens on more systems** (desktop): it stopped with `libxkbcommon-x11.so.0: cannot open shared object file` where that library isn't installed, as on Ubuntu 22.04 and minimal installs. The AppImage now brings its own copy and uses it only when the system has none. CrustyFin for Linux also needs glibc 2.35, not 2.39 as the README said, so Ubuntu 22.04 and Debian 12 can run it.
 

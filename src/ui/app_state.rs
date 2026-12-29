@@ -264,6 +264,8 @@ pub struct CrustyFinState {
     pub media_prefs: UserMediaPreferences,
     pub mpv_settings: MpvEngineSettings,
     pub subtitle_settings: SubtitleStyleSettings,
+    /// The font the built-in player shows text subtitles in. `None`: their own.
+    pub subtitle_font: Option<String>,
     pub home_prefs: UserHomePreferences,
     pub theme_prefs: ThemePreferences,
     pub system_is_light: bool,
@@ -388,6 +390,7 @@ pub struct CrustyFinState {
 
 /// The app setting holding the interface language's code.
 const UI_LANGUAGE_KEY: &str = "ui_language";
+const SUBTITLE_FONT_KEY: &str = "subtitle_font";
 
 impl CrustyFinState {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -441,6 +444,8 @@ impl CrustyFinState {
         let mpv_settings = crate::platform::mpv_settings(&cache);
         let pip_placement = cache.get_pip_placement();
         let subtitle_settings = cache.get_subtitle_settings();
+        let subtitle_font = cache.get_setting(SUBTITLE_FONT_KEY).ok().flatten();
+        let subtitle_font = subtitle_font.filter(|font| !font.is_empty());
         let theme_prefs = cache.get_theme_preferences();
         let federation_settings = FederationSettings::default();
         crate::ui::theme::apply_theme_preferences(&theme_prefs, false);
@@ -485,6 +490,7 @@ impl CrustyFinState {
             media_prefs,
             mpv_settings,
             subtitle_settings,
+            subtitle_font,
             home_prefs,
             theme_prefs,
             system_is_light: false,
@@ -3163,6 +3169,16 @@ impl CrustyFinState {
         cx.notify();
     }
 
+    pub fn set_subtitle_font(&mut self, font: Option<String>, cx: &mut Context<Self>) {
+        // Empty: their own.
+        let saved = font.as_deref().unwrap_or_default();
+        if let Err(err) = self.cache.set_setting(SUBTITLE_FONT_KEY, saved) {
+            log::warn!("could not save the subtitle font: {err:#}");
+        }
+        self.subtitle_font = font;
+        cx.notify();
+    }
+
     pub fn close_active_pip_window(&mut self, report_stop: bool, cx: &mut Context<Self>) {
         self.pip_release_sub = None;
         if let Some(sess) = self.active_pip_session.take() {
@@ -3615,6 +3631,7 @@ impl CrustyFinState {
             audio_lang: alang_arg,
             subtitle_lang: Some(prefs.preferred_subtitle_language.clone()),
             subtitle_style: self.subtitle_settings,
+            subtitle_font: self.subtitle_font.clone(),
             external_subtitles,
             audio_file,
             play_session_id,
