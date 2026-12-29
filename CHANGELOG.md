@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Choose the font of subtitles** (desktop): the built-in player's **Subtitles & Style** menu (`C`) has a **Font** list with the fonts installed on your computer. The one you pick shows at once, is kept for the next videos, and replaces the fonts that ASS subtitles set in their styles; their sizes, colors and positions stay. A font that a line switches to partway through, as some signs do, stays too. **The subtitles' own** is the default. ([#42](https://github.com/denindavis01/CrustyFin/issues/42))
+
 ### Fixed
 - **Opening a collection shows what is in it** (desktop and Android): its page had a title and buttons but no movies or shows. They are listed now, in the collection's own order, and with the Unified Library from every server that has the collection. **Play** on a collection starts the first title you haven't watched. ([#44](https://github.com/denindavis01/CrustyFin/issues/44))
 - **A partly watched episode is only in Continue Watching** (desktop and Android), no longer in Next Up as well, as in Jellyfin's web app. **Play** on a show still goes on with that episode. Jellyfin 10.8 and older can't leave it out, so it stays in both there. ([#40](https://github.com/denindavis01/CrustyFin/issues/40))
