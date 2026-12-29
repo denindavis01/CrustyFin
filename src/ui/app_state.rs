@@ -48,6 +48,7 @@ use crate::ui::components::inbuilt_player_view::{
     InbuiltPlaybackSession, InbuiltPlayerView,
 };
 use crustyfin_core::live_channel::TunedChannel;
+use crustyfin_core::progress::{Heard, PlayedTitle, Progress};
 use crustyfin_core::{playback, quality};
 use futures::FutureExt as _;
 use crate::ui::stream_change::AskedStream;
@@ -231,6 +232,8 @@ impl ToastAction {
 pub struct CrustyFinState {
     pub cache: Arc<CacheManager>,
     pub jellyfin: Arc<JellyfinService>,
+    /// What was watched, until its server has it.
+    pub progress: Progress,
 
     // Auth / Servers / Profiles
     pub saved_servers: Vec<JellyfinServer>,
@@ -467,6 +470,7 @@ impl CrustyFinState {
         };
 
         let mut state = Self {
+            progress: Progress::open(cache.clone()),
             cache,
             jellyfin,
             saved_servers,
@@ -1020,6 +1024,7 @@ impl CrustyFinState {
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.content_generation = self.content_generation.wrapping_add(1);
         let leaving = self.session_for_origin(None);
+        let left_server = self.pool_view().get(None).map(|(tag, _)| tag.server_id.clone());
         // What plays ends first: its last report, and giving back a channel, need the sign-in.
         self.clear_server_session_content(cx);
         if let Some(sess) = leaving {
@@ -1034,6 +1039,9 @@ impl CrustyFinState {
                 .await;
             })
             .detach();
+        }
+        if let Some((server, sess)) = left_server.as_ref().zip(self.active_session.as_ref()) {
+            self.progress.forget_user(server, &sess.user_id);
         }
         let delete_failed = self.active_session.as_ref().is_some_and(|sess| {
             self.cache
@@ -2997,8 +3005,18 @@ impl CrustyFinState {
         }
         let generation = self.content_generation;
         let jf = self.jellyfin.clone();
+        let progress = self.progress.clone();
+        let users: Vec<_> = targets.iter().map(|(_, _, s)| s.as_ref().map(|s| s.user_id.clone())).collect();
         cx.spawn(async move |this:WeakEntity<Self>,cx| {
             let results = crate::tokio_rt::run_tokio(crate::library::send_changes(jf, targets, change, None)).await;
+            if let UserChange::Watched(_) = change {
+                // Where it was left doesn't count any more, even if the server hasn't heard of it.
+                for ((server, id, ok), user) in results.iter().zip(&users) {
+                    if let Some(user) = user.as_ref().filter(|_| *ok) {
+                        progress.forget(server, user, id);
+                    }
+                }
+            }
             let _=this.update(cx,|state,cx| {
                 if state.content_generation!=generation {return;}
                 let total=results.len();
@@ -3183,13 +3201,7 @@ impl CrustyFinState {
             return;
         }
 
-        let is_audio = item
-            .media_type
-            .as_deref()
-            .map(|t| t.eq_ignore_ascii_case("Audio"))
-            .unwrap_or(false);
-
-        if is_audio {
+        if is_audio(&item) {
             self.play_music_queue(vec![item], 0, false, cx);
             return;
         }
@@ -3264,19 +3276,37 @@ impl CrustyFinState {
             }
             None => meta,
         };
-        self.reporter_for(self.session_for_item(item).as_ref(), meta, initial_pos_secs)
+        self.reporter_for(self.session_for_item(item).as_ref(), item, meta, initial_pos_secs)
     }
 
     fn reporter_for(
         &self,
         sess: Option<&JellyfinSession>,
+        item: &MediaItem,
         meta: PlaybackReportMeta,
         initial_pos_secs: f64,
     ) -> PlaybackSessionReporter {
+        let pool = self.pool_view();
+        let server = pool.get(item.origin_server_id.as_deref());
+        // Music and channels aren't gone back to.
+        let kept = sess
+            .zip(server)
+            .filter(|_| !meta.live && !is_audio(item))
+            .map(|(sess, (tag, _))| {
+                let title = PlayedTitle {
+                    server_id: tag.server_id.clone(),
+                    user_id: sess.user_id.clone(),
+                    item_id: item.id.clone(),
+                    source_id: meta.media_source_id.clone(),
+                    duration_secs: item.total_duration_seconds.unwrap_or(0) as f64,
+                    was_played: item.is_played.unwrap_or(false),
+                };
+                self.progress.play(title, Heard::Live(meta.play_session_id.clone()))
+            });
         let (url, tok) = sess
             .map(|s| (s.server_url.clone(), s.token.clone()))
             .unwrap_or_default();
-        PlaybackSessionReporter::spawn(self.jellyfin.clone(), url, tok, meta, initial_pos_secs)
+        PlaybackSessionReporter::spawn_kept(self.jellyfin.clone(), url, tok, meta, initial_pos_secs, kept)
     }
 
     pub fn stop_inbuilt_session(
@@ -3311,7 +3341,8 @@ impl CrustyFinState {
             self.mirror_completed(&sess_info.item, cx);
         }
 
-        let Some(stop_fut) = sess_info.reporter.stop_future(pos_secs) else {
+        sess_info.reporter.set_duration(snap.duration_secs);
+        let Some(stop_fut) = sess_info.reporter.stop_with(pos_secs, false) else {
             if refresh_after_stop {
                 self.reload_active_item_after_edit(cx);
             }
@@ -3319,16 +3350,21 @@ impl CrustyFinState {
         };
 
         let generation = self.content_generation;
+        let server = sess_info.item.origin_server_id.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            crate::tokio_rt::run_tokio(stop_fut).await;
-            if refresh_after_stop {
-                let _ = this.update(cx, |state, cx| {
-                    if state.content_generation != generation {
-                        return;
-                    }
+            let settled = crate::tokio_rt::run_tokio(stop_fut).await;
+            let _ = this.update(cx, |state, cx| {
+                if state.content_generation != generation {
+                    return;
+                }
+                if refresh_after_stop {
                     state.reload_active_item_after_edit(cx);
-                });
-            }
+                }
+                if settled {
+                    // What waited because this one played.
+                    state.send_waiting_progress(server.as_deref(), cx);
+                }
+            });
         })
         .detach();
     }
@@ -3346,6 +3382,7 @@ impl CrustyFinState {
                 snap.eof_reached,
                 sess.reporter.initial_position_secs(),
             );
+            sess.reporter.set_duration(snap.duration_secs);
             sess.reporter
                 .stop_blocking(pos_secs, Duration::from_millis(1600));
         }
@@ -3359,6 +3396,7 @@ impl CrustyFinState {
                 snap.eof_reached,
                 pip_sess.reporter.initial_position_secs(),
             );
+            pip_sess.reporter.set_duration(snap.duration_secs);
             pip_sess
                 .reporter
                 .stop_blocking(pos_secs, Duration::from_millis(1600));
@@ -3486,11 +3524,7 @@ impl CrustyFinState {
     ) -> Option<(InbuiltPlaybackRequest, Option<String>, bool, MediaItem)> {
         let (target, sess) = self.playback_target(item, source_override)?;
         let item = &target;
-        let is_audio = item
-            .media_type
-            .as_deref()
-            .map(|t| t.eq_ignore_ascii_case("Audio"))
-            .unwrap_or(false);
+        let is_audio = is_audio(item);
 
         let selected_src = item.media_sources.as_ref().and_then(|srcs| {
             source_override
@@ -4143,7 +4177,7 @@ impl CrustyFinState {
                     }
                     None => meta,
                 };
-                state.reporter_for(Some(&sess), meta, start)
+                state.reporter_for(Some(&sess), item, meta, start)
             };
 
         if mpv_cfg.playback_mode == PlaybackEngineMode::Inbuilt {
@@ -4559,6 +4593,12 @@ impl ExternalMonitorState {
     }
 }
 
+fn is_audio(item: &MediaItem) -> bool {
+    item.media_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("Audio"))
+}
+
 fn run_external_player_monitor(
     mut child: std::process::Child,
     monitor: Option<mpv_runner::ExternalPlayerMonitor>,
@@ -4600,6 +4640,7 @@ fn run_external_player_monitor(
                 g.last_paused = st.last_paused;
                 g.observed_valid_pos = st.observed_valid_pos;
             }
+            reporter.set_duration(st.last_dur);
             if st.observed_valid_pos && !exited {
                 let elapsed = last_sent_at.elapsed();
                 let pause_changed =

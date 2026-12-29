@@ -253,7 +253,7 @@ impl LibraryStore {
             .remove_server(&server.id)
             .context(tr("Could not remove this server"))?;
         let _ = self.0.cache.delete_setting(&address_key(&server.id));
-        self.drop_left(|l| l.server_id == server.id);
+        self.0.progress.forget_server(&server.id);
         let loads = self.update(|st, events| {
             if st.is_signed_in_to(&server) {
                 self.forget_active(st, events);
@@ -460,7 +460,7 @@ impl LibraryStore {
             .cache
             .delete_profile(Some(&profile.server_url), user_id)
             .context(tr("Could not remove this profile"))?;
-        self.drop_left(|l| l.server_id == server.id && l.user_id == user_id);
+        self.0.progress.forget_user(&server.id, user_id);
         let loads = self.update(|st, events| self.accounts_changed(st, false, events));
         self.run_loads(loads);
         Ok(())
@@ -489,7 +489,7 @@ impl LibraryStore {
             .cache
             .delete_profile(Some(&session.server_url), &session.user_id);
         let server_id = origin_tag_for_session(&self.lock().servers, &session).server_id;
-        self.drop_left(|l| l.server_id == server_id && l.user_id == session.user_id);
+        self.0.progress.forget_user(&server_id, &session.user_id);
         self.update(|st, events| self.forget_active(st, events));
         deleted.context(tr("Could not remove the saved sign-in from this device"))
     }

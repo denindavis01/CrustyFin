@@ -114,8 +114,14 @@ impl CrustyFinState {
         cx.notify();
 
         let jf = self.jellyfin.clone();
+        let progress = self.progress.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let results = crate::tokio_rt::run_tokio(send_positions(jf, writes, None)).await;
+            for (w, _) in results.iter().filter(|(_, outcome)| outcome.is_ok()) {
+                if let Some(session) = &w.session {
+                    progress.forget(&w.server_id, &session.user_id, &w.item_id);
+                }
+            }
             let _ = this.update(cx, |state, cx| state.finish_clearing(removal, results, cx));
         })
         .detach();

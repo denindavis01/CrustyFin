@@ -329,6 +329,7 @@ async fn a_report_that_fails_is_told_with_the_servers_id() {
         0.0,
         tokio::runtime::Handle::current(),
         Some(("server-a".into(), sink)),
+        None,
     );
     r.report_start(0.0, false);
     r.stop_with(1.0, false).unwrap().await;

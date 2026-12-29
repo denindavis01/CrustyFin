@@ -294,6 +294,7 @@ impl LiveReportThrottle {
             return;
         }
         self.note_heard(sess, snap);
+        sess.reporter.set_duration(snap.duration_secs);
         if !self.started_sent {
             self.started_sent = true;
             self.heard_sent = true;

@@ -671,6 +671,9 @@ impl ProfileSwitcherModal {
                 s.show_toast(tr("Could not remove this profile"), true, cx);
                 return;
             }
+            if let Some(server) = s.saved_servers.iter().find(|srv| srv.matches_url(&url)) {
+                s.progress.forget_user(&server.id, &uid);
+            }
             s.saved_accounts_changed(false, cx);
         });
         cx.notify();
@@ -1159,6 +1162,7 @@ impl ProfileSwitcherModal {
                 st.show_toast(tr("Could not remove server"), true, cx);
                 return;
             }
+            st.progress.forget_server(&s.id);
             let removed_active = st
                 .active_session
                 .as_ref()

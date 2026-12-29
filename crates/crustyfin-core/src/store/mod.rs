@@ -15,7 +15,6 @@ mod remote;
 mod rows;
 #[cfg(test)]
 mod tests;
-mod unfinished;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +36,7 @@ use crate::models::{
     FederationSettings, HiddenNextUp, JellyfinServer, JellyfinSession, MediaItem, SourceKey,
     UserHomePreferences, UserMediaPreferences,
 };
+use crate::progress::Progress;
 
 pub use accounts::{QuickConnect, ServerRow};
 pub use items::{DetailsPage, LibraryTab};
@@ -221,7 +221,7 @@ struct Inner {
     /// Lets other devices control this one, on a TV.
     remote: std::sync::OnceLock<crate::remote::RemoteTarget>,
     hand_overs: handover::HandOvers,
-    unfinished: unfinished::Unfinished,
+    progress: Progress,
     /// When the app left the screen.
     away_since: Mutex<Option<SystemTime>>,
     /// Pages are loaded ahead a few at a time.
@@ -249,7 +249,7 @@ impl LibraryStore {
         listener: impl Fn(StoreEvent) + Send + Sync + 'static,
     ) -> Self {
         let store = Self(Arc::new(Inner {
-            unfinished: unfinished::Unfinished::load(&cache),
+            progress: Progress::open(cache.clone()),
             away_since: Mutex::default(),
             ahead: tokio::sync::Semaphore::new(LOADED_AHEAD),
             jf,

@@ -466,8 +466,10 @@ async fn a_film_that_played_when_the_app_was_ended_is_not_lost() {
     let a = Fake::start("a", "", 0).await;
     let cache = Arc::new(memory_cache());
     let saved = || {
-        let saved = cache.get_setting("unfinished_playbacks").unwrap();
-        saved.unwrap_or_default()
+        let conn = cache.db_lock();
+        let all = "SELECT COALESCE(GROUP_CONCAT(note), 'nothing') FROM progress";
+        conn.query_row(all, [], |row| row.get::<_, String>(0))
+            .unwrap()
     };
     let wait_for = async |what: &str| {
         for _ in 0..200 {
@@ -498,7 +500,7 @@ async fn a_film_that_played_when_the_app_was_ended_is_not_lost() {
     let told = seen.iter().position(|l| l.contains("/Stopped")).unwrap();
     let listed = seen.iter().rposition(|l| l.contains("/Items/Resume"));
     assert!(a.saw("/Items/Resume") > resumes && listed.unwrap() > told);
-    wait_for("[]").await;
+    wait_for("nothing").await;
 }
 
 /// Waits until `count` conversions were ended. Those nobody took over are ended in the background.

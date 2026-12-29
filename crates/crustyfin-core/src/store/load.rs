@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::Url;
 
-use super::unfinished::CATCH_UP_WAIT;
-use super::{Epoch, Events, Health, ItemRef, LibraryStore, Member, State, StoreEvent};
+use super::{Epoch, Events, Health, Inner, ItemRef, LibraryStore, Member, State, StoreEvent};
 use crate::federation::{self, OriginTag};
 use crate::i18n::trf;
 use crate::jellyfin::{JellyfinService, is_unauthorized, user_facing_error};
@@ -18,7 +17,7 @@ use crate::library::{
     merge_library, next_spotlight, origin_tag_for_session, renew_spotlight, server_display_label,
     validate_member,
 };
-use crate::models::{LibraryView, MediaItem, release_watched_on};
+use crate::models::{JellyfinSession, LibraryView, MediaItem, release_watched_on};
 
 const TICK: Duration = Duration::from_secs(2);
 /// How long to leave a server alone between checks: one that is down, one that answers but just
@@ -28,6 +27,9 @@ const TROUBLE_GAP: Duration = Duration::from_secs(5);
 const INCOMPLETE_GAP: Duration = Duration::from_secs(30);
 /// How much longer than its other lists Home waits for the titles of the spotlight.
 const PICKS_GRACE: Duration = Duration::from_secs(2);
+/// Home doesn't wait longer than this for what was watched earlier to be sent. It arrives all the
+/// same.
+const CATCH_UP_WAIT: Duration = Duration::from_secs(3);
 
 impl LibraryStore {
     /// Load everything again, from every server being shown.
@@ -141,6 +143,13 @@ impl LibraryStore {
         }
         let picks = self.next_picks(&st, &primary.tag.server_id);
         picks.into_iter().next()
+    }
+
+    /// Tell a server that was just reached what it hasn't heard of. Returns whether there was
+    /// something.
+    pub(super) async fn catch_up(&self, server_id: &str, session: &JellyfinSession) -> bool {
+        let Inner { progress, jf, .. } = &*self.0;
+        progress.catch_up(jf, server_id, session).await
     }
 
     async fn load_member(&self, target: MemberTarget, at: Epoch) {

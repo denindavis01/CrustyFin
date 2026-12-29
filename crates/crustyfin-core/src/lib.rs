@@ -21,6 +21,7 @@ pub mod normalizer;
 mod platform;
 pub mod playback;
 pub mod player_prefs;
+pub mod progress;
 pub mod quality;
 pub mod releases;
 pub mod remote;

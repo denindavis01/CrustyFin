@@ -426,7 +426,7 @@ impl LibraryStore {
             // Where it was left doesn't count any more, even if the server hasn't heard of it.
             for (server, id, _) in results.iter().filter(|(_, _, ok)| *ok) {
                 if let Some((_, session)) = pool.get(Some(server)) {
-                    self.drop_left(|l| l.is_about(server, &session.user_id, id));
+                    self.0.progress.forget(server, &session.user_id, id);
                 }
             }
         }

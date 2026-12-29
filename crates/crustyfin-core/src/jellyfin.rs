@@ -240,15 +240,25 @@ pub struct UserData {
 }
 
 /// See [`JellyfinService::item_marks`].
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ItemMarks {
     pub playback_position_ticks: i64,
     pub played: bool,
+    pub play_count: i64,
     pub last_played_date: Option<String>,
+    /// When the server said so, by its own clock, in Unix seconds.
+    #[serde(skip)]
+    pub read_at: Option<i64>,
 }
 
 impl ItemMarks {
+    /// Whether nothing happened to the title between the two.
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        let of = |m: &Self| (m.playback_position_ticks, m.played, m.play_count, m.last_played());
+        of(self) == of(other)
+    }
+
     /// In Unix seconds.
     pub fn last_played(&self) -> Option<i64> {
         let at = chrono::DateTime::parse_from_rfc3339(self.last_played_date.as_deref()?);
@@ -1068,12 +1078,28 @@ impl JellyfinService {
         item_id: &str,
         token: &str,
     ) -> Result<()> {
-        let url = format!(
+        self.mark_played_at(server_url, user_id, item_id, None, token)
+            .await
+    }
+
+    /// Like [`Self::mark_played`], for something watched at `at`.
+    pub(crate) async fn mark_played_at(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        item_id: &str,
+        at: Option<chrono::DateTime<chrono::Utc>>,
+        token: &str,
+    ) -> Result<()> {
+        let mut url = format!(
             "{}/Users/{}/PlayedItems/{}",
             server_url.trim_end_matches('/'),
             user_id,
             item_id
         );
+        if let Some(at) = at {
+            url.push_str(&format!("?datePlayed={}", at.format("%Y%m%d%H%M%S")));
+        }
         let resp = self
             .client
             .post(&url)
@@ -1140,7 +1166,48 @@ impl JellyfinService {
             .headers(Self::auth_headers(server_url, Some(token)))
             .send_tracked()
             .await?;
-        Self::send_json(resp, "Fetch an item's marks").await
+        let read_at = Self::server_clock(&resp);
+        let marks = Self::send_json(resp, "Fetch an item's marks").await?;
+        Ok(ItemMarks { read_at, ..marks })
+    }
+
+    /// The same as [`Self::item_marks`], from any version of Jellyfin.
+    pub(crate) async fn item_marks_of_item(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        item_id: &str,
+        token: &str,
+    ) -> Result<ItemMarks> {
+        #[derive(Deserialize)]
+        struct Item {
+            #[serde(rename = "UserData", default)]
+            marks: ItemMarks,
+        }
+        let url = format!(
+            "{}/Users/{}/Items/{}",
+            normalize_server_url(server_url),
+            crate::normalizer::encode_path_segment(user_id),
+            crate::normalizer::encode_path_segment(item_id)
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(server_url, Some(token)))
+            .send_tracked()
+            .await?;
+        let read_at = Self::server_clock(&resp);
+        let item: Item = Self::send_json(resp, "Fetch an item's marks").await?;
+        Ok(ItemMarks {
+            read_at,
+            ..item.marks
+        })
+    }
+
+    /// The server's clock, as its answer has it.
+    fn server_clock(resp: &reqwest::Response) -> Option<i64> {
+        let date = resp.headers().get(reqwest::header::DATE)?.to_str().ok()?;
+        Some(chrono::DateTime::parse_from_rfc2822(date).ok()?.timestamp())
     }
 
     /// Set where an item resumes for this user; 0 takes it off Continue Watching. Only the
@@ -1154,6 +1221,20 @@ impl JellyfinService {
         position_ticks: i64,
         token: &str,
     ) -> Result<()> {
+        let marks = serde_json::json!({ "PlaybackPositionTicks": position_ticks.max(0) });
+        self.set_item_marks(server_url, user_id, item_id, &marks, token)
+            .await
+    }
+
+    /// Change what the server remembers about an item for this user: the fields in `marks`.
+    pub(crate) async fn set_item_marks(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        item_id: &str,
+        marks: &serde_json::Value,
+        token: &str,
+    ) -> Result<()> {
         let url = format!(
             "{}/UserItems/{}/UserData?userId={}",
             normalize_server_url(server_url),
@@ -1165,7 +1246,7 @@ impl JellyfinService {
             .post(&url)
             .timeout(Duration::from_secs(60))
             .headers(Self::auth_headers(server_url, Some(token)))
-            .json(&serde_json::json!({ "PlaybackPositionTicks": position_ticks.max(0) }))
+            .json(marks)
             .send_tracked()
             .await?;
         let status = resp.status();

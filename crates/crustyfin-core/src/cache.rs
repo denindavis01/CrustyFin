@@ -268,6 +268,7 @@ impl CacheManager {
              );"
         ))?;
         conn.execute_batch(crate::downloads::TABLES)?;
+        conn.execute_batch(crate::progress::TABLES)?;
 
         ensure_column(&conn, "server_profiles", "local_url", "TEXT");
         ensure_column(&conn, "server_profiles", "remote_url", "TEXT");

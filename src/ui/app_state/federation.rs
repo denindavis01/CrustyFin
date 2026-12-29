@@ -443,6 +443,7 @@ impl CrustyFinState {
             ) {
                 self.save_hidden_next_up();
             }
+            self.send_waiting_progress(Some(&id), cx);
             self.startup.unsaved.insert(id.clone());
             self.federation_snapshots.insert(id, snap);
         } else if was_online || self.is_loading_content || was_initializing {
@@ -590,11 +591,38 @@ impl CrustyFinState {
                         .find(|m| m.tag.server_id == id)
                     {
                         m.probe_in_flight = false;
+                        state.send_waiting_progress(Some(&id), cx);
                     }
                 });
             })
             .detach();
         }
+    }
+
+    /// Tell a server that answers what it hasn't heard of, and show it.
+    pub(super) fn send_waiting_progress(&self, server: Option<&str>, cx: &mut Context<Self>) {
+        let pool = self.pool_view();
+        let Some((tag, session)) = pool.get(server) else {
+            return;
+        };
+        let (id, session) = (tag.server_id.clone(), session.clone());
+        if self.progress.waiting(&id, &session.user_id) == 0 {
+            return;
+        }
+        let (progress, jf) = (self.progress.clone(), self.jellyfin.clone());
+        let generation = self.content_generation;
+        cx.spawn(async move |this: gpui::WeakEntity<Self>, cx| {
+            let told = crate::tokio_rt::run_tokio(async move {
+                progress.catch_up(&jf, &id, &session).await
+            })
+            .await;
+            let _ = this.update(cx, |state, cx| {
+                if told && state.content_generation == generation {
+                    state.reload_active_item_after_edit(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// The server said it no longer accepts `token`: load its part of the library again, which

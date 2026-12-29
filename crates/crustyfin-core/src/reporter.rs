@@ -10,6 +10,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use crate::jellyfin::JellyfinService;
 use crate::library::MemberErrorSink;
 use crate::live_channel::{ChannelHold, TunedChannel};
+use crate::progress::Playing;
 
 /// How the video gets here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -253,6 +254,8 @@ pub struct PlaybackSessionReporter {
     policy: ReporterPolicy,
     /// Told when the stop is asked for.
     stop_now: Arc<Notify>,
+    /// Keeps where it is on this device until the server has it.
+    kept: Option<Arc<Playing>>,
 }
 
 /// Sends the requests, one after the other.
@@ -263,6 +266,7 @@ struct Worker {
     meta: PlaybackReportMeta,
     /// Told of the errors this server gives, by the id it is saved under.
     errors: Option<(String, MemberErrorSink)>,
+    kept: Option<Arc<Playing>>,
     stop_now: Arc<Notify>,
     /// Earlier stops had their chance to go first.
     waited: bool,
@@ -349,6 +353,12 @@ impl Worker {
                         self.stopped = true;
                     }
                     drop(over);
+                    if let Some(kept) = &self.kept
+                        && self.observed
+                    {
+                        let (jf, url, token) = (&self.jf, &self.server_url, &self.token);
+                        arrived = kept.settle(jf, url, token, arrived).await;
+                    }
                     let _ = ack.send(arrived);
                 }
             }
@@ -466,11 +476,34 @@ impl PlaybackSessionReporter {
             initial_position_secs,
             handle,
             None,
+            None,
+        )
+    }
+
+    /// Like [`Self::spawn`], and `kept` holds on to where the title is until the server has it.
+    pub fn spawn_kept(
+        jf: Arc<JellyfinService>,
+        server_url: String,
+        token: String,
+        meta: PlaybackReportMeta,
+        initial_position_secs: f64,
+        kept: Option<Playing>,
+    ) -> Self {
+        Self::spawn_watched(
+            jf,
+            server_url,
+            token,
+            meta,
+            initial_position_secs,
+            crate::tokio_rt::runtime().handle().clone(),
+            None,
+            kept,
         )
     }
 
     /// Like [`Self::spawn_with_handle`], and tells `errors` of what goes wrong, with the id the
     /// server is saved under.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn spawn_watched(
         jf: Arc<JellyfinService>,
         server_url: String,
@@ -479,7 +512,9 @@ impl PlaybackSessionReporter {
         initial_position_secs: f64,
         handle: tokio::runtime::Handle,
         errors: Option<(String, MemberErrorSink)>,
+        kept: Option<Playing>,
     ) -> Self {
+        let kept = kept.map(Arc::new);
         let (tx, rx) = mpsc::unbounded_channel();
         let item_id = meta.item_id.clone();
         let shared_token = Arc::from(token.as_str());
@@ -492,6 +527,7 @@ impl PlaybackSessionReporter {
             token,
             meta,
             errors,
+            kept: kept.clone(),
             stop_now: stop_now.clone(),
             waited: false,
             observed: false,
@@ -508,6 +544,7 @@ impl PlaybackSessionReporter {
             channel,
             policy,
             stop_now,
+            kept,
         }
     }
 
@@ -560,6 +597,9 @@ impl PlaybackSessionReporter {
             })
             .unwrap_or(false);
         if should_send {
+            if let Some(kept) = &self.kept {
+                kept.at(pos_secs);
+            }
             let _ = self.tx.send(Command::Start {
                 ticks: Self::secs_to_ticks(pos_secs),
                 paused,
@@ -570,6 +610,9 @@ impl PlaybackSessionReporter {
     pub fn report_progress(&self, pos_secs: f64, paused: bool, event_name: &'static str) {
         if self.is_stopped() {
             return;
+        }
+        if let Some(kept) = self.kept_since_start() {
+            kept.at(pos_secs);
         }
         let _ = self.tx.send(Command::Progress {
             ticks: Self::secs_to_ticks(pos_secs),
@@ -582,6 +625,9 @@ impl PlaybackSessionReporter {
     pub fn report_progress_blocking(&self, pos_secs: f64, paused: bool, timeout: Duration) {
         if self.is_stopped() {
             return;
+        }
+        if let Some(kept) = self.kept_since_start() {
+            kept.at_last(pos_secs);
         }
         let (ack_tx, ack_rx) = oneshot::channel();
         if self
@@ -600,6 +646,17 @@ impl PlaybackSessionReporter {
             .block_on(async move { tokio::time::timeout(timeout, ack_rx).await });
     }
 
+    fn kept_since_start(&self) -> Option<&Playing> {
+        self.kept.as_deref().filter(|_| self.is_started())
+    }
+
+    /// The player knows how long the title is.
+    pub fn set_duration(&self, secs: f64) {
+        if let Some(kept) = &self.kept {
+            kept.set_duration(secs);
+        }
+    }
+
     /// The player switched tracks by itself. The next report names them.
     pub fn tracks_changed(&self, audio: Option<i32>, subtitle: Option<i32>) {
         let _ = self.tx.send(Command::Tracks { audio, subtitle });
@@ -614,6 +671,9 @@ impl PlaybackSessionReporter {
     /// Playback goes on with another stream of the same file. The one the server was making is
     /// ended first.
     pub fn rebind(&self, to: Rebind) {
+        if let Some(kept) = &self.kept {
+            kept.rebind(&to.play_session_id);
+        }
         let _ = self.tx.send(Command::Rebind(to));
     }
 
@@ -629,7 +689,7 @@ impl PlaybackSessionReporter {
     }
 
     /// Like [`Self::stop_future`]; `failed` says playback broke off with an error. The answer is
-    /// whether the server got it.
+    /// whether the server got it, and has where to go on from.
     pub fn stop_with(
         &self,
         pos_secs: f64,
@@ -649,6 +709,9 @@ impl PlaybackSessionReporter {
             .unwrap_or(false);
         if !should_stop {
             return None;
+        }
+        if let Some(kept) = self.kept_since_start() {
+            kept.stop(pos_secs);
         }
         let (ack, acked) = oneshot::channel();
         let ticks = Self::secs_to_ticks(pos_secs);

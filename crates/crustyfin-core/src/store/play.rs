@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 
-use super::unfinished::{Left, Stage};
 use super::{Epoch, ItemRef, LibraryStore, State, TitleAt};
 use crate::chapters::{self, Chapter};
 use crate::cues::{Cues, Moment, Offer};
@@ -23,6 +22,7 @@ use crate::playback::{
     device_profile, playback_info_body,
 };
 use crate::player_prefs::PlayerPreferences;
+use crate::progress::{Heard, PlayedTitle};
 use crate::quality::{
     KeepOriginal, LimitedStream, PATIENCE, first_from, limit_for, limited_stream,
 };
@@ -347,6 +347,15 @@ impl LibraryStore {
             policy: ReporterPolicy::FirstFrame,
             ..PlaybackReportMeta::new(&item.id, Some(source.id.clone()))
         };
+        let title = PlayedTitle {
+            server_id: server_id.clone(),
+            user_id: session.user_id.clone(),
+            item_id: item.id.clone(),
+            source_id: Some(source.id.clone()),
+            duration_secs: source.runtime_secs(&item),
+            was_played: item.is_played.unwrap_or(false),
+        };
+        let heard = Heard::Live(stream.play_session_id.clone());
         let reporter = PlaybackSessionReporter::spawn_watched(
             self.0.jf.clone(),
             session.server_url.clone(),
@@ -355,6 +364,7 @@ impl LibraryStore {
             start_secs,
             crate::tokio_rt::runtime().handle().clone(),
             Some((server_id.clone(), self.sink(generation))),
+            Some(self.0.progress.play(title, heard)),
         );
         let mut cues = Cues::default();
         cues.auto_skip = prefs.auto_skip_intros_for(item.series_id.as_deref());
@@ -707,31 +717,10 @@ impl Playback {
     /// The first picture is on screen.
     pub fn started(&self, position_secs: f64, paused: bool) {
         self.reporter.report_start(position_secs, paused);
-        self.store
-            .note_left(self.left(position_secs, Stage::Playing));
     }
 
     pub fn progress(&self, position_secs: f64, paused: bool, event: &'static str) {
         self.reporter.report_progress(position_secs, paused, event);
-        if self.reporter.is_started() && !self.reporter.is_stopped() {
-            self.store
-                .note_left(self.left(position_secs, Stage::Playing));
-        }
-    }
-
-    fn left(&self, position_secs: f64, stage: Stage) -> Left {
-        Left {
-            server_id: self.server_id.clone(),
-            user_id: self.session.user_id.clone(),
-            item_id: self.item.id.clone(),
-            source_id: self.source.id.clone(),
-            play_session_id: self.stream().play_session_id,
-            position_secs,
-            duration_secs: self.runtime_secs(),
-            was_played: self.item.is_played.unwrap_or(false),
-            noted: chrono::Utc::now().timestamp(),
-            stage,
-        }
     }
 
     /// How loud it is, 0 to 100, when known. The next report says so.
@@ -749,6 +738,7 @@ impl Playback {
         };
         let pos =
             effective_playback_stop_secs(position_secs, duration, seen, ended, self.start_secs);
+        self.reporter.set_duration(duration);
         let Some(stopped) = self.reporter.stop_with(pos, failed) else {
             return;
         };
@@ -756,11 +746,6 @@ impl Playback {
             stopped.await;
             return;
         }
-        let left = Left {
-            duration_secs: duration,
-            ..self.left(pos, Stage::Stopping)
-        };
-        self.store.note_left(left.clone());
         let completed = ended || (duration > 60.0 && pos >= duration * 0.90);
         let (server, id) = (&self.server_id, &self.item.id);
         let at = self.store.update_for(self.generation, |st, events| {
@@ -770,8 +755,7 @@ impl Playback {
             }
             st.epoch()
         });
-        let heard = stopped.await;
-        if self.store.finish_left(left, &self.session, heard).await {
+        if stopped.await {
             // What waited because this one played.
             self.store.catch_up(server, &self.session).await;
         }
