@@ -7,18 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-29
+
 ### Added
 - **An installer for Windows** (desktop): `CrustyFin-windows-x86_64-setup.exe` adds CrustyFin to the Start menu and to Windows' list of installed apps, with the player included. It installs for your user only, so it needs no administrator, and CrustyFin still updates itself. The zip and the single `CrustyFin.exe` stay.
 - **Choose a lower quality when the original is too much** for your connection or computer (desktop and Android): pick 40, 20, 10, 5 or 3 Mbit/s while watching, under **Audio & Playback → Quality** (on Android, the player's **Quality** tab), or a default in **Settings → Audio & Subtitles → Video quality** (on Android, **Settings → Playback**), and your Jellyfin server converts the video. **Original** stays the default, and then the file plays as before. Sound tracks and all kinds of subtitles can still be changed. When the server can't convert a video, is too slow or stops halfway, the original goes on from the same place and the app says why. When your account isn't allowed to convert, the lower qualities are greyed out. External players always play the original. ([#19](https://github.com/denindavis01/CrustyFin/issues/19))
 - **The built-in player draws on the graphics card on Linux** (desktop): on graphics other than NVIDIA's, such as Intel and AMD, it now renders video with OpenGL instead of on the processor, and reads each finished picture back at up to 1080p. HDR is tone-mapped instead of clipped. With **VAAPI** decoding the video can stay on the graphics card until then, where before each decoded picture was copied back and converted on the processor; when the driver can't hand it over directly, it is copied back as before. NVIDIA cards, mpv older than 0.36 and drivers that draw OpenGL on the processor keep the software renderer. **Settings → MPV Engine & Hardware → Video renderer** switches between the two, and `CRUSTYFIN_GPU_RENDERER=0` turns the GPU renderer off for one run. With **Software (CPU)** decoding, the software renderer always draws. If the GPU renderer fails during a video, the video pauses and says so, and videos started after that use the software renderer. mpv 0.40 and 0.41 leak memory with every frame their OpenGL renderer draws, measured on Intel graphics at about 80 MB for each hour of film; CrustyFin works around it. **Playback & File Info** (`I`) now shows the renderer, the size it draws at, the time each frame takes and how many frames were shown, on every desktop system. ([#19](https://github.com/denindavis01/CrustyFin/issues/19))
-
-### Fixed
-- **The built-in player's menus can be read with a light theme** (desktop): **Playback & File Info** showed white values on white, and other menus dark text on dark. ([#19](https://github.com/denindavis01/CrustyFin/issues/19))
-
-## [1.0.1] - 2026-12-27
-
-### Added
-- **Ukrainian interface**: the desktop app's **Settings → Home & Interface → Language** and the Android app's **Settings → Language** now offer **Українська**, and every text in both follows it. Both read one list of 1,195 texts, so the two apps can't drift apart, and a text with no Ukrainian yet shows in English like the other languages. ([#29](https://github.com/denindavis01/CrustyFin/issues/29))
+- **Ukrainian interface**: the desktop app's **Settings → Home & Interface → Language** and the Android app's **Settings → Language** now offer **Українська**, and every text in both follows it. Both read one list of texts, so the two apps can't drift apart, and a text with no Ukrainian yet shows in English like the other languages. ([#29](https://github.com/denindavis01/CrustyFin/issues/29))
 
 ### Changed
 - **Home is there as soon as the app opens**: CrustyFin keeps Home as it was last time and shows it at once, then brings it up to date when your servers answer. Before, the app showed nothing until then. What you open, play or mark in the meantime waits for the server. When a server can't be reached, its part of Home stays on screen.
@@ -27,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Home no longer waits for your whole library** (desktop) the first time you open a server.
 
 ### Fixed
+- **The built-in player's menus can be read with a light theme** (desktop): **Playback & File Info** showed white values on white, and other menus dark text on dark. ([#19](https://github.com/denindavis01/CrustyFin/issues/19))
 - **CrustyFin closed when a video was replaced from elsewhere** (desktop): in 1.0.0, sending a title from a phone with **Play on** while a video played in the built-in player closed the app. So did leaving the server with a video open, for example by switching profiles. ([#19](https://github.com/denindavis01/CrustyFin/issues/19))
 
 ## [1.0.0] - 2026-12-26
@@ -344,7 +340,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Inbuilt `libmpv` player, redesigned series layout, Picture-in-Picture mode, and UI polish.
 
-[Unreleased]: https://github.com/denindavis01/CrustyFin/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/denindavis01/CrustyFin/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/denindavis01/CrustyFin/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/denindavis01/CrustyFin/compare/v0.9.9...v1.0.0
 [0.9.9]: https://github.com/denindavis01/CrustyFin/compare/v0.9.8...v0.9.9
 [0.9.8]: https://github.com/denindavis01/CrustyFin/compare/v0.9.7...v0.9.8
