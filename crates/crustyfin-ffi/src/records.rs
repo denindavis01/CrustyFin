@@ -203,6 +203,8 @@ pub struct Spotlight {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum HomeSection {
     Spotlight,
+    /// The libraries themselves, in [`CardRow::libraries`].
+    Libraries,
     ContinueWatching,
     RecentMovies,
     RecentShows,
@@ -216,6 +218,7 @@ impl From<HomeSectionKind> for HomeSection {
     fn from(k: HomeSectionKind) -> Self {
         match k {
             HomeSectionKind::HeroSpotlight => Self::Spotlight,
+            HomeSectionKind::Libraries => Self::Libraries,
             HomeSectionKind::ContinueWatching => Self::ContinueWatching,
             HomeSectionKind::RecentlyAddedMovies => Self::RecentMovies,
             HomeSectionKind::RecentlyAddedShows => Self::RecentShows,
@@ -230,6 +233,7 @@ impl From<HomeSection> for HomeSectionKind {
     fn from(s: HomeSection) -> Self {
         match s {
             HomeSection::Spotlight => Self::HeroSpotlight,
+            HomeSection::Libraries => Self::Libraries,
             HomeSection::ContinueWatching => Self::ContinueWatching,
             HomeSection::RecentMovies => Self::RecentlyAddedMovies,
             HomeSection::RecentShows => Self::RecentlyAddedShows,
@@ -253,6 +257,7 @@ impl HomeSection {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Spotlight => tr("Spotlight"),
+            Self::Libraries => tr("Libraries"),
             Self::ContinueWatching => tr("Continue Watching"),
             Self::RecentMovies => tr("Recently Added Movies"),
             Self::RecentShows => tr("Recently Added Shows"),
@@ -271,6 +276,9 @@ pub struct CardRow {
     /// The library, when each has its own row in this section.
     #[uniffi(default = None)]
     pub library_id: Option<String>,
+    /// What [`HomeSection::Libraries`] has instead of cards.
+    #[uniffi(default = [])]
+    pub libraries: Vec<MediaLibrary>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -305,12 +313,15 @@ pub struct HomeSettings {
     pub hide_watched_recent: bool,
     /// The libraries that can have a row of their own.
     #[uniffi(default = [])]
-    pub recent_libraries: Vec<RecentLibraryChoice>,
+    pub recent_libraries: Vec<LibraryChoice>,
+    /// The libraries that can have a card in [`HomeSection::Libraries`].
+    #[uniffi(default = [])]
+    pub libraries: Vec<LibraryChoice>,
 }
 
-/// Whether a library has a row while Home has [`HomeSection::RecentLibraries`].
+/// Whether a library is shown in a section of Home that lets each be chosen.
 #[derive(Debug, Clone, uniffi::Record)]
-pub struct RecentLibraryChoice {
+pub struct LibraryChoice {
     pub id: String,
     pub name: String,
     pub shown: bool,
@@ -329,6 +340,9 @@ pub struct MediaLibrary {
     pub id: String,
     pub name: String,
     pub kind: LibraryKind,
+    /// A 16:9 picture.
+    #[uniffi(default = None)]
+    pub image: Option<String>,
 }
 
 impl From<&LibraryView> for MediaLibrary {
@@ -342,6 +356,7 @@ impl From<&LibraryView> for MediaLibrary {
                 ViewCategory::YouTube => LibraryKind::YouTube,
                 _ => LibraryKind::Other,
             },
+            image: view.image_url.clone(),
         }
     }
 }

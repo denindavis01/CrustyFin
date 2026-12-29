@@ -235,6 +235,11 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
                 HomeRows(now.sections, focus, { save(now.copy(sections = it)) }) {
                     Percent("spotlight-size", tr("Spotlight size"), SpotlightSizes, now.spotlightPercent) { save(now.copy(spotlightPercent = it)) }
                 }
+                if (now.sections.any { it.section == HomeSection.LIBRARIES && it.enabled }) now.libraries.forEach { library ->
+                    Toggle(library.name, tr("Has a card on Home"), library.shown, "libraries/${library.id}") { on ->
+                        save(now.copy(libraries = now.libraries.map { if (it.id == library.id) it.copy(shown = on) else it }))
+                    }
+                }
                 if (now.sections.any { it.section == HomeSection.RECENT_LIBRARIES && it.enabled }) now.recentLibraries.forEach { library ->
                     Toggle(library.name, tr("Has a Recently Added row"), library.shown, "recent/${library.id}") { on ->
                         save(now.copy(recentLibraries = now.recentLibraries.map { if (it.id == library.id) it.copy(shown = on) else it }))

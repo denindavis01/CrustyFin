@@ -1747,7 +1747,12 @@ mod tests {
             ui_scale: UiScaleMode::Large,
             ..Default::default()
         };
+        denin_home.home_hidden_libraries = vec!["srv::music".into()];
         denin_home.sections = vec![
+            HomeSectionConfig {
+                kind: HomeSectionKind::Libraries,
+                enabled: true,
+            },
             HomeSectionConfig {
                 kind: HomeSectionKind::ContinueWatching,
                 enabled: true,
@@ -1763,10 +1768,17 @@ mod tests {
 
         let other_home = cache.get_user_home_prefs("http://192.168.2.104:8096", "user-other");
         assert_eq!(other_home.ui_scale, UiScaleMode::Auto);
+        assert!(other_home.home_hidden_libraries.is_empty());
+        let shows_libraries = |p: &UserHomePreferences| {
+            p.sections.iter().any(|s| s.kind == HomeSectionKind::Libraries && s.enabled)
+        };
+        assert!(!shows_libraries(&other_home));
 
         let loaded_denin = cache.get_user_home_prefs("http://192.168.2.104:8096", "user-denin");
         assert_eq!(loaded_denin.ui_scale, UiScaleMode::Large);
-        assert_eq!(loaded_denin.sections[0].kind, HomeSectionKind::ContinueWatching);
+        assert!(shows_libraries(&loaded_denin));
+        assert_eq!(loaded_denin.home_hidden_libraries, ["srv::music"]);
+        assert_eq!(loaded_denin.sections[1].kind, HomeSectionKind::ContinueWatching);
         assert_eq!(loaded_denin.sections.len(), HomeSectionKind::all().len());
 
         let denin_media = UserMediaPreferences {

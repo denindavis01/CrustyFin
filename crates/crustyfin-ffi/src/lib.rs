@@ -24,8 +24,8 @@ use crustyfin_core::library::{
     LibraryRow, collect_sorted_genres_uncached, filter_and_sort_catalog_uncached, recent_shown,
 };
 use crustyfin_core::models::{
-    HOME_CARD_PCT_DEFAULT, HOME_CARD_PCT_MAX, HomeSectionConfig, HomeSectionKind, MediaItem,
-    built_in_theme_presets,
+    HOME_CARD_PCT_DEFAULT, HOME_CARD_PCT_MAX, HomeSectionConfig, HomeSectionKind, LibraryView,
+    MediaItem, built_in_theme_presets,
 };
 use crustyfin_core::normalizer::{build_user_avatar_url, set_client_device_id, strip_url_api_key};
 use crustyfin_core::secrets::SecretStore;
@@ -529,6 +529,7 @@ impl CrustyCore {
             let shows_servers = store.shows_servers();
             let loading = store.home_loading();
             let next_launch = store.next_launch_title();
+            let views = store.views();
             Ok(store.with_library(|lib| {
                 let mut home = Home {
                     spotlight: Vec::new(),
@@ -548,6 +549,19 @@ impl CrustyCore {
                             home.next_launch = next_launch.as_ref().map(spotlight);
                             continue;
                         }
+                        HomeSection::Libraries => {
+                            let libraries = prefs.home_libraries(&views);
+                            if !libraries.is_empty() {
+                                home.rows.push(CardRow {
+                                    section: section.section,
+                                    title: section.title,
+                                    cards: Vec::new(),
+                                    library_id: None,
+                                    libraries: libraries.iter().map(Into::into).collect(),
+                                });
+                            }
+                            continue;
+                        }
                         HomeSection::ContinueWatching => lib.continue_watching.iter().collect(),
                         HomeSection::RecentMovies => recent(&lib.recent_movies),
                         HomeSection::RecentShows => recent(&lib.recent_shows),
@@ -562,6 +576,7 @@ impl CrustyCore {
                                         title: trf("Recently Added in {}", &[&row.view.name]),
                                         cards: cards(list, shows_servers),
                                         library_id: Some(row.view.id.clone()),
+                                        libraries: Vec::new(),
                                     });
                                 }
                             }
@@ -575,6 +590,7 @@ impl CrustyCore {
                             title: section.title,
                             cards: cards(list, shows_servers),
                             library_id: None,
+                            libraries: Vec::new(),
                         });
                     }
                 }
@@ -783,6 +799,12 @@ impl CrustyCore {
             prefs.home_card_size_pct = percent(settings.card_percent);
             prefs.home_hero_height_pct = percent(settings.spotlight_percent);
             prefs.hide_watched_recent = settings.hide_watched_recent;
+            for view in store.views() {
+                let mut choices = settings.libraries.iter();
+                if let Some(choice) = choices.find(|c| c.id == view.id) {
+                    prefs.set_home_library(&view, choice.shown);
+                }
+            }
             store.with_library(|lib| {
                 for choice in &settings.recent_libraries {
                     let mut rows = lib.recent_libraries.iter();
@@ -820,14 +842,22 @@ fn home_settings(store: &LibraryStore) -> HomeSettings {
         }
     };
     let recent_libraries = store.with_library(|lib| {
-        let choice = |row: &LibraryRow| RecentLibraryChoice {
+        let choice = |row: &LibraryRow| LibraryChoice {
             id: row.view.id.clone(),
             name: row.view.name.clone(),
             shown: prefs.shows_recent_library(&row.view),
         };
         lib.recent_libraries.iter().map(choice).collect()
     });
+    let choice = |view: LibraryView| LibraryChoice {
+        shown: prefs.shows_home_library(&view),
+        id: view.id,
+        name: view.name,
+    };
+    let libraries = prefs.in_tab_order(&store.views());
+    let libraries = libraries.into_iter().map(choice).collect();
     HomeSettings {
+        libraries,
         hide_watched_recent: prefs.hide_watched_recent,
         recent_libraries,
         sections: prefs.sections.into_iter().map(section).collect(),

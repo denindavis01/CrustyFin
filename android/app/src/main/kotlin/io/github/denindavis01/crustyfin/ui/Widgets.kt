@@ -73,6 +73,7 @@ import io.github.denindavis01.crustyfin.R
 import io.github.denindavis01.crustyfin.atWidth
 import io.github.denindavis01.crustyfin.core.Card
 import io.github.denindavis01.crustyfin.core.ItemKind
+import io.github.denindavis01.crustyfin.core.MediaLibrary
 import io.github.denindavis01.crustyfin.tr
 import io.github.denindavis01.crustyfin.trf
 import kotlinx.coroutines.delay
@@ -293,6 +294,20 @@ fun WideCard(card: Card, width: Dp?, modifier: Modifier = Modifier, onOpen: (Car
     CardFrame(card, width, 16f / 9f, modifier, onOpen, onHold) { shown ->
         Picture(card.wide, shown, Modifier.fillMaxSize(), fallback = card.wideFallback, missing = card.kind.icon())
     }
+
+/** A library with its picture. */
+@Composable
+fun LibraryCard(library: MediaLibrary, width: Dp, modifier: Modifier = Modifier, onOpen: () -> Unit) {
+    Column(Modifier.width(width)) {
+        Box(
+            modifier.semantics(mergeDescendants = true) { contentDescription = library.name }
+                .pressable(CardShape, onOpen, grow = 1.06f)
+                .fillMaxWidth().aspectRatio(16f / 9f).clip(CardShape).background(colors.placeholder),
+        ) { Picture(library.image, width, Modifier.fillMaxSize(), missing = library.kind.icon()) }
+        Spacer(Modifier.height(8.dp))
+        Label(library.name, style = fonts.label)
+    }
+}
 
 @Composable
 private fun CardFrame(

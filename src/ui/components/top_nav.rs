@@ -6,7 +6,8 @@ use crate::i18n::tr;
 use crate::ui::widgets::ellipsis_text::ellipsis;
 
 use crate::backend::normalizer::build_user_avatar_url;
-use crate::ui::app_state::{ActiveModal, CrustyFinState, ViewCategory, classify_library};
+use crate::ui::app_state::{ActiveModal, CrustyFinState, ViewCategory};
+use crate::ui::components::library_row::library_icon;
 use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{
     self, AmbientPagePalette, DisplayMetrics, colors, hover_pill_layer, lerp_hsla, radii,
@@ -183,14 +184,7 @@ pub fn render_top_nav(
                     let label = view.name.clone();
                     let pill_id_str = format!("nav-lib-{}", vid);
                     let active = !show_back && active_view_id == vid;
-                    let ic = match classify_library(&view) {
-                        ViewCategory::Movies => IconName::Film,
-                        ViewCategory::TvShows => IconName::Tv,
-                        ViewCategory::YouTube => IconName::Video,
-                        ViewCategory::Music => IconName::Music,
-                        ViewCategory::LiveTv => IconName::Radio,
-                        _ => IconName::Layers,
-                    };
+                    let ic = library_icon(&view);
                     let st = entity.clone();
                     nav_pill(
                         SharedString::from(pill_id_str),

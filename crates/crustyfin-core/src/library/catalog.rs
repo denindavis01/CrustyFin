@@ -379,6 +379,7 @@ mod tests {
             origin_server_id: None,
             origin_server_name: None,
             federated_sources: Vec::new(),
+            image_url: None,
         };
 
         assert_eq!(

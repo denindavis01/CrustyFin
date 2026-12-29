@@ -136,6 +136,7 @@ mod tests {
                 origin_server_id: None,
                 origin_server_name: None,
                 federated_sources: Vec::new(),
+                image_url: None,
             })
         };
         assert_eq!(kind("Kids", Some("movies")), Some("recently_added_movies"));

@@ -3,6 +3,7 @@
 use anyhow::{Context as _, Result};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::i18n::{tr, trf};
@@ -134,6 +135,8 @@ pub struct JellyfinView {
     pub name: String,
     #[serde(rename = "CollectionType")]
     pub collection_type: Option<String>,
+    #[serde(rename = "ImageTags", default)]
+    pub image_tags: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
