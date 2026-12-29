@@ -72,7 +72,7 @@ val Director = Person(PersonKey("server", "director", "Dee Director"), null, nul
 fun details(id: String, season: String? = null, more: Boolean = false) =
     Details(
         card(id), NoFacts, null, null, directors = listOf(Director), writers = emptyList(), cinematographers = emptyList(), cast = listOf(Someone),
-        versions = emptyList(), version = null, seasons = emptyList(), season = season, episodes = emptyList(), moreCopies = more, generation = 7uL,
+        versions = emptyList(), version = null, seasons = emptyList(), season = season, episodes = emptyList(), titles = emptyList(), moreCopies = more, generation = 7uL,
     )
 
 /** What a device plays, last [reported] as said. */

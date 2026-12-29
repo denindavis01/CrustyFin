@@ -34,6 +34,8 @@ pub struct DetailsPage {
     /// The key of the season `episodes` are from.
     pub season: Option<String>,
     pub episodes: Vec<MediaItem>,
+    /// What is in it, when it is a collection.
+    pub titles: Vec<MediaItem>,
     /// Other servers have this title too, and [`LibraryStore::details`] with `merged` adds what
     /// they know.
     pub more_copies: bool,
@@ -184,6 +186,7 @@ impl LibraryStore {
             seasons: Vec::new(),
             season: None,
             episodes: Vec::new(),
+            titles: Vec::new(),
             loaded: None,
         })
     }
@@ -244,6 +247,11 @@ impl LibraryStore {
         let (details, seasons, season, episodes) = pool
             .fetch_details_telling(&self.0.jf, &asked, season, &early)
             .await?;
+        let titles = if details.is_collection() {
+            pool.fetch_collection_titles(&self.0.jf, &details).await?
+        } else {
+            Vec::new()
+        };
         self.update_for(generation, |st, _| {
             if let Some(season) = &season {
                 st.remember_season(season, &episodes);
@@ -255,6 +263,7 @@ impl LibraryStore {
                 seasons,
                 season,
                 episodes,
+                titles,
                 loaded: Some(Instant::now()),
             };
             st.remember_page(page.clone());
@@ -531,6 +540,7 @@ impl State {
             seasons,
             season,
             episodes: shown.unwrap_or(episodes),
+            titles: Vec::new(),
             loaded: None,
         });
         events.push(StoreEvent::PageArrived {
@@ -669,7 +679,10 @@ impl State {
         }
         let kept = self.seasons.iter_mut().flat_map(|s| &mut s.episodes);
         let pages = self.pages.iter_mut();
-        let shown = pages.flat_map(|p| p.episodes.iter_mut().chain([&mut p.item]));
+        let shown = pages.flat_map(|p| {
+            let titles = p.titles.iter_mut();
+            p.episodes.iter_mut().chain(titles).chain([&mut p.item])
+        });
         for item in kept.chain(shown) {
             let of = [&item.series_id, &item.season_id];
             if matches!(change, UserChange::Watched(_))
@@ -685,6 +698,15 @@ impl State {
         }
         for page in &mut self.pages {
             if let UserChange::Watched(watched) = change {
+                // Jellyfin marks a collection with everything in it.
+                if page.item.is_collection() && page.item.has_origin(Some(server), id) {
+                    for title in &mut page.titles {
+                        if title.origin_server_id.as_deref() == Some(server) {
+                            let id = title.id.clone();
+                            change.apply_to(title, server, &id);
+                        }
+                    }
+                }
                 for season in &mut page.seasons {
                     if season.id == id && season.origin_server_id.as_deref() == Some(server) {
                         season.is_played = Some(watched);

@@ -361,6 +361,17 @@ impl Fake {
                         "Id": format!("{key}-ana"), "Name": "Ana", "Type": "Person", "Overview": "An actor.",
                     }),
                     _ if path == format!("/Items/{key}-short") => short(key),
+                    _ if path == format!("/Items/{key}-set") => {
+                        json!({ "Id": format!("{key}-set"), "Name": "The Set", "Type": "BoxSet" })
+                    }
+                    // Asked recursively, Jellyfin lists the show's episodes too.
+                    "/Items" if query.contains(&format!("ParentId={key}-set")) => {
+                        assert!(!query.contains("Recursive"));
+                        let mut seen = short(key);
+                        seen["UserData"] = json!({ "Played": true });
+                        json!({ "Items": [seen, self.movies[0],
+                            { "Id": format!("{key}-show"), "Name": "The Show", "Type": "Series" }] })
+                    }
                     _ => match path.strip_prefix("/Items/") {
                         Some(id) => match self.movies.iter().find(|m| m["Id"] == id) {
                             Some(film) => film.clone(),
@@ -806,6 +817,41 @@ async fn a_late_refusal_for_the_previous_profile_changes_nothing() {
         (*e == StoreEvent::SessionExpired).then_some(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_collections_page_lists_what_is_in_it() {
+    let (a, b) = (
+        Fake::start("a", "", 0).await,
+        Fake::start("b", "/jf", 0).await,
+    );
+    let (store, _events, [first, _]) = unified(&a, &b).await;
+    let mut set = copy_on(&shared(&store), &first);
+    set.item_id = "a-set".into();
+
+    let page = store.details(&set, None, false).await.unwrap();
+    assert!(page.item.is_collection());
+    let titles = |page: &DetailsPage| -> Vec<_> {
+        let titles = page.titles.iter();
+        titles
+            .map(|m| (m.title.clone(), m.is_played.unwrap_or(false)))
+            .collect()
+    };
+    let named = |played: [bool; 3]| {
+        let names = ["The Short", "Arrival", "The Show"];
+        names.map(String::from).into_iter().zip(played).collect::<Vec<_>>()
+    };
+    assert_eq!(titles(&page), named([true, false, false]));
+    assert!(page.titles.iter().all(|m| m.origin_server_id == Some(first.clone())));
+
+    // Its titles can be opened, though the short is in no list.
+    let short = store.known_details(&ItemRef::of(&page.titles[0])).unwrap();
+    assert_eq!(short.item.title, "The Short");
+
+    // Marking the collection marks what is in it, as the server does.
+    store.set_watched(&set, true).await;
+    let page = store.known_details(&set).unwrap();
+    assert_eq!(titles(&page), named([true, true, true]));
 }
 
 #[tokio::test]

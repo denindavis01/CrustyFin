@@ -264,6 +264,8 @@ pub struct CrustyFinState {
     pub media_prefs: UserMediaPreferences,
     pub mpv_settings: MpvEngineSettings,
     pub subtitle_settings: SubtitleStyleSettings,
+    /// The font the built-in player shows text subtitles in. `None`: their own.
+    pub subtitle_font: Option<String>,
     pub home_prefs: UserHomePreferences,
     pub theme_prefs: ThemePreferences,
     pub system_is_light: bool,
@@ -272,8 +274,9 @@ pub struct CrustyFinState {
     pub library_views: Vec<LibraryView>,
     pub active_view_id: String, // "home" or LibraryView.id
     pub selected_media_for_details: Option<MediaItem>,
-    /// What the person on a person's page worked on, from every server, newest first.
-    pub person_filmography: Vec<MediaItem>,
+    /// The titles on the open page: what a person worked on, newest first, or what is in a
+    /// collection. From every server.
+    pub details_titles: Vec<MediaItem>,
     pub details_loading: bool,
     pub details_seasons: Vec<SeasonItem>,
     pub selected_season_id: Option<String>,
@@ -388,6 +391,7 @@ pub struct CrustyFinState {
 
 /// The app setting holding the interface language's code.
 const UI_LANGUAGE_KEY: &str = "ui_language";
+const SUBTITLE_FONT_KEY: &str = "subtitle_font";
 
 impl CrustyFinState {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -441,6 +445,8 @@ impl CrustyFinState {
         let mpv_settings = crate::platform::mpv_settings(&cache);
         let pip_placement = cache.get_pip_placement();
         let subtitle_settings = cache.get_subtitle_settings();
+        let subtitle_font = cache.get_setting(SUBTITLE_FONT_KEY).ok().flatten();
+        let subtitle_font = subtitle_font.filter(|font| !font.is_empty());
         let theme_prefs = cache.get_theme_preferences();
         let federation_settings = FederationSettings::default();
         crate::ui::theme::apply_theme_preferences(&theme_prefs, false);
@@ -485,13 +491,14 @@ impl CrustyFinState {
             media_prefs,
             mpv_settings,
             subtitle_settings,
+            subtitle_font,
             home_prefs,
             theme_prefs,
             system_is_light: false,
             library_views: Vec::new(),
             active_view_id: "home".to_string(),
             selected_media_for_details: None,
-            person_filmography: Vec::new(),
+            details_titles: Vec::new(),
             details_loading: false,
             details_seasons: Vec::new(),
             selected_season_id: None,
@@ -2551,6 +2558,7 @@ impl CrustyFinState {
         self.selected_media_for_details = Some(item.clone());
         self.details_seasons.clear();
         self.details_episodes.clear();
+        self.details_titles.clear();
         self.selected_season_id = None;
         self.details_loading = true;
         self.details_fetch_failed = false;
@@ -2579,7 +2587,13 @@ impl CrustyFinState {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             // Every server holding the title is asked; a show's seasons are combined.
             let fetched = crate::tokio_rt::run_tokio(async move {
-                pool.fetch_details_bundle(&jf, &item, season_id).await
+                let page = pool.fetch_details_bundle(&jf, &item, season_id).await?;
+                let titles = if page.0.is_collection() {
+                    pool.fetch_collection_titles(&jf, &page.0).await?
+                } else {
+                    Vec::new()
+                };
+                anyhow::Ok((page, titles))
             })
             .await;
 
@@ -2597,7 +2611,7 @@ impl CrustyFinState {
                 }
                 state.details_loading = false;
                 state.details_fetch_failed = fetched.is_err();
-                if let Ok((details, seasons, first_sid, episodes)) = fetched {
+                if let Ok(((details, seasons, first_sid, episodes), titles)) = fetched {
                     if !state.selected_source.as_ref().is_some_and(|key| {
                         details
                             .media_sources
@@ -2618,6 +2632,7 @@ impl CrustyFinState {
                     state.selected_season_id = first_sid;
                     state.details_episode_chunk = Self::default_episode_chunk(&episodes);
                     state.details_episodes = episodes;
+                    state.details_titles = titles;
                 }
                 cx.notify();
             });
@@ -2660,7 +2675,7 @@ impl CrustyFinState {
         self.details_seasons.clear();
         self.details_episodes.clear();
         self.selected_season_id = None;
-        self.person_filmography.clear();
+        self.details_titles.clear();
         self.selected_media_for_details = Some(person.clone());
         self.details_loading = true;
         self.details_fetch_failed = false;
@@ -2709,7 +2724,7 @@ impl CrustyFinState {
                         bio.backdrop_url = String::new();
                         state.selected_media_for_details = Some(bio);
                     }
-                    state.person_filmography = titles;
+                    state.details_titles = titles;
                 }
                 cx.notify();
             });
@@ -2806,7 +2821,7 @@ impl CrustyFinState {
 
     pub fn close_details(&mut self, cx: &mut Context<Self>) {
         self.selected_media_for_details = None;
-        self.person_filmography.clear();
+        self.details_titles.clear();
         self.details_more_menu_open = false;
         self.details_season_dropdown_open = false;
         self.open_sort_dropdown = None;
@@ -3002,6 +3017,7 @@ impl CrustyFinState {
             &mut self.youtube_catalog,
             &mut self.hero_items,
             &mut self.details_episodes,
+            &mut self.details_titles,
             &mut self.music_albums,
             &mut self.music_suggestions,
             &mut self.music_playlists,
@@ -3036,6 +3052,16 @@ impl CrustyFinState {
                 self.continue_watching.retain(|m| {
                     !m.has_origin(Some(server), id) || m.playback_position_seconds.unwrap_or(0) > 0
                 });
+            }
+            // Jellyfin marks a collection with everything in it.
+            let page = self.selected_media_for_details.as_ref();
+            if page.is_some_and(|m| m.is_collection() && m.has_origin(Some(server), id)) {
+                for title in &mut self.details_titles {
+                    if title.origin_server_id.as_deref() == Some(server) {
+                        let id = title.id.clone();
+                        change.apply_to(title, server, &id);
+                    }
+                }
             }
             for s in &mut self.details_seasons {
                 if s.id == id && s.origin_server_id.as_deref() == Some(server) {
@@ -3079,7 +3105,8 @@ impl CrustyFinState {
             .map(|t| t.eq_ignore_ascii_case("Series"))
             .unwrap_or(false);
 
-        if is_series {
+        let is_collection = item.is_collection();
+        if is_series || is_collection {
             let item = self.full_card(&item).unwrap_or(&item);
             let pool = self.pool_view();
             let item = item.clone();
@@ -3089,17 +3116,19 @@ impl CrustyFinState {
             }
             let jf = self.jellyfin.clone();
 
-            self.show_toast(
-                trf("Finding next episode for {}...", &[&item.title]),
-                false,
-                cx,
-            );
+            if is_series {
+                self.show_toast(
+                    trf("Finding next episode for {}...", &[&item.title]),
+                    false,
+                    cx,
+                );
+            }
 
             let generation = self.content_generation;
             cx.spawn(async move |this: WeakEntity<Self>, cx| {
                 let target_ep: anyhow::Result<MediaItem> =
                     crate::tokio_rt::run_tokio(
-                        async move { pool.next_in_series(&jf, &item).await },
+                        async move { pool.next_to_play(&jf, &item).await },
                     )
                     .await;
 
@@ -3160,6 +3189,16 @@ impl CrustyFinState {
     ) {
         self.subtitle_settings = settings;
         let _ = self.cache.set_subtitle_settings(&settings);
+        cx.notify();
+    }
+
+    pub fn set_subtitle_font(&mut self, font: Option<String>, cx: &mut Context<Self>) {
+        // Empty: their own.
+        let saved = font.as_deref().unwrap_or_default();
+        if let Err(err) = self.cache.set_setting(SUBTITLE_FONT_KEY, saved) {
+            log::warn!("could not save the subtitle font: {err:#}");
+        }
+        self.subtitle_font = font;
         cx.notify();
     }
 
@@ -3628,6 +3667,7 @@ impl CrustyFinState {
             audio_lang: alang_arg,
             subtitle_lang: Some(prefs.preferred_subtitle_language.clone()),
             subtitle_style: self.subtitle_settings,
+            subtitle_font: self.subtitle_font.clone(),
             external_subtitles,
             audio_file,
             play_session_id,
