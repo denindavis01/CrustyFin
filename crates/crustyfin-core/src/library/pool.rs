@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use futures::future::join_all;
 
+use super::recent::RecentChoices;
 use super::staged::load_member_telling;
 use crate::federation::{self, MergeBase, OriginTag};
 use crate::i18n::tr;
@@ -725,6 +726,8 @@ pub struct MemberSnapshot {
     pub recent: Vec<MediaItem>,
     pub recent_movies: Vec<MediaItem>,
     pub recent_shows: Vec<MediaItem>,
+    /// The newest titles of each library, by its id, when Home has rows for them.
+    pub recent_libraries: Vec<(String, Vec<MediaItem>)>,
     pub movies: Vec<MediaItem>,
     pub shows: Vec<MediaItem>,
     pub youtube: Vec<MediaItem>,
@@ -747,6 +750,7 @@ impl MemberSnapshot {
             recent: vec![],
             recent_movies: vec![],
             recent_shows: vec![],
+            recent_libraries: vec![],
             movies: vec![],
             shows: vec![],
             youtube: vec![],
@@ -772,7 +776,10 @@ impl MemberSnapshot {
             &mut self.movies,
             &mut self.shows,
             &mut self.youtube,
-        ] {
+        ]
+        .into_iter()
+        .chain(self.recent_libraries.iter_mut().map(|(_, items)| items))
+        {
             items
                 .iter_mut()
                 .for_each(|m| change.apply_to(m, server, id));
@@ -794,6 +801,7 @@ pub struct MemberTarget {
     /// How many Next Up episodes to ask for: the row's worth plus the shows this account took
     /// off, so the row stays full without them.
     pub next_up_limit: usize,
+    pub recent: RecentChoices,
 }
 
 /// Load one server's Home rows and catalogs, failing over between its LAN and remote
@@ -997,6 +1005,7 @@ pub(super) mod tests {
             local_url: session.local_url.clone(),
             remote_url: None,
             next_up_limit: RESUME_LIMIT,
+            recent: RecentChoices::default(),
         }
     }
 

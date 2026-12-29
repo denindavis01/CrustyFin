@@ -13,7 +13,7 @@ use crate::i18n::trf;
 use crate::jellyfin::{JellyfinService, is_unauthorized, user_facing_error};
 use crate::library::{
     CatalogLists, HomeLists, MemberErrorSink, MemberSnapshot, MemberTarget, MemberUnavailable,
-    MergeInputs, RESUME_LIMIT, SavedHome, ValidatedMember, build_hero_spotlight,
+    MergeInputs, RESUME_LIMIT, RecentChoices, SavedHome, ValidatedMember, build_hero_spotlight,
     endpoints_for_session, linked_profile, load_catalogs, load_home_snapshot, load_spotlight,
     merge_library, next_spotlight, origin_tag_for_session, renew_spotlight, server_display_label,
     validate_member,
@@ -265,6 +265,7 @@ impl LibraryStore {
             keep(&mut snap.recent_movies, home.recent_movies),
             keep(&mut snap.recent_shows, home.recent_shows),
             keep(&mut snap.youtube, home.youtube),
+            keep_rows(&mut snap.recent_libraries, home.recent_libraries),
         ]
         .into_iter()
         .all(|arrived| arrived);
@@ -426,6 +427,9 @@ impl LibraryStore {
             self.addresses_changed(st);
             return;
         };
+        let cache = &self.0.cache;
+        st.recent =
+            RecentChoices::of(&cache.get_user_home_prefs(&primary.server_url, &primary.user_id));
         let mut members = Vec::new();
         let tag = origin_tag_for_session(&st.servers, &primary);
         let endpoints = endpoints_for_session(&st.servers, &primary);
@@ -722,6 +726,7 @@ impl State {
             local_url,
             remote_url,
             next_up_limit: RESUME_LIMIT + hidden.min(RESUME_LIMIT * 2),
+            recent: self.recent,
         }
     }
 
@@ -827,6 +832,22 @@ fn keep<T>(list: &mut Vec<T>, arrived: anyhow::Result<Vec<T>>) -> bool {
     }
 }
 
+/// The same for the rows of libraries. Those that aren't asked for any more go.
+pub(super) fn keep_rows(
+    rows: &mut Vec<(String, Vec<MediaItem>)>,
+    arrived: Vec<(String, anyhow::Result<Vec<MediaItem>>)>,
+) -> bool {
+    let mut last = std::mem::take(rows);
+    let mut complete = true;
+    for (id, items) in arrived {
+        let known = last.iter().position(|(of, _)| *of == id);
+        let mut row = known.map_or((id, Vec::new()), |i| last.swap_remove(i));
+        complete &= keep(&mut row.1, items);
+        rows.push(row);
+    }
+    complete
+}
+
 fn home_errors(home: &HomeLists) -> impl Iterator<Item = &anyhow::Error> {
     let views: &anyhow::Result<Vec<LibraryView>> = &home.views;
     [
@@ -838,6 +859,7 @@ fn home_errors(home: &HomeLists) -> impl Iterator<Item = &anyhow::Error> {
         &home.youtube,
     ]
     .into_iter()
+    .chain(home.recent_libraries.iter().map(|(_, items)| items))
     .filter_map(|list| list.as_ref().err())
     .chain(views.as_ref().err())
 }

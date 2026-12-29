@@ -68,6 +68,7 @@ import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.R
 import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.Card
+import io.github.denindavis01.crustyfin.core.CardRow
 import io.github.denindavis01.crustyfin.core.Facts
 import io.github.denindavis01.crustyfin.core.Home
 import io.github.denindavis01.crustyfin.core.HomeSection
@@ -148,10 +149,10 @@ fun HomeScreen(model: HomeModel, accounts: Accounts) {
                     )
                 }
             }
-            itemsIndexed(home.rows, { _, row -> row.section.name }) { i, row ->
+            itemsIndexed(home.rows, { _, row -> row.id }) { i, row ->
                 val top = if (i == 0 && spotlight.isEmpty()) Modifier.statusBarsPadding().padding(top = sizes.topMargin) else Modifier
                 CardStrip(
-                    row.title, row.section.name, row.cards, focus, top,
+                    row.title, row.id, row.cards, focus, top,
                     wide = row.section == HomeSection.CONTINUE_WATCHING || row.section == HomeSection.NEXT_UP,
                     first = i == 0 && spotlight.isEmpty(),
                     onHold = { navigator.openMenu(it, row.section) },
@@ -169,6 +170,9 @@ fun HomeScreen(model: HomeModel, accounts: Accounts) {
         }
     }
 }
+
+/** Each library has its own row in one section. */
+private val CardRow.id get() = section.name + libraryId.orEmpty()
 
 /** A row of titles. It remembers how far it was scrolled, and Back first goes to its start. */
 @OptIn(ExperimentalFoundationApi::class)

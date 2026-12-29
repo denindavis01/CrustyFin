@@ -1107,6 +1107,50 @@ async fn a_choice_for_home_is_kept_and_home_is_drawn_again() {
 }
 
 #[tokio::test]
+async fn rows_for_libraries_are_loaded_once_home_has_them() {
+    let a = Fake::start("a", "", 0).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let rows = || store.with_library(|lib| lib.recent_libraries.len());
+    assert_eq!(rows(), 1, "settings can list it already");
+    let asked = || a.saw("SortBy=DateCreated&");
+    assert_eq!(asked(), 3);
+    let mut prefs = store.home_prefs();
+    let set = |prefs: &mut UserHomePreferences, on: bool| {
+        for s in &mut prefs.sections {
+            if s.kind == crate::models::HomeSectionKind::RecentlyAddedLibraries {
+                s.enabled = on;
+            }
+        }
+        store.set_home_prefs(prefs).unwrap();
+    };
+    set(&mut prefs, true);
+    until_store(&store, &mut events, |s| loaded(s) && asked() == 7).await;
+    set(&mut prefs, false);
+    assert!(loaded(&store), "nothing is missing");
+    prefs.hide_watched_recent = true;
+    store.set_home_prefs(&prefs).unwrap();
+    until_store(&store, &mut events, |s| loaded(s) && asked() == 10).await;
+}
+
+#[test]
+fn a_library_that_fails_keeps_its_row() {
+    let film = |id: &str| crate::normalizer::normalize_jellyfin_item(&movie(id, id, "1"), "");
+    let mut rows = vec![
+        ("films".to_owned(), vec![film("old")]),
+        ("gone".to_owned(), vec![film("other")]),
+    ];
+    let arrived = vec![
+        ("new".to_owned(), Ok(vec![film("new")])),
+        ("films".to_owned(), Err(anyhow::anyhow!("HTTP 500"))),
+    ];
+    assert!(!load::keep_rows(&mut rows, arrived));
+    let shown: Vec<_> = rows.iter().map(|(id, l)| (&**id, &*l[0].id)).collect();
+    assert_eq!(shown, [("new", "new"), ("films", "old")]);
+}
+
+#[tokio::test]
 async fn the_spotlight_is_another_one_after_a_refresh() {
     let a = Fake::start("a", "", 3).await;
     let (store, mut events) = new_store();

@@ -663,6 +663,7 @@ impl State {
             &mut lib.hero,
         ]
         .into_iter()
+        .chain(lib.recent_libraries.iter_mut().map(|row| &mut row.items))
         .chain(self.tabs.values_mut())
         .chain(self.people.iter_mut().map(|(_, page)| &mut page.titles))
         {

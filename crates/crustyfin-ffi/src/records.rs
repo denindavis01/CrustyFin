@@ -111,8 +111,11 @@ pub(crate) fn card(item: &MediaItem, shows_servers: bool) -> Card {
     }
 }
 
-pub(crate) fn cards(items: &[MediaItem], shows_servers: bool) -> Vec<Card> {
-    items.iter().map(|m| card(m, shows_servers)).collect()
+pub(crate) fn cards<'a>(
+    items: impl IntoIterator<Item = &'a MediaItem>,
+    shows_servers: bool,
+) -> Vec<Card> {
+    items.into_iter().map(|m| card(m, shows_servers)).collect()
 }
 
 /// Which server it is on matters more than the picture's size, and a card has little room.
@@ -204,6 +207,8 @@ pub enum HomeSection {
     RecentMovies,
     RecentShows,
     Recent,
+    /// A row for each library.
+    RecentLibraries,
     NextUp,
 }
 
@@ -215,6 +220,7 @@ impl From<HomeSectionKind> for HomeSection {
             HomeSectionKind::RecentlyAddedMovies => Self::RecentMovies,
             HomeSectionKind::RecentlyAddedShows => Self::RecentShows,
             HomeSectionKind::RecentlyAddedAll => Self::Recent,
+            HomeSectionKind::RecentlyAddedLibraries => Self::RecentLibraries,
             HomeSectionKind::NextUpEpisodes => Self::NextUp,
         }
     }
@@ -228,6 +234,7 @@ impl From<HomeSection> for HomeSectionKind {
             HomeSection::RecentMovies => Self::RecentlyAddedMovies,
             HomeSection::RecentShows => Self::RecentlyAddedShows,
             HomeSection::Recent => Self::RecentlyAddedAll,
+            HomeSection::RecentLibraries => Self::RecentlyAddedLibraries,
             HomeSection::NextUp => Self::NextUpEpisodes,
         }
     }
@@ -250,6 +257,7 @@ impl HomeSection {
             Self::RecentMovies => tr("Recently Added Movies"),
             Self::RecentShows => tr("Recently Added Shows"),
             Self::Recent => tr("Recently Added"),
+            Self::RecentLibraries => tr("Recently Added by Library"),
             Self::NextUp => tr("Next Up"),
         }
     }
@@ -260,6 +268,9 @@ pub struct CardRow {
     pub section: HomeSection,
     pub title: String,
     pub cards: Vec<Card>,
+    /// The library, when each has its own row in this section.
+    #[uniffi(default = None)]
+    pub library_id: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -289,6 +300,20 @@ pub struct HomeSettings {
     pub card_percent: u32,
     /// How high the spotlight is, from 50 to 100.
     pub spotlight_percent: u32,
+    /// Leave watched titles out of the Recently Added rows.
+    #[uniffi(default = false)]
+    pub hide_watched_recent: bool,
+    /// The libraries that can have a row of their own.
+    #[uniffi(default = [])]
+    pub recent_libraries: Vec<RecentLibraryChoice>,
+}
+
+/// Whether a library has a row while Home has [`HomeSection::RecentLibraries`].
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RecentLibraryChoice {
+    pub id: String,
+    pub name: String,
+    pub shown: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

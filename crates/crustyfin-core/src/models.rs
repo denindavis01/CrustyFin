@@ -1960,6 +1960,7 @@ pub enum HomeSectionKind {
     RecentlyAddedMovies,
     RecentlyAddedShows,
     RecentlyAddedAll,
+    RecentlyAddedLibraries,
     NextUpEpisodes,
 }
 
@@ -1971,6 +1972,7 @@ impl HomeSectionKind {
             Self::RecentlyAddedMovies,
             Self::RecentlyAddedShows,
             Self::RecentlyAddedAll,
+            Self::RecentlyAddedLibraries,
             Self::NextUpEpisodes,
         ]
     }
@@ -1982,6 +1984,7 @@ impl HomeSectionKind {
             Self::RecentlyAddedMovies => tr("Recently Added Movies"),
             Self::RecentlyAddedShows => tr("Recently Added Shows"),
             Self::RecentlyAddedAll => tr("Recently Added (Combined)"),
+            Self::RecentlyAddedLibraries => tr("Recently Added by Library"),
             Self::NextUpEpisodes => tr("Next Up Episodes"),
         }
     }
@@ -1993,6 +1996,7 @@ impl HomeSectionKind {
             Self::RecentlyAddedMovies => tr("Latest movies added to your Jellyfin library"),
             Self::RecentlyAddedShows => tr("Latest TV series added or updated in your library"),
             Self::RecentlyAddedAll => tr("Combined feed mixing recently added movies and shows"),
+            Self::RecentlyAddedLibraries => tr("A row for each library with what was added last"),
             Self::NextUpEpisodes => tr("Upcoming unwatched TV episodes in active series"),
         }
     }
@@ -2161,6 +2165,13 @@ pub struct UserHomePreferences {
     /// Resting the pointer on a Home card shows its synopsis and languages.
     #[serde(default)]
     pub home_hover_info: bool,
+    /// Leave watched titles out of the Recently Added rows.
+    #[serde(default)]
+    pub hide_watched_recent: bool,
+    /// Libraries without a row under [`HomeSectionKind::RecentlyAddedLibraries`], as
+    /// `server::library`, since two servers can give theirs the same id. New ones have a row.
+    #[serde(default)]
+    pub recent_hidden_libraries: Vec<String>,
 }
 
 impl Default for UserHomePreferences {
@@ -2183,8 +2194,14 @@ impl Default for UserHomePreferences {
             shows_next_up: true,
             home_card_size_pct: default_home_card_pct(),
             home_hover_info: false,
+            hide_watched_recent: false,
+            recent_hidden_libraries: Vec::new(),
         }
     }
+}
+
+fn recent_library_key((server, library): (String, String)) -> String {
+    format!("{server}::{library}")
 }
 
 impl UserHomePreferences {
@@ -2230,6 +2247,24 @@ impl UserHomePreferences {
             shows_next_up: self.shows_next_up,
             home_card_size_pct: normalize_home_card_pct(self.home_card_size_pct),
             home_hover_info: self.home_hover_info,
+            hide_watched_recent: self.hide_watched_recent,
+            recent_hidden_libraries: self.recent_hidden_libraries.clone(),
+        }
+    }
+
+    /// Whether a library has a row under "Recently Added by Library". One that several servers
+    /// share has it unless it was taken away on each.
+    pub fn shows_recent_library(&self, view: &LibraryView) -> bool {
+        let mut keys = view.targets().into_iter().map(recent_library_key);
+        keys.any(|key| !self.recent_hidden_libraries.contains(&key))
+    }
+
+    pub fn set_recent_library(&mut self, view: &LibraryView, shown: bool) {
+        for key in view.targets().into_iter().map(recent_library_key) {
+            self.recent_hidden_libraries.retain(|k| *k != key);
+            if !shown {
+                self.recent_hidden_libraries.push(key);
+            }
         }
     }
 }
@@ -3590,8 +3625,13 @@ mod tests {
         assert!(!hidden.normalized().shows_next_up);
         assert_eq!(legacy.home_card_size_pct, 100, "Home cards keep their size until changed");
         assert!(!legacy.home_hover_info, "info on hover is off until turned on");
+        assert!(!legacy.hide_watched_recent && legacy.recent_hidden_libraries.is_empty());
+        let by_library = |s: &&HomeSectionConfig| s.kind == HomeSectionKind::RecentlyAddedLibraries;
+        assert!(!legacy.normalized().sections.iter().find(by_library).unwrap().enabled);
 
         let dirty = UserHomePreferences {
+            hide_watched_recent: true,
+            recent_hidden_libraries: vec!["srv::kids".into()],
             sections: Vec::new(),
             ui_scale: UiScaleMode::default(),
             font_scale: FontScaleMode::Large,
@@ -3615,7 +3655,8 @@ mod tests {
         };
         let norm = dirty.normalized();
         assert_eq!(norm.home_card_size_pct, HOME_CARD_PCT_MIN);
-        assert!(norm.home_hover_info);
+        assert!(norm.home_hover_info && norm.hide_watched_recent);
+        assert_eq!(norm.recent_hidden_libraries, ["srv::kids"], "also while its server is away");
         assert_eq!(
             UserHomePreferences { home_card_size_pct: 250, ..UserHomePreferences::default() }
                 .normalized()
@@ -3626,5 +3667,36 @@ mod tests {
         assert_eq!(norm.nav_view_order, vec!["v1", "v2"]);
         assert_eq!(norm.home_hero_height_pct, 45);
         assert_eq!(norm.details_hero_height_pct, 100);
+    }
+
+    #[test]
+    fn a_library_on_two_servers_loses_its_row_on_both() {
+        let view = |id: &str, servers: &[&str]| LibraryView {
+            id: id.into(),
+            name: "Kids".into(),
+            collection_type: None,
+            origin_server_id: Some(servers[0].into()),
+            origin_server_name: None,
+            federated_sources: servers
+                .iter()
+                .map(|s| FederatedViewSource {
+                    server_id: s.to_string(),
+                    server_name: String::new(),
+                    view_id: id.into(),
+                    collection_type: None,
+                })
+                .collect(),
+        };
+        let (both, one) = (view("kids", &["a", "b"]), view("kids", &["b"]));
+        let mut prefs = UserHomePreferences::default();
+        assert!(prefs.shows_recent_library(&both));
+        prefs.set_recent_library(&one, false);
+        assert!(prefs.shows_recent_library(&both), "server a still has one");
+        prefs.set_recent_library(&both, false);
+        prefs.set_recent_library(&both, false);
+        assert!(!prefs.shows_recent_library(&both) && !prefs.shows_recent_library(&one));
+        assert_eq!(prefs.recent_hidden_libraries.len(), 2);
+        prefs.set_recent_library(&both, true);
+        assert!(prefs.recent_hidden_libraries.is_empty());
     }
 }

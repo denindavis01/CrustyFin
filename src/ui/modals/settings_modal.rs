@@ -2677,6 +2677,51 @@ impl SettingsModal {
             )
     }
 
+    /// Which libraries have a row under Recently Added by Library, while Home has that section.
+    fn render_recent_libraries(
+        &self,
+        metrics: &DisplayMetrics,
+        ui_scale: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let state = self.app_state.read(cx);
+        let prefs = &state.home_prefs;
+        let by_library = |s: &crate::backend::models::HomeSectionConfig| {
+            s.enabled && s.kind == HomeSectionKind::RecentlyAddedLibraries
+        };
+        if !prefs.sections.iter().any(by_library) || state.recent_libraries.is_empty() {
+            return None;
+        }
+        let views = state.recent_libraries.iter().map(|row| &row.view);
+        let views: Vec<_> = views.map(|v| (v.clone(), prefs.shows_recent_library(v))).collect();
+        let pills = views.into_iter().map(|(view, shown)| {
+            option_pill(
+                SharedString::from(format!("st-recent-lib-{}", view.id)),
+                view.name.clone(),
+                shown,
+                ui_scale,
+                cx.listener(move |this, _, _, cx| {
+                    this.app_state.update(cx, |s, cx| s.set_recent_library(&view, !shown, cx));
+                    this.flash_saved(cx);
+                }),
+            )
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(metrics.s(10.)))
+                .child(
+                    div()
+                        .text_size(px(metrics.t(12.)))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(colors::text_muted())
+                        .child(tr("LIBRARIES WITH A RECENTLY ADDED ROW")),
+                )
+                .child(div().flex().flex_wrap().gap(px(metrics.s(8.))).children(pills)),
+        )
+    }
+
     fn render_switch_row(
         &self,
         heading: &'static str,
@@ -3533,6 +3578,7 @@ impl Render for SettingsModal {
                                                                 HomeSectionKind::RecentlyAddedMovies => "rec-mov",
                                                                 HomeSectionKind::RecentlyAddedShows => "rec-shw",
                                                                 HomeSectionKind::RecentlyAddedAll => "rec-all",
+                                                                HomeSectionKind::RecentlyAddedLibraries => "rec-lib",
                                                                 HomeSectionKind::NextUpEpisodes => "nextup",
                                                             };
                                                             let grip_dot = || {
@@ -3865,6 +3911,19 @@ impl Render for SettingsModal {
                                                         })),
                                                 ),
                                         )
+                                        .child(self.render_switch_row(
+                                            tr("RECENTLY ADDED"),
+                                            "st-recent-hide-watched-tog",
+                                            tr("Hide watched"),
+                                            tr("Leave what you have watched out of Home's Recently Added rows"),
+                                            home_prefs.hide_watched_recent,
+                                            (tr("On"), tr("Off")),
+                                            CrustyFinState::set_hide_watched_recent,
+                                            &metrics,
+                                            ui_scale,
+                                            cx,
+                                        ))
+                                        .children(self.render_recent_libraries(&metrics, ui_scale, cx))
                                         .child(self.render_switch_row(
                                             tr("HOME CARDS"),
                                             "st-home-hover-info-tog",
