@@ -162,6 +162,7 @@ fn snapshot(server: &str) -> MemberSnapshot {
         origin_server_id: None,
         origin_server_name: None,
         federated_sources: Vec::new(),
+        image_url: None,
     };
     let mut views = vec![
         view("v1", "Movies", Some("movies")),

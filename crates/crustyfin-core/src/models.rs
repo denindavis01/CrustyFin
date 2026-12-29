@@ -187,6 +187,9 @@ pub struct LibraryView {
     /// library id, so loading the tab asks every server for its part.
     #[serde(default)]
     pub federated_sources: Vec<FederatedViewSource>,
+    /// The library's own 16:9 picture, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
 }
 
 impl LibraryView {
@@ -1956,6 +1959,7 @@ pub struct MusicGenreItem {
 #[serde(rename_all = "camelCase")]
 pub enum HomeSectionKind {
     HeroSpotlight,
+    Libraries,
     ContinueWatching,
     RecentlyAddedMovies,
     RecentlyAddedShows,
@@ -1968,6 +1972,7 @@ impl HomeSectionKind {
     pub fn all() -> &'static [Self] {
         &[
             Self::HeroSpotlight,
+            Self::Libraries,
             Self::ContinueWatching,
             Self::RecentlyAddedMovies,
             Self::RecentlyAddedShows,
@@ -1980,6 +1985,7 @@ impl HomeSectionKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::HeroSpotlight => tr("Hero Spotlight Banner"),
+            Self::Libraries => tr("Libraries"),
             Self::ContinueWatching => tr("Continue Watching"),
             Self::RecentlyAddedMovies => tr("Recently Added Movies"),
             Self::RecentlyAddedShows => tr("Recently Added Shows"),
@@ -1992,6 +1998,7 @@ impl HomeSectionKind {
     pub fn description(self) -> &'static str {
         match self {
             Self::HeroSpotlight => tr("Full-bleed featured showcase carousel at the top of Home"),
+            Self::Libraries => tr("A card for each library, which opens it"),
             Self::ContinueWatching => tr("Resume in-progress movies and episodes with progress bars"),
             Self::RecentlyAddedMovies => tr("Latest movies added to your Jellyfin library"),
             Self::RecentlyAddedShows => tr("Latest TV series added or updated in your library"),
@@ -2172,6 +2179,9 @@ pub struct UserHomePreferences {
     /// `server::library`, since two servers can give theirs the same id. New ones have a row.
     #[serde(default)]
     pub recent_hidden_libraries: Vec<String>,
+    /// Libraries without a card under [`HomeSectionKind::Libraries`], written the same way.
+    #[serde(default)]
+    pub home_hidden_libraries: Vec<String>,
 }
 
 impl Default for UserHomePreferences {
@@ -2196,12 +2206,28 @@ impl Default for UserHomePreferences {
             home_hover_info: false,
             hide_watched_recent: false,
             recent_hidden_libraries: Vec::new(),
+            home_hidden_libraries: Vec::new(),
         }
     }
 }
 
-fn recent_library_key((server, library): (String, String)) -> String {
-    format!("{server}::{library}")
+fn library_keys(view: &LibraryView) -> impl Iterator<Item = String> {
+    let key = |(server, library)| format!("{server}::{library}");
+    view.targets().into_iter().map(key)
+}
+
+/// A library that several servers share is shown unless it was hidden on each.
+fn is_library_shown(hidden: &[String], view: &LibraryView) -> bool {
+    library_keys(view).any(|key| !hidden.contains(&key))
+}
+
+fn show_library(hidden: &mut Vec<String>, view: &LibraryView, shown: bool) {
+    for key in library_keys(view) {
+        hidden.retain(|k| *k != key);
+        if !shown {
+            hidden.push(key);
+        }
+    }
 }
 
 impl UserHomePreferences {
@@ -2249,23 +2275,41 @@ impl UserHomePreferences {
             home_hover_info: self.home_hover_info,
             hide_watched_recent: self.hide_watched_recent,
             recent_hidden_libraries: self.recent_hidden_libraries.clone(),
+            home_hidden_libraries: self.home_hidden_libraries.clone(),
         }
     }
 
-    /// Whether a library has a row under "Recently Added by Library". One that several servers
-    /// share has it unless it was taken away on each.
+    /// Whether a library has a row under "Recently Added by Library".
     pub fn shows_recent_library(&self, view: &LibraryView) -> bool {
-        let mut keys = view.targets().into_iter().map(recent_library_key);
-        keys.any(|key| !self.recent_hidden_libraries.contains(&key))
+        is_library_shown(&self.recent_hidden_libraries, view)
     }
 
     pub fn set_recent_library(&mut self, view: &LibraryView, shown: bool) {
-        for key in view.targets().into_iter().map(recent_library_key) {
-            self.recent_hidden_libraries.retain(|k| *k != key);
-            if !shown {
-                self.recent_hidden_libraries.push(key);
-            }
-        }
+        show_library(&mut self.recent_hidden_libraries, view, shown);
+    }
+
+    /// Whether a library has a card in Home's row of libraries.
+    pub fn shows_home_library(&self, view: &LibraryView) -> bool {
+        is_library_shown(&self.home_hidden_libraries, view)
+    }
+
+    pub fn set_home_library(&mut self, view: &LibraryView, shown: bool) {
+        show_library(&mut self.home_hidden_libraries, view, shown);
+    }
+
+    /// The libraries in the order chosen for the tabs, then the others in the servers' order.
+    pub fn in_tab_order(&self, views: &[LibraryView]) -> Vec<LibraryView> {
+        let mut views = views.to_vec();
+        let place = |v: &LibraryView| self.nav_view_order.iter().position(|id| *id == v.id);
+        views.sort_by_key(|v| place(v).unwrap_or(usize::MAX));
+        views
+    }
+
+    /// The cards of Home's row of libraries.
+    pub fn home_libraries(&self, views: &[LibraryView]) -> Vec<LibraryView> {
+        let mut views = self.in_tab_order(views);
+        views.retain(|v| self.shows_home_library(v));
+        views
     }
 }
 
@@ -3632,6 +3676,7 @@ mod tests {
         let dirty = UserHomePreferences {
             hide_watched_recent: true,
             recent_hidden_libraries: vec!["srv::kids".into()],
+            home_hidden_libraries: vec!["srv::music".into()],
             sections: Vec::new(),
             ui_scale: UiScaleMode::default(),
             font_scale: FontScaleMode::Large,
@@ -3657,6 +3702,7 @@ mod tests {
         assert_eq!(norm.home_card_size_pct, HOME_CARD_PCT_MIN);
         assert!(norm.home_hover_info && norm.hide_watched_recent);
         assert_eq!(norm.recent_hidden_libraries, ["srv::kids"], "also while its server is away");
+        assert_eq!(norm.home_hidden_libraries, ["srv::music"]);
         assert_eq!(
             UserHomePreferences { home_card_size_pct: 250, ..UserHomePreferences::default() }
                 .normalized()
@@ -3686,6 +3732,7 @@ mod tests {
                     collection_type: None,
                 })
                 .collect(),
+            image_url: None,
         };
         let (both, one) = (view("kids", &["a", "b"]), view("kids", &["b"]));
         let mut prefs = UserHomePreferences::default();
@@ -3698,5 +3745,46 @@ mod tests {
         assert_eq!(prefs.recent_hidden_libraries.len(), 2);
         prefs.set_recent_library(&both, true);
         assert!(prefs.recent_hidden_libraries.is_empty());
+    }
+
+    #[test]
+    fn a_home_layout_saved_before_the_libraries_row_stays_as_it_was() {
+        let saved = r#"{"sections":[
+            {"kind":"nextUpEpisodes","enabled":true},
+            {"kind":"heroSpotlight","enabled":false},
+            {"kind":"continueWatching","enabled":true},
+            {"kind":"recentlyAddedMovies","enabled":false},
+            {"kind":"recentlyAddedShows","enabled":true},
+            {"kind":"recentlyAddedAll","enabled":true}
+        ],"navViewOrder":["b"]}"#;
+        let old: UserHomePreferences = serde_json::from_str(saved).unwrap();
+        let now = old.normalized();
+        assert_eq!(now.sections[..6], old.sections);
+        assert!(now.sections[6..].iter().all(|s| !s.enabled));
+        assert!(now.sections.iter().any(|s| s.kind == HomeSectionKind::Libraries));
+        assert!(now.home_hidden_libraries.is_empty());
+        let fresh = UserHomePreferences::default().sections;
+        assert!(!fresh.iter().any(|s| s.kind == HomeSectionKind::Libraries && s.enabled));
+    }
+
+    #[test]
+    fn home_libraries_follow_the_tabs_order_but_have_their_own_choice() {
+        let view = |id: &str| -> LibraryView {
+            serde_json::from_value(serde_json::json!({ "id": id, "name": id })).unwrap()
+        };
+        let views = ["a", "b", "c", "d"].map(view);
+        let ids = |prefs: &UserHomePreferences| -> Vec<String> {
+            prefs.home_libraries(&views).into_iter().map(|v| v.id).collect()
+        };
+        let mut prefs = UserHomePreferences::default();
+        assert_eq!(ids(&prefs), ["a", "b", "c", "d"], "the server's order");
+        prefs.nav_view_order = vec!["c".into(), "gone".into(), "a".into()];
+        prefs.hidden_nav_views = vec!["a".into()];
+        assert_eq!(ids(&prefs), ["c", "a", "b", "d"], "also one without a tab");
+        prefs.set_home_library(&views[2], false);
+        assert_eq!(ids(&prefs), ["a", "b", "d"]);
+        assert!(prefs.shows_recent_library(&views[2]), "a choice of its own");
+        prefs.set_home_library(&views[2], true);
+        assert_eq!(ids(&prefs), ["c", "a", "b", "d"]);
     }
 }

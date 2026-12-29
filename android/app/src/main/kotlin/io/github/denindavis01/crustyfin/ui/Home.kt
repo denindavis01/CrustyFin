@@ -151,7 +151,11 @@ fun HomeScreen(model: HomeModel, accounts: Accounts) {
             }
             itemsIndexed(home.rows, { _, row -> row.id }) { i, row ->
                 val top = if (i == 0 && spotlight.isEmpty()) Modifier.statusBarsPadding().padding(top = sizes.topMargin) else Modifier
-                CardStrip(
+                if (row.section == HomeSection.LIBRARIES) {
+                    Strip(row.title, row.id, row.libraries, { it.id }, focus, top, first = i == 0 && spotlight.isEmpty()) { library, at ->
+                        LibraryCard(library, sizes.wide, at) { navigator.library(library.id) }
+                    }
+                } else CardStrip(
                     row.title, row.id, row.cards, focus, top,
                     wide = row.section == HomeSection.CONTINUE_WATCHING || row.section == HomeSection.NEXT_UP,
                     first = i == 0 && spotlight.isEmpty(),
@@ -174,8 +178,7 @@ fun HomeScreen(model: HomeModel, accounts: Accounts) {
 /** Each library has its own row in one section. */
 private val CardRow.id get() = section.name + libraryId.orEmpty()
 
-/** A row of titles. It remembers how far it was scrolled, and Back first goes to its start. */
-@OptIn(ExperimentalFoundationApi::class)
+/** A row of titles. */
 @Composable
 fun CardStrip(
     title: String,
@@ -187,12 +190,33 @@ fun CardStrip(
     first: Boolean = false,
     onHold: (Card) -> Unit = LocalNavigator.current::openMenu,
     onOpen: (Card) -> Unit = LocalNavigator.current::open,
+) = Strip(title, id, cards, { it.id }, focus, modifier, first, { focused, onScreen -> MakesReady(focused, onScreen) }) { card, at ->
+    if (wide) {
+        WideCard(card, sizes.wide, at, onOpen, onHold)
+    } else {
+        PosterCard(card, sizes.poster, at, onOpen, onHold)
+    }
+}
+
+/** A row of [things]. It remembers how far it was scrolled, and Back first goes to its start. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun <T> Strip(
+    title: String,
+    id: String,
+    things: List<T>,
+    idOf: (T) -> String,
+    focus: FocusKeeper,
+    modifier: Modifier = Modifier,
+    first: Boolean = false,
+    ahead: @Composable (focused: () -> T?, onScreen: () -> List<T>) -> Unit = { _, _ -> },
+    card: @Composable (T, Modifier) -> Unit,
 ) {
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var focused by remember { mutableIntStateOf(-1) }
-    focus.StaysIn(remember(cards) { cards.map { "$id/${it.id}" } })
-    MakesReady({ cards.getOrNull(focused) }) { list.layoutInfo.visibleItemsInfo.mapNotNull { cards.getOrNull(it.index) } }
+    focus.StaysIn(remember(things) { things.map { "$id/${idOf(it)}" } })
+    ahead({ things.getOrNull(focused) }) { list.layoutInfo.visibleItemsInfo.mapNotNull { things.getOrNull(it.index) } }
     val margin = sizes.sideMargin
     val row: @Composable () -> Unit = {
         LazyRow(
@@ -201,14 +225,10 @@ fun CardStrip(
             horizontalArrangement = Arrangement.spacedBy(sizes.gap),
             cacheWindow = Ahead,
         ) {
-            itemsIndexed(cards, { _, card -> card.id }) { i, card ->
-                val at = Modifier.keepsFocus(focus, "$id/${card.id}", first && i == 0)
+            itemsIndexed(things, { _, thing -> idOf(thing) }) { i, thing ->
+                val at = Modifier.keepsFocus(focus, "$id/${idOf(thing)}", first && i == 0)
                     .onFocusChanged { if (it.isFocused) focused = i }
-                if (wide) {
-                    WideCard(card, sizes.wide, at, onOpen, onHold)
-                } else {
-                    PosterCard(card, sizes.poster, at, onOpen, onHold)
-                }
+                card(thing, at)
             }
         }
     }
@@ -218,7 +238,7 @@ fun CardStrip(
             BackHandler(focused > 0) {
                 scope.launch {
                     list.scrollToItem(0)
-                    focus.moveTo("$id/${cards.first().id}")
+                    focus.moveTo("$id/${idOf(things.first())}")
                 }
             }
             val start = with(LocalDensity.current) { margin.toPx() }

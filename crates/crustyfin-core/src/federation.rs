@@ -838,6 +838,9 @@ pub fn merge_views(
                 if normalize_title(&out[i].name) != normalize_title(&view.name) {
                     mixed_names[i] = true;
                 }
+                if out[i].image_url.is_none() {
+                    out[i].image_url = view.image_url;
+                }
                 out[i].federated_sources.push(source);
                 continue;
             }
@@ -854,6 +857,8 @@ pub fn merge_views(
     for (view, mixed) in out.iter_mut().zip(mixed_names) {
         if let Some(name) = kind_tab_name(view).filter(|_| mixed) {
             view.name = name.to_string();
+            // Jellyfin writes the library's own name on its picture.
+            view.image_url = None;
         }
     }
     // Two different libraries with the same name ("Movies" of films and "Movies" of home
@@ -1710,6 +1715,7 @@ mod tests {
             origin_server_id: None,
             origin_server_name: None,
             federated_sources: Vec::new(),
+            image_url: (id != "m1").then(|| format!("{id}.jpg")),
         };
         let merged = merge_views(
             vec![
@@ -1735,6 +1741,8 @@ mod tests {
         assert_eq!(merged[0].id, "m1");
         assert_eq!(merged[0].federated_sources.len(), 2);
         assert_eq!(merged[0].federated_sources[1].view_id, "m2");
+        assert_eq!(merged[0].image_url.as_deref(), Some("m2.jpg"), "the one there is");
+        assert_eq!(merged[1].image_url.as_deref(), Some("t1.jpg"));
         assert_eq!(merged[2].id, "cloud::a2");
         assert_eq!(merged[2].federated_sources[0].view_id, "a2");
         assert_eq!(merged[2].origin_server_name.as_deref(), Some("cloud name"));
@@ -1763,6 +1771,7 @@ mod tests {
             origin_server_id: None,
             origin_server_name: None,
             federated_sources: Vec::new(),
+            image_url: Some(format!("{id}.jpg")),
         };
         let per_server = || {
             vec![
@@ -1788,6 +1797,8 @@ mod tests {
         let tabs = merge_views(per_server(), "nas", true);
         let names: Vec<&str> = tabs.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(names, ["Movies", "Shows", "Music", "Albums"]);
+        assert_eq!(tabs[0].image_url, None, "it would say Films");
+        assert_eq!(tabs[2].image_url.as_deref(), Some("mu1.jpg"));
         // The signed-in server's first library keeps its id; every library is a source of
         // the tab, two of them on the same server.
         assert_eq!(tabs[0].id, "m1");

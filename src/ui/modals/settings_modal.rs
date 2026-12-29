@@ -17,7 +17,7 @@ use crate::backend::{
         AUDIO_LANGS, SUB_LANGS,
         ColorSchemeMode, CustomThemeSpec, FontScaleMode, HERO_HEIGHT_PCT_DEFAULT,
         HERO_HEIGHT_PCT_MAX, HERO_HEIGHT_PCT_MIN, HOME_CARD_PCT_DEFAULT, HOME_CARD_PCT_MAX,
-        HOME_CARD_PCT_MIN, HomeSectionKind, InterfaceFontMode,
+        HOME_CARD_PCT_MIN, HomeSectionKind, InterfaceFontMode, LibraryView,
         PlaybackEngineMode, UiScaleMode, built_in_theme_presets,
         format_hex_rgb, parse_hex_rgb,
     },
@@ -2677,31 +2677,44 @@ impl SettingsModal {
             )
     }
 
-    /// Which libraries have a row under Recently Added by Library, while Home has that section.
-    fn render_recent_libraries(
+    /// Which libraries are in `section` of Home, while that is turned on.
+    fn render_section_libraries(
         &self,
+        section: HomeSectionKind,
         metrics: &DisplayMetrics,
         ui_scale: f32,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let state = self.app_state.read(cx);
         let prefs = &state.home_prefs;
-        let by_library = |s: &crate::backend::models::HomeSectionConfig| {
-            s.enabled && s.kind == HomeSectionKind::RecentlyAddedLibraries
-        };
-        if !prefs.sections.iter().any(by_library) || state.recent_libraries.is_empty() {
+        if !prefs.sections.iter().any(|s| s.enabled && s.kind == section) {
             return None;
         }
-        let views = state.recent_libraries.iter().map(|row| &row.view);
-        let views: Vec<_> = views.map(|v| (v.clone(), prefs.shows_recent_library(v))).collect();
-        let pills = views.into_iter().map(|(view, shown)| {
+        let of_row = section == HomeSectionKind::Libraries;
+        let views: Vec<_> = if of_row {
+            let views = prefs.in_tab_order(&state.library_views).into_iter();
+            views.map(|v| (prefs.shows_home_library(&v), v)).collect()
+        } else {
+            let views = state.recent_libraries.iter().map(|row| row.view.clone());
+            views.map(|v| (prefs.shows_recent_library(&v), v)).collect()
+        };
+        if views.is_empty() {
+            return None;
+        }
+        let (heading, id, set): (_, _, fn(&mut CrustyFinState, &LibraryView, bool, &mut Context<CrustyFinState>)) =
+            if of_row {
+                (tr("LIBRARIES ON HOME"), "st-home-lib", CrustyFinState::set_home_library)
+            } else {
+                (tr("LIBRARIES WITH A RECENTLY ADDED ROW"), "st-recent-lib", CrustyFinState::set_recent_library)
+            };
+        let pills = views.into_iter().map(|(shown, view)| {
             option_pill(
-                SharedString::from(format!("st-recent-lib-{}", view.id)),
+                SharedString::from(format!("{id}-{}", view.id)),
                 view.name.clone(),
                 shown,
                 ui_scale,
                 cx.listener(move |this, _, _, cx| {
-                    this.app_state.update(cx, |s, cx| s.set_recent_library(&view, !shown, cx));
+                    this.app_state.update(cx, |s, cx| set(s, &view, !shown, cx));
                     this.flash_saved(cx);
                 }),
             )
@@ -2716,8 +2729,16 @@ impl SettingsModal {
                         .text_size(px(metrics.t(12.)))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(colors::text_muted())
-                        .child(tr("LIBRARIES WITH A RECENTLY ADDED ROW")),
+                        .child(heading),
                 )
+                .when(of_row, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(metrics.t(11.)))
+                            .text_color(colors::text_subtle())
+                            .child(tr("In the order of the top bar's tabs")),
+                    )
+                })
                 .child(div().flex().flex_wrap().gap(px(metrics.s(8.))).children(pills)),
         )
     }
@@ -3574,6 +3595,7 @@ impl Render for SettingsModal {
                                                             let can_down = idx + 1 < sec_count;
                                                             let id_key = match kind {
                                                                 HomeSectionKind::HeroSpotlight => "hero",
+                                                                HomeSectionKind::Libraries => "libs",
                                                                 HomeSectionKind::ContinueWatching => "cw",
                                                                 HomeSectionKind::RecentlyAddedMovies => "rec-mov",
                                                                 HomeSectionKind::RecentlyAddedShows => "rec-shw",
@@ -3911,6 +3933,12 @@ impl Render for SettingsModal {
                                                         })),
                                                 ),
                                         )
+                                        .children(self.render_section_libraries(
+                                            HomeSectionKind::Libraries,
+                                            &metrics,
+                                            ui_scale,
+                                            cx,
+                                        ))
                                         .child(self.render_switch_row(
                                             tr("RECENTLY ADDED"),
                                             "st-recent-hide-watched-tog",
@@ -3923,7 +3951,12 @@ impl Render for SettingsModal {
                                             ui_scale,
                                             cx,
                                         ))
-                                        .children(self.render_recent_libraries(&metrics, ui_scale, cx))
+                                        .children(self.render_section_libraries(
+                                            HomeSectionKind::RecentlyAddedLibraries,
+                                            &metrics,
+                                            ui_scale,
+                                            cx,
+                                        ))
                                         .child(self.render_switch_row(
                                             tr("HOME CARDS"),
                                             "st-home-hover-info-tog",

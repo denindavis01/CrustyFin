@@ -16,6 +16,7 @@ use crate::federation::{self, OriginTag};
 use crate::i18n::tr;
 use crate::jellyfin::{JellyfinService, PublicServerInfo, user_facing_error};
 use crate::models::{JellyfinSession, LibraryView, MediaItem};
+use crate::normalizer::build_image_url;
 
 /// A server whose address and sign-in were just checked. `session.server_url` is the address that
 /// answered.
@@ -125,6 +126,9 @@ pub async fn load_home_snapshot(jf: &JellyfinService, member: &ValidatedMember) 
         let mut views: Vec<LibraryView> = views
             .into_iter()
             .map(|v| LibraryView {
+                image_url: v.image_tags.as_ref().and_then(|t| t.get("Primary")).map(|tag| {
+                    build_image_url(url, &v.id, "Primary", Some(tag), Some(640), Some(90))
+                }),
                 id: v.id,
                 name: v.name,
                 collection_type: v.collection_type,
@@ -356,7 +360,8 @@ mod tests {
                 json!({ "Id": "u-a", "Name": "viewer", "Policy": { "IsAdministrator": true } })
             } else if path.starts_with("/Users/u-a/Views") {
                 json!({ "Items": [
-                    { "Id": MOVIES_VIEW, "Name": "Movies", "CollectionType": "movies" },
+                    { "Id": MOVIES_VIEW, "Name": "Movies", "CollectionType": "movies",
+                      "ImageTags": { "Primary": "t1" } },
                     { "Id": YOUTUBE_VIEW, "Name": "YouTube" },
                 ] })
             } else if path.contains(YOUTUBE_VIEW) {
@@ -494,6 +499,20 @@ mod tests {
                 assert!(asked.iter().any(|p| p.contains(YOUTUBE_VIEW)));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_library_with_a_picture_has_its_address() {
+        let (url, _) = library("", false).await;
+        let jf = JellyfinService::new();
+        let member = validate_member(&jf, target(&member("a", &url)))
+            .await
+            .unwrap();
+        let views = load_home_snapshot(&jf, &member).await.views.unwrap();
+        let picture = views[0].image_url.as_deref().unwrap();
+        let expected = format!("{url}/Items/{MOVIES_VIEW}/Images/Primary?");
+        assert!(picture.starts_with(&expected) && picture.contains("tag=t1"));
+        assert_eq!(views[1].image_url, None);
     }
 
     #[tokio::test]

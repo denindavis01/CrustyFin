@@ -150,6 +150,7 @@ class Navigator(private val nav: NavHostController, private val core: AppCore, p
     fun open(key: ItemKey) = nav.navigate(DetailsRoute(key))
     fun open(card: Card) = open(card.key)
     fun open(person: Person) = person.key.run { nav.navigate(PersonRoute(serverId, personId, name, person.image)) }
+    fun library(id: String) = top(LibraryRoute(id))
     fun play(order: PlayOrder) = onPlay(order)
     fun remote(device: RemoteDevice) = nav.navigate(RemoteRoute(device.id, device.name)) {
         // From one device's page to another's.

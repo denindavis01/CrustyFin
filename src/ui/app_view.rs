@@ -24,6 +24,7 @@ use crate::ui::components::{
     details_page::render_details_page,
     hero_banner::{render_hero_backdrop, render_hero_banner, render_hero_foreground_sized},
     inbuilt_player_view::bounds_fraction_x,
+    library_row::render_library_row,
     music_player_bar::{
         music_bar_height, render_music_expanded_art_overlay, render_music_player_bar,
         render_music_queue_overlay,
@@ -86,6 +87,7 @@ pub struct CrustyFinApp {
     rec_all_scroll: ScrollHandle,
     rec_mov_scroll: ScrollHandle,
     rec_shw_scroll: ScrollHandle,
+    libraries_scroll: ScrollHandle,
     /// One for each library's Recently Added row, by library id.
     rec_library_scrolls: std::cell::RefCell<HashMap<String, ScrollHandle>>,
     rec_nextup_scroll: ScrollHandle,
@@ -259,6 +261,7 @@ impl CrustyFinApp {
             rec_all_scroll: ScrollHandle::new(),
             rec_mov_scroll: ScrollHandle::new(),
             rec_shw_scroll: ScrollHandle::new(),
+            libraries_scroll: ScrollHandle::new(),
             rec_library_scrolls: Default::default(),
             rec_nextup_scroll: ScrollHandle::new(),
             cast_scroll: ScrollHandle::new(),
@@ -1409,6 +1412,7 @@ impl Render for CrustyFinApp {
                                     );
                                 }
 
+                                let home_libraries = home_prefs.home_libraries(&state.library_views);
                                 let hide_watched = home_prefs.hide_watched_recent;
                                 let mut entries: Vec<(HomeSectionKind, Option<RecentFeed>)> = Vec::new();
                                 for sec in home_prefs.sections.iter().filter(|s| s.enabled) {
@@ -1463,6 +1467,7 @@ impl Render for CrustyFinApp {
                                 for (sec_idx, (kind, feed)) in entries.into_iter().enumerate() {
                                     let item_count = match kind {
                                         HomeSectionKind::HeroSpotlight => state.hero_items.len(),
+                                        HomeSectionKind::Libraries => home_libraries.len(),
                                         HomeSectionKind::ContinueWatching => state.continue_watching.len(),
                                         HomeSectionKind::NextUpEpisodes => state.next_up_shows.len(),
                                         _ => feed.as_ref().map_or(0, |f| f.items.len()),
@@ -1492,6 +1497,12 @@ impl Render for CrustyFinApp {
                                                     .into_any_element()
                                             }
                                         }
+                                        HomeSectionKind::Libraries => render_library_row(
+                                            &home_libraries,
+                                            entity.clone(),
+                                            &self.libraries_scroll,
+                                            &metrics,
+                                        ),
                                         HomeSectionKind::ContinueWatching => {
                                             render_continue_watching(
                                                 state,

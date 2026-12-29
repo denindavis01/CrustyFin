@@ -8,6 +8,7 @@ pub mod continue_watching;
 pub mod details_page;
 pub mod hero_banner;
 pub mod inbuilt_player_view;
+pub mod library_row;
 pub mod loading_skeleton;
 pub mod music_player_bar;
 pub mod person_page;

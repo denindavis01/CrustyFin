@@ -1538,23 +1538,13 @@ impl CrustyFinState {
             .iter()
             .map(|s| s.as_str())
             .collect();
-        let mut by_id: HashMap<&str, &LibraryView> = self
-            .library_views
-            .iter()
-            .map(|v| (v.id.as_str(), v))
-            .collect();
-        let mut ordered = Vec::with_capacity(self.library_views.len());
-        for id in &self.home_prefs.nav_view_order {
-            if let Some(v) = by_id.remove(id.as_str()) {
-                ordered.push((v.clone(), !hidden.contains(v.id.as_str())));
-            }
-        }
-        for v in &self.library_views {
-            if by_id.contains_key(v.id.as_str()) {
-                ordered.push((v.clone(), !hidden.contains(v.id.as_str())));
-            }
-        }
+        let ordered = self.home_prefs.in_tab_order(&self.library_views).into_iter();
         ordered
+            .map(|v| {
+                let visible = !hidden.contains(v.id.as_str());
+                (v, visible)
+            })
+            .collect()
     }
 
     pub fn visible_nav_views(&self) -> Vec<LibraryView> {
@@ -2024,6 +2014,13 @@ impl CrustyFinState {
     /// Give a library its row under Recently Added by Library, or take it away.
     pub fn set_recent_library(&mut self, view: &LibraryView, shown: bool, cx: &mut Context<Self>) {
         self.home_prefs.set_recent_library(view, shown);
+        self.save_home_prefs();
+        cx.notify();
+    }
+
+    /// Give a library its card in Home's row of libraries, or take it away.
+    pub fn set_home_library(&mut self, view: &LibraryView, shown: bool, cx: &mut Context<Self>) {
+        self.home_prefs.set_home_library(view, shown);
         self.save_home_prefs();
         cx.notify();
     }
