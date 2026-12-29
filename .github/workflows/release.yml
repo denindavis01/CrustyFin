@@ -302,8 +302,7 @@ jobs:
 
   build-linux:
     name: Linux (x86_64)
-    # The binary needs the glibc it was built against or newer. 24.04 (glibc 2.39) is the oldest
-    # runner that ships libmpv2, which the playback test below installs.
+    # 24.04 is the oldest runner that ships libmpv2, which the playback test below installs.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -378,12 +377,14 @@ jobs:
         run: cargo build --release --locked --target x86_64-unknown-linux-gnu
 
       # A runner upgrade once raised this to 2.43 and the binary stopped starting on most distros.
-      - name: Check the binary still runs on glibc 2.39
+      # Versions marked WEAK are for functions Rust does without when the system lacks them.
+      - name: Check the binary still runs on glibc 2.35
         run: |
-          need=$(objdump -T target/x86_64-unknown-linux-gnu/release/crustyfin |
-            grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+          need=$(readelf -VW target/x86_64-unknown-linux-gnu/release/crustyfin | grep -v WEAK |
+            grep -o 'Name: GLIBC_[0-9][0-9.]*' | sed 's/.*GLIBC_//' | sort -uV | tail -1)
           echo "Newest glibc the binary needs: $need"
-          test "$(printf '%s\n' "$need" 2.39 | sort -V | tail -1)" = 2.39
+          test -n "$need"
+          test "$(printf '%s\n' "$need" 2.35 | sort -V | tail -1)" = 2.35
 
       - name: Package Linux artifacts
         run: |
@@ -406,7 +407,7 @@ jobs:
           Uninstall:
             ./install.sh --uninstall
 
-          Needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 and later).
+          Needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later).
 
           Dependencies:
             Install mpv / libmpv via your system package manager so in-app and external playback work:
@@ -434,6 +435,7 @@ jobs:
           chmod +x dist/appimage_tools/appimagetool
           install -m755 target/x86_64-unknown-linux-gnu/release/crustyfin dist/AppDir/usr/bin/crustyfin
           install -m755 packaging/linux/AppRun dist/AppDir/AppRun
+          packaging/linux/bundle-keyboard-libs.sh dist/AppDir
           install -m644 packaging/macos/icon.png dist/AppDir/crustyfin.png
           install -m644 packaging/linux/com.crustyfin.desktop.desktop dist/AppDir/com.crustyfin.desktop.desktop
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 dist/appimage_tools/appimagetool --no-appstream \
@@ -442,6 +444,16 @@ jobs:
           (cd dist && ./CrustyFin-x86_64.AppImage --appimage-extract usr/bin/crustyfin >/dev/null)
           cmp dist/squashfs-root/usr/bin/crustyfin target/x86_64-unknown-linux-gnu/release/crustyfin
           rm -rf dist/squashfs-root
+
+      - name: Open the AppImage on Ubuntu 22.04
+        run: .github/scripts/test_appimage.sh dist/CrustyFin-x86_64.AppImage dist/appimage_screens
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: appimage-screens
+          path: dist/appimage_screens
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

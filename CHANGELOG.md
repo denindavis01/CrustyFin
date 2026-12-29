@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The Linux AppImage opens on more systems** (desktop): it stopped with `libxkbcommon-x11.so.0: cannot open shared object file` where that library isn't installed, as on Ubuntu 22.04 and minimal installs. The AppImage now brings its own copy and uses it only when the system has none. CrustyFin for Linux also needs glibc 2.35, not 2.39 as the README said, so Ubuntu 22.04 and Debian 12 can run it.
+
 ## [1.0.1] - 2026-12-29
 
 ### Added

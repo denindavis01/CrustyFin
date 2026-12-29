@@ -16,7 +16,7 @@ From the [latest release](https://github.com/denindavis01/CrustyFin/releases/lat
 | :--- | :--- |
 | **Windows** (x86_64) | `CrustyFin-windows-x86_64-setup.exe` installs it for you, or `CrustyFin-windows-x86_64.zip` runs from any folder. Both include the player. Or `CrustyFin.exe` alone; then install the player from **Settings → MPV Engine & Hardware** |
 | **macOS** 12 and later | `CrustyFin-macos-arm64.dmg` for Apple Silicon, `CrustyFin-macos-x64.dmg` for Intel |
-| **Linux** (x86_64) | `CrustyFin-x86_64.AppImage` or `CrustyFin-linux-x86_64.tar.gz`. Both need [your system's mpv](#prerequisites) and glibc 2.39 or later |
+| **Linux** (x86_64) | `CrustyFin-x86_64.AppImage` or `CrustyFin-linux-x86_64.tar.gz`. Both need [your system's mpv](#prerequisites) and glibc 2.35 or later |
 | **Android and Android TV** 7.1 and later | `CrustyFin-<version>-android-arm64-v8a.apk` for most devices. See [which one to pick](#android-and-android-tv) |
 
 Or with a package manager. Both include the player:
@@ -301,7 +301,7 @@ One app for phones, tablets, TVs and TV boxes, for Android 7.1 and later. Downlo
   - **Windows / macOS**: Inbuilt `libmpv` and external MPV CLI can be installed and updated directly from **Settings → MPV Engine & Hardware**, or via a system [MPV](https://mpv.io/) install (`C:\Program Files\MPV Player\mpv.exe` on Windows, `brew install mpv`, MacPorts' `sudo port install mpv` or `/Applications/mpv.app` on macOS). mpv's own macOS builds need macOS 15 or later, so on macOS 12–14 Settings can't install the external MPV; install it with MacPorts instead.
   - **The Windows zip** includes `libmpv` (mpv's official LGPL build), so music and the inbuilt player work straight away. The standalone `CrustyFin.exe` doesn't; install the engine from Settings.
   - **macOS releases** include `libmpv` (mpv 0.36, from [media-kit/libmpv-darwin-build](https://github.com/media-kit/libmpv-darwin-build), LGPL), so music and the inbuilt player work without Homebrew. When Homebrew's `mpv` is installed, CrustyFin uses its newer `libmpv` instead. The external MPV player bundled with them needs macOS 15 or later; on macOS 12–14, CrustyFin uses an mpv you install yourself instead, for example with MacPorts (`sudo port install mpv`).
-  - **Linux**: Requires `glibc 2.39+` (Ubuntu 24.04+, Debian 13+, Fedora 40+, Arch/CachyOS) and system `mpv` / `libmpv2` (e.g., `sudo apt install mpv libmpv2` on Debian/Ubuntu, `sudo dnf install mpv mpv-libs` on Fedora, `sudo pacman -S mpv` on Arch/CachyOS).
+  - **Linux**: Requires `glibc 2.35+` (Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch/CachyOS) and system `mpv` / `libmpv2` (e.g., `sudo apt install mpv libmpv2` on Debian/Ubuntu, `sudo dnf install mpv mpv-libs` on Fedora, `sudo pacman -S mpv` on Arch/CachyOS). Ubuntu 22.04 has no `libmpv2`, so the inbuilt player doesn't work there, and the `.tar.gz` also needs `sudo apt install libxkbcommon-x11-0`.
     - Download either `CrustyFin-x86_64.AppImage` (`chmod +x CrustyFin-x86_64.AppImage && ./CrustyFin-x86_64.AppImage`) or `CrustyFin-linux-x86_64.tar.gz`, which includes `./install.sh` (`./install.sh --uninstall` to remove) to register the binary, icon, and `.desktop` entry for app menus and docks.
     - **The inbuilt player draws on the graphics card** with OpenGL on graphics other than NVIDIA's, such as Intel and AMD, so HDR is tone-mapped and it uses less of the processor. NVIDIA cards, mpv older than 0.36 and drivers that draw OpenGL on the processor use the software renderer, as does **Settings → MPV Engine & Hardware → Video renderer → Software**, or `CRUSTYFIN_GPU_RENDERER=0` for one run. With mpv 0.40 and 0.41, whose OpenGL renderer leaks memory with every frame, CrustyFin works around the leak.
     - **WSLg note**: Under WSL2/WSLg, unset `WAYLAND_DISPLAY` (`env -u WAYLAND_DISPLAY ./crustyfin`) so GPUI uses XWayland instead of WSLg Weston's `xdg_wm_base` v1.
@@ -368,7 +368,7 @@ cd android
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs tests and builds release artifacts on pushes to `main` or manual **workflow_dispatch**:
 - **Windows (`x86_64`)**: `CrustyFin-windows-x86_64-setup.exe` and `CrustyFin-windows-x86_64.zip` *(both with bundled MPV and `libmpv`)* and standalone `CrustyFin.exe`
 - **macOS (`arm64` & `x86_64`)**: `CrustyFin-macos-arm64.dmg` / `.app.zip` and `CrustyFin-macos-x64.dmg` / `.app.zip` *(each with bundled `mpv.app` and `libmpv`)*
-- **Linux (`x86_64`)**: `CrustyFin-x86_64.AppImage` and `CrustyFin-linux-x86_64.tar.gz` *(both require system `mpv` / `libmpv2` and `glibc 2.39+`; the tarball includes `install.sh` for `.desktop` and dock integration)*
+- **Linux (`x86_64`)**: `CrustyFin-x86_64.AppImage` and `CrustyFin-linux-x86_64.tar.gz` *(both require system `mpv` / `libmpv2` and `glibc 2.35+`; the tarball includes `install.sh` for `.desktop` and dock integration)*
 - **Android & Android TV**: `CrustyFin-<version>-android-arm64-v8a.apk`, `-armeabi-v7a.apk` and `-universal.apk`, signed. Only version tags build these; other runs check that the app compiles and passes its tests. See [`docs/android/RELEASING.md`](docs/android/RELEASING.md).
 
 Pushing a version tag (e.g. `git tag v0.10.0 && git push origin v0.10.0`) automatically publishes a GitHub Release with all Windows, macOS, Linux, and Android downloads attached.
