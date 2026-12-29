@@ -431,6 +431,22 @@ mod tests {
             return;
         }
 
+        #[derive(Clone, Copy, PartialEq)]
+        enum Press {
+            Nothing,
+            Fullscreen,
+            Maximize,
+        }
+        #[derive(Clone, Copy, PartialEq)]
+        enum Expect {
+            /// The desktop draws the frame.
+            Desktop,
+            /// The app draws it.
+            App,
+            /// Nobody does. Who the window names is up to the desktop: KWin draws nothing in
+            /// fullscreen but reports server-side, and goes back to what the app asked for after.
+            Fullscreen,
+        }
         struct Page {
             player_open: bool,
             own: bool,
@@ -464,28 +480,38 @@ mod tests {
                 )
                 .unwrap();
             cx.spawn(async move |cx| {
-                // (what happens, player open, toggle fullscreen, app-drawn frame, bar height)
+                use {Expect::*, Press::*};
+                // (what happens, player open, what is pressed, who draws the frame then, maximized)
                 let steps = [
-                    ("start", false, false, false, 0.0),
-                    ("player opens", true, false, true, BAR_HEIGHT),
-                    ("fullscreen", true, true, true, 0.0),
-                    ("player closes in fullscreen", false, false, true, 0.0),
-                    ("back to a window", false, true, false, 0.0),
-                    ("player opens again", true, false, true, BAR_HEIGHT),
-                    ("player closes", false, false, false, 0.0),
+                    ("start", false, Nothing, Desktop, false),
+                    ("player opens", true, Nothing, App, false),
+                    ("fullscreen", true, Press::Fullscreen, Expect::Fullscreen, false),
+                    ("back to a window, still playing", true, Press::Fullscreen, App, false),
+                    ("fullscreen again", true, Press::Fullscreen, Expect::Fullscreen, false),
+                    ("player closes in fullscreen", false, Nothing, Expect::Fullscreen, false),
+                    ("back to a window", false, Press::Fullscreen, Desktop, false),
+                    ("maximized", false, Maximize, Desktop, true),
+                    ("player opens maximized", true, Nothing, Desktop, true),
+                    ("restored, still playing", true, Maximize, App, false),
+                    ("maximized while playing", true, Maximize, App, true),
+                    ("player closes maximized", false, Nothing, App, true),
+                    ("restored", false, Maximize, Desktop, false),
                 ];
-                for (what, open, fullscreen, own, bar) in steps {
+                let mut first_size = None;
+                for (what, open, press, expect, maximized) in steps {
                     handle
                         .update(cx, |page, window, cx| {
                             page.player_open = open;
-                            if fullscreen {
-                                window.toggle_fullscreen();
+                            match press {
+                                Nothing => {}
+                                Press::Fullscreen => window.toggle_fullscreen(),
+                                Maximize => window.zoom_window(),
                             }
                             cx.notify();
                         })
                         .unwrap();
                     cx.background_executor().timer(Duration::from_millis(1500)).await;
-                    handle
+                    let size = handle
                         .update(cx, |_, window, _| {
                             println!(
                                 "{what}: {:?}, {:?}, bar {}",
@@ -493,10 +519,22 @@ mod tests {
                                 window.viewport_size(),
                                 title_bar_height()
                             );
-                            assert_eq!(client_side(window).is_some(), own, "{what}");
+                            assert_eq!(window.is_fullscreen(), expect == Expect::Fullscreen, "{what}");
+                            assert_eq!(window.is_maximized(), maximized, "{what}");
+                            if expect == Expect::Fullscreen {
+                                assert!(resize_edges(window).is_empty(), "{what}");
+                            } else {
+                                assert_eq!(client_side(window).is_some(), expect == App, "{what}");
+                            }
+                            let bar = if expect == App { BAR_HEIGHT } else { 0.0 };
                             assert_eq!(title_bar_height(), bar, "{what}");
+                            window.viewport_size()
                         })
                         .unwrap();
+                    // Each time the desktop has its frame back, the window is as it was.
+                    if expect == Desktop && !maximized {
+                        assert_eq!(*first_size.get_or_insert(size), size, "{what}");
+                    }
                 }
                 finished.set(true);
                 cx.update(|cx| cx.quit()).unwrap();
