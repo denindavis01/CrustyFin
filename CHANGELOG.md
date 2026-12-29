@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Open videos in full screen** (desktop): **Settings → Audio & Subtitles → Player window → Open in Full Screen** makes the built-in player fill the screen as soon as a video starts, and closing it brings the window back as it was. The next episode, or another video started from an open player, leaves the window as you set it. Off by default. ([#41](https://github.com/denindavis01/CrustyFin/issues/41))
 - **Choose the font of subtitles** (desktop): the built-in player's **Subtitles & Style** menu (`C`) has a **Font** list with the fonts installed on your computer. The one you pick shows at once, is kept for the next videos, and replaces the fonts that ASS subtitles set in their styles; their sizes, colors and positions stay. A font that a line switches to partway through, as some signs do, stays too. **The subtitles' own** is the default. ([#42](https://github.com/denindavis01/CrustyFin/issues/42))
 
 ### Fixed

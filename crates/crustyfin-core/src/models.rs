@@ -1384,6 +1384,9 @@ pub struct UserMediaPreferences {
     /// watching or streaming in a window without the minimize/maximize/close buttons showing.
     #[serde(default)]
     pub hide_title_bar_during_playback: bool,
+    /// The desktop's built-in player opens in full screen.
+    #[serde(default)]
+    pub start_in_full_screen: bool,
     /// Keep the picture-in-picture window above other windows.
     #[serde(default = "default_true")]
     pub pip_on_top: bool,
@@ -1456,6 +1459,7 @@ impl Default for UserMediaPreferences {
             series_intro_choices: std::collections::BTreeMap::new(),
             auto_play_next: true,
             hide_title_bar_during_playback: false,
+            start_in_full_screen: false,
             pip_on_top: true,
             max_bitrate: None,
         }
@@ -2921,6 +2925,8 @@ mod tests {
         assert!(prefs.auto_play_next);
         // So is keeping picture-in-picture on top, as it always was before it could be turned off.
         assert!(prefs.pip_on_top);
+        // The player opens in the window, as it did before it could open in full screen.
+        assert!(!prefs.start_in_full_screen);
     }
 
     #[test]
