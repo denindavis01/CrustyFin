@@ -222,6 +222,15 @@ fun DetailsScreen(model: DetailsModel) {
             } else if (page.card.kind == ItemKind.SHOW && model.busy) {
                 item("episodes") { Loading(Modifier.height(160.dp)) }
             }
+            if (page.titles.isNotEmpty()) {
+                item("titles") { CardStrip(tr("Movies & Shows"), "titles", page.titles, focus) }
+            } else if (page.card.kind == ItemKind.COLLECTION) {
+                item("titles") {
+                    if (model.busy) Loading(Modifier.height(160.dp)) else {
+                        Label(tr("Nothing here yet"), Modifier.padding(horizontal = sizes.sideMargin), color = colors.textSecondary)
+                    }
+                }
+            }
             if (page.cast.isNotEmpty()) item("cast") { Cast(page.cast, focus) }
         }
         if (!sizes.isTv) {

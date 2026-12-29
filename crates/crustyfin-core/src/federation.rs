@@ -748,6 +748,21 @@ pub fn merge_episodes(per_server: Vec<Vec<MediaItem>>) -> Vec<MediaItem> {
     merged
 }
 
+/// The title Play on a collection starts with: the first that hasn't been watched, or else the
+/// first. Only what the video player can play counts.
+pub fn choose_collection_title(titles: Vec<MediaItem>) -> Option<MediaItem> {
+    const KINDS: [&str; 5] = ["Movie", "Series", "Episode", "Video", "MusicVideo"];
+    let mut playable: Vec<_> = titles
+        .into_iter()
+        .filter(|m| {
+            let kind = m.media_type.as_deref().unwrap_or_default();
+            KINDS.iter().any(|k| kind.eq_ignore_ascii_case(k))
+        })
+        .collect();
+    let next = playable.iter().position(|m| !m.is_played.unwrap_or(false));
+    (!playable.is_empty()).then(|| playable.swap_remove(next.unwrap_or(0)))
+}
+
 /// Prefer Jellyfin's Next Up from any linked profile to a fallback episode list.
 /// When servers disagree, start with the earliest recommended episode and its own copy.
 pub fn choose_series_episode(copies: Vec<(bool, Vec<MediaItem>)>) -> Option<MediaItem> {
@@ -1207,6 +1222,26 @@ mod tests {
         let show = series("a", "series", "Show", 2000, serde_json::json!({}));
         let menu = crate::metadata::season_to_media_item(&seasons[1], &show);
         assert_eq!(menu.origin_server_id.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn play_on_a_collection_starts_the_first_title_not_watched() {
+        let title = |id: &str, kind: &str, played: bool| {
+            crate::normalizer::normalize_jellyfin_item(
+                &serde_json::json!({
+                    "Id": id, "Name": id, "Type": kind, "UserData": { "Played": played }
+                }),
+                "http://jf",
+            )
+        };
+        let start = |titles| choose_collection_title(titles).map(|m| m.id);
+        let (seen, album) = (title("seen", "Movie", true), title("album", "MusicAlbum", false));
+        let show = title("show", "Series", false);
+        let some = vec![album.clone(), seen.clone(), show];
+        assert_eq!(start(some).as_deref(), Some("show"));
+        let all_seen = vec![seen, title("last", "Movie", true)];
+        assert_eq!(start(all_seen).as_deref(), Some("seen"));
+        assert_eq!(start(vec![album]), None);
     }
 
     #[test]

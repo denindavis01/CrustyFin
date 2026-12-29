@@ -358,6 +358,58 @@ impl PoolView {
         federation::merge_seasons(join_all(futs).await)
     }
 
+    /// What is in a collection, on every server that has it. A server that fails is left out; it
+    /// only errors when none answers.
+    pub async fn fetch_collection_titles(
+        &self,
+        jf: &JellyfinService,
+        collection: &MediaItem,
+    ) -> anyhow::Result<Vec<MediaItem>> {
+        let lists = join_all(self.copies(collection).into_iter().map(|(t, s, id)| async move {
+            let mut titles = jf
+                .fetch_collection_titles(&s.server_url, &s.user_id, &s.token, &id)
+                .await
+                .inspect_err(|err| self.report(&t.server_id, err))?;
+            federation::tag_items(&mut titles, &t);
+            anyhow::Ok(titles)
+        }))
+        .await;
+        let mut first_err = None;
+        let mut per_server = Vec::new();
+        for list in lists {
+            match list {
+                Ok(titles) => per_server.push(titles),
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        match first_err {
+            Some(err) if per_server.is_empty() => Err(err),
+            _ => Ok(federation::merge_catalog(per_server)),
+        }
+    }
+
+    /// What Play on a show or a collection starts: the show's next episode, or the collection's
+    /// first title that hasn't been watched.
+    pub async fn next_to_play(
+        &self,
+        jf: &JellyfinService,
+        item: &MediaItem,
+    ) -> anyhow::Result<MediaItem> {
+        if !item.is_collection() {
+            return self.next_in_series(jf, item).await;
+        }
+        let titles = self.fetch_collection_titles(jf, item).await?;
+        let title = federation::choose_collection_title(titles)
+            .ok_or_else(|| anyhow::anyhow!(tr("Nothing here yet")))?;
+        let kind = title.media_type.as_deref().unwrap_or_default();
+        if kind.eq_ignore_ascii_case("Series") {
+            return self.next_in_series(jf, &title).await;
+        }
+        Ok(title)
+    }
+
     /// A person's page: their photo and bio from the server they were credited on, and the movies
     /// and shows they worked on across every server, one card per title, newest first.
     ///
