@@ -63,7 +63,29 @@ fn install_panic_hook() {
     }));
 }
 
+/// Where the system lacks the keyboard libraries, the AppImage's `AppRun` starts CrustyFin with its
+/// own copies on `LD_LIBRARY_PATH`. The loader has read that by now, so put the old value back: the
+/// programs CrustyFin starts, such as mpv and the browser, need the system's libraries.
+#[cfg(target_os = "linux")]
+fn restore_library_path() {
+    const HOST_VALUE: &str = "CRUSTYFIN_HOST_LD_LIBRARY_PATH";
+    let Some(host) = std::env::var_os(HOST_VALUE) else {
+        return;
+    };
+    // SAFETY: `main` calls this first, before any other thread exists.
+    unsafe {
+        std::env::remove_var(HOST_VALUE);
+        if host.is_empty() {
+            std::env::remove_var("LD_LIBRARY_PATH");
+        } else {
+            std::env::set_var("LD_LIBRARY_PATH", host);
+        }
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    restore_library_path();
     // GPUI's Linux renderer logs every texture it creates or frees at `info`, which is two lines
     // per video frame in the inbuilt player.
     env_logger::Builder::from_env(

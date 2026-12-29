@@ -1,4 +1,17 @@
 #!/bin/sh
 # Entry point of the AppImage: run the app from inside the mounted image.
 here="$(dirname "$(readlink -f "$0")")"
-exec "$here/usr/bin/crustyfin" "$@"
+bin="$here/usr/bin/crustyfin"
+
+# The keyboard libraries are not on every system: Ubuntu 22.04 and minimal installs lack
+# libxkbcommon-x11. Use the image's copies only where one is missing, so that everywhere else the
+# app and the system's libmpv keep the system's own. This variable makes the loader list the
+# libraries it finds instead of starting the app.
+case "$(LD_TRACE_LOADED_OBJECTS=1 "$bin" 2>/dev/null)" in
+*"libxkbcommon.so.0 => not found"* | *"libxkbcommon-x11.so.0 => not found"* | *"libxcb-xkb.so.1 => not found"*)
+	# The app puts the old value back, so that programs it starts don't get these copies.
+	export CRUSTYFIN_HOST_LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}"
+	export LD_LIBRARY_PATH="$here/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+	;;
+esac
+exec "$bin" "$@"
