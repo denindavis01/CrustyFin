@@ -3246,7 +3246,7 @@ impl Render for SettingsModal {
                                                     .child(tr("Applies to the built-in player. Up next appears when the credits start (if your server has their timestamps) or near the end. Press N or the next button to skip ahead any time.")),
                                             ),
                                     )
-                                    .when(cfg!(target_os = "windows"), |col| {
+                                    .when(cfg!(target_os = "windows") || crate::ui::widgets::window_frame::can_take_over_title_bar(), |col| {
                                         col.child(
                                             div()
                                                 .flex()

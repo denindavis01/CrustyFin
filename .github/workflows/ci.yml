@@ -89,6 +89,32 @@ jobs:
           echo "$out" | grep "GL renderer: llvmpipe"
           echo "$out" | grep "test result: ok. 6 passed"
 
+      # The title bar during a video (#3), on desktops that draw it themselves. Mesa's software
+      # Vulkan stands in for a graphics card.
+      - name: Take the title bar over on KWin (Wayland) and Xfwm (X11)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers kwin-wayland \
+            kwin-wayland-backend-virtual breeze xvfb xfwm4 dbus-x11
+          export XDG_RUNTIME_DIR=$(mktemp -d) CRUSTYFIN_TEST_DESKTOP=1
+          chmod 700 "$XDG_RUNTIME_DIR"
+          cat > "$RUNNER_TEMP/frame-test.sh" <<'EOF'
+          cargo test --locked -p crustyfin -- a_real_desktop_hands --nocapture > "$1" 2>&1
+          EOF
+          cat > "$RUNNER_TEMP/x11.sh" <<'EOF'
+          xfwm4 --compositor=on &
+          sleep 3
+          bash "$RUNNER_TEMP/frame-test.sh" "$RUNNER_TEMP/x11.log"
+          EOF
+          env -u DISPLAY timeout 90 dbus-run-session -- kwin_wayland --virtual --no-lockscreen \
+            --width 1280 --height 800 --exit-with-session \
+            "bash $RUNNER_TEMP/frame-test.sh $RUNNER_TEMP/wayland.log" || true
+          env -u WAYLAND_DISPLAY timeout 90 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" \
+            bash "$RUNNER_TEMP/x11.sh" || true
+          cat "$RUNNER_TEMP/wayland.log" "$RUNNER_TEMP/x11.log" || true
+          grep "the frame went over and back" "$RUNNER_TEMP/wayland.log"
+          grep "the frame went over and back" "$RUNNER_TEMP/x11.log"
+
       # Alone, the core is built without the features GPUI switches on in shared crates, as it is
       # for Android.
       - name: Run the core's tests on their own

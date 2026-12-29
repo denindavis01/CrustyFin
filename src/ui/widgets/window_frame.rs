@@ -2,8 +2,10 @@
 //!
 //! GNOME on Wayland draws no title bar, buttons or resize borders for other apps' windows. Windows
 //! opened there ask for client-side decorations (see `decorations_to_request`), GPUI then reports
-//! them as client-side, and this module draws them. Everywhere else (Windows, macOS, KDE, X11) the
-//! desktop draws them, `title_bar_height()` stays zero and nothing here renders.
+//! them as client-side, and this module draws them. Everywhere else (Windows, macOS, KDE, COSMIC,
+//! X11) the desktop draws them, `title_bar_height()` stays zero and nothing here renders. The
+//! exception is a video on Linux with **Hide With Controls** on: the main window then takes the
+//! frame over until the player closes (see `own_frame_for_playback`).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -63,6 +65,38 @@ pub fn title_bar_height() -> f32 {
 /// Compositors with the protocol keep drawing their own unless they ask the app to.
 pub fn decorations_to_request() -> Option<WindowDecorations> {
     compositor_leaves_decorations_to_apps().then_some(WindowDecorations::Client)
+}
+
+/// Whether the app can ask a Linux desktop that draws the title bar to leave it to the app.
+pub fn can_take_over_title_bar() -> bool {
+    cfg!(target_os = "linux") && !compositor_leaves_decorations_to_apps()
+}
+
+/// Whether the main window should draw its own frame, given whether it does `now`. With the
+/// setting on it does for as long as the player is open, and the bar then comes and goes with the
+/// controls over a picture that stays put. Asking the desktop to hide and show its bar each time
+/// instead would move the picture by the bar's height.
+///
+/// Nothing changes while the window is maximized or in fullscreen: COSMIC doesn't work out the
+/// size again when only the decorations change, which would leave a gap, or push the bottom edge
+/// off the screen. The change is made once the window is back to its normal size.
+pub fn own_frame_for_playback(now: bool, setting: bool, player_open: bool, windowed: bool) -> bool {
+    if windowed { setting && player_open } else { now }
+}
+
+/// Asks the desktop to leave the main window's frame to the app, or to draw it again. The desktop
+/// may refuse; `sync_main_window` goes by what the window reports. Not done at once, because GPUI
+/// calls back into the window from here on X11, which panics while it is drawing a frame.
+pub fn request_own_frame(own: bool, window: &Window, cx: &App) {
+    let decorations = if own { WindowDecorations::Client } else { WindowDecorations::Server };
+    window
+        .spawn(cx, async move |cx| {
+            let _ = cx.update(|window, _| {
+                window.request_decorations(decorations);
+                window.refresh();
+            });
+        })
+        .detach();
 }
 
 #[cfg(target_os = "linux")]
@@ -355,6 +389,27 @@ mod tests {
     use gpui::point;
 
     #[test]
+    fn the_app_takes_the_frame_over_only_for_a_video_and_only_when_asked() {
+        assert!(own_frame_for_playback(false, true, true, true));
+        assert!(!own_frame_for_playback(false, false, true, true));
+        assert!(!own_frame_for_playback(false, true, false, true));
+        // Given back when the player closes, or when the setting is turned off.
+        assert!(!own_frame_for_playback(true, true, false, true));
+        assert!(!own_frame_for_playback(true, false, true, true));
+    }
+
+    #[test]
+    fn the_frame_never_changes_hands_while_maximized_or_fullscreen() {
+        for now in [false, true] {
+            for setting in [false, true] {
+                for player_open in [false, true] {
+                    assert_eq!(own_frame_for_playback(now, setting, player_open, false), now);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_small_wobble_between_clicks_is_not_a_drag() {
         let pressed = point(px(300.), px(18.));
         assert!(!past_drag_threshold(pressed, pressed));
@@ -362,5 +417,93 @@ mod tests {
         assert!(!past_drag_threshold(pressed, point(px(300.), px(22.))));
         assert!(past_drag_threshold(pressed, point(px(305.), px(18.))));
         assert!(past_drag_threshold(pressed, point(px(297.), px(14.))));
+    }
+
+    /// Takes the frame over and gives it back on a real desktop, asking from inside a frame as the
+    /// app does. Needs a session whose desktop draws title bars, so it runs only when told to.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_desktop_hands_the_frame_over_and_back() {
+        use gpui::{AppContext, Application, Bounds, Context, Render, WindowBounds, WindowOptions, size};
+        use std::time::Duration;
+
+        if std::env::var_os("CRUSTYFIN_TEST_DESKTOP").is_none() {
+            return;
+        }
+
+        struct Page {
+            player_open: bool,
+            own: bool,
+        }
+        impl Render for Page {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                sync_main_window(window);
+                let windowed = !window.is_fullscreen() && !window.is_maximized();
+                let own = own_frame_for_playback(self.own, true, self.player_open, windowed);
+                if own != self.own {
+                    self.own = own;
+                    request_own_frame(own, window, cx);
+                }
+                div().size_full().bg(gpui::rgb(0x202020)).children(resize_edges(window))
+            }
+        }
+
+        assert!(can_take_over_title_bar(), "this desktop draws no title bars");
+        let done = Rc::new(Cell::new(false));
+        let finished = done.clone();
+        Application::new().run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(800.), px(500.)), cx);
+            let handle = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        window_decorations: decorations_to_request(),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| Page { player_open: false, own: false }),
+                )
+                .unwrap();
+            cx.spawn(async move |cx| {
+                // (what happens, player open, toggle fullscreen, app-drawn frame, bar height)
+                let steps = [
+                    ("start", false, false, false, 0.0),
+                    ("player opens", true, false, true, BAR_HEIGHT),
+                    ("fullscreen", true, true, true, 0.0),
+                    ("player closes in fullscreen", false, false, true, 0.0),
+                    ("back to a window", false, true, false, 0.0),
+                    ("player opens again", true, false, true, BAR_HEIGHT),
+                    ("player closes", false, false, false, 0.0),
+                ];
+                for (what, open, fullscreen, own, bar) in steps {
+                    handle
+                        .update(cx, |page, window, cx| {
+                            page.player_open = open;
+                            if fullscreen {
+                                window.toggle_fullscreen();
+                            }
+                            cx.notify();
+                        })
+                        .unwrap();
+                    cx.background_executor().timer(Duration::from_millis(1500)).await;
+                    handle
+                        .update(cx, |_, window, _| {
+                            println!(
+                                "{what}: {:?}, {:?}, bar {}",
+                                window.window_decorations(),
+                                window.viewport_size(),
+                                title_bar_height()
+                            );
+                            assert_eq!(client_side(window).is_some(), own, "{what}");
+                            assert_eq!(title_bar_height(), bar, "{what}");
+                        })
+                        .unwrap();
+                }
+                finished.set(true);
+                cx.update(|cx| cx.quit()).unwrap();
+            })
+            .detach();
+        });
+        assert!(done.get(), "the desktop session ended early");
+        println!("the frame went over and back");
     }
 }

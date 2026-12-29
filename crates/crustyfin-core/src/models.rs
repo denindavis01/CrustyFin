@@ -1373,7 +1373,7 @@ pub struct UserMediaPreferences {
     /// Start the next episode when one ends (with an "Up next" countdown during the credits).
     #[serde(default = "default_true")]
     pub auto_play_next: bool,
-    /// Take the window's title bar away while the player's controls are hidden (Windows), for
+    /// Take the window's title bar away while the player's controls are hidden (Windows and Linux), for
     /// watching or streaming in a window without the minimize/maximize/close buttons showing.
     #[serde(default)]
     pub hide_title_bar_during_playback: bool,

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Hide the title bar while watching on more Linux desktops** (desktop): **Settings → Audio & Subtitles → Title bar while watching → Hide With Controls** is now there on COSMIC, KDE and X11 too, where the desktop draws the title bar. While a video is open in the built-in player, CrustyFin asks the desktop to leave the title bar to it, and shows its own only together with the controls, as it does on GNOME. A maximized window keeps the desktop's title bar until it is restored. Where the desktop refuses, its title bar stays. ([#3](https://github.com/denindavis01/CrustyFin/issues/3))
+
 ### Fixed
 - **The Linux AppImage opens on more systems** (desktop): it stopped with `libxkbcommon-x11.so.0: cannot open shared object file` where that library isn't installed, as on Ubuntu 22.04 and minimal installs. The AppImage now brings its own copy and uses it only when the system has none. CrustyFin for Linux also needs glibc 2.35, not 2.39 as the README said, so Ubuntu 22.04 and Debian 12 can run it.
 
