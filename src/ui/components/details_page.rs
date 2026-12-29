@@ -2660,6 +2660,15 @@ pub fn render_details_page(
                     }),
             )
         })
+        // WHAT IS IN A COLLECTION
+        .when(item.is_collection(), |col| {
+            col.child(
+                div()
+                    .px(px(pad_x))
+                    .mt(px(metrics.s(22.0)))
+                    .child(super::person_page::render_titles(state, entity.clone(), metrics)),
+            )
+        })
         // CAST HORIZONTAL SCROLLER (the crew is named under the overview)
         .when(!credits.cast.is_empty(), |col| {
             let people = &credits.cast;
