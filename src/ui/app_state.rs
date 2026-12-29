@@ -3372,6 +3372,19 @@ impl CrustyFinState {
         cx.notify();
     }
 
+    /// Fill the screen with the main window. The player leaves full screen when it closes.
+    fn enter_full_screen(&self, cx: &mut Context<Self>) {
+        if let Some(main_win) = self.main_window_handle {
+            cx.defer(move |app| {
+                let _ = main_win.update(app, |_, win, _| {
+                    if !win.is_fullscreen() {
+                        win.toggle_fullscreen();
+                    }
+                });
+            });
+        }
+    }
+
     /// Everything mpv needs to play `item`, plus the version picked, whether the server is on the
     /// LAN, and the copy of `item` actually played (on the server its version is on, with that
     /// server's ids). A version over `limit` bits per second is asked for in a lower quality first.
@@ -4068,6 +4081,8 @@ impl CrustyFinState {
 
         if mpv_cfg.playback_mode == PlaybackEngineMode::Inbuilt {
             self.shutdown_active_music_session(cx);
+            // Playing something else from an open player leaves the window as it is.
+            let opens_player = self.active_inbuilt_player.is_none();
             if mpv_runner::find_libmpv_library().is_none() {
                 self.active_modal = Some(ActiveModal::Settings(SettingsTab::Engine));
                 self.show_toast(
@@ -4103,7 +4118,12 @@ impl CrustyFinState {
             match InbuiltPlaybackSession::start(
                 req, item, resolved_source_id, is_local, reporter, AskedStream::default(),
             ) {
-                Ok(playback_sess) => self.activate_inbuilt_session(playback_sess, cx),
+                Ok(playback_sess) => {
+                    self.activate_inbuilt_session(playback_sess, cx);
+                    if opens_player && prefs.start_in_full_screen {
+                        self.enter_full_screen(cx);
+                    }
+                }
                 Err(e) => {
                     self.show_toast(
                         trf(
