@@ -160,12 +160,13 @@ impl LibraryStore {
             let usual = super::items::source_to_offer(card, &request.item, reachable);
             (card.clone(), usual)
         };
-        let is_show = card
-            .media_type
-            .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case("Series"));
+        let is_show = card.is_collection()
+            || card
+                .media_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("Series"));
         let card = if is_show {
-            pool.next_in_series(&self.0.jf, &card).await?
+            pool.next_to_play(&self.0.jf, &card).await?
         } else {
             card
         };

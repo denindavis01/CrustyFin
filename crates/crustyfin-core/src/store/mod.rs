@@ -494,7 +494,7 @@ impl State {
         self.pages
             .iter()
             .rev()
-            .flat_map(|page| std::iter::once(&page.item).chain(&page.episodes))
+            .flat_map(|page| std::iter::once(&page.item).chain(&page.episodes).chain(&page.titles))
             .chain(&lib.movies)
             .chain(&lib.shows)
             .chain(&lib.youtube)

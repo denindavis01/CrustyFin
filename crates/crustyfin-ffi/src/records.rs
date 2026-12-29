@@ -53,6 +53,7 @@ pub enum ItemKind {
     Movie,
     Show,
     Episode,
+    Collection,
     Other,
 }
 
@@ -61,6 +62,7 @@ fn kind_of(item: &MediaItem) -> ItemKind {
         t if t.eq_ignore_ascii_case("Movie") => ItemKind::Movie,
         t if t.eq_ignore_ascii_case("Series") => ItemKind::Show,
         t if t.eq_ignore_ascii_case("Episode") => ItemKind::Episode,
+        _ if item.is_collection() => ItemKind::Collection,
         _ => ItemKind::Other,
     }
 }
@@ -584,6 +586,8 @@ pub struct Details {
     pub seasons: Vec<Season>,
     pub season: Option<String>,
     pub episodes: Vec<Episode>,
+    /// What is in it, when it is a collection.
+    pub titles: Vec<Card>,
     /// Other servers have it too and weren't asked yet.
     pub more_copies: bool,
     /// Which sign-in it was made under. It goes with `play`.
@@ -624,6 +628,7 @@ pub(crate) fn details(page: &DetailsPage, generation: u64, shows_servers: bool) 
                 overview: e.overview.clone(),
             })
             .collect(),
+        titles: page.titles.iter().map(|t| card(t, shows_servers)).collect(),
         more_copies: page.more_copies,
         generation,
     }

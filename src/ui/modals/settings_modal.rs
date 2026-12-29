@@ -3291,6 +3291,33 @@ impl Render for SettingsModal {
                                                     .child(tr("Applies to the built-in player. Up next appears when the credits start (if your server has their timestamps) or near the end. Press N or the next button to skip ahead any time.")),
                                             ),
                                     )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(crate::ui::theme::ft(12.)))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(colors::text_muted())
+                                                    .child(tr("PLAYER WINDOW")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .grid()
+                                                    .grid_cols(2)
+                                                    .gap(px(10.))
+                                                    .child(full_screen_card(false, tr("Open in the Window"), tr("Videos start in the window as it is"), prefs.start_in_full_screen, cx))
+                                                    .child(full_screen_card(true, tr("Open in Full Screen"), tr("Videos fill the screen as soon as they start"), prefs.start_in_full_screen, cx)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(crate::ui::theme::ft(11.)))
+                                                    .text_color(colors::text_muted())
+                                                    .child(tr("Applies to the built-in player. Press F or Esc to leave full screen; closing the player leaves it too.")),
+                                            ),
+                                    )
                                     .when(cfg!(target_os = "windows"), |col| {
                                         col.child(
                                             div()
@@ -5828,6 +5855,29 @@ fn next_episode_card(
         cx.listener(move |this, _, _, cx| {
             this.app_state.update(cx, |s, cx| {
                 s.media_prefs.auto_play_next = auto_play;
+                s.save_media_prefs();
+                cx.notify();
+            });
+            this.flash_saved(cx);
+        }),
+    )
+}
+
+fn full_screen_card(
+    full: bool,
+    title: &'static str,
+    desc: &'static str,
+    cur_full: bool,
+    cx: &mut Context<SettingsModal>,
+) -> impl IntoElement {
+    choice_card(
+        format!("st-player-{}", if full { "full" } else { "window" }),
+        title,
+        desc,
+        cur_full == full,
+        cx.listener(move |this, _, _, cx| {
+            this.app_state.update(cx, |s, cx| {
+                s.media_prefs.start_in_full_screen = full;
                 s.save_media_prefs();
                 cx.notify();
             });
