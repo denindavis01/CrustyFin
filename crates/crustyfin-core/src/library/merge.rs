@@ -96,6 +96,7 @@ pub fn merge_library(inputs: MergeInputs) -> MergedLibrary {
         out.youtube = lists(|s| &s.youtube).into_iter().flatten().collect();
         federation::sort_by_title(&mut out.youtube);
     }
+    out.next_up = federation::exclude_resumable_next_up(out.next_up, &out.continue_watching);
     out.continue_watching.truncate(RESUME_LIMIT);
     out.next_up.truncate(RESUME_LIMIT);
     out.recent_libraries = library_rows(order, snapshots);
@@ -159,5 +160,126 @@ mod tests {
                 assert_eq!(combined[1], "Shows: a-v2 b-v2");
             }
         }
+    }
+
+    #[test]
+    fn partly_played_episodes_stay_in_continue_watching_only() {
+        let (order, mut snapshots) = merge_case(&["a"], &["a"]);
+        let snap = snapshots.get_mut("srv-a").unwrap();
+
+        let mut ep_resuming = snap.next_up[0].clone();
+        ep_resuming.id = "ep-resuming".into();
+        ep_resuming.title = "In Progress".into();
+        ep_resuming.playback_position_seconds = Some(420);
+
+        let mut ep_unplayed = snap.next_up[0].clone();
+        ep_unplayed.id = "ep-unplayed".into();
+        ep_unplayed.title = "Unplayed Next".into();
+        ep_unplayed.episode_number = Some(99);
+        ep_unplayed.playback_position_seconds = None;
+
+        snap.continue_watching.push(ep_resuming.clone());
+        snap.next_up = vec![ep_resuming, ep_unplayed];
+
+        let merged = merge_library(MergeInputs {
+            order: &order,
+            snapshots: &snapshots,
+            hidden_next_up: &[],
+            combine_by_kind: false,
+            launch_seed: 1,
+        });
+
+        assert!(
+            merged
+                .continue_watching
+                .iter()
+                .any(|i| i.id == "ep-resuming")
+        );
+        assert!(!merged.next_up.iter().any(|i| i.id == "ep-resuming"));
+        assert!(merged.next_up.iter().any(|i| i.id == "ep-unplayed"));
+    }
+
+    #[test]
+    fn federated_next_up_drops_episode_already_in_continue_watching() {
+        let (order, mut snapshots) = merge_case(&["a", "b"], &["a", "b"]);
+
+        let mut ep_a = snapshots["srv-a"].next_up[0].clone();
+        ep_a.id = "a-ep-s1e2".into();
+        ep_a.series_title = Some("Shared Show".into());
+        ep_a.season_number = Some(1);
+        ep_a.episode_number = Some(2);
+        ep_a.playback_position_seconds = Some(300);
+
+        let mut ep_b = snapshots["srv-b"].next_up[0].clone();
+        ep_b.id = "b-ep-s1e2".into();
+        ep_b.series_title = Some("Shared Show".into());
+        ep_b.season_number = Some(1);
+        ep_b.episode_number = Some(2);
+        ep_b.playback_position_seconds = None;
+
+        let mut other_b = snapshots["srv-b"].next_up[0].clone();
+        other_b.id = "b-ep-other".into();
+        other_b.series_title = Some("Other Show".into());
+        other_b.season_number = Some(1);
+        other_b.episode_number = Some(1);
+        other_b.playback_position_seconds = None;
+
+        snapshots.get_mut("srv-a").unwrap().continue_watching = vec![ep_a];
+        snapshots.get_mut("srv-a").unwrap().next_up.clear();
+        snapshots
+            .get_mut("srv-b")
+            .unwrap()
+            .continue_watching
+            .clear();
+        snapshots.get_mut("srv-b").unwrap().next_up = vec![ep_b, other_b];
+
+        let merged = merge_library(MergeInputs {
+            order: &order,
+            snapshots: &snapshots,
+            hidden_next_up: &[],
+            combine_by_kind: false,
+            launch_seed: 1,
+        });
+
+        assert_eq!(merged.continue_watching.len(), 1);
+        assert_eq!(merged.next_up.len(), 1);
+        assert_eq!(merged.next_up[0].id, "b-ep-other");
+    }
+
+    #[test]
+    fn same_name_shows_with_different_provider_ids_stay_in_next_up() {
+        let (order, mut snapshots) = merge_case(&["a"], &["a"]);
+        let snap = snapshots.get_mut("srv-a").unwrap();
+
+        let mut ghosts_uk = snap.next_up[0].clone();
+        ghosts_uk.id = "ghosts-uk-s1e2".into();
+        ghosts_uk.series_title = Some("Ghosts".into());
+        ghosts_uk.season_number = Some(1);
+        ghosts_uk.episode_number = Some(2);
+        ghosts_uk.playback_position_seconds = Some(300);
+        ghosts_uk.provider_ids = Some([("Tvdb".into(), "111".into())].into_iter().collect());
+
+        let mut ghosts_us = snap.next_up[0].clone();
+        ghosts_us.id = "ghosts-us-s1e2".into();
+        ghosts_us.series_title = Some("Ghosts".into());
+        ghosts_us.season_number = Some(1);
+        ghosts_us.episode_number = Some(2);
+        ghosts_us.playback_position_seconds = None;
+        ghosts_us.provider_ids = Some([("Tvdb".into(), "222".into())].into_iter().collect());
+
+        snap.continue_watching = vec![ghosts_uk];
+        snap.next_up = vec![ghosts_us];
+
+        let merged = merge_library(MergeInputs {
+            order: &order,
+            snapshots: &snapshots,
+            hidden_next_up: &[],
+            combine_by_kind: false,
+            launch_seed: 1,
+        });
+
+        assert_eq!(merged.continue_watching.len(), 1);
+        assert_eq!(merged.next_up.len(), 1);
+        assert_eq!(merged.next_up[0].id, "ghosts-us-s1e2");
     }
 }

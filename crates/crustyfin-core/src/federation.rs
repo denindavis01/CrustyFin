@@ -650,6 +650,42 @@ pub fn merge_next_up(per_server: Vec<Vec<MediaItem>>) -> Vec<MediaItem> {
         .collect()
 }
 
+/// Drop Next Up entries that are already partly played or present in Continue Watching
+/// (including another server's copy of the same episode in a Unified Library).
+pub fn exclude_resumable_next_up(
+    next_up: Vec<MediaItem>,
+    continue_watching: &[MediaItem],
+) -> Vec<MediaItem> {
+    let resume_origins: HashSet<(String, String)> = continue_watching
+        .iter()
+        .flat_map(item_origins)
+        .map(|r| (r.server_id, r.item_id))
+        .collect();
+    let resuming: Vec<_> = continue_watching
+        .iter()
+        .map(|item| (item, identity_keys(item, false)))
+        .collect();
+
+    next_up
+        .into_iter()
+        .filter(|item| {
+            if item.playback_position_seconds.unwrap_or(0) > 0 {
+                return false;
+            }
+            if item_origins(item)
+                .into_iter()
+                .any(|r| resume_origins.contains(&(r.server_id, r.item_id)))
+            {
+                return false;
+            }
+            let keys = identity_keys(item, false);
+            !resuming.iter().any(|(other, theirs)| {
+                keys.iter().any(|k| theirs.contains(k)) && compatible(item, other, false)
+            })
+        })
+        .collect()
+}
+
 /// Recently Added from every server: newest first, `limit` at most. A title on several servers
 /// shows the best-quality copy's details.
 pub fn merge_recent(per_server: Vec<Vec<MediaItem>>, limit: usize) -> Vec<MediaItem> {
