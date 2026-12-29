@@ -119,17 +119,16 @@ fn notice(icon_name: IconName, text: String) -> AnyElement {
         .into_any_element()
 }
 
-pub fn render_person_page(
+/// The titles of a person's page or a collection's, as a grid.
+pub fn render_titles(
     state: &CrustyFinState,
     entity: Entity<CrustyFinState>,
     metrics: &DisplayMetrics,
-    ambient: &AmbientPagePalette,
 ) -> AnyElement {
-    let Some(person) = state.selected_media_for_details.as_ref() else {
+    let Some(page) = state.selected_media_for_details.as_ref() else {
         return div().into_any_element();
     };
-    let titles = &state.person_filmography;
-    let pad_x = metrics.page_pad_x;
+    let titles = &state.details_titles;
     let cols = metrics.poster_cols;
     let col_h = metrics.poster_card_h;
     let count = titles.len();
@@ -143,15 +142,19 @@ pub fn render_person_page(
         )
         .into_any_element()
     } else if titles.is_empty() && state.details_fetch_failed() {
-        notice(
-            IconName::Info,
-            tr("Couldn't reach the server to list their movies and shows").into(),
-        )
+        let text = if page.is_person() {
+            tr("Couldn't reach the server to list their movies and shows")
+        } else {
+            tr("No server answered")
+        };
+        notice(IconName::Info, text.into())
     } else if titles.is_empty() {
-        notice(
-            IconName::Film,
-            trf("No other movies or shows with {} on your servers", &[&person.title]),
-        )
+        let text = if page.is_person() {
+            trf("No other movies or shows with {} on your servers", &[&page.title])
+        } else {
+            tr("Nothing here yet").to_string()
+        };
+        notice(IconName::Film, text)
     } else {
         crate::ui::widgets::virtual_grid::virtual_grid("person-grid", count, cols, 18., |i| {
             render_poster_card_scaled(
@@ -170,6 +173,50 @@ pub fn render_person_page(
     };
 
     div()
+        .flex()
+        .flex_col()
+        .gap(px(metrics.s(16.)))
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(px(metrics.section_title_px))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(colors::text_primary())
+                        .child(tr("Movies & Shows")),
+                )
+                .when(count > 0, |row| {
+                    row.child(
+                        div()
+                            .text_size(px(metrics.t(13.)))
+                            .text_color(colors::text_muted())
+                            .child(if count == 1 {
+                                tr("1 title").to_string()
+                            } else {
+                                trf("{} titles", &[&count])
+                            }),
+                    )
+                }),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+pub fn render_person_page(
+    state: &CrustyFinState,
+    entity: Entity<CrustyFinState>,
+    metrics: &DisplayMetrics,
+    ambient: &AmbientPagePalette,
+) -> AnyElement {
+    let Some(person) = state.selected_media_for_details.as_ref() else {
+        return div().into_any_element();
+    };
+    let pad_x = metrics.page_pad_x;
+
+    div()
         .w_full()
         .flex_shrink_0()
         .bg(ambient.page_deep)
@@ -180,37 +227,6 @@ pub fn render_person_page(
         .flex_col()
         .gap(px(metrics.s(36.)))
         .child(header(person, metrics, ambient))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(metrics.s(16.)))
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .text_size(px(metrics.section_title_px))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(colors::text_primary())
-                                .child(tr("Movies & Shows")),
-                        )
-                        .when(count > 0, |row| {
-                            row.child(
-                                div()
-                                    .text_size(px(metrics.t(13.)))
-                                    .text_color(colors::text_muted())
-                                    .child(if count == 1 {
-                                        tr("1 title").to_string()
-                                    } else {
-                                        trf("{} titles", &[&count])
-                                    }),
-                            )
-                        }),
-                )
-                .child(body),
-        )
+        .child(render_titles(state, entity, metrics))
         .into_any_element()
 }
