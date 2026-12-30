@@ -189,6 +189,8 @@ struct State {
     next_removal_id: u64,
     /// Counts the changes to Continue Watching made by hand.
     row_edits: u64,
+    /// Shared with each of them until its server has answered.
+    row_writes: Arc<()>,
     /// Servers whose sign-in is being checked after they refused it.
     confirming: HashSet<String>,
 }
