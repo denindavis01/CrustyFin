@@ -68,6 +68,36 @@ pub(crate) fn chosen_addresses(
         .collect()
 }
 
+/// A saved server's local and remote address, or just the one that was chosen of them.
+pub(crate) fn saved_addresses(
+    cache: &CacheManager,
+    server: &JellyfinServer,
+) -> (Option<String>, Option<String>) {
+    let (local, remote) = server.normalized_endpoints();
+    let chosen = chosen_addresses(cache, std::slice::from_ref(server)).remove(&server.id);
+    let chosen = chosen.filter(|chosen| {
+        let mut both = [&local, &remote].into_iter().flatten();
+        both.any(|a| server_urls_equal(a, chosen))
+    });
+    match chosen {
+        Some(chosen) => (None, Some(chosen)),
+        None => (local, remote),
+    }
+}
+
+/// The address where a saved server answers as itself, for a sign-in to be sent there. There is
+/// none when it isn't known which server it was.
+pub async fn verified_address(
+    cache: &CacheManager,
+    jf: &crate::jellyfin::JellyfinService,
+    server: &JellyfinServer,
+) -> Option<String> {
+    let id = cache.jellyfin_id(server).ok().flatten()?;
+    let (local, remote) = saved_addresses(cache, server);
+    let found = jf.resolve_verified_endpoint(local.as_deref(), remote.as_deref(), Some(&id));
+    Some(found.await.ok()?.url)
+}
+
 impl LibraryStore {
     pub fn servers(&self) -> Vec<ServerRow> {
         let st = self.lock();

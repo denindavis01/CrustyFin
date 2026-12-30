@@ -41,7 +41,7 @@ use crate::models::{
 };
 use crate::progress::Progress;
 
-pub use accounts::{QuickConnect, ServerRow};
+pub use accounts::{QuickConnect, ServerRow, verified_address};
 pub use downloading::{Asked, Leaving, LeftBehind};
 pub use items::{DetailsPage, LibraryTab};
 pub use people::{PersonPage, PersonRef};

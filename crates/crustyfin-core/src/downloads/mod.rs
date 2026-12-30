@@ -897,9 +897,17 @@ impl Downloads {
         let media = download.media_file();
         let part = files::part_of(&media);
         let is_whole = download.mark.total == Some(download.mark.committed);
-        if is_whole && !part.exists() && download.check().is_ok() {
-            // The app was ended between naming the file and noting that it is finished.
-            std::fs::rename(&media, &part).map_err(|err| disk_trouble(&err, &download.root))?;
+        if is_whole {
+            // The app may have ended between naming the file and noting that it is finished.
+            let (named, part) = (download.clone(), part.clone());
+            let renamed = tokio::task::spawn_blocking(move || {
+                if part.exists() || named.check().is_err() {
+                    return Ok(());
+                }
+                std::fs::rename(media, part)
+            });
+            let renamed = renamed.await.map_err(io::Error::other).and_then(|r| r);
+            renamed.map_err(|err| disk_trouble(&err, &download.root))?;
         }
         let url = media_url(&session.server_url, &download.source_id);
         let (root, free) = (download.root.clone(), self.0.free.clone());
@@ -1051,7 +1059,6 @@ impl Downloads {
         let cache = &self.0.cache;
         let saved = || -> Result<_> {
             let servers = cache.get_saved_servers()?;
-            let chosen = crate::store::accounts::chosen_addresses(cache, &servers);
             let server = servers.into_iter().find(|s| s.id == account.server_id);
             let Some(server) = server else {
                 return Ok(None);
@@ -1059,15 +1066,7 @@ impl Downloads {
             let profiles = cache.get_saved_profiles()?;
             let profile = linked_profile(&profiles, &server, &account.user_id).cloned();
             let id = cache.jellyfin_id(&server)?;
-            let (local, remote) = server.normalized_endpoints();
-            let chosen = chosen.get(&server.id).filter(|chosen| {
-                let mut both = [&local, &remote].into_iter().flatten();
-                both.any(|a| crate::normalizer::server_urls_equal(a, chosen))
-            });
-            let addresses = match chosen {
-                Some(chosen) => (None, Some(chosen.clone())),
-                None => (local, remote),
-            };
+            let addresses = crate::store::accounts::saved_addresses(cache, &server);
             Ok(profile.zip(id).map(|(p, id)| (p, id, addresses)))
         };
         let found = saved().map_err(|err| {

@@ -3,7 +3,7 @@
 use super::play::caps;
 use super::*;
 use crate::downloads::tests::finished;
-use crate::downloads::{EpisodeAfter, Extras, SavedSubtitle, Wanted};
+use crate::downloads::{Download, EpisodeAfter, Extras, SavedSubtitle, Wanted};
 use crate::normalizer::normalize_jellyfin_item;
 use crate::reporter::PlayMethod;
 use crate::store::{Asked, Leaving, PlayRequest, TrackPick};
@@ -38,7 +38,7 @@ impl Drop for Place {
     }
 }
 
-fn keep(store: &LibraryStore, downloads: &Downloads, raw: &Value, after: Option<&str>) {
+fn keep(store: &LibraryStore, downloads: &Downloads, raw: &Value, after: Option<&str>) -> Download {
     let item = normalize_jellyfin_item(raw, "");
     let source = item.media_sources.as_ref().unwrap()[0].clone();
     let extras = Extras {
@@ -60,7 +60,7 @@ fn keep(store: &LibraryStore, downloads: &Downloads, raw: &Value, after: Option<
         item,
         source,
     };
-    finished(downloads, wanted, extras);
+    finished(downloads, wanted, extras)
 }
 
 fn item(server: &str, id: &str) -> ItemRef {
@@ -276,7 +276,7 @@ async fn downloads_belong_to_who_is_signed_in() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_what_may_be_downloaded_and_plays_here_goes_on_the_list() {
-    let a = Fake::start("a", "", 0).await;
+    let a = Fake::start("a", "", 1).await;
     let place = Place::new("asked");
     let (store, mut events, downloads) = place.open();
     downloads.set_gate(crate::downloads::Gate::Closed);
@@ -320,6 +320,23 @@ async fn only_what_may_be_downloaded_and_plays_here_goes_on_the_list() {
     let added = downloads.of_server(&server).pop().unwrap();
     assert!(added.folder().starts_with(&card));
 
+    // A newer file goes there too, also when nothing was added since the app began.
+    let film = keep(&store, &downloads, &a.movies[1], None);
+    let updates = || {
+        let all = downloads.of_server(&server).into_iter();
+        all.filter(|d| d.source_id == film.source_id && d.id != film.id && d.finished.is_none())
+            .collect::<Vec<_>>()
+    };
+    let before = updates().len();
+    downloads.set_root(place.0.clone()).unwrap();
+    std::fs::rename(&card, place.0.join("away")).unwrap();
+    let refused = store.update_download(&film.id).unwrap_err();
+    assert!(refused.to_string().contains("storage"), "{refused}");
+    assert_eq!(updates().len(), before);
+    std::fs::rename(place.0.join("away"), &card).unwrap();
+    store.update_download(&film.id).unwrap();
+    assert!(updates().iter().any(|d| d.folder().starts_with(&card)));
+
     a.no_downloads.store(true, Ordering::Relaxed);
     store.refresh();
     let refuses = |s: &LibraryStore| s.members()[0].can_download == Some(false);
@@ -328,7 +345,7 @@ async fn only_what_may_be_downloaded_and_plays_here_goes_on_the_list() {
     let refused = store.download(&other, None, store.generation(), None).await;
     let refused = refused.unwrap_err().to_string();
     assert!(refused.contains("doesn't let your account"), "{refused}");
-    assert_eq!(count(), 3);
+    assert_eq!(count(), 5);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -354,6 +371,25 @@ async fn who_leaves_keeps_or_deletes_what_is_left() {
     playing.stop(1800.0, 7200.0, false, false).await;
     let left = store.left_behind(&Leaving::SignOut);
     assert_eq!((left.downloads.len(), left.unsent), (1, 1));
+
+    // Without knowing which server it was, no sign-in goes to whoever answers there.
+    a.set(&[]);
+    let (saved, jf) = (store.server(&server).unwrap(), &store.0.jf);
+    let sql = "UPDATE saved_servers SET jellyfin_server_id = ?1";
+    let id = store.0.cache.jellyfin_id(&saved).unwrap();
+    assert!(
+        super::verified_address(&store.0.cache, jf, &saved)
+            .await
+            .is_some()
+    );
+    store.0.cache.db_lock().execute(sql, [""]).unwrap();
+    assert!(
+        super::verified_address(&store.0.cache, jf, &saved)
+            .await
+            .is_none()
+    );
+    store.0.cache.db_lock().execute(sql, [id]).unwrap();
+    a.set(&[("", Rule::Drop)]);
 
     // Kept, both are there for the same user, and for nobody else.
     store.leave(&Leaving::SignOut, true).await.unwrap();

@@ -15,7 +15,7 @@ fun Context.downloadPlaces(): List<Place> {
     // Without any the core keeps them with the app itself.
     return there.ifEmpty { listOf(filesDir.resolve("downloads")) }.mapIndexed { i, folder ->
         val volume = volumes?.getStorageVolume(folder)
-        val name = if (i == 0 || volume == null) tr("This device") else volume.getDescription(this) ?: volume.uuid ?: folder.path
+        val name = if (i == 0 || volume == null) tr("This device") else volume.getDescription(this)?.ifBlank { null } ?: volume.uuid ?: folder.path
         Place(folder.path, name, folder.usableSpace)
     }
 }

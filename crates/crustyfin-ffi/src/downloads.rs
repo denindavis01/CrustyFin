@@ -425,8 +425,8 @@ impl CrustyCore {
 
     /// Fetch the file its server has now. What is here plays until the new one is whole.
     pub async fn update_download(&self, id: String) -> Result<()> {
-        let kept = self.kept()?;
-        blocking(move || kept.update(&id).map(|_| ())).await
+        let store = self.store.clone();
+        blocking(move || store.update_download(&id)).await
     }
 
     /// Take a download off the list and delete what there is of it.

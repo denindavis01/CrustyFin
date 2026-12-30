@@ -103,7 +103,7 @@ pub(super) fn folder_name(item: &MediaItem, id: &str) -> String {
 
 /// Whether `folder` is the one made for the download with this id.
 pub(super) fn is_folder_of(folder: &str, id: &str) -> bool {
-    is_plain_name(folder) && !id.is_empty() && folder.ends_with(&format!("[{id}]"))
+    is_plain_name(folder) && !id.is_empty() && folder.ends_with(&format!(" [{id}]"))
 }
 
 /// The video's name, ending as it does on the server.

@@ -261,7 +261,7 @@ fun Main(app: AppModel, accounts: Accounts, onSignIn: (() -> Unit)? = null, onPl
     val health = accounts.servers.mapNotNull { it.health }
     LaunchedEffect(health, kept == null, entry) {
         if (app.isPlaced || entry == null || kept == null) return@LaunchedEffect
-        val away = health.isNotEmpty() && health.all { it == ServerHealth.OFFLINE }
+        val away = health.isNotEmpty() && health.all { it == ServerHealth.OFFLINE || it == ServerHealth.NEEDS_SIGN_IN }
         if (onSignIn == null && !away && health.none { it == ServerHealth.ONLINE } && isHere(HomeRoute)) return@LaunchedEffect
         // Only at the start: nobody is moved from where they are.
         app.isPlaced = true

@@ -110,13 +110,7 @@ impl LibraryStore {
         let size = sizes.filter_map(|n| u64::try_from(n).ok()).sum();
         let (store, downloads) = (self.clone(), downloads.clone());
         let added = tokio::task::spawn_blocking(move || {
-            // Never on another storage than the chosen one.
-            if let Some(folder) = store.download_folder() {
-                let set = downloads.set_root(folder);
-                set.context(tr(
-                    "The storage for downloads isn't there. Connect it, or choose another one on the Downloads page.",
-                ))?;
-            }
+            store.use_chosen_folder()?;
             let added = downloads.add(wanted);
             added.context(tr("The download couldn't be saved. Is the storage full?"))
         });
@@ -190,6 +184,24 @@ impl LibraryStore {
     pub fn download_folder(&self) -> Option<PathBuf> {
         let folder = self.0.cache.get_setting(FOLDER_KEY).ok().flatten();
         folder.filter(|f| !f.is_empty()).map(PathBuf::from)
+    }
+
+    /// Never on another storage than the chosen one.
+    fn use_chosen_folder(&self) -> anyhow::Result<()> {
+        let Some(folder) = self.download_folder() else {
+            return Ok(());
+        };
+        self.downloads()?.set_root(folder).context(tr(
+            "The storage for downloads isn't there. Connect it, or choose another one on the Downloads page.",
+        ))
+    }
+
+    /// Fetch the file its server has now. What is here plays until the new one is whole.
+    pub fn update_download(&self, id: &str) -> anyhow::Result<()> {
+        self.use_chosen_folder()?;
+        let updated = self.downloads()?.update(id);
+        updated.context(tr("The download couldn't be saved. Is the storage full?"))?;
+        Ok(())
     }
 
     /// Keep new downloads in `folder`, which is the app's own. The others stay where they are.
@@ -276,7 +288,7 @@ impl LibraryStore {
             // Sign-ins only go where the server was found to be itself.
             let url = match known {
                 Some(url) => url,
-                None => self.reach(&server).await.ok()?.0,
+                None => super::verified_address(&self.0.cache, &self.0.jf, &server).await?,
             };
             for profile in profiles {
                 let session = JellyfinSession {

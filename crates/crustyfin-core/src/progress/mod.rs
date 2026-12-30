@@ -764,11 +764,15 @@ impl Playing {
     /// The server knows that this began.
     pub(crate) fn begun(&self) {
         locked(&self.now).begun = true;
-        self.progress.update(&self.key(), self.run, |n| {
+        let (progress, key) = (self.progress.clone(), self.key());
+        let is_noted = progress.update(&key, self.run, |n| {
             if let Some(left) = &mut n.left {
                 left.begun = true;
             }
         });
+        if is_noted {
+            crate::tokio_rt::runtime().spawn_blocking(move || progress.save(&key));
+        }
     }
 
     /// Nobody is left to tell the server that this stopped.

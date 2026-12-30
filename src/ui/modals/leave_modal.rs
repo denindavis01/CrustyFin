@@ -178,6 +178,8 @@ impl Render for LeaveModal {
             (_, false) => tr("Don't keep"),
         };
         let busy = self.deleting;
+        // What is lost isn't known before the server has answered.
+        let waits = self.sending || busy;
         super::modal_backdrop("leave-backdrop").items_center().p(px(24.)).child(
             div()
                 .id("leave-panel")
@@ -238,26 +240,25 @@ impl Render for LeaveModal {
                         .flex_wrap()
                         .justify_end()
                         .gap(px(10.))
-                        .when(busy, |row| row.opacity(0.5))
-                        .child(button("leave-cancel", Btn::Plain).child(tr("Cancel")).on_click(
+                        .child(button("leave-cancel", Btn::Plain).when(busy, |b| b.opacity(0.5)).child(tr("Cancel")).on_click(
                             cx.listener(|this, _, _, cx| {
                                 if !this.deleting {
                                     this.app_state.update(cx, |s, cx| s.open_profile_switcher(None, cx));
                                 }
                             }),
                         ))
-                        .child(button("leave-delete", Btn::Danger).child(delete_label).on_click(
+                        .child(button("leave-delete", Btn::Danger).when(waits, |b| b.opacity(0.5)).child(delete_label).on_click(
                             cx.listener(|this, _, _, cx| {
-                                if !this.deleting {
+                                if !this.sending && !this.deleting {
                                     this.delete_and_leave(cx);
                                 }
                             }),
                         ))
                         .when(!removes, |row| {
                             row.child(
-                                button("leave-keep", Btn::Primary).child(tr("Keep for next time")).on_click(
+                                button("leave-keep", Btn::Primary).when(waits, |b| b.opacity(0.5)).child(tr("Keep for next time")).on_click(
                                     cx.listener(|this, _, _, cx| {
-                                        if !this.deleting {
+                                        if !this.sending && !this.deleting {
                                             this.leave(true, cx);
                                         }
                                     }),

@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crustyfin_core::downloads::{Account, Download, Reason, State, Wanted, not_allowed};
+use crustyfin_core::downloads::{Account, Download, Downloads, Reason, State, Wanted, not_allowed};
+use crustyfin_core::store::verified_address;
 use gpui::{Context, PathPromptOptions, WeakEntity};
 
 use super::downloads::{default_root, picture};
@@ -355,12 +356,7 @@ impl CrustyFinState {
                 let sizes = wanted.iter().filter_map(|w| w.source.size);
                 let size: i64 = sizes.filter(|n| *n > 0).sum();
                 let added = tokio::task::spawn_blocking(move || {
-                    // Never on another drive than the one that was chosen.
-                    if let Some(folder) = folder
-                        && downloads.set_root(folder.clone()).is_err()
-                    {
-                        return Err(missing_folder(&folder));
-                    }
+                    use_chosen_folder(&downloads, folder)?;
                     downloads.add(wanted).map_err(|err| {
                         log::warn!("Titles can't be put on the list: {err:#}");
                         tr("The download couldn't be saved. Is this drive full?").to_owned()
@@ -456,13 +452,23 @@ impl CrustyFinState {
 
     /// Fetch the file the server has now. What is here plays until that one is whole.
     pub fn update_download(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(downloads) = &self.downloads else {
+        let Some(downloads) = self.downloads.clone() else {
             return;
         };
-        if let Err(err) = downloads.update(id) {
-            log::warn!("The newer file can't be put on the list: {err:#}");
-            self.show_toast(tr("The download couldn't be saved. Is this drive full?"), true, cx);
-        }
+        let (id, folder) = (id.to_owned(), self.download_list.folder.clone());
+        let updated = cx.background_executor().spawn(async move {
+            use_chosen_folder(&downloads, folder)?;
+            downloads.update(&id).map_err(|err| {
+                log::warn!("The newer file can't be put on the list: {err:#}");
+                tr("The download couldn't be saved. Is this drive full?").to_owned()
+            })
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Err(text) = updated.await {
+                let _ = this.update(cx, |state, cx| state.show_toast(text, true, cx));
+            }
+        })
+        .detach();
     }
 
     pub fn pause_or_resume_all(&mut self, pause: bool) {
@@ -612,7 +618,6 @@ impl CrustyFinState {
                 && user.as_ref().is_none_or(|u| *u == p.user_id)
         });
         let profiles: Vec<JellyfinSession> = profiles.cloned().collect();
-        let expected = self.cache.jellyfin_id(&server).ok()?;
         if profiles.is_empty() {
             return None;
         }
@@ -620,21 +625,15 @@ impl CrustyFinState {
         let in_use = self.session_for_origin(Some(&id)).filter(|s| {
             self.is_reachable(&Account { server_id: id.clone(), user_id: s.user_id.clone() })
         });
-        let (progress, jf) = (self.progress.clone(), self.jellyfin.clone());
+        let (progress, jf, cache) = (self.progress.clone(), self.jellyfin.clone(), self.cache.clone());
         Some(async move {
             // Sign-ins only go where the server was found to be itself.
             let url = match in_use {
                 Some(session) => session.server_url,
-                None => {
-                    let (local, remote) = server.normalized_endpoints();
-                    let found = jf
-                        .resolve_verified_endpoint(local.as_deref(), remote.as_deref(), expected.as_deref())
-                        .await;
-                    match found {
-                        Ok(found) => found.url,
-                        Err(_) => return,
-                    }
-                }
+                None => match verified_address(&cache, &jf, &server).await {
+                    Some(url) => url,
+                    None => return,
+                },
             };
             for profile in profiles {
                 let session = JellyfinSession { server_url: url.clone(), ..profile };
@@ -715,6 +714,14 @@ impl CrustyFinState {
             self.saved_accounts_changed(false, cx);
         }
         cx.notify();
+    }
+}
+
+/// Never on another drive than the one that was chosen.
+fn use_chosen_folder(downloads: &Downloads, folder: Option<PathBuf>) -> Result<(), String> {
+    match folder {
+        Some(folder) => downloads.set_root(folder.clone()).map_err(|_| missing_folder(&folder)),
+        None => Ok(()),
     }
 }
 
