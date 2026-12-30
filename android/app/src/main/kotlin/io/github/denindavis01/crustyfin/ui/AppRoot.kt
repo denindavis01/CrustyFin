@@ -37,6 +37,7 @@ import io.github.denindavis01.crustyfin.player.PlayerActivity
 import io.github.denindavis01.crustyfin.Texts
 import io.github.denindavis01.crustyfin.tr
 import java.util.Locale
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -66,6 +67,9 @@ class AppModel(val core: AppCore) : ViewModel() {
     /** How the signed-in profile wants Home, with the size of cards everywhere. */
     val home = homeNow.asStateFlow()
 
+    /** The latest change to [home], which may still be being saved. */
+    private var homeSave: Job? = null
+
     init {
         val events = core.events
         viewModelScope.launch {
@@ -75,9 +79,38 @@ class AppModel(val core: AppCore) : ViewModel() {
         }
         viewModelScope.launch {
             events.keepLoaded({ it == CoreEvent.LibraryChanged || it == CoreEvent.AccountChanged }) {
-                events.attempt { homeNow.value = core.ask { homeSettings() } }
+                loadHome()
                 events.attempt { librariesNow.value = core.ask { libraries() } }
             }
+        }
+    }
+
+    /** Reads [home] again. A change made meanwhile stays on screen until it is saved. */
+    suspend fun loadHome() {
+        do {
+            val save = homeSave
+            save?.join()
+            core.events.attempt {
+                val read = core.ask { homeSettings() }
+                if (homeSave === save) homeNow.value = read
+            }
+        } while (homeSave !== save)
+    }
+
+    fun changeHome(change: HomeSettings.() -> HomeSettings) {
+        val old = homeNow.value ?: return
+        val new = old.change()
+        homeNow.value = new
+        // The core leaves libraries that aren't sent as they are.
+        val sent = new.copy(
+            libraries = new.libraries - old.libraries.toSet(),
+            recentLibraries = new.recentLibraries - old.recentLibraries.toSet(),
+        )
+        val before = homeSave
+        homeSave = core.outlasting {
+            before?.join()
+            val saved = core.events.attempt { core.ask { setHomeSettings(sent) } }
+            if (!saved) viewModelScope.launch { loadHome() }
         }
     }
 

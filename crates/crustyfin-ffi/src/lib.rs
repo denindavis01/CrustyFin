@@ -791,6 +791,7 @@ impl CrustyCore {
     }
 
     /// Save which parts Home has, their order, and how big its cards and the spotlight are.
+    /// Libraries that `settings` leaves out stay as they are.
     pub async fn set_home_settings(&self, settings: HomeSettings) -> Result<()> {
         let store = self.store.clone();
         blocking(move || {

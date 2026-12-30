@@ -21,8 +21,8 @@ pub fn render_youtube_catalog(
     metrics: &DisplayMetrics,
 ) -> impl IntoElement {
     let q = state.youtube_search.trim().to_lowercase();
-    let filtered: Vec<_> = state
-        .youtube_catalog
+    let videos = state.active_youtube_items();
+    let filtered: Vec<_> = videos
         .iter()
         .filter(|m| q.is_empty() || m.title.to_lowercase().contains(&q))
         .cloned()
@@ -63,7 +63,7 @@ pub fn render_youtube_catalog(
                                 .text_size(px(title_px))
                                 .font_weight(gpui::FontWeight::BLACK)
                                 .text_color(colors::text_primary())
-                                .child(tr("YouTube Archive")),
+                                .child(state.active_view_title(tr("YouTube Archive"))),
                         )
                         .child(
                             div()
@@ -91,8 +91,10 @@ pub fn render_youtube_catalog(
         )
         .map(|col| {
             if filtered.is_empty()
-                && state.youtube_catalog.is_empty()
-                && (state.is_loading_content || state.is_initializing)
+                && videos.is_empty()
+                && (state.is_loading_content
+                    || state.is_initializing
+                    || state.library_loading.contains(&state.active_view_id))
             {
                 col.child(
                     crate::ui::components::loading_skeleton::render_wide_grid_skeleton(

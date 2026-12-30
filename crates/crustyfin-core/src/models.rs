@@ -2222,6 +2222,10 @@ fn is_library_shown(hidden: &[String], view: &LibraryView) -> bool {
 }
 
 fn show_library(hidden: &mut Vec<String>, view: &LibraryView, shown: bool) {
+    // Saving a combined library as it is leaves those hidden before they were combined hidden.
+    if is_library_shown(hidden, view) == shown {
+        return;
+    }
     for key in library_keys(view) {
         hidden.retain(|k| *k != key);
         if !shown {
@@ -3745,6 +3749,43 @@ mod tests {
         assert_eq!(prefs.recent_hidden_libraries.len(), 2);
         prefs.set_recent_library(&both, true);
         assert!(prefs.recent_hidden_libraries.is_empty());
+    }
+
+    #[test]
+    fn saving_a_combined_library_as_it_is_keeps_a_hidden_one_hidden() {
+        let view = |id: &str, name: &str| LibraryView {
+            id: id.into(),
+            name: name.into(),
+            collection_type: Some("movies".into()),
+            origin_server_id: Some("nas".into()),
+            origin_server_name: None,
+            federated_sources: Vec::new(),
+            image_url: None,
+        };
+        let (films, kids) = (view("films", "Films"), view("kids", "Kids"));
+        let tag = crate::federation::OriginTag {
+            user_id: String::new(),
+            server_id: "nas".into(),
+            server_name: String::new(),
+        };
+        let own = vec![(tag, vec![films.clone(), kids.clone()])];
+        let combined = crate::federation::merge_views(own, "nas", true).remove(0);
+        assert_eq!(combined.targets().len(), 2);
+
+        let mut prefs = UserHomePreferences::default();
+        prefs.set_home_library(&kids, false);
+        prefs.set_recent_library(&kids, false);
+        let before = prefs.clone();
+        // Settings save every switch as it is shown.
+        prefs.set_home_library(&combined, prefs.shows_home_library(&combined));
+        prefs.set_recent_library(&combined, prefs.shows_recent_library(&combined));
+        assert_eq!(prefs, before);
+        assert!(prefs.shows_home_library(&films) && !prefs.shows_home_library(&kids));
+
+        prefs.set_home_library(&combined, false);
+        assert!(!prefs.shows_home_library(&films) && !prefs.shows_home_library(&kids));
+        prefs.set_home_library(&combined, true);
+        assert!(prefs.shows_home_library(&films) && prefs.shows_home_library(&kids));
     }
 
     #[test]

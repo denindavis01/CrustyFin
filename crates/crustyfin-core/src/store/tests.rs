@@ -27,6 +27,10 @@ enum Rule {
     Drop,
 }
 
+/// The ids of a server's YouTube libraries. Only such ids are asked for.
+const KIDS: &str = "11111111111111111111111111111111";
+const ARCHIVE: &str = "22222222222222222222222222222222";
+
 type Reaction = Box<dyn FnMut(&str, &mut Value) + Send>;
 
 /// Jellyfin as the store sees it. Server "a" has the ids `a-…`, accepts `tok-a` from the user
@@ -48,6 +52,8 @@ struct Fake {
     no_converting: AtomicBool,
     /// It may have no video converted. Jellyfin offers it all the same, and sends the full size.
     no_video_converting: AtomicBool,
+    /// It also has the libraries YouTube Kids and YouTube Archive.
+    youtube: AtomicBool,
     /// The first rule whose text a request's "METHOD path" contains applies.
     rules: Mutex<Vec<(String, Rule)>>,
     /// The devices it lists.
@@ -138,6 +144,7 @@ impl Fake {
             dub: AtomicBool::new(false),
             no_converting: AtomicBool::new(false),
             no_video_converting: AtomicBool::new(false),
+            youtube: AtomicBool::new(false),
             rules: Mutex::default(),
             sessions: Mutex::new(json!([])),
             reacts: Mutex::default(),
@@ -318,6 +325,16 @@ impl Fake {
             _ => {
                 let path = route.trim_start_matches(&format!("/Users/u-{key}"));
                 match path {
+                    "/Views" if self.youtube.load(Ordering::Relaxed) => json!({ "Items": [
+                        { "Id": format!("{key}-movies"), "Name": "Movies", "CollectionType": "movies" },
+                        { "Id": KIDS, "Name": "YouTube Kids", "CollectionType": "homevideos" },
+                        { "Id": ARCHIVE, "Name": "YouTube Archive", "CollectionType": "homevideos" },
+                    ] }),
+                    "/Items" if query.contains("IncludeItemTypes=Movie%2CVideo&") => {
+                        let kids = query.contains(&format!("ParentId={KIDS}"));
+                        let name = if kids { "A cartoon" } else { "An old clip" };
+                        json!({ "Items": [{ "Id": name, "Name": name, "Type": "Video" }] })
+                    }
                     "/Views" => {
                         json!({ "Items": [{ "Id": format!("{key}-movies"), "Name": "Movies", "CollectionType": "movies" }] })
                     }
@@ -1132,6 +1149,27 @@ async fn rows_for_libraries_are_loaded_once_home_has_them() {
     prefs.hide_watched_recent = true;
     store.set_home_prefs(&prefs).unwrap();
     until_store(&store, &mut events, |s| loaded(s) && asked() == 10).await;
+}
+
+#[tokio::test]
+async fn each_youtube_library_opens_its_own_videos() {
+    let a = Fake::start("a", "", 0).await;
+    a.youtube.store(true, Ordering::Relaxed);
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let shown = |library| {
+        let read = |tab: LibraryTab| {
+            let titles: Vec<_> = tab.items.iter().map(|m| m.title.clone()).collect();
+            (titles, tab.loading)
+        };
+        store.with_tab(library, read).unwrap()
+    };
+    for (library, video) in [(KIDS, "A cartoon"), (ARCHIVE, "An old clip")] {
+        assert_eq!(shown(library), (vec![], true), "not another one's");
+        store.load_tab(library).await.unwrap();
+        assert_eq!(shown(library), (vec![video.to_owned()], false));
+    }
 }
 
 #[test]
