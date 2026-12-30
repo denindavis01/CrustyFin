@@ -4,15 +4,17 @@
 //! has one. Jellyfin can't hide a show from Next Up, so that is remembered on this device until
 //! Next Up offers another of its episodes.
 
+use std::sync::Arc;
+
 use anyhow::{Context as _, bail};
 use futures::future::join_all;
 
-use super::{Events, ItemRef, LibraryStore, State, StoreEvent};
+use super::{Epoch, Events, ItemRef, LibraryStore, State, StoreEvent};
 use crate::federation;
 use crate::i18n::{tr, trf};
 use crate::library::{
-    HomeRow, PoolView, PositionWrite, TICKS_PER_SECOND, UserChange, restore, row_title,
-    send_positions, show_title, shows_of, take_where,
+    HomeRow, PoolView, PositionWrite, RESUME_LIMIT, TICKS_PER_SECOND, UserChange, restore,
+    row_title, send_positions, show_title, shows_of, take_where,
 };
 use crate::models::{HiddenNextUp, MediaItem};
 
@@ -64,7 +66,7 @@ impl LibraryStore {
 
     async fn clear_resume_point(&self, item: &ItemRef) -> anyhow::Result<()> {
         let (pool, generation) = self.pool();
-        let (removal, writes) = self
+        let (removal, writes, writing) = self
             .update_for(generation, |st, events| {
                 let card = st
                     .lib
@@ -98,13 +100,14 @@ impl LibraryStore {
                         undo: Undo::ResumePoints(copies),
                     },
                     writes,
+                    st.row_writes.clone(),
                 ))
             })
             .flatten()
             .context(tr("This title isn't on Continue Watching any more"))?;
         let sink = self.sink(generation);
         let results = send_positions(self.0.jf.clone(), writes, Some(&sink)).await;
-        let cleared = self.update_for(generation, |st, events| {
+        let done = self.update_for(generation, |st, events| {
             let failed = failure(st, &results);
             if let Some((place, err)) = &failed {
                 // A copy that kept its resume point keeps the title on the row.
@@ -127,19 +130,27 @@ impl LibraryStore {
                     st.apply(&write.server_id, &write.item_id, cleared, events);
                 }
             }
-            let servers: Vec<_> = st.members.iter().map(|m| m.tag.server_id.clone()).collect();
-            failed
-                .is_none()
-                .then(|| (servers, st.epoch(), st.row_edits))
+            drop(writing);
+            st.epoch()
         });
-        // The episode may be its show's next one now. After another removal or Undo the answers
-        // are out of date.
-        if let Some((servers, at, edits)) = cleared.flatten() {
-            let still = |st: &State| st.row_edits == edits;
-            let online = servers.iter().filter(|id| self.is_online(id));
-            join_all(online.map(|id| self.reload_watching_if(id, at, still))).await;
-        }
+        self.reload_rows(done).await;
         Ok(())
+    }
+
+    /// Ask for both rows again once every removal and Undo is through: an episode taken off
+    /// Continue Watching may be its show's next one now.
+    async fn reload_rows(&self, done: Option<Epoch>) {
+        let Some(at) = done else {
+            return;
+        };
+        let members = self
+            .lock()
+            .members
+            .iter()
+            .map(|m| m.tag.server_id.clone())
+            .collect::<Vec<_>>();
+        let online = members.iter().filter(|id| self.is_online(id));
+        join_all(online.map(|id| self.reload_watching(id, at))).await;
     }
 
     fn hide_show(&self, item: &ItemRef) -> anyhow::Result<()> {
@@ -210,16 +221,17 @@ impl LibraryStore {
                 Undo::ResumePoints(copies) => {
                     st.row_edits += 1;
                     let writes = position_writes(&pool, &copies, |c| c.secs);
-                    Some((removal.row, removal.title, removal.taken, writes))
+                    let writing = st.row_writes.clone();
+                    Some((removal.row, removal.title, removal.taken, writes, writing))
                 }
             }
         });
-        let Some(Some((row, title, taken, writes))) = removal else {
+        let Some(Some((row, title, taken, writes, writing))) = removal else {
             return;
         };
         let sink = self.sink(generation);
         let results = send_positions(self.0.jf.clone(), writes, Some(&sink)).await;
-        self.update_for(generation, |st, events| {
+        let done = self.update_for(generation, |st, events| {
             if results.iter().any(|(_, r)| r.is_ok()) {
                 st.put_back(row, taken);
                 st.rows_changed(events);
@@ -236,7 +248,10 @@ impl LibraryStore {
                     &[&title, &place, &err],
                 )));
             }
+            drop(writing);
+            st.epoch()
         });
+        self.reload_rows(done).await;
     }
 
     /// Keep the hidden shows, the newest `HiddenNextUp::MAX_KEPT` of them.
@@ -281,6 +296,12 @@ fn position_writes(
 }
 
 impl State {
+    /// The newest change to Continue Watching, or `None` while one is still on its way. An answer
+    /// asked for then, or before a newer change, may be from before it.
+    pub(super) fn settled_edits(&self) -> Option<u64> {
+        (Arc::strong_count(&self.row_writes) == 1).then_some(self.row_edits)
+    }
+
     fn new_removal_id(&mut self) -> u64 {
         self.next_removal_id += 1;
         self.next_removal_id
@@ -344,9 +365,11 @@ impl State {
                 self.unsaved.insert(server);
             }
         }
+        self.lib.continue_watching.truncate(RESUME_LIMIT);
         // Next Up may have got the episode meanwhile.
         let next_up = std::mem::take(&mut self.lib.next_up);
         self.lib.next_up =
             federation::exclude_resumable_next_up(next_up, &self.lib.continue_watching);
+        self.lib.next_up.truncate(RESUME_LIMIT);
     }
 }
