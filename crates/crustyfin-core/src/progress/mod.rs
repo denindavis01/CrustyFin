@@ -55,11 +55,14 @@ fn is_worth_keeping(position_secs: f64, duration_secs: f64) -> bool {
     position_secs >= WORTH_KEEPING_SECS && duration_secs > SHORT_VIDEO_SECS
 }
 
-/// The place to show for a title that was left at `position_secs`: 0 when it isn't kept, neither
-/// here nor by its server. A place in the first 5 %, which a server drops, is sent to it again.
-pub fn place_to_show(position_secs: f64, duration_secs: f64) -> f64 {
+/// The place to show for a title that was left at `position_secs`: 0 when neither this device nor
+/// its server keeps it. A server that `heard` of the playback keeps, unless it was set up
+/// otherwise, what comes after the first 5 % of a video of five minutes or more.
+pub fn place_to_show(position_secs: f64, duration_secs: f64, heard: bool) -> f64 {
+    let by_server =
+        heard && duration_secs >= SHORT_VIDEO_SECS && position_secs >= duration_secs * 0.05;
     let is_known = duration_secs > 0.0;
-    if is_known && !is_worth_keeping(position_secs, duration_secs) {
+    if is_known && !by_server && !is_worth_keeping(position_secs, duration_secs) {
         0.0
     } else {
         position_secs

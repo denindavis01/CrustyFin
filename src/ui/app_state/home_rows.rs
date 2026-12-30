@@ -228,6 +228,7 @@ impl CrustyFinState {
                                 );
                             }
                         }
+                        state.drop_watched();
                         if let Some((w, err)) = first_failure(&results) {
                             let place = state.on_server(&w.server_id);
                             state.show_toast(

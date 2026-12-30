@@ -179,29 +179,24 @@ pub fn with_downloads(
 /// what a title shows is what plays.
 pub fn download_to_play(
     item: &MediaItem,
-    found: Vec<Download>,
+    mut found: Vec<Download>,
     answers: impl Fn(&str) -> bool,
 ) -> Option<Download> {
     let sources = || item.media_sources.iter().flatten();
+    // The best version comes first in the title's list.
+    let place = |d: &Download| sources().position(|s| s.id == d.source_id);
+    found.sort_by_key(|d| place(d).unwrap_or(usize::MAX));
+    let mut first = 0;
     if let Some(begun) = item.copy_in_progress() {
         let is_begun =
-            |d: &&Download| d.item_id == begun.item_id && d.account.server_id == begun.server_id;
-        if !found.iter().any(|d| is_begun(&d))
-            && answers(&begun.server_id)
-            && sources().any(|s| s.is_of(begun))
-        {
-            return None;
-        }
-        if let Some(own) = found.iter().find(is_begun) {
-            return Some(own.clone());
+            |d: &Download| d.item_id == begun.item_id && d.account.server_id == begun.server_id;
+        match found.iter().position(is_begun) {
+            Some(i) => first = i,
+            None if answers(&begun.server_id) && sources().any(|s| s.is_of(begun)) => return None,
+            None => {}
         }
     }
-    // The best version comes first in the title's list.
-    found.into_iter().min_by_key(|d| {
-        sources()
-            .position(|s| s.id == d.source_id)
-            .unwrap_or(usize::MAX)
-    })
+    found.into_iter().nth(first)
 }
 
 /// What to say when the next episode isn't here.

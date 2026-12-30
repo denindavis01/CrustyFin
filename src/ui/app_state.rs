@@ -2348,13 +2348,8 @@ impl CrustyFinState {
     /// goes on in a copy on a server that is there. `None` when it is neither here nor begun.
     fn source_to_go_on_with(&self, item: &MediaItem) -> Option<SourceKey> {
         let sources = || item.media_sources.iter().flatten();
-        if let Some(d) = self.downloaded(item, None) {
-            let key = SourceKey {
-                user_id: Some(d.account.user_id),
-                server_id: Some(d.account.server_id),
-                item_id: Some(d.item_id),
-                source_id: d.source_id,
-            };
+        if let Some(download) = self.downloaded(item, None) {
+            let key = key_of(download);
             if sources().any(|s| s.matches(&key)) {
                 return Some(key);
             }
@@ -2366,18 +2361,23 @@ impl CrustyFinState {
     }
 
     /// Another copy may be the one that the open details page shows by now, and then that plays,
-    /// unless a version was picked by hand.
+    /// unless a version or a track of one was picked by hand.
     fn follow_shown_copy(&mut self) {
-        let open = self.selected_media_for_details.as_ref();
+        let by_hand = self.source_by_hand
+            || self.selected_audio_stream_index.is_some()
+            || self.selected_subtitle_stream_index.is_some();
+        if by_hand {
+            return;
+        }
+        let is_played_itself = |item: &&MediaItem| {
+            let kind = item.media_type.as_deref().unwrap_or_default();
+            ["Movie", "Episode"].iter().any(|k| kind.eq_ignore_ascii_case(k))
+        };
+        let open = self.selected_media_for_details.as_ref().filter(is_played_itself);
         let Some(source) = open.and_then(|item| self.source_to_go_on_with(item)) else {
             return;
         };
-        if !self.source_by_hand && self.selected_source.as_ref() != Some(&source) {
-            self.selected_source = Some(source);
-            // Track numbers mean nothing in another file.
-            self.selected_audio_stream_index = None;
-            self.selected_subtitle_stream_index = None;
-        }
+        self.selected_source = Some(source);
     }
 
     /// The sound and subtitles the open details page shows for `item`, and plays: the tracks
@@ -3158,6 +3158,7 @@ impl CrustyFinState {
     fn mirror_completed(&mut self, item: &MediaItem, cx: &mut Context<Self>) {
         let server = item.origin_server_id.as_deref().unwrap_or_default();
         self.apply_user_change(server, &item.id, UserChange::Watched(true));
+        self.follow_shown_copy();
         if self.session_for_item(item).is_none() {
             // The reporter keeps this for its own server.
             self.mark_copies_later(server, &item.id, true, cx);
@@ -3253,6 +3254,7 @@ impl CrustyFinState {
                         saved+=1;
                     }
                 }
+                state.follow_shown_copy();
                 if saved < total {
                     state.show_toast(trf("Updated {} of {} copies. Check server connections and sign-ins.", &[&saved, &total]),true,cx);
                 } else if !skip_current {
@@ -3334,7 +3336,6 @@ impl CrustyFinState {
             .iter_mut()
             .chain(self.music_drill_item.iter_mut())
             .for_each(update);
-        self.follow_shown_copy();
         if let Some(mp) = self.music_player.as_mut() {
             update(&mut mp.current_item);
             mp.queue.iter_mut().for_each(update);
@@ -3596,7 +3597,10 @@ impl CrustyFinState {
         if !sess_info.reporter.is_untold() {
             // One that never loaded keeps its place too.
             let place = match snap.file_loaded {
-                true => place_to_show(pos_secs, snap.duration_secs),
+                true => {
+                    let is_told = !sess_info.reporter.has_no_server();
+                    place_to_show(pos_secs, snap.duration_secs, is_told)
+                }
                 false => pos_secs,
             };
             self.update_local_playback_position(
@@ -3608,6 +3612,7 @@ impl CrustyFinState {
                 &sess_info.item.id,
                 place.round() as i64,
             );
+            self.follow_shown_copy();
         }
         let completed = snap.eof_reached
             || (snap.duration_secs > 60.0 && pos_secs >= snap.duration_secs * 0.90);
@@ -4482,6 +4487,30 @@ impl CrustyFinState {
         true
     }
 
+    /// The version of `item` that `failed` was to report about can't be opened: play the one that
+    /// is on the disk, if there is one.
+    pub fn play_download_instead(
+        &mut self,
+        item: MediaItem,
+        resume: bool,
+        failed: &PlaybackSessionReporter,
+        cx: &mut Context<Self>,
+    ) {
+        // Someone closed the player meanwhile, or started something else.
+        if failed.is_stopped() || self.active_inbuilt_player.is_none() {
+            return;
+        }
+        let Some(download) = self.downloaded_anyway(&item) else {
+            return;
+        };
+        let (source, prefs) = (Some(key_of(download)), self.media_prefs.clone());
+        let mpv_cfg = self.mpv_settings.clone();
+        self.spawn_mpv_for_item(
+            item, source, None, None, resume, prefs, mpv_cfg, PlayedAs::Chosen, cx,
+        );
+        self.show_toast(crustyfin_core::store::downloaded_one_plays(), true, cx);
+    }
+
     fn spawn_mpv_for_item(
         &mut self,
         item: MediaItem,
@@ -4495,6 +4524,11 @@ impl CrustyFinState {
         cx: &mut Context<Self>,
     ) {
         self.remote.call_off();
+        // A version picked by hand is the one to play, or none.
+        let is_usual = matches!(played_as, PlayedAs::Chosen)
+            && !self.is_version_picked(&item)
+            && (source_override.is_none() || source_override == self.source_to_go_on_with(&item));
+        let title = is_usual.then(|| (item.clone(), resume));
         // The copy to play: on the server holding the picked version, with that server's ids.
         let from = match &played_as {
             PlayedAs::Channel(_) => self
@@ -4593,7 +4627,8 @@ impl CrustyFinState {
             match InbuiltPlaybackSession::start(
                 req, item, resolved_source_id, is_local, reporter, AskedStream::default(),
             ) {
-                Ok(playback_sess) => {
+                Ok(mut playback_sess) => {
+                    playback_sess.title_if_it_fails = title.filter(|_| playback_sess.local.is_none());
                     self.activate_inbuilt_session(playback_sess, cx);
                     if opens_player && prefs.start_in_full_screen {
                         self.enter_full_screen(cx);
@@ -4706,6 +4741,7 @@ impl CrustyFinState {
                     );
                     let initial_pos = launch.start_seconds as f64;
                     reporter.report_start(initial_pos, false);
+                    let is_told = !reporter.has_no_server();
 
                     if let Some(notice) = launch.notice.clone() {
                         let _ = this.update(cx, |state, cx| {
@@ -4782,12 +4818,13 @@ impl CrustyFinState {
                                     let duration = played_item
                                         .total_duration_seconds
                                         .unwrap_or(played_item.duration_minutes * 60);
-                                    let place = place_to_show(pos_secs, duration as f64);
+                                    let place = place_to_show(pos_secs, duration as f64, is_told);
                                     state.update_local_playback_position(
                                         &server,
                                         &item_id,
                                         place.round() as i64,
                                     );
+                                    state.follow_shown_copy();
                                     if completed {
                                         state.mirror_completed(&played_item, cx);
                                     }
@@ -5123,6 +5160,15 @@ fn nav_pop_forward(
         back.push(cur);
     }
     Some(next)
+}
+
+fn key_of(download: crustyfin_core::downloads::Download) -> SourceKey {
+    SourceKey {
+        user_id: Some(download.account.user_id),
+        server_id: Some(download.account.server_id),
+        item_id: Some(download.item_id),
+        source_id: download.source_id,
+    }
 }
 
 // Rendering the grid only needs references. Cloning a whole library on every

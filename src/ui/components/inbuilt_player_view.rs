@@ -143,6 +143,9 @@ pub struct InbuiltPlaybackSession {
     pub asked: AskedStream,
     /// The download that plays.
     pub local: Option<Arc<LocalFiles>>,
+    /// The title with all its copies, and whether to resume it, when another copy that is on the
+    /// disk may play should this one not open.
+    pub title_if_it_fails: Option<(MediaItem, bool)>,
 }
 
 impl InbuiltPlaybackSession {
@@ -169,6 +172,7 @@ impl InbuiltPlaybackSession {
             awaited: AwaitedReport::default(),
             asked,
             local,
+            title_if_it_fails: None,
         })
     }
 
@@ -179,6 +183,7 @@ impl InbuiltPlaybackSession {
             req, old.item, old.source_id, old.server_is_local, old.reporter, old.asked,
         )?;
         next.awaited = old.awaited;
+        next.title_if_it_fails = old.title_if_it_fails;
         Ok(next)
     }
 
@@ -653,6 +658,21 @@ impl InbuiltPlayerView {
                     throttle.tick(&sess, &snap, &this.app_state, cx);
                     if snap.broke_off {
                         stream_change::recover(&this.app_state, &sess, cx);
+                    }
+                    if (snap.file_loaded || snap.error.is_some())
+                        && let Some((title, resume)) =
+                            this.session.as_mut().and_then(|s| s.title_if_it_fails.take())
+                        && !snap.file_loaded
+                    {
+                        // This player is replaced, so not while it is being updated.
+                        let state = this.app_state.clone();
+                        cx.defer(move |cx| {
+                            state.update(cx, |state, cx| {
+                                state.play_download_instead(title, resume, &sess.reporter, cx);
+                            });
+                        });
+                        cx.notify();
+                        return;
                     }
 
                     // The server of a download can come and go while it plays.
