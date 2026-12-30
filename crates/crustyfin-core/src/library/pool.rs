@@ -1,6 +1,7 @@
 //! The servers of a Unified Library: loading each one, sending each request about an item to the
 //! server it came from, and writing changes to every copy of a title.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use futures::future::join_all;
@@ -71,6 +72,15 @@ pub struct ShowEpisodes {
     pub seasons: Vec<SeasonItem>,
     pub season: Option<String>,
     pub episodes: Vec<MediaItem>,
+}
+
+/// The titles that were marked with a collection on one server.
+#[derive(Debug, Clone)]
+pub struct MarkedAlong {
+    pub server_id: String,
+    pub ids: BTreeSet<String>,
+    /// The server said so.
+    pub confirmed: bool,
 }
 
 /// The servers to ask, cloned out of the state for background tasks. The primary comes first.
@@ -359,6 +369,27 @@ impl PoolView {
         federation::merge_seasons(join_all(futs).await)
     }
 
+    /// What each server that has a collection says is in it.
+    async fn collection_lists(
+        &self,
+        jf: &JellyfinService,
+        collection: &MediaItem,
+    ) -> Vec<(String, anyhow::Result<Vec<MediaItem>>)> {
+        let copies = self.copies(collection).into_iter();
+        join_all(copies.map(|(t, s, id)| async move {
+            let titles = jf
+                .fetch_collection_titles(&s.server_url, &s.user_id, &s.token, &id)
+                .await
+                .inspect_err(|err| self.report(&t.server_id, err))
+                .map(|mut titles| {
+                    federation::tag_items(&mut titles, &t);
+                    titles
+                });
+            (t.server_id, titles)
+        }))
+        .await
+    }
+
     /// What is in a collection, on every server that has it. A server that fails is left out; it
     /// only errors when none answers.
     pub async fn fetch_collection_titles(
@@ -366,22 +397,14 @@ impl PoolView {
         jf: &JellyfinService,
         collection: &MediaItem,
     ) -> anyhow::Result<Vec<MediaItem>> {
-        let lists = join_all(
-            self.copies(collection)
-                .into_iter()
-                .map(|(t, s, id)| async move {
-                    let mut titles = jf
-                        .fetch_collection_titles(&s.server_url, &s.user_id, &s.token, &id)
-                        .await
-                        .inspect_err(|err| self.report(&t.server_id, err))?;
-                    federation::tag_items(&mut titles, &t);
-                    anyhow::Ok(titles)
-                }),
-        )
-        .await;
+        let lists = self.collection_lists(jf, collection).await;
+        anyhow::ensure!(
+            !lists.is_empty(),
+            tr("The server this title is on isn't connected")
+        );
         let mut first_err = None;
         let mut per_server = Vec::new();
-        for list in lists {
+        for (_, list) in lists {
             match list {
                 Ok(titles) => per_server.push(titles),
                 Err(err) => {
@@ -395,21 +418,26 @@ impl PoolView {
         }
     }
 
-    /// The titles Jellyfin marks along with `item`: a collection's. `listed` are those its page
-    /// shows, in case a server doesn't answer.
+    /// The titles Jellyfin marks along with `item`: a collection's. For a server that doesn't say,
+    /// they are those its page shows, `listed`.
     pub async fn marked_along(
         &self,
         jf: &JellyfinService,
         item: &MediaItem,
         change: UserChange,
-        mut listed: Vec<MediaItem>,
-    ) -> Vec<MediaItem> {
+        listed: Vec<MediaItem>,
+    ) -> Vec<MarkedAlong> {
         if !item.is_collection() || !matches!(change, UserChange::Watched(_)) {
             return Vec::new();
         }
-        let titles = self.fetch_collection_titles(jf, item).await;
-        listed.extend(titles.unwrap_or_default());
-        listed
+        let lists = self.collection_lists(jf, item).await.into_iter();
+        lists
+            .map(|(server_id, list)| MarkedAlong {
+                confirmed: list.is_ok(),
+                ids: federation::copies_on(list.as_ref().unwrap_or(&listed), &server_id),
+                server_id,
+            })
+            .collect()
     }
 
     /// What Play on a show or a collection starts: the show's next episode, or the collection's
@@ -424,7 +452,7 @@ impl PoolView {
         }
         let titles = self.fetch_collection_titles(jf, item).await?;
         let title = federation::choose_collection_title(titles)
-            .ok_or_else(|| anyhow::anyhow!(tr("Nothing here yet")))?;
+            .ok_or_else(|| anyhow::anyhow!(tr("There is no video in this collection")))?;
         let kind = title.media_type.as_deref().unwrap_or_default();
         if kind.eq_ignore_ascii_case("Series") {
             return self.next_in_series(jf, &title).await;
@@ -783,6 +811,21 @@ impl MemberSnapshot {
     /// saved by an earlier launch.
     pub fn is_live(&self) -> bool {
         !self.loaded_url.is_empty()
+    }
+
+    /// The episodes in Continue Watching that are marked along with the show or season `id`.
+    pub fn watched_along(&self, id: &str, change: UserChange) -> Vec<String> {
+        let part_of = |m: &&MediaItem| {
+            let of = [&m.series_id, &m.season_id];
+            m.id != id && of.iter().any(|of| of.as_deref() == Some(id))
+        };
+        match change {
+            UserChange::Watched(true) => {
+                let episodes = self.continue_watching.iter().filter(part_of);
+                episodes.map(|m| m.id.clone()).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Note a change to this server's item `id` in every list.

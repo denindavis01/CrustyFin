@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.CoreEvent
 import io.github.denindavis01.crustyfin.core.Details
+import io.github.denindavis01.crustyfin.core.HomeSection
+import io.github.denindavis01.crustyfin.core.HomeSectionChoice
 import io.github.denindavis01.crustyfin.core.HomeSettings
 import io.github.denindavis01.crustyfin.core.ItemKey
 import io.github.denindavis01.crustyfin.core.LibraryChoice
@@ -27,6 +29,8 @@ import io.github.denindavis01.crustyfin.ui.PersonModel
 import io.github.denindavis01.crustyfin.ui.SearchModel
 import io.github.denindavis01.crustyfin.ui.SignInModel
 import io.github.denindavis01.crustyfin.ui.SignInStep
+import io.github.denindavis01.crustyfin.ui.moved
+import io.github.denindavis01.crustyfin.ui.turned
 import java.util.Locale
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -389,6 +393,100 @@ class ModelTest {
         runCurrent()
         assertEquals("The disk is full", core.events.message()?.text)
         assertEquals(100u, model.home.value?.cardPercent)
+    }
+
+    @Test fun `a change that could not be saved is not saved with the next one`() = check {
+        val core = object : HomeCore() {
+            var failures = 1
+
+            override suspend fun setHomeSettings(settings: HomeSettings) {
+                if (failures-- > 0) throw failure("The disk is full")
+                super.setHomeSettings(settings)
+            }
+        }
+        val model = AppModel(app(core)).used()
+        runCurrent()
+        model.changeHome { copy(cardPercent = 80u) }
+        model.changeHome { copy(spotlightPercent = 70u) }
+        runCurrent()
+        assertEquals(100u to 70u, core.saved.run { cardPercent to spotlightPercent })
+        assertEquals(core.saved, model.home.value)
+    }
+
+    @Test fun `a change that is still being saved is not for the next profile`() = check {
+        val gate = CompletableDeferred<Unit>()
+        val core = object : HomeCore() {
+            override suspend fun setHomeSettings(settings: HomeSettings) {
+                gate.await()
+                // As the core does.
+                if (settings.profile == saved.profile) super.setHomeSettings(settings)
+            }
+        }
+        core.saved = core.saved.copy(profile = "ana")
+        val model = AppModel(app(core)).used()
+        runCurrent()
+        model.changeHome { copy(cardPercent = 80u) }
+        runCurrent()
+        val ben = core.saved.copy(profile = "ben", cardPercent = 60u)
+        core.saved = ben
+        core.events.onEvent(CoreEvent.AccountChanged)
+        runCurrent()
+        assertEquals(ben, model.home.value)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(ben, core.saved)
+        assertEquals(ben, model.home.value)
+        model.changeHome { copy(cardPercent = 90u) }
+        runCurrent()
+        assertEquals(ben.copy(cardPercent = 90u), core.saved)
+    }
+
+    @Test fun `a change is left out when another profile is there for a moment`() = check {
+        val core = HomeCore().apply { saved = saved.copy(profile = "ana") }
+        val model = AppModel(app(core)).used()
+        runCurrent()
+        val ana = core.saved
+        model.changeHome { copy(cardPercent = 80u) }
+        core.saved = ana.copy(profile = "ben", cardPercent = 60u)
+        runCurrent()
+        assertEquals(emptyList<HomeSettings>(), core.changes)
+        core.saved = ana
+        core.events.onEvent(CoreEvent.AccountChanged)
+        runCurrent()
+        assertEquals(ana, model.home.value)
+    }
+
+    private fun sections(vararg of: HomeSection) = of.map { HomeSectionChoice(it, "$it", true) }
+
+    @Test fun `a section that could not be changed is not saved with the next one`() = check {
+        val (spotlight, next, watching, movies) = sections(HomeSection.SPOTLIGHT, HomeSection.NEXT_UP, HomeSection.CONTINUE_WATCHING, HomeSection.RECENT_MOVIES)
+        val core = object : HomeCore() {
+            var failures = 0
+
+            override suspend fun setHomeSettings(settings: HomeSettings) {
+                if (failures-- > 0) throw failure("The disk is full")
+                super.setHomeSettings(settings)
+            }
+        }
+        core.saved = core.saved.copy(sections = listOf(spotlight, next, watching, movies))
+        val model = AppModel(app(core)).used()
+        runCurrent()
+        core.failures = 2
+        model.changeHome { copy(sections = sections.turned(next.section, false)) }
+        model.changeHome { copy(sections = sections.moved(movies.section, null)) }
+        model.changeHome { copy(sections = sections.moved(next.section, watching.section)) }
+        model.changeHome { copy(sections = sections.turned(movies.section, false)) }
+        runCurrent()
+        assertEquals(listOf(spotlight, watching, next, movies.copy(enabled = false)), core.saved.sections)
+        assertEquals(core.saved, model.home.value)
+    }
+
+    @Test fun `a section goes where it is put and the spotlight stays`() {
+        val (next, spotlight, watching, movies) = sections(HomeSection.NEXT_UP, HomeSection.SPOTLIGHT, HomeSection.CONTINUE_WATCHING, HomeSection.RECENT_MOVIES)
+        val all = listOf(next, spotlight, watching, movies)
+        assertEquals(listOf(movies, spotlight, next, watching), all.moved(movies.section, null))
+        assertEquals(listOf(watching, spotlight, next, movies), all.moved(next.section, watching.section))
+        assertEquals(listOf(watching, spotlight, movies, next), all.moved(next.section, movies.section))
     }
 
     // Language
