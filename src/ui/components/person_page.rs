@@ -145,7 +145,7 @@ pub fn render_titles(
         let text = if page.is_person() {
             tr("Couldn't reach the server to list their movies and shows")
         } else {
-            tr("No server answered")
+            tr("Couldn't load what is in this collection")
         };
         notice(IconName::Info, text.into())
     } else if titles.is_empty() {
