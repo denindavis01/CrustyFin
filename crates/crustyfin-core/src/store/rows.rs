@@ -5,6 +5,7 @@
 //! Next Up offers another of its episodes.
 
 use anyhow::{Context as _, bail};
+use futures::future::join_all;
 
 use super::{Events, ItemRef, LibraryStore, State, StoreEvent};
 use crate::federation;
@@ -86,6 +87,7 @@ impl LibraryStore {
                     .collect();
                 let writes = position_writes(&pool, &copies, |_| 0);
                 let taken = st.take_cards(HomeRow::ContinueWatching, &card);
+                st.row_edits += 1;
                 st.rows_changed(events);
                 Some((
                     RowRemoval {
@@ -102,7 +104,7 @@ impl LibraryStore {
             .context(tr("This title isn't on Continue Watching any more"))?;
         let sink = self.sink(generation);
         let results = send_positions(self.0.jf.clone(), writes, Some(&sink)).await;
-        self.update_for(generation, |st, events| {
+        let cleared = self.update_for(generation, |st, events| {
             let failed = failure(st, &results);
             if let Some((place, err)) = &failed {
                 // A copy that kept its resume point keeps the title on the row.
@@ -125,7 +127,18 @@ impl LibraryStore {
                     st.apply(&write.server_id, &write.item_id, cleared, events);
                 }
             }
+            let servers: Vec<_> = st.members.iter().map(|m| m.tag.server_id.clone()).collect();
+            failed
+                .is_none()
+                .then(|| (servers, st.epoch(), st.row_edits))
         });
+        // The episode may be its show's next one now. After another removal or Undo the answers
+        // are out of date.
+        if let Some((servers, at, edits)) = cleared.flatten() {
+            let still = |st: &State| st.row_edits == edits;
+            let online = servers.iter().filter(|id| self.is_online(id));
+            join_all(online.map(|id| self.reload_watching_if(id, at, still))).await;
+        }
         Ok(())
     }
 
@@ -195,6 +208,7 @@ impl LibraryStore {
                     None
                 }
                 Undo::ResumePoints(copies) => {
+                    st.row_edits += 1;
                     let writes = position_writes(&pool, &copies, |c| c.secs);
                     Some((removal.row, removal.title, removal.taken, writes))
                 }
@@ -330,5 +344,9 @@ impl State {
                 self.unsaved.insert(server);
             }
         }
+        // Next Up may have got the episode meanwhile.
+        let next_up = std::mem::take(&mut self.lib.next_up);
+        self.lib.next_up =
+            federation::exclude_resumable_next_up(next_up, &self.lib.continue_watching);
     }
 }

@@ -227,7 +227,10 @@ fun DetailsScreen(model: DetailsModel) {
             } else if (page.card.kind == ItemKind.COLLECTION) {
                 item("titles") {
                     if (model.busy) Loading(Modifier.height(160.dp)) else {
-                        Label(tr("Nothing here yet"), Modifier.padding(horizontal = sizes.sideMargin), color = colors.textSecondary)
+                        Label(
+                            if (page.titlesFailed) tr("Couldn't load what is in this collection") else tr("Nothing here yet"),
+                            Modifier.padding(horizontal = sizes.sideMargin), color = colors.textSecondary,
+                        )
                     }
                 }
             }

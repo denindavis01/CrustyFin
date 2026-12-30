@@ -366,14 +366,18 @@ impl PoolView {
         jf: &JellyfinService,
         collection: &MediaItem,
     ) -> anyhow::Result<Vec<MediaItem>> {
-        let lists = join_all(self.copies(collection).into_iter().map(|(t, s, id)| async move {
-            let mut titles = jf
-                .fetch_collection_titles(&s.server_url, &s.user_id, &s.token, &id)
-                .await
-                .inspect_err(|err| self.report(&t.server_id, err))?;
-            federation::tag_items(&mut titles, &t);
-            anyhow::Ok(titles)
-        }))
+        let lists = join_all(
+            self.copies(collection)
+                .into_iter()
+                .map(|(t, s, id)| async move {
+                    let mut titles = jf
+                        .fetch_collection_titles(&s.server_url, &s.user_id, &s.token, &id)
+                        .await
+                        .inspect_err(|err| self.report(&t.server_id, err))?;
+                    federation::tag_items(&mut titles, &t);
+                    anyhow::Ok(titles)
+                }),
+        )
         .await;
         let mut first_err = None;
         let mut per_server = Vec::new();
@@ -389,6 +393,23 @@ impl PoolView {
             Some(err) if per_server.is_empty() => Err(err),
             _ => Ok(federation::merge_catalog(per_server)),
         }
+    }
+
+    /// The titles Jellyfin marks along with `item`: a collection's. `listed` are those its page
+    /// shows, in case a server doesn't answer.
+    pub async fn marked_along(
+        &self,
+        jf: &JellyfinService,
+        item: &MediaItem,
+        change: UserChange,
+        mut listed: Vec<MediaItem>,
+    ) -> Vec<MediaItem> {
+        if !item.is_collection() || !matches!(change, UserChange::Watched(_)) {
+            return Vec::new();
+        }
+        let titles = self.fetch_collection_titles(jf, item).await;
+        listed.extend(titles.unwrap_or_default());
+        listed
     }
 
     /// What Play on a show or a collection starts: the show's next episode, or the collection's
@@ -802,6 +823,29 @@ pub struct MemberTarget {
     /// off, so the row stays full without them.
     pub next_up_limit: usize,
     pub recent: RecentChoices,
+}
+
+/// Ask one server for the rows that change with watching: Continue Watching and Next Up.
+pub async fn load_watching(
+    jf: &JellyfinService,
+    target: &MemberTarget,
+) -> (
+    anyhow::Result<Vec<MediaItem>>,
+    anyhow::Result<Vec<MediaItem>>,
+) {
+    let s = &target.session;
+    let (url, uid, token) = (&s.server_url, &s.user_id, &s.token);
+    let (watching, next_up) = tokio::join!(
+        jf.fetch_continue_watching(url, uid, token),
+        jf.fetch_next_up(url, uid, token, target.next_up_limit, None),
+    );
+    let tagged = |list: anyhow::Result<Vec<MediaItem>>| {
+        list.map(|mut items| {
+            federation::tag_items(&mut items, &target.tag);
+            items
+        })
+    };
+    (tagged(watching), tagged(next_up))
 }
 
 /// Load one server's Home rows and catalogs, failing over between its LAN and remote

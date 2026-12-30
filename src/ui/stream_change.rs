@@ -378,6 +378,9 @@ fn take_over(
     req.initial_paused = snap.paused;
     req.initial_speed = Some(snap.speed);
     req.initial_duration = snap.duration_secs;
+    // They may have been changed while the server was asked.
+    let now = state.read(cx);
+    (req.subtitle_style, req.subtitle_font) = (now.subtitle_settings, now.subtitle_font.clone());
     let to_file = req.limited.is_none().then(|| Rebind {
         play_session_id: req.play_session_id.clone().unwrap_or_else(new_play_session_id),
         play_method: PlayMethod::DirectPlay,
