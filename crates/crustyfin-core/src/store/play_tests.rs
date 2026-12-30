@@ -119,6 +119,44 @@ async fn a_film_resumes_and_its_server_hears_of_it() {
 }
 
 #[tokio::test]
+async fn what_would_play_is_what_is_downloaded() {
+    let (a, b) = (Fake::start("a", "", 1).await, Fake::start("b", "", 1).await);
+    let (store, mut events, [first, second]) = unified(&a, &b).await;
+    let film = shared(&store);
+    let of_b = film.media_sources.iter().flatten();
+    let of_b = of_b
+        .map(|s| s.key())
+        .find(|k| k.server_id.as_ref() == Some(&second));
+    let on_a = request(&store, copy_on(&film, &first), None);
+    let on_b = request(&store, copy_on(&film, &first), of_b);
+    let found = store.wanted(&on_a).await.unwrap();
+    assert_eq!(
+        (found.account.server_id, found.item.id),
+        (first, "a-arrival".into())
+    );
+    assert_eq!(found.source.id, "src-a-arrival");
+    let found = store.wanted(&on_b).await.unwrap();
+    assert_eq!(
+        (&found.account.server_id, &*found.item.id),
+        (&second, "b-arrival")
+    );
+    let member = store
+        .members()
+        .into_iter()
+        .find(|m| m.tag.server_id == second);
+    assert_eq!(found.account.user_id, member.unwrap().session.user_id);
+    assert!(
+        a.sent("/PlaybackInfo").is_empty(),
+        "nothing is played for it"
+    );
+
+    a.set(&[("", Rule::Drop)]);
+    store.check_servers(true);
+    toast(&mut events).await;
+    assert_eq!(store.wanted(&on_a).await.unwrap().item.id, "b-arrival");
+}
+
+#[tokio::test]
 async fn the_opened_copy_plays_unless_its_server_is_down() {
     let (a, b) = (Fake::start("a", "", 1).await, Fake::start("b", "", 1).await);
     let (store, mut events, [first, second]) = unified(&a, &b).await;

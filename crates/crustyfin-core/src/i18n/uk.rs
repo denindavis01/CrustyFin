@@ -1299,4 +1299,10 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("Converted by the server, up to {}", "Перетворено сервером, до {}"),
     ("ORIGINAL FILE SIZE", "РОЗМІР ОРИГІНАЛЬНОГО ФАЙЛУ"),
     ("Original file: {}", "Оригінальний файл: {}"),
+    ("Downloads", "Завантаження"),
+    ("Getting ready", "Підготовка"),
+    ("Waiting for Wi-Fi", "Очікування Wi-Fi"),
+    ("Waiting for a network", "Очікування мережі"),
+    ("Waiting for the server", "Очікування сервера"),
+    ("Downloads can't be kept on this device right now", "Зараз завантаження не можна зберігати на цьому пристрої"),
 ];

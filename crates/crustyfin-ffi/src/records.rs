@@ -119,7 +119,7 @@ pub(crate) fn cards<'a>(
 }
 
 /// Which server it is on matters more than the picture's size, and a card has little room.
-fn subtitle(item: &MediaItem, shows_servers: bool) -> String {
+pub(crate) fn subtitle(item: &MediaItem, shows_servers: bool) -> String {
     let show = item
         .series_title
         .as_deref()
@@ -801,6 +801,8 @@ pub enum CoreEvent {
     AccountChanged,
     /// The signed-in profile has to sign in again.
     SessionExpired,
+    /// The list of downloads or how far they are.
+    DownloadsChanged,
     /// Something to tell the person. `undo` goes to `CrustyCore.undo`.
     Message {
         text: String,

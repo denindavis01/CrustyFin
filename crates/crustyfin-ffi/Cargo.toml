@@ -30,6 +30,9 @@ sha2 = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22"
 rustls-platform-verifier = { workspace = true }

@@ -10,6 +10,7 @@ import io.github.denindavis01.crustyfin.core.CoreException
 import io.github.denindavis01.crustyfin.core.CrustyCoreInterface
 import io.github.denindavis01.crustyfin.core.Details
 import io.github.denindavis01.crustyfin.core.DeviceCaps
+import io.github.denindavis01.crustyfin.core.Download
 import io.github.denindavis01.crustyfin.core.DownloadProgress
 import io.github.denindavis01.crustyfin.core.ErrorKind
 import io.github.denindavis01.crustyfin.core.Facts
@@ -195,6 +196,40 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
     }
 
     override suspend fun downloadUpdate(update: AppUpdate, progress: DownloadProgress) = downloads(progress)
+
+    var kept = emptyList<Download>()
+    var onMetered = false
+
+    /** What was asked about downloads, and whether they may run now. */
+    val steered = mutableListOf<String>()
+    var running = false
+
+    fun keep(vararg downloads: Download) {
+        kept = downloads.toList()
+        events.onEvent(CoreEvent.DownloadsChanged)
+    }
+
+    override suspend fun downloads() = kept
+
+    override suspend fun downloadsOnMetered() = onMetered
+
+    override suspend fun setDownloadsOnMetered(on: Boolean) {
+        onMetered = on
+    }
+
+    override suspend fun letDownloadsRun(run: Boolean) {
+        running = run
+    }
+
+    override suspend fun download(item: ItemKey, version: VersionKey?, page: ULong?): Boolean = steered.add("add ${item.itemId}")
+
+    override suspend fun pauseDownloads() {
+        steered += "pause all"
+    }
+
+    override suspend fun removeDownload(id: String) {
+        steered += "remove $id"
+    }
 
     override suspend fun homeSettings() = HomeSettings(emptyList(), 100u, 100u)
 

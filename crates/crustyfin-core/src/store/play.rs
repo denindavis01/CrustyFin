@@ -8,6 +8,7 @@ use anyhow::{Context as _, ensure};
 use super::{Epoch, ItemRef, LibraryStore, State, TitleAt};
 use crate::chapters::{self, Chapter};
 use crate::cues::{Cues, Moment, Offer};
+use crate::downloads::{Account, Wanted};
 use crate::federation;
 use crate::i18n::tr;
 use crate::library::{
@@ -128,6 +129,27 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl LibraryStore {
     /// Get a title ready to play. A show plays the episode to go on with.
     pub async fn play(&self, request: &PlayRequest, caps: DeviceCaps) -> anyhow::Result<Playback> {
+        let choice = self.choose_when_ready(request).await?;
+        let tracks = TrackOverrides::default();
+        self.open(choice, request.generation, tracks, caps, Quality::default())
+            .await
+    }
+
+    /// What to download for a title: the file it would play from. A show gives the episode to go
+    /// on with.
+    pub async fn wanted(&self, request: &PlayRequest) -> anyhow::Result<Wanted> {
+        let choice = self.choose_when_ready(request).await?;
+        Ok(Wanted {
+            account: Account {
+                server_id: choice.server_id,
+                user_id: choice.session.user_id,
+            },
+            item: choice.item,
+            source: choice.source,
+        })
+    }
+
+    async fn choose_when_ready(&self, request: &PlayRequest) -> anyhow::Result<Choice> {
         // Home shows at launch before the servers have answered.
         self.settled(&request.item.server_id).await;
         if !self.is_online(&request.item.server_id) {
@@ -137,10 +159,7 @@ impl LibraryStore {
             self.settled(server).await;
         }
         let pool = self.pool_at(request.generation)?;
-        let choice = self.choose(request, &pool).await?;
-        let tracks = TrackOverrides::default();
-        self.open(choice, request.generation, tracks, caps, Quality::default())
-            .await
+        self.choose(request, &pool).await
     }
 
     /// Which file to play of a title, among the servers in `pool`. A show becomes the episode to

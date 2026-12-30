@@ -7,6 +7,13 @@
     <!-- For the app's own new versions. Google Play doesn't take apps that use it so: see docs/android/RELEASING.md. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- For downloads: a job from Android 14 on, before that a service. -->
+    <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <!-- One app for phones and TVs. -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -43,6 +50,17 @@
             android:supportsPictureInPicture="true"
             android:theme="@style/Theme.CrustyFin.Player"
             tools:ignore="DiscouragedApi" />
+        <service
+            android:name=".DownloadJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service
+            android:name=".DownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <receiver
+            android:name=".DownloadButtons"
+            android:exported="false" />
         <!-- Lets Android's installer read a downloaded new version. -->
         <provider
             android:name="androidx.core.content.FileProvider"

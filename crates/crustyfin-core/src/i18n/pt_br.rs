@@ -1300,4 +1300,10 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("VIDEO RENDERER", "RENDERIZAÇÃO DE VÍDEO"),
     ("GPU (OpenGL)", "GPU (OpenGL)"),
     ("GPU tone-maps HDR and uses less CPU. Software works everywhere, and always draws with Software (CPU) decoding.", "A GPU faz o mapeamento de tons do HDR e usa menos CPU. A renderização por software funciona em qualquer lugar e é sempre usada com a decodificação por software (CPU)."),
+    ("Downloads", "Downloads"),
+    ("Getting ready", "Preparando"),
+    ("Waiting for Wi-Fi", "Aguardando Wi-Fi"),
+    ("Waiting for a network", "Aguardando uma rede"),
+    ("Waiting for the server", "Aguardando o servidor"),
+    ("Downloads can't be kept on this device right now", "Não é possível guardar downloads neste dispositivo no momento"),
 ];

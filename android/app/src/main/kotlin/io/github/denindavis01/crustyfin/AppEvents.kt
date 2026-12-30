@@ -9,10 +9,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.onSubscription
+import kotlinx.coroutines.flow.update
 
 /** Carries what the core reports, from its threads to the screens. */
 class AppEvents : CoreEvents {
@@ -24,8 +27,21 @@ class AppEvents : CoreEvents {
     val changes = changed.asSharedFlow()
     val messages = Channel<CoreEvent.Message>(Channel.UNLIMITED)
 
+
+    /** Counts up when the list of downloads may be another. While one runs that is all the time, so no screen hears of it in [changes]. */
+    private val downloadsChanged = MutableStateFlow(0)
+    val downloads = downloadsChanged.asStateFlow()
+
     override fun onEvent(event: CoreEvent) {
-        if (event is CoreEvent.Message) messages.trySend(event) else changed.tryEmit(event)
+        when (event) {
+            is CoreEvent.Message -> messages.trySend(event)
+            CoreEvent.DownloadsChanged -> downloadsChanged.update { it + 1 }
+            else -> {
+                changed.tryEmit(event)
+                // Each account has its own.
+                if (event == CoreEvent.AccountChanged || event == CoreEvent.ServersChanged) downloadsChanged.update { it + 1 }
+            }
+        }
     }
 
     fun say(text: String, isError: Boolean = false) {

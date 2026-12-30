@@ -87,15 +87,17 @@ class Graph(app: Application) : Stage {
         CrustyCore.open(app.coreConfig(isTv), DeviceKeys(), events)
     }
 
+    val keeper = keeper(app)
+
     /** The core as all screens use it. */
-    val app: Deferred<AppCore> = scope.async { AppCore(core.await(), events, scope) }
+    val app: Deferred<AppCore> = scope.async { AppCore(core.await(), events, scope, net = watchNetwork(app), keeper = keeper) }
 
     override var order: PlayOrder? = null
 
     /** The last player opened. It may still play in its small window when another title is chosen. */
     override var player: PlayerModel? = null
 
-    private val context: Context = app
+    val context: Context = app
     private var onScreen = false
 
     override fun open(order: PlayOrder) = PlayerActivity.start(context, order)
@@ -111,6 +113,12 @@ class Graph(app: Application) : Stage {
                 startRemote(volume = context.adjustableSound() != null, controlled)
             }
             controlled.run()
+        }
+        scope.launch {
+            val app = runCatching { this@Graph.app.await() }.getOrNull() ?: return@launch
+            // The system may have started the app for its downloads, without a screen.
+            core.await().setForeground(onScreen)
+            app.downloads.run()
         }
         // What still plays belongs to the profile that was signed in, and would go on with the new one's sign-in.
         scope.launch {
@@ -129,7 +137,9 @@ class Graph(app: Application) : Stage {
         this.onScreen = onScreen
         scope.launch {
             runCatching { core.await() }.onSuccess { it.setForeground(onScreen) }
-            if (onScreen) runCatching { app.await() }.onSuccess { it.updates.appOpened() }
+            val app = runCatching { app.await() }.getOrNull() ?: return@launch
+            app.downloads.onScreen.value = this@Graph.onScreen
+            if (onScreen) app.updates.appOpened()
         }
     }
 }
@@ -145,6 +155,7 @@ private fun Context.coreConfig(isTv: Boolean) = CoreConfig(
     allowedHosts = BuildConfig.TEST_SERVERS.takeIf { it.isNotEmpty() }?.split(","),
     apk = apkKind(BuildConfig.VERSION_CODE),
     updateDir = cacheDir.resolve("updates").path,
+    downloadsDir = (getExternalFilesDir("downloads") ?: filesDir.resolve("downloads")).path,
     testReleases = BuildConfig.TEST_RELEASES.ifEmpty { null },
     verboseLog = BuildConfig.DEBUG,
 )

@@ -1524,6 +1524,7 @@ dependencies = [
  "jni",
  "log",
  "reqwest",
+ "rustix 1.1.6",
  "rustls-platform-verifier",
  "serde",
  "serde_json",

@@ -5,6 +5,8 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -15,9 +17,12 @@ class AppCore(
     /** Outlives the screens. */
     private val lasting: CoroutineScope,
     private val background: CoroutineDispatcher = Dispatchers.Default,
+    net: StateFlow<Net> = MutableStateFlow(Net.NONE),
+    keeper: Keeper = NoKeeper,
 ) {
     val devices = Devices(this)
     val updates = Updates(this)
+    val downloads = Downloads(this, net, keeper)
 
     /** Asks the core something. Unpacking a long answer takes a while, so not on the main thread. */
     suspend fun <T> ask(question: suspend CrustyCoreInterface.() -> T): T =

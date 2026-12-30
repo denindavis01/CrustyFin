@@ -112,6 +112,8 @@ import kotlinx.serialization.Serializable
 
 @Serializable object PlayerSettingsRoute
 
+@Serializable object DownloadsTrialRoute
+
 /** Signing in to another profile, or with [link] adding a server to the Unified Library. */
 @Serializable data class SignInRoute(val serverId: String? = null, val link: Boolean = false)
 
@@ -168,6 +170,7 @@ class Navigator(private val nav: NavHostController, private val core: AppCore, p
 
     fun signIn(serverId: String? = null, link: Boolean = false) = nav.navigate(SignInRoute(serverId, link))
     fun playerSettings() = nav.navigate(PlayerSettingsRoute)
+    fun downloadsTrial() = nav.navigate(DownloadsTrialRoute)
     fun back() = nav.popBackStack()
 
     /** Unless someone just left it. */
@@ -199,7 +202,8 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
     val libraries by app.libraries.collectAsStateWithLifecycle()
     val entry by nav.currentBackStackEntryAsState()
     val here = entry?.destination
-    val isTop = here != null && listOf(DetailsRoute::class, PersonRoute::class, SignInRoute::class, PlayerSettingsRoute::class).none { here.hasRoute(it) }
+    val under = listOf(DetailsRoute::class, PersonRoute::class, SignInRoute::class, PlayerSettingsRoute::class, DownloadsTrialRoute::class)
+    val isTop = here != null && under.none { here.hasRoute(it) }
     val libraryHere = entry?.takeIf { here?.hasRoute<LibraryRoute>() == true }?.toRoute<LibraryRoute>()
 
     fun isHere(route: Any) = when (route) {
@@ -230,6 +234,7 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
             page<SearchRoute> { SearchScreen(viewModel { SearchModel(core) }) }
             page<SettingsRoute> { SettingsScreen(app, accounts) }
             page<PlayerSettingsRoute> { PlayerSettingsScreen(core) }
+            if (TRIALS) page<DownloadsTrialRoute> { DownloadsTrialScreen(core) }
             page<DetailsRoute> { at ->
                 val key = at.toRoute<DetailsRoute>().key
                 DetailsScreen(viewModel { DetailsModel(core, key, at.savedStateHandle) })

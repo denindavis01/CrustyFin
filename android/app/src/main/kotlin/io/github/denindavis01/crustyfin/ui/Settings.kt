@@ -257,6 +257,9 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
             Line(title, detail, Modifier.keepsFocus(focus, "update"), R.drawable.ic_cloud_download) {
                 if (updates.found == null) updates.check() else updates.open = true
             }
+            if (TRIALS) Line("Downloads (trial)", "Only in test builds", Modifier.keepsFocus(focus, "downloads-trial"), R.drawable.ic_cloud_download) {
+                navigator.downloadsTrial()
+            }
             looksForUpdates?.let { on ->
                 Toggle(tr("Look for new versions"), tr("Once a day, on GitHub"), on, "look-for-updates") {
                     looksForUpdates = it

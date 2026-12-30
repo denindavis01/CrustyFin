@@ -3,6 +3,7 @@
 
 #[cfg(target_os = "android")]
 mod android;
+mod downloads;
 mod language;
 mod play;
 mod records;
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
 use crustyfin_core::cache::CacheManager;
+use crustyfin_core::downloads::Downloads;
 use crustyfin_core::host_policy::HostPolicy;
 use crustyfin_core::i18n::{self, tr, trf};
 use crustyfin_core::jellyfin::{
@@ -29,12 +31,14 @@ use crustyfin_core::models::{
 };
 use crustyfin_core::normalizer::{build_user_avatar_url, set_client_device_id, strip_url_api_key};
 use crustyfin_core::secrets::SecretStore;
-use crustyfin_core::store::{self, LibraryStore};
+use crustyfin_core::store::{self, LibraryStore, StoreEvent};
 use crustyfin_core::tokio_rt::runtime;
 use crustyfin_core::{ClientIdentity, CorePlatform};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use url::Url;
 
+pub use downloads::*;
 pub use language::*;
 pub use play::*;
 pub use records::*;
@@ -146,6 +150,8 @@ pub struct CoreConfig {
     pub apk: String,
     /// A folder for a downloaded new version and nothing else. The system may empty it.
     pub update_dir: String,
+    /// Where downloaded titles go. Only the app has something there.
+    pub downloads_dir: String,
     /// Where test builds look for new versions.
     pub test_releases: Option<String>,
     pub verbose_log: bool,
@@ -172,6 +178,8 @@ pub struct CrustyCore {
     policy: Arc<HostPolicy>,
     listing: Arc<Mutex<Option<Listing>>>,
     releases: Arc<Releases>,
+    /// `None` when they can't be kept, as when the database didn't open.
+    downloads: Option<Downloads>,
 }
 
 /// Stops the work when Kotlin stops waiting for it, as when its screen is closed.
@@ -277,13 +285,25 @@ impl CrustyCore {
         };
         set_client_device_id(&cache.get_or_create_device_id());
         i18n::set_language(language::in_use(&cache, &config.language));
+        let cache = Arc::new(cache);
+        let downloads = downloads::open(cache.clone(), config.downloads_dir.into(), &events);
         let listener = events.clone();
+        let signed_in = Arc::new(Notify::new());
+        let changed = signed_in.clone();
         let store = LibraryStore::new(
             Arc::new(JellyfinService::new()),
-            Arc::new(cache),
+            cache,
             config.launch_seed,
-            move |event| listener.on_event(event.into()),
+            move |event| {
+                if matches!(event, StoreEvent::AccountChanged | StoreEvent::MemberStatus) {
+                    changed.notify_one();
+                }
+                listener.on_event(event.into());
+            },
         );
+        if let Some(downloads) = &downloads {
+            downloads::follow_accounts(downloads.clone(), store.clone(), signed_in);
+        }
         store.start();
         if unsaved {
             events.on_event(CoreEvent::Message {
@@ -298,6 +318,7 @@ impl CrustyCore {
             policy,
             listing: Arc::default(),
             releases,
+            downloads,
         }))
     }
 
