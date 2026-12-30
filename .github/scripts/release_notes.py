@@ -67,7 +67,7 @@ def main(argv: list[str]) -> int:
             "- **Windows (x86_64)**: `CrustyFin-windows-x86_64-setup.exe` *(installer)* or `CrustyFin-windows-x86_64.zip`, both with MPV and libmpv, or standalone `CrustyFin.exe` *(install the inbuilt engine from Settings -> MPV Engine & Hardware)*",
             "- **macOS (Apple Silicon M-series)**: `CrustyFin-macos-arm64.dmg` or `CrustyFin-macos-arm64.app.zip` *(includes MPV and libmpv)*",
             "- **macOS (Intel)**: `CrustyFin-macos-x64.dmg` or `CrustyFin-macos-x64.app.zip` *(includes MPV and libmpv)*",
-            "- **Linux (x86_64)**: `CrustyFin-x86_64.AppImage` or `CrustyFin-linux-x86_64.tar.gz` *(both require system `mpv` / `libmpv2` and glibc 2.35+)*",
+            "- **Linux (x86_64)**: `CrustyFin-x86_64.AppImage` or `CrustyFin-linux-x86_64.tar.gz` *(both require system `mpv` / `libmpv2` and glibc 2.35+; Ubuntu 22.04 has no `libmpv2`, so only an external mpv plays there, and the `.tar.gz` also needs `libxkbcommon-x11-0`)*",
             *android_downloads,
             "",
             "### Notes",

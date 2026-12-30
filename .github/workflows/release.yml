@@ -414,6 +414,9 @@ jobs:
               Debian/Ubuntu: sudo apt install mpv libmpv2
               Fedora:        sudo dnf install mpv mpv-libs
               Arch Linux:    sudo pacman -S mpv
+            Ubuntu 22.04 has no libmpv2, so only an external mpv plays there:
+              sudo apt install mpv libxkbcommon-x11-0
+            Without libxkbcommon-x11-0 this version doesn't start; the AppImage brings its own.
           EOF
           tar -czf dist/CrustyFin-linux-x86_64.tar.gz -C dist/linux_pkg .
 
