@@ -1404,4 +1404,5 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("Newer file on the server", "На сервері новіший файл"),
     ("No longer on the server", "Уже немає на сервері"),
     ("Download the newer file", "Завантажити новіший файл"),
+    ("Newer file", "Новіший файл"),
 ];

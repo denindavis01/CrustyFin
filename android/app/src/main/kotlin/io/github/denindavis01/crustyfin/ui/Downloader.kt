@@ -45,7 +45,8 @@ fun List<Download>.of(card: Card, version: VersionKey? = null): Download? {
         return find { it.version.sourceId == version.sourceId && it.key.serverId == server }
     }
     val copies = card.copies.map { it.serverId to it.itemId } + (card.key.serverId to card.key.itemId)
-    return find { (it.key.serverId to it.key.itemId) in copies }
+    // Its own server may be away while the card is another one's.
+    return find { one -> (one.key.serverId to one.key.itemId) in copies || one.copies.any { (it.serverId to it.itemId) in copies } }
 }
 
 /** From 0 to 100, and that only once the whole file was checked. */

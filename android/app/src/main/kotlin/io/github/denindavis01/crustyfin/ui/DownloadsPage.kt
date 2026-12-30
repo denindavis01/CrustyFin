@@ -166,7 +166,8 @@ private fun DownloadRow(one: Download, status: String, trouble: Boolean, modifie
     )
     Column(Modifier.weight(1f), Arrangement.spacedBy(3.dp)) {
         Label(one.title, style = fonts.label)
-        if (one.subtitle.isNotEmpty()) Label(one.subtitle, style = fonts.small, color = colors.textMuted)
+        val about = listOf(one.subtitle, if (one.isUpdate) tr("Newer file") else "").filter { it.isNotEmpty() }.joinToString(" • ")
+        if (about.isNotEmpty()) Label(about, style = fonts.small, color = colors.textMuted)
         Label(status, style = fonts.small, color = if (trouble) colors.error else colors.textSecondary, lines = if (trouble) 3 else 1)
         if (one.state != DownloadState.DONE && one.percent > 0) ProgressBar(one.percent / 100f, Modifier.padding(top = 3.dp))
     }

@@ -136,13 +136,9 @@ impl LibraryStore {
             let server = key.server_id.as_deref().or(usual)?;
             return downloads.playable(account_on(server)?, &key.source_id);
         }
-        let copies = federation::item_origins(item).into_iter();
-        let found = copies.filter_map(|copy| {
-            let account = account_on(&copy.server_id)?;
-            Some(downloads.versions(account, &copy.item_id))
-        });
+        let found = downloads.copies(&accounts, item).into_iter();
         // The best version comes first in the title's list.
-        found.flatten().min_by_key(|d| {
+        found.min_by_key(|d| {
             let mut sources = item.media_sources.iter().flatten();
             sources
                 .position(|s| s.id == d.source_id)
@@ -248,6 +244,8 @@ impl LibraryStore {
     /// Have `page` begin with the version that is on this device, as that is what plays.
     pub(super) fn with_download_first(&self, mut page: DetailsPage) -> DetailsPage {
         if let Some(download) = self.downloaded(&page.item, None) {
+            // Its server may be away while another one with the title answered.
+            page.item = federation::with_copy(page.item, self.downloaded_item(&download, None));
             let server = Some(&*download.account.server_id);
             let mut sources = page.item.media_sources.iter().flatten();
             let source = sources.find(|s| {

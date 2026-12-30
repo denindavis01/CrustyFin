@@ -371,6 +371,14 @@ fn group_copies(per_server: Vec<Vec<MediaItem>>, season_scope: bool) -> Vec<Vec<
     groups
 }
 
+/// `item` with a copy that is known from elsewhere, unless it has that already.
+pub fn with_copy(item: MediaItem, copy: MediaItem) -> MediaItem {
+    if item.has_origin(copy.origin_server_id.as_deref(), &copy.id) {
+        return item;
+    }
+    merge_group_with(vec![item, copy], MergeBase::First, false)
+}
+
 /// One card for a group of copies of the same title. With "Best quality only" on, the card
 /// offers only the best of its versions.
 pub fn merge_group(group: Vec<MediaItem>, base: MergeBase) -> MediaItem {

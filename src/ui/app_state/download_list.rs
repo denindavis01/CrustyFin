@@ -228,12 +228,7 @@ impl CrustyFinState {
             let account = self.download_account(server)?;
             return rows.find(|d| d.account == account && d.source_id == key.source_id);
         }
-        let origins = federation::item_origins(item);
-        let copies: Vec<_> = origins
-            .iter()
-            .filter_map(|o| Some((self.download_account(Some(&o.server_id))?, &o.item_id)))
-            .collect();
-        rows.find(|d| copies.iter().any(|(a, id)| d.account == *a && d.item_id == **id))
+        rows.find(|d| d.is_copy_of(item))
     }
 
     /// How the download button of `item` looks. `None`: it has none.

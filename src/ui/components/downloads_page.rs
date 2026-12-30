@@ -92,7 +92,11 @@ fn render_row(
     let id = d.id.clone();
     let key = |what: &str| SharedString::from(format!("dl-{what}-{id}"));
     let (text, trouble) = status(state, row);
-    let below = below_title(row);
+    let mut below = below_title(row);
+    if d.is_update {
+        let about = [below.as_str(), tr("Newer file")].into_iter().filter(|s| !s.is_empty());
+        below = about.collect::<Vec<_>>().join(" · ");
+    }
     let done = d.state == State::Done;
     let share = f32::from(percent(d)) / 100.;
     let confirming = state.download_list.confirming.as_deref() == Some(id.as_str());

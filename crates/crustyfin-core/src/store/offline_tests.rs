@@ -439,3 +439,32 @@ async fn the_other_copies_of_what_was_watched_away_hear_of_it_too() {
         assert_eq!(a.saw("PlayedItems/a-arrival"), 1);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_from_another_server_still_has_the_downloaded_copy() {
+    let (a, b) = (Fake::start("a", "", 1).await, Fake::start("b", "", 1).await);
+    let place = Place::new("other-page");
+    let (store, mut events, downloads) = place.open();
+    let first = sign_in(&store, &a, false).await;
+    let second = sign_in(&store, &b, true).await;
+    store.set_unified_library(true).unwrap();
+    until_store(&store, &mut events, loaded).await;
+    let film = copy_on(&shared(&store), &first);
+    let wanted = store.wanted(&request(&store, film.clone())).await.unwrap();
+    finished(&downloads, wanted, Extras::default());
+
+    a.set(&[("", Rule::Drop)]);
+    store.check_servers(true);
+    let away = |s: &LibraryStore| s.members()[0].health == Health::Offline;
+    until_store(&store, &mut events, away).await;
+    let other = copy_on(&shared(&store), &second);
+    let page = store.details(&other, None, false).await.unwrap();
+    let source = page.source.clone().unwrap();
+    assert_eq!(source.server_id.as_deref(), Some(&*first));
+    assert_eq!(page.item.media_sources.as_ref().unwrap().len(), 2);
+    let request = PlayRequest {
+        source: Some(source),
+        ..request(&store, film)
+    };
+    assert!(store.play(&request, caps()).await.unwrap().is_local());
+}

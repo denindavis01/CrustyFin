@@ -13,8 +13,8 @@ use crustyfin_core::tokio_rt::runtime;
 use tokio::sync::Notify;
 
 use crate::{
-    CoreEvent, CoreEvents, CrustyCore, DeviceCaps, ItemKey, Result, VersionKey, blocking, finish,
-    records, run,
+    CardCopy, CoreEvent, CoreEvents, CrustyCore, DeviceCaps, ItemKey, Result, VersionKey, blocking,
+    finish, records, run,
 };
 
 /// Whether downloads may use a network that costs by the byte.
@@ -72,6 +72,8 @@ pub struct Download {
     pub subtitle: String,
     pub key: ItemKey,
     pub version: VersionKey,
+    /// The title on every server that had it when it was asked for.
+    pub copies: Vec<CardCopy>,
     /// Of an episode, for the order of the list.
     pub show: Option<String>,
     pub season: Option<i32>,
@@ -134,6 +136,15 @@ fn shown(store: &LibraryStore, d: downloads::Download) -> Download {
         subtitle: records::subtitle(&item, false),
         key: ItemRef::of(&item).into(),
         version,
+        copies: d
+            .title
+            .copies
+            .iter()
+            .map(|c| CardCopy {
+                server_id: c.server_id.clone(),
+                item_id: c.item_id.clone(),
+            })
+            .collect(),
         show: item
             .series_title
             .clone()

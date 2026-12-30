@@ -853,12 +853,11 @@ async fn a_newer_file_takes_the_place_of_the_old_one_once_it_is_whole() {
     let id = s.add();
     let old = s.until_state(&id, State::Done).await;
     assert_eq!(old.changed, None);
-    let other = |n: u32| File {
-        bytes: content(n, 400_000),
+    *s.fake.file.lock().unwrap() = File {
+        bytes: content(2, 400_000),
         date: "Tue, 06 Jan 2026 10:00:00 GMT",
         etag: "e2",
     };
-    *s.fake.file.lock().unwrap() = other(2);
     s.until(&id, |d| d.changed == Some(Change::Newer)).await;
 
     // The old one plays on while the new one comes, and is there until then.

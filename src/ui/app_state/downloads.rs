@@ -111,14 +111,7 @@ impl CrustyFinState {
             let server = key.server_id.as_deref().or(item.origin_server_id.as_deref());
             return downloads.playable(account_of(server)?, &key.source_id);
         }
-        let mut found = Vec::new();
-        for origin in federation::item_origins(item) {
-            let account = account_of(Some(&origin.server_id));
-            let account = account.filter(|a| origin.user_id.as_ref().is_none_or(|u| *u == a.user_id));
-            if let Some(account) = account {
-                found.extend(downloads.versions(account, &origin.item_id));
-            }
-        }
+        let found = downloads.copies(&accounts, item);
         let order = |d: &Download| {
             let mut sources = item.media_sources.iter().flatten();
             sources.position(|s| s.id == d.source_id).unwrap_or(usize::MAX)
@@ -153,6 +146,17 @@ impl CrustyFinState {
             item.set_copy_state(shown.state_for(Some(server), id));
         }
         item
+    }
+
+    /// `page` with the copy that is on the disk, whose server may be away while another one with
+    /// the title answered.
+    pub(super) fn with_downloaded_copy(&self, page: MediaItem) -> MediaItem {
+        match self.downloaded(&page, None) {
+            Some(download) => {
+                federation::with_copy(page, self.downloaded_item(&download, None))
+            }
+            None => page,
+        }
     }
 
     /// Where `item` plays from: its download when there is one, else its server.
@@ -254,9 +258,8 @@ impl CrustyFinState {
         true
     }
 
-    /// Someone marked a title whose server is out of reach. `false` when it isn't a downloaded
-    /// one: what isn't here can't be marked without its server.
-    /// `item` was marked, or watched to the end, while its server was out of reach. The other copies hear of it when theirs answer.
+    /// A title was marked, or watched to the end, while its server was out of reach. The other
+    /// copies hear of it when theirs answer.
     pub(super) fn mark_copies_later(
         &mut self,
         server: &str,
@@ -278,6 +281,8 @@ impl CrustyFinState {
         }
     }
 
+    /// Someone marked a title whose server is out of reach. `false` when it isn't a downloaded
+    /// one: what isn't here can't be marked without its server.
     pub(super) fn mark_downloaded(
         &mut self,
         server: &str,

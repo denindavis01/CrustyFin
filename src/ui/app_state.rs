@@ -2772,6 +2772,7 @@ impl CrustyFinState {
                 state.details_loading = false;
                 state.details_fetch_failed = fetched.is_err();
                 if let Ok(((details, seasons, first_sid, episodes), titles)) = fetched {
+                    let details = state.with_downloaded_copy(details);
                     if !state.selected_source.as_ref().is_some_and(|key| {
                         details
                             .media_sources
@@ -3062,7 +3063,7 @@ impl CrustyFinState {
                         .as_ref()
                         .is_some_and(|m| m.same_card(&details))
                 {
-                    state.selected_media_for_details = Some(details);
+                    state.selected_media_for_details = Some(state.with_downloaded_copy(details));
                     if !seasons.is_empty() {
                         state.details_seasons = seasons;
                         state.selected_season_id = sid;

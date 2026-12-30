@@ -1404,4 +1404,5 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("Newer file on the server", "Fichier plus récent sur le serveur"),
     ("No longer on the server", "N’est plus sur le serveur"),
     ("Download the newer file", "Télécharger le fichier plus récent"),
+    ("Newer file", "Fichier plus récent"),
 ];

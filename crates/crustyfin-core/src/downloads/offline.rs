@@ -103,6 +103,18 @@ impl Download {
         tracks.filter(|t| is_audio_file(t))
     }
 
+    /// `item` is this title, on whichever server. A page can show another server's copy while this
+    /// one's server is away.
+    pub fn is_copy_of(&self, item: &MediaItem) -> bool {
+        let own = &self.account;
+        federation::item_origins(item).iter().any(|o| {
+            let is_own = o.item_id == self.item_id && o.server_id == own.server_id;
+            let mut others = self.title.copies.iter();
+            is_own && o.user_id.as_ref().is_none_or(|id| *id == own.user_id)
+                || others.any(|c| c.item_id == o.item_id && c.server_id == o.server_id)
+        })
+    }
+
     /// The version that is here. Sound files beside the video aren't.
     pub fn source(&self) -> MediaSourceItem {
         let mut source = self.title.source.clone();
@@ -197,6 +209,13 @@ impl Downloads {
         found.retain(|d| d.item_id == item_id && d.state == State::Done);
         found.retain(|d| self.is_there(d));
         found
+    }
+
+    /// The finished downloads of `item` that belong to one of `accounts`.
+    pub fn copies(&self, accounts: &[Account], item: &MediaItem) -> Vec<Download> {
+        let all = accounts.iter().flat_map(|account| self.list(account));
+        all.filter(|d| d.state == State::Done && d.is_copy_of(item) && self.is_there(d))
+            .collect()
     }
 
     /// A show's downloaded episodes, in their order.
