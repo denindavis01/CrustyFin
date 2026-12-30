@@ -159,13 +159,24 @@ impl LibraryStore {
         let mut item = download.item(&name.unwrap_or_default(), file_address);
         let id = &download.item_id;
         let shown = shown.filter(|s| s.has_origin(Some(server_id), id));
-        if let Some(shown) = shown
+        if let Some(at) = self.0.progress.changed_at(server_id, user_id, id) {
+            item.set_last_played(Some(at));
+        } else if let Some(shown) = shown
             && self.session_of(&download.account).is_some()
-            && !self.0.progress.knows_more(server_id, user_id, id)
         {
             item.set_copy_state(shown.state_for(Some(server_id), id));
         }
         item
+    }
+
+    /// `card` shows as watched, whatever the copy on this device says. That one counts while its
+    /// server hasn't heard of it.
+    pub(super) fn starts_over(&self, download: &Download, card: &MediaItem) -> bool {
+        let Account { server_id, user_id } = &download.account;
+        let progress = &self.0.progress;
+        card.is_watched()
+            && self.session_of(&download.account).is_some()
+            && !progress.knows_more(server_id, user_id, &download.item_id)
     }
 
     /// A show's downloaded episodes, in their order, on whichever server.

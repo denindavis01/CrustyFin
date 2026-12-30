@@ -97,7 +97,7 @@ pub fn render_poster_card_with_info(
     let title = item.title.clone();
     let poster_url = item.poster_url.clone();
     let is_fav = item.is_favorite.unwrap_or(false);
-    let is_played = item.is_played.unwrap_or(false);
+    let is_played = item.is_watched();
     let genre = item.genres.first().cloned().unwrap_or_default();
     let score_opt = item.community_rating;
     let year = item.year;

@@ -305,6 +305,8 @@ pub struct CrustyFinState {
     pub details_episodes: Vec<MediaItem>,
     pub details_episodes_loading: bool,
     pub selected_source: Option<SourceKey>,
+    /// The viewer picked that version, so the page shows the state of that copy alone.
+    pub source_by_hand: bool,
     pub selected_audio_stream_index: Option<i32>,
     pub selected_subtitle_stream_index: Option<Option<i32>>, // None = auto, Some(None) = off, Some(Some(idx)) = explicit
     pub details_more_menu_open: bool,
@@ -550,6 +552,7 @@ impl CrustyFinState {
             details_episodes: Vec::new(),
             details_episodes_loading: false,
             selected_source: None,
+            source_by_hand: false,
             selected_audio_stream_index: None,
             selected_subtitle_stream_index: None,
             details_more_menu_open: false,
@@ -963,6 +966,7 @@ impl CrustyFinState {
         self.details_episodes.clear();
         self.details_episodes_loading = false;
         self.selected_source = None;
+        self.source_by_hand = false;
         self.selected_audio_stream_index = None;
         self.selected_subtitle_stream_index = None;
         self.details_more_menu_open = false;
@@ -2373,7 +2377,8 @@ impl CrustyFinState {
             let tracks = self.details_tracks(&item);
             (tracks.audio, Some(tracks.subtitle))
         };
-        self.play_item(item, source, audio, subtitle, true, cx);
+        let resume = self.source_by_hand || !self.starts_over(&item);
+        self.play_item(item, source, audio, subtitle, resume, cx);
         true
     }
 
@@ -2553,7 +2558,7 @@ impl CrustyFinState {
         let target_idx = episodes
             .iter()
             .position(|e| e.playback_position_seconds.unwrap_or(0) > 15)
-            .or_else(|| episodes.iter().position(|e| !e.is_played.unwrap_or(false)))
+            .or_else(|| episodes.iter().position(|e| !e.is_watched()))
             .unwrap_or(0);
         Some(target_idx / 12)
     }
@@ -2699,6 +2704,11 @@ impl CrustyFinState {
             {
                 return Some(key.clone());
             }
+            if let Some(copy) = media.copy_in_progress()
+                && let Some(src) = online.clone().find(|s| s.is_of(copy))
+            {
+                return Some(src.key());
+            }
             if prefer_clicked
                 && let Some(src) = online.clone().find(|s| {
                     s.origin_server_id == clicked_server
@@ -2710,6 +2720,7 @@ impl CrustyFinState {
             online.next().map(|s| s.key())
         };
         self.selected_source = pick_source(&item);
+        self.source_by_hand = false;
         self.selected_audio_stream_index = None;
         self.selected_subtitle_stream_index = None;
         self.selected_media_for_details = Some(item.clone());
@@ -2786,6 +2797,7 @@ impl CrustyFinState {
                             .any(|s| s.matches(key))
                     }) {
                         state.selected_source = pick_source(&details);
+                        state.source_by_hand = false;
                         // Track numbers mean nothing in another file.
                         state.selected_audio_stream_index = None;
                         state.selected_subtitle_stream_index = None;
@@ -2837,6 +2849,7 @@ impl CrustyFinState {
 
     fn load_person_page(&mut self, person: MediaItem, details_epoch: u64, cx: &mut Context<Self>) {
         self.selected_source = None;
+        self.source_by_hand = false;
         self.selected_audio_stream_index = None;
         self.selected_subtitle_stream_index = None;
         self.details_seasons.clear();
@@ -3086,12 +3099,15 @@ impl CrustyFinState {
     }
 
     pub fn toggle_watched(&mut self, item: MediaItem, cx: &mut Context<Self>) {
-        let (origin, id) = self.admin_target(&item);
+        let (mut origin, mut id) = self.admin_target(&item);
+        // The mark goes to the copy that makes the title show as it does, or nothing would change
+        // on it.
+        let shown = item.shown_copy().filter(|_| !self.is_version_picked(&item));
+        if let Some(copy) = shown.filter(|c| self.pool_view().get(Some(&c.server_id)).is_some()) {
+            (origin, id) = (Some(copy.server_id.clone()), copy.item_id.clone());
+        }
         let server = origin.as_deref().unwrap_or_default();
-        let played = !item
-            .state_for(origin.as_deref(), &id)
-            .played
-            .unwrap_or(false);
+        let played = !self.shown_state(&item).is_watched();
         self.write_copies(&item, server, &id, UserChange::Watched(played), false, cx);
     }
 
@@ -3321,6 +3337,8 @@ impl CrustyFinState {
     ) {
         // What is on the disk waits for nobody.
         let on_disk = self.downloaded(&item, source_override.as_ref()).is_some();
+        // A version picked by hand goes on where that one was left.
+        let resume = resume && (source_override.is_some() || !self.starts_over(&item));
         if self.active_session.is_none() && !on_disk {
             self.show_toast(tr("Connect to a server first"), true, cx);
             return;
@@ -3394,8 +3412,9 @@ impl CrustyFinState {
                             // The settings as they are now, not as when the episode was asked for.
                             let prefs = state.media_prefs.clone();
                             let mpv_cfg = state.mpv_settings.clone();
+                            let resume = !state.starts_over(&ep);
                             state.spawn_mpv_for_item(
-                                ep, None, None, None, true, prefs, mpv_cfg,
+                                ep, None, None, None, resume, prefs, mpv_cfg,
                                 PlayedAs::Chosen, cx,
                             );
                         }
@@ -5084,7 +5103,7 @@ fn catalog_fingerprint(items: &[MediaItem]) -> u64 {
         mix(m.series_title.as_ref().map_or(0, |t| t.as_ptr() as u64));
         mix(m.year as u64 ^ ((m.duration_minutes as u64) << 20));
         mix(m.community_rating.map_or(u64::MAX, |r| r.to_bits() as u64)
-            ^ ((m.is_played == Some(true)) as u64) << 33
+            ^ (m.is_watched() as u64) << 33
             ^ ((m.is_favorite == Some(true)) as u64) << 34);
     }
     h

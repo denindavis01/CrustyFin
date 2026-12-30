@@ -65,6 +65,111 @@ fn progress(store: &LibraryStore, id: &str) -> Option<i64> {
 }
 
 #[tokio::test]
+async fn a_film_started_again_is_in_progress_while_its_server_has_it_as_watched() {
+    let a = Fake::start("a", "", 1).await;
+    let (store, mut events) = new_store();
+    let server = sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    store.update(|st, events| {
+        for change in [UserChange::Watched(true), UserChange::Progress(600)] {
+            st.apply(&server, "a-arrival", change, events);
+        }
+    });
+    let film = shared(&store);
+    assert_eq!((film.is_watched(), film.is_played), (false, Some(true)));
+
+    let playing = play(&store, ItemRef::of(&film)).await;
+    assert_eq!(playing.start_secs(), 600.0);
+    playing.started(600.0, false);
+    playing.progress(700.0, true, "pause");
+    // Otherwise the mark would look like news from elsewhere, and what is watched here be dropped.
+    let saved = || {
+        let db = store.0.cache.db_lock();
+        db.query_row("SELECT note FROM progress", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .ok()
+    };
+    // It is written in the background.
+    let note = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match saved() {
+                Some(note) => break note,
+                None => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    });
+    let note = note.await.unwrap();
+    let note: Value = serde_json::from_str(&note).unwrap();
+    assert_eq!(note["left"]["was_played"], true);
+}
+
+/// The film on both servers: watched on the first, left at 600 s on the second.
+async fn watched_and_begun(
+    first_is_newer: bool,
+) -> (Arc<Fake>, Arc<Fake>, LibraryStore, [String; 2]) {
+    let (a, b) = (
+        Fake::start("a", "", 1).await,
+        Fake::start("b", "/jf", 1).await,
+    );
+    let (store, _events, [first, second]) = unified(&a, &b).await;
+    store.update(|st, _| {
+        let mut films: Vec<_> = st
+            .lib
+            .movies
+            .iter_mut()
+            .chain(&mut st.lib.continue_watching)
+            .collect();
+        for film in films.iter_mut().filter(|m| m.merged_origins.len() == 2) {
+            film.update_copy(&first, "a-arrival", |s| {
+                (s.played, s.progress) = (Some(true), Some(0));
+                s.last_played = Some(if first_is_newer { 3000 } else { 1000 });
+            });
+            film.update_copy(&second, "b-arrival", |s| {
+                (s.played, s.progress, s.last_played) = (Some(false), Some(600), Some(2000));
+            });
+        }
+    });
+    (a, b, store, [first, second])
+}
+
+#[tokio::test]
+async fn what_happened_last_says_where_a_film_starts_and_what_is_marked() {
+    let (_a, _b, store, [_, second]) = watched_and_begun(true).await;
+    let film = shared(&store);
+    assert!(film.is_watched());
+    assert_eq!(play(&store, ItemRef::of(&film)).await.start_secs(), 0.0);
+    // The version picked by hand keeps its own place.
+    let sources = film.media_sources.iter().flatten();
+    let picked = sources
+        .clone()
+        .find(|s| s.origin_server_id.as_ref() == Some(&second));
+    let picked = request(&store, ItemRef::of(&film), picked.map(|s| s.key()));
+    assert_eq!(
+        store.play(&picked, caps()).await.unwrap().start_secs(),
+        600.0
+    );
+
+    let (_a, _b, store, [first, second]) = watched_and_begun(false).await;
+    let film = shared(&store);
+    assert!(!film.is_watched());
+    // Also when the card is of the copy that was watched.
+    let playing = play(&store, copy_on(&film, &first)).await;
+    assert_eq!(
+        (playing.start_secs(), playing.item().id.as_str()),
+        (600.0, "b-arrival")
+    );
+
+    store.set_watched(&copy_on(&film, &first), true).await;
+    let film = shared(&store);
+    assert!(film.is_watched());
+    assert_eq!(
+        film.state_for(Some(&second), "b-arrival").played,
+        Some(true)
+    );
+}
+
+#[tokio::test]
 async fn a_film_resumes_and_its_server_hears_of_it() {
     let (a, b) = (
         Fake::start("a", "", 1).await,

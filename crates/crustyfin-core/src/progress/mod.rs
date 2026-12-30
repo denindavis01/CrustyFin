@@ -395,6 +395,16 @@ impl Progress {
             .any(|n| n.is_about(server_id, user_id, item_id))
     }
 
+    /// When that happened last, in Unix seconds.
+    pub fn changed_at(&self, server_id: &str, user_id: &str, item_id: &str) -> Option<i64> {
+        let notes = locked(&self.0.notes);
+        let note = notes
+            .iter()
+            .find(|n| n.is_about(server_id, user_id, item_id))?;
+        let (mark, left) = (note.mark.map(|m| m.at), note.left.as_ref().map(|l| l.at));
+        mark.max(left)
+    }
+
     fn forget_where(&self, which: impl Fn(&Note) -> bool) {
         let gone: Vec<Key> = {
             let mut notes = locked(&self.0.notes);

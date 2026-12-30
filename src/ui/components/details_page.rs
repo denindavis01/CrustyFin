@@ -168,7 +168,8 @@ pub fn render_details_page(
         .total_duration_seconds
         .unwrap_or(item.duration_minutes * 60);
     let selected = item.state_for(admin_origin.as_deref(), &admin_id);
-    let pos_secs = selected.progress.unwrap_or(0);
+    let shown = state.shown_state(item);
+    let pos_secs = shown.progress.unwrap_or(0);
     let remaining_secs = (total_secs - pos_secs).max(0);
     let ends_at = if !is_series && remaining_secs > 60 {
         format_end_time(remaining_secs)
@@ -176,7 +177,7 @@ pub fn render_details_page(
         String::new()
     };
 
-    let is_played = selected.played.unwrap_or(false);
+    let is_played = shown.is_watched();
     let is_fav = if state.federation_settings.sync_favorites { item.is_favorite } else { selected.favorite }.unwrap_or(false);
 
     let hero_h = metrics.details_hero_height;
@@ -978,6 +979,7 @@ pub fn render_details_page(
                                                 move |cx| {
                                                     st_src.update(cx, |s, cx| {
                                                         s.selected_source = Some(sid.clone());
+                                                        s.source_by_hand = true;
                                                         s.selected_audio_stream_index = None;
                                                         s.selected_subtitle_stream_index = None;
                                                         cx.notify();
@@ -1159,7 +1161,7 @@ pub fn render_details_page(
                 let unwatched_total = state
                     .details_episodes
                     .iter()
-                    .filter(|ep| !ep.is_played.unwrap_or(false))
+                    .filter(|ep| !ep.is_watched())
                     .count();
 
                 col.child(
@@ -2035,7 +2037,7 @@ pub fn render_details_page(
                 .details_episodes
                 .iter()
                 .filter(|ep| {
-                    (!state.details_episodes_unwatched_only || !ep.is_played.unwrap_or(false))
+                    (!state.details_episodes_unwatched_only || !ep.is_watched())
                         && episode_matches_query(ep, &state.details_episode_search)
                 })
                 .collect();
@@ -2064,13 +2066,13 @@ pub fn render_details_page(
                 .details_episodes
                 .iter()
                 .find(|ep| {
-                    ep.playback_position_seconds.unwrap_or(0) > 0 && !ep.is_played.unwrap_or(false)
+                    ep.playback_position_seconds.unwrap_or(0) > 0
                 })
                 .or_else(|| {
                     state
                         .details_episodes
                         .iter()
-                        .find(|ep| !ep.is_played.unwrap_or(false))
+                        .find(|ep| !ep.is_watched())
                 });
             let active_season_name = state
                 .selected_season_id
@@ -2395,7 +2397,7 @@ pub fn render_details_page(
                                     ep.total_duration_seconds
                                         .unwrap_or(ep.duration_minutes * 60),
                                 );
-                                let is_ep_played = ep.is_played.unwrap_or(false);
+                                let is_ep_played = ep.is_watched();
                                 let ep_here = state.download_look(ep, None) == Some(DownloadLook::Here);
                                 let ep_id = ep.id.clone();
                                 let ep_origin = ep.origin_server_id.clone();

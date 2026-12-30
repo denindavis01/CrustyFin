@@ -901,7 +901,7 @@ impl InbuiltPlayerView {
             same_version.as_ref(),
             None,
             None,
-            true,
+            !state.starts_over(&ep),
             asked.picked().unwrap_or(state.media_prefs.max_bitrate),
         );
         let Some((req, source_id, is_local, played)) = req_opt else {

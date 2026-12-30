@@ -160,6 +160,9 @@ impl LibraryStore {
     pub async fn play(&self, request: &PlayRequest, caps: DeviceCaps) -> anyhow::Result<Playback> {
         let (generation, from_start) = (request.generation, request.from_start);
         if let Some((download, card)) = self.download_for(request) {
+            // A version picked by hand goes on where that one was left.
+            let from_start =
+                from_start || request.source.is_none() && self.starts_over(&download, &card);
             return self.open_download(download, card, generation, from_start, caps);
         }
         let on_disk = || {
@@ -181,6 +184,7 @@ impl LibraryStore {
         if request.source.is_none()
             && let Some(download) = self.downloaded(&choice.card, None)
         {
+            let from_start = from_start || self.starts_over(&download, &choice.card);
             return self.open_download(download, choice.card, generation, from_start, caps);
         }
         let tracks = TrackOverrides::default();
@@ -252,7 +256,8 @@ impl LibraryStore {
         );
         let card = self.with_file(card, pool).await?;
         let mut choice = self.choose_file(card, source, pool)?;
-        if request.from_start {
+        // A version picked by hand goes on where that one was left.
+        if request.from_start || request.source.is_none() && choice.card.is_watched() {
             choice.start_secs = 0.0;
         }
         Ok(choice)
@@ -1076,10 +1081,14 @@ impl Playback {
         let download = download.or_else(|| self.store.downloaded(&next, None).filter(|_| any));
         if let Some(download) = download {
             let store = &self.store;
-            return store.open_download(download, next, self.generation, false, caps);
+            let from_start = store.starts_over(&download, &next);
+            return store.open_download(download, next, self.generation, from_start, caps);
         }
         let pool = self.store.pool_at(self.generation)?;
-        let choice = self.store.choose_file(next, same.as_ref(), &pool)?;
+        let mut choice = self.store.choose_file(next, same.as_ref(), &pool)?;
+        if choice.card.is_watched() {
+            choice.start_secs = 0.0;
+        }
         let quality = Quality {
             picked: locked(&self.now).picked,
             ..Quality::default()

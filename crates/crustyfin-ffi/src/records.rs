@@ -80,6 +80,7 @@ pub struct Card {
     /// A 16:9 picture, and what to show when there is none.
     pub wide: Option<String>,
     pub wide_fallback: Option<String>,
+    /// Watched and not being watched again: with [`Self::progress`] it is never both.
     pub played: bool,
     pub favorite: bool,
     /// How much has been watched, from 0 to 1, when it was left part way.
@@ -105,7 +106,7 @@ pub(crate) fn card(item: &MediaItem, shows_servers: bool) -> Card {
         poster: url(&item.poster_url),
         wide: url(&wide),
         wide_fallback: url(&wide_fallback),
-        played: item.is_played.unwrap_or(false),
+        played: item.is_watched(),
         favorite: item.is_favorite.unwrap_or(false),
         progress: started.then(|| (position as f32 / total as f32).clamp(0.01, 0.99)),
         minutes_left: started.then(|| ((total - position) / 60).max(1)),

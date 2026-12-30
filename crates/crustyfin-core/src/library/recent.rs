@@ -101,7 +101,7 @@ pub fn add_watched_copies<'a>(
             watched.insert((copy.server_id.clone(), copy.item_id.clone()), card);
         }
     }
-    for item in rows.filter(|m| m.is_played != Some(true)) {
+    for item in rows.filter(|m| !m.is_watched()) {
         let mut copies = federation::item_origins(item);
         let card = copies.iter().find_map(|c| {
             watched
@@ -129,7 +129,7 @@ pub fn add_watched_copies<'a>(
 pub fn recent_shown(items: &[MediaItem], hide_watched: bool) -> Vec<&MediaItem> {
     items
         .iter()
-        .filter(|m| !hide_watched || !m.is_played.unwrap_or(false))
+        .filter(|m| !hide_watched || !m.is_watched())
         .collect()
 }
 

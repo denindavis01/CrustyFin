@@ -651,7 +651,7 @@ pub fn merge_spotlight(per_server: Vec<Vec<MediaItem>>) -> Vec<MediaItem> {
     group_items(interleave(per_server))
         .into_iter()
         .map(|g| merge_group(g, MergeBase::First))
-        .filter(|m| !m.is_played.unwrap_or(false))
+        .filter(|m| !m.is_watched())
         .take(SPOTLIGHT_TITLES)
         .collect()
 }
@@ -825,7 +825,7 @@ pub fn choose_collection_title(titles: Vec<MediaItem>) -> Option<MediaItem> {
             KINDS.iter().any(|k| kind.eq_ignore_ascii_case(k))
         })
         .collect();
-    let next = playable.iter().position(|m| !m.is_played.unwrap_or(false));
+    let next = playable.iter().position(|m| !m.is_watched());
     (!playable.is_empty()).then(|| playable.swap_remove(next.unwrap_or(0)))
 }
 
@@ -842,7 +842,7 @@ pub fn choose_series_episode(copies: Vec<(bool, Vec<MediaItem>)>) -> Option<Medi
     let rank = |item: &MediaItem| {
         let priority = if next.contains(&(item.origin_server_id.clone(), item.id.clone())) {
             0
-        } else if item.is_played != Some(true) {
+        } else if !item.is_watched() {
             1
         } else {
             2
@@ -1726,6 +1726,76 @@ mod tests {
             card.last_played_date.as_deref(),
             Some("2026-02-01T10:00:00.0000000Z")
         );
+    }
+
+    /// Whether the film is watched, where it goes on and which copy says so, for copies with a
+    /// played mark, a position and a day in 2026 each.
+    fn shown(copies: &[(bool, i64, Option<u32>)]) -> (bool, i64, Option<String>) {
+        let copies = copies.iter().zip(["a", "b", "c"]);
+        let copies = copies.map(|((played, secs, day), server)| {
+            let mut m = movie(server, server, "Up", 2009, serde_json::json!({"Tmdb": "1"}), 1080);
+            m.is_played = Some(*played);
+            m.playback_position_seconds = Some(*secs);
+            m.last_played_date = day.map(|d| format!("2026-01-{d:02}T10:00:00.1234567Z"));
+            vec![m]
+        });
+        state_of(&merge_catalog(copies.collect()).remove(0))
+    }
+
+    fn state_of(card: &MediaItem) -> (bool, i64, Option<String>) {
+        let by = card.shown_copy().map(|c| c.server_id.clone());
+        (card.is_watched(), card.playback_position_seconds.unwrap_or(0), by)
+    }
+
+    #[test]
+    fn a_title_is_watched_or_in_progress_but_never_both() {
+        // Watched, and then started again.
+        assert_eq!(shown(&[(true, 0, Some(1))]), (true, 0, None));
+        assert_eq!(shown(&[(true, 600, Some(1))]), (false, 600, None));
+
+        // What happened last counts.
+        let (a, b) = (|| Some("a".to_string()), || Some("b".to_string()));
+        assert_eq!(shown(&[(true, 0, Some(9)), (false, 600, Some(2))]), (true, 0, a()));
+        assert_eq!(shown(&[(true, 0, Some(2)), (false, 600, Some(9))]), (false, 600, b()));
+        assert_eq!(shown(&[(true, 0, Some(2)), (true, 600, Some(9))]), (false, 600, b()));
+        // A place from before the title was watched isn't gone on from either.
+        let three = [(true, 0, Some(5)), (false, 5000, Some(2)), (false, 100, Some(9))];
+        assert_eq!(shown(&three), (false, 100, Some("c".into())));
+
+        // Nobody knows what was last.
+        for (one, other) in [(None, None), (Some(9), None), (None, Some(9)), (Some(9), Some(9))] {
+            assert_eq!(shown(&[(true, 0, one), (false, 600, other)]), (true, 0, a()));
+        }
+        assert_eq!(shown(&[(false, 0, None), (false, 600, None)]), (false, 600, b()));
+        assert_eq!(shown(&[(false, 0, None), (false, 0, None)]), (false, 0, None));
+    }
+
+    #[test]
+    fn marking_and_clearing_a_title_that_was_started_again() {
+        use crate::library::UserChange;
+        for copies in [1, 2] {
+            let servers = ["a", "b"].into_iter().take(copies);
+            let films = servers.map(|server| {
+                let mut m = movie(server, server, "Up", 2009, serde_json::json!({"Tmdb": "1"}), 1080);
+                m.is_played = Some(server == "a");
+                vec![m]
+            });
+            let mut card = merge_catalog(films.collect()).remove(0);
+            let mut change = |server: &str, change: UserChange| {
+                change.apply_to(&mut card, server, server);
+                let (watched, secs, _) = state_of(&card);
+                (watched, secs, card.is_played)
+            };
+            let last = if copies == 2 { "b" } else { "a" };
+            // Undated, the copy that was watched counts. Being watched now is dated.
+            assert_eq!(change("a", UserChange::Progress(600)), (false, 600, Some(true)));
+            assert_eq!(change("a", UserChange::Progress(0)), (true, 0, Some(true)));
+            assert_eq!(change("a", UserChange::Progress(600)), (false, 600, Some(true)));
+            assert_eq!(change("a", UserChange::Watched(true)), (true, 0, Some(true)));
+            assert_eq!(change(last, UserChange::Watched(true)), (true, 0, Some(true)));
+            change("a", UserChange::Watched(false));
+            assert_eq!(change(last, UserChange::Watched(false)), (false, 0, Some(false)));
+        }
     }
 
     #[test]

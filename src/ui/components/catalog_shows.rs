@@ -119,7 +119,7 @@ pub fn render_shows_catalog(
                                 let sn = ep.season_number.unwrap_or(1);
                                 let en = ep.episode_number.unwrap_or(1);
                                 let badge = format!("S{:02}E{:02}", sn, en);
-                                let is_played = ep.is_played.unwrap_or(false);
+                                let is_played = ep.is_watched();
                                 let card_id_str = format!("nextup-card-{}", ep.id);
                                 let card_key_hover = card_id_str.clone();
                                 let play_key = format!("nextup-play-{}", ep.id);

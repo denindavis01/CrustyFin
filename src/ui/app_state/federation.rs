@@ -16,7 +16,7 @@ use gpui::Context;
 use super::CrustyFinState;
 use crate::backend::federation::{self, OriginTag};
 use crate::backend::models::{
-    FederatedItemRef, FederationMember, FederationSettings, JellyfinServer, JellyfinSession,
+    CopyState, FederatedItemRef, FederationMember, FederationSettings, JellyfinServer, JellyfinSession,
     MediaItem, SourceKey, release_watched_on,
 };
 use crate::backend::normalizer::normalize_server_url;
@@ -279,6 +279,33 @@ impl CrustyFinState {
             ),
             _ => (item.origin_server_id.clone(), item.id.clone()),
         }
+    }
+
+    /// The open details page is of `item`, and its version was picked by hand.
+    pub fn is_version_picked(&self, item: &MediaItem) -> bool {
+        let open = self.selected_media_for_details.as_ref();
+        self.source_by_hand && open.is_some_and(|d| d.same_card(item))
+    }
+
+    /// Whether `item` shows as watched or how far it is: as all its copies say, or as the one
+    /// picked by hand does.
+    pub fn shown_state(&self, item: &MediaItem) -> CopyState {
+        if !self.is_version_picked(item) {
+            return item.copy_state();
+        }
+        let (origin, id) = self.admin_target(item);
+        item.state_for(origin.as_deref(), &id)
+    }
+
+    /// `item` shows as watched, whatever the copy that plays says. One on the disk counts while
+    /// its server hasn't heard of it.
+    pub fn starts_over(&self, item: &MediaItem) -> bool {
+        item.is_watched()
+            && self.downloaded(item, None).is_none_or(|d| {
+                let account = &d.account;
+                self.is_reachable(account)
+                    && !self.progress.knows_more(&account.server_id, &account.user_id, &d.item_id)
+            })
     }
 
     /// The copy of `item` to play: the version picked (else the first), on its own server, with

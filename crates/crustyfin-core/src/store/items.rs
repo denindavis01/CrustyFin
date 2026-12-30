@@ -466,9 +466,19 @@ impl LibraryStore {
                 .find(item)
                 .map(|m| st.full_card(m).clone())
                 .or_else(|| st.season_card(item));
-            let targets = card.as_ref().map(|card| {
-                pool.write_targets(card, &item.server_id, &item.item_id, cross_server, false)
+            // The mark goes to the copy that makes the title show as it does, or nothing would
+            // change on it.
+            let shown = card.as_ref().and_then(|card| card.shown_copy());
+            let shown = shown.filter(|copy| {
+                matches!(change, UserChange::Watched(_))
+                    && pool.get(Some(&copy.server_id)).is_some()
             });
+            let (server, id) = shown.map_or((&item.server_id, &item.item_id), |copy| {
+                (&copy.server_id, &copy.item_id)
+            });
+            let targets = card
+                .as_ref()
+                .map(|card| pool.write_targets(card, server, id, cross_server, false));
             let listed = st.page(item).map(|p| p.titles.clone()).unwrap_or_default();
             (card, listed, targets)
         };
@@ -567,8 +577,8 @@ pub(super) fn copy_among(
     })
 }
 
-/// The version to choose first: one of the copy that was opened, else the first on a server that
-/// is `reachable`.
+/// The version to choose first: one of the copy to go on with, else of the one that was opened,
+/// else the first on a server that is `reachable`.
 pub(super) fn source_to_offer(
     item: &MediaItem,
     opened: &ItemRef,
@@ -578,10 +588,14 @@ pub(super) fn source_to_offer(
         let all = item.media_sources.iter().flatten();
         all.filter(|s| reachable(s.origin_server_id.as_deref()))
     };
-    usable()
-        .find(|s| {
-            s.origin_server_id.as_deref() == Some(opened.server_id.as_str())
-                && s.origin_item_id.as_deref() == Some(opened.item_id.as_str())
+    let begun = item.copy_in_progress();
+    begun
+        .and_then(|copy| usable().find(|s| s.is_of(copy)))
+        .or_else(|| {
+            usable().find(|s| {
+                s.origin_server_id.as_deref() == Some(opened.server_id.as_str())
+                    && s.origin_item_id.as_deref() == Some(opened.item_id.as_str())
+            })
         })
         .or_else(|| usable().next())
         .map(|s| s.key())

@@ -96,6 +96,9 @@ pub fn merge_library(inputs: MergeInputs) -> MergedLibrary {
         out.youtube = lists(|s| &s.youtube).into_iter().flatten().collect();
         federation::sort_by_title(&mut out.youtube);
     }
+    // A film left halfway on one server may have been seen to the end on another one since.
+    add_watched_copies(out.continue_watching.iter_mut(), out.movies.iter());
+    out.continue_watching.retain(|m| !m.is_watched());
     // What there is no room for may be in Next Up.
     out.continue_watching.truncate(RESUME_LIMIT);
     out.next_up = federation::exclude_resumable_next_up(out.next_up, &out.continue_watching);
@@ -298,5 +301,46 @@ mod tests {
         assert_eq!(merged.continue_watching.len(), 1);
         assert_eq!(merged.next_up.len(), 1);
         assert_eq!(merged.next_up[0].id, "b-ep-other");
+    }
+    #[test]
+    fn a_film_seen_to_the_end_elsewhere_since_is_not_in_continue_watching() {
+        for (left, stays) in [
+            ("2026-01-01T10:00:00Z", false),
+            ("2026-03-01T10:00:00Z", true),
+        ] {
+            let (order, mut snapshots) = merge_case(&["a", "b"], &["a", "b"]);
+            let on_both = |m: &&MediaItem| m.server_count() == 2;
+            let catalogs = ["srv-a", "srv-b"].map(|id| snapshots[id].movies.clone());
+            let film = federation::merge_catalog(catalogs.into());
+            let film = film.iter().find(on_both).unwrap().clone();
+            let id = |server: &str| {
+                let mut copies = film.merged_origins.iter();
+                copies
+                    .find(|c| c.server_id == server)
+                    .unwrap()
+                    .item_id
+                    .clone()
+            };
+            let set = |snap: &mut MemberSnapshot, id: String, played, secs, date: &str| {
+                let copy = snap.movies.iter_mut().find(|m| m.id == id).unwrap();
+                copy.is_played = Some(played);
+                copy.playback_position_seconds = Some(secs);
+                copy.last_played_date = Some(date.into());
+                copy.clone()
+            };
+            let a = snapshots.get_mut("srv-a").unwrap();
+            set(a, id("srv-a"), true, 0, "2026-02-01T10:00:00Z");
+            a.continue_watching.clear();
+            let b = snapshots.get_mut("srv-b").unwrap();
+            b.continue_watching = vec![set(b, id("srv-b"), false, 600, left)];
+            let merged = merge_library(MergeInputs {
+                order: &order,
+                snapshots: &snapshots,
+                hidden_next_up: &[],
+                combine_by_kind: false,
+                launch_seed: 1,
+            });
+            assert_eq!(merged.continue_watching.len(), usize::from(stays));
+        }
     }
 }
