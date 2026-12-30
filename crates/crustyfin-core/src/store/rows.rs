@@ -130,17 +130,17 @@ impl LibraryStore {
                     st.apply(&write.server_id, &write.item_id, cleared, events);
                 }
             }
-            (st.epoch(), st.last_write(writing))
+            drop(writing);
+            st.epoch()
         });
         self.reload_rows(done).await;
         Ok(())
     }
 
     /// Ask for both rows again once every removal and Undo is through: an episode taken off
-    /// Continue Watching may be its show's next one now. After another one the answers are out of
-    /// date.
-    async fn reload_rows(&self, done: Option<(Epoch, Option<u64>)>) {
-        let Some((at, Some(edits))) = done else {
+    /// Continue Watching may be its show's next one now.
+    async fn reload_rows(&self, done: Option<Epoch>) {
+        let Some(at) = done else {
             return;
         };
         let members = self
@@ -149,9 +149,8 @@ impl LibraryStore {
             .iter()
             .map(|m| m.tag.server_id.clone())
             .collect::<Vec<_>>();
-        let still = |st: &State| st.row_edits == edits;
         let online = members.iter().filter(|id| self.is_online(id));
-        join_all(online.map(|id| self.reload_watching_if(id, at, still))).await;
+        join_all(online.map(|id| self.reload_watching(id, at))).await;
     }
 
     fn hide_show(&self, item: &ItemRef) -> anyhow::Result<()> {
@@ -249,7 +248,8 @@ impl LibraryStore {
                     &[&title, &place, &err],
                 )));
             }
-            (st.epoch(), st.last_write(writing))
+            drop(writing);
+            st.epoch()
         });
         self.reload_rows(done).await;
     }
@@ -296,10 +296,9 @@ fn position_writes(
 }
 
 impl State {
-    /// A change to Continue Watching is through. Tells which one was the newest, if no other is
-    /// still on its way.
-    fn last_write(&self, writing: Arc<()>) -> Option<u64> {
-        drop(writing);
+    /// The newest change to Continue Watching, or `None` while one is still on its way. An answer
+    /// asked for then, or before a newer change, may be from before it.
+    pub(super) fn settled_edits(&self) -> Option<u64> {
         (Arc::strong_count(&self.row_writes) == 1).then_some(self.row_edits)
     }
 
@@ -371,5 +370,6 @@ impl State {
         let next_up = std::mem::take(&mut self.lib.next_up);
         self.lib.next_up =
             federation::exclude_resumable_next_up(next_up, &self.lib.continue_watching);
+        self.lib.next_up.truncate(RESUME_LIMIT);
     }
 }

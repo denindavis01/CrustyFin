@@ -121,8 +121,12 @@ impl CrustyFinState {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let results = crate::tokio_rt::run_tokio(send_positions(jf, writes, None)).await;
             let _ = this.update(cx, |state, cx| {
+                if state.content_generation != removal.generation {
+                    return;
+                }
                 state.finish_clearing(removal, results, cx);
-                state.reload_watching(writing, cx);
+                drop(writing);
+                state.reload_watching(None, cx);
             });
         })
         .detach();
@@ -229,7 +233,8 @@ impl CrustyFinState {
                                 cx,
                             );
                         }
-                        state.reload_watching(writing, cx);
+                        drop(writing);
+                        state.reload_watching(None, cx);
                         cx.notify();
                     });
                 })
@@ -254,9 +259,6 @@ impl CrustyFinState {
         results: Vec<(PositionWrite, Result<(), String>)>,
         cx: &mut Context<Self>,
     ) {
-        if self.content_generation != removal.generation {
-            return;
-        }
         let Some((w, err)) = first_failure(&results) else {
             for (w, _) in &results {
                 self.apply_user_change(&w.server_id, &w.item_id, UserChange::Progress(0));
@@ -278,12 +280,17 @@ impl CrustyFinState {
         self.show_toast(message, true, cx);
     }
 
-    /// Ask the servers for Continue Watching and Next Up again once every removal and Undo is
-    /// through (`writing` is the one that just was): an episode taken off the first may be its
-    /// show's next one now. After another one the answers are out of date.
-    fn reload_watching(&mut self, writing: Arc<()>, cx: &mut Context<Self>) {
-        drop(writing);
-        if Arc::strong_count(&self.row_writes) > 1 {
+    /// The newest change to Continue Watching, or `None` while one is still on its way. An answer
+    /// asked for then, or before a newer change, may be from before it.
+    pub(super) fn settled_edits(&self) -> Option<u64> {
+        (Arc::strong_count(&self.row_writes) == 1).then_some(self.row_edits)
+    }
+
+    /// Ask the servers, or `only` one, for Continue Watching and Next Up again once every removal
+    /// and Undo is through: an episode taken off the first may be its show's next one now. After
+    /// another one the answers are out of date.
+    pub(super) fn reload_watching(&mut self, only: Option<&str>, cx: &mut Context<Self>) {
+        if self.settled_edits().is_none() {
             return;
         }
         let at = |s: &Self| (s.content_generation, s.load_epoch, s.row_edits);
@@ -291,6 +298,7 @@ impl CrustyFinState {
         let members = self.federated_sessions.iter().zip(self.member_targets());
         let targets: Vec<_> = members
             .filter(|(m, _)| m.is_online && !m.auth_failed)
+            .filter(|(m, _)| only.is_none_or(|id| m.tag.server_id == id))
             .map(|(_, target)| target)
             .collect();
         for target in targets {
@@ -438,6 +446,7 @@ impl CrustyFinState {
         let next_up = std::mem::take(&mut self.next_up_shows);
         self.next_up_shows =
             federation::exclude_resumable_next_up(next_up, &self.continue_watching);
+        self.next_up_shows.truncate(RESUME_LIMIT);
     }
 }
 

@@ -841,6 +841,8 @@ impl CrustyFinState {
     pub fn clear_server_session_content(&mut self, cx: &mut Context<Self>) {
         // Closing players report to the original server without starting new writes.
         self.federated_sessions.clear();
+        // The next profile doesn't wait for this one's removals.
+        self.row_writes = Default::default();
         self.remote.call_off();
         self.sync_remote();
         self.pip_release_sub = None;
@@ -1110,6 +1112,7 @@ impl CrustyFinState {
         let jf = self.jellyfin.clone();
         self.load_epoch = self.load_epoch.wrapping_add(1);
         let epoch = self.load_epoch;
+        let edits = self.settled_edits();
         let targets = self.member_targets();
         // Each server tells of its Home rows first, then of everything.
         let mut left = targets.len();
@@ -1137,9 +1140,9 @@ impl CrustyFinState {
                         if whole {
                             left -= 1;
                             state.is_loading_content = left > 0;
-                            state.apply_member_snapshot(state.caught_up(snap), cx);
+                            state.apply_member_snapshot(state.caught_up(snap), edits, cx);
                         } else {
-                            state.apply_home_snapshot(snap, cx);
+                            state.apply_home_snapshot(snap, edits, cx);
                         }
                         true
                     })

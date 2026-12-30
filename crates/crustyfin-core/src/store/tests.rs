@@ -1404,6 +1404,101 @@ async fn undo_leaves_no_more_than_a_row_holds() {
 }
 
 #[tokio::test]
+async fn an_older_refresh_does_not_bring_a_removed_title_back() {
+    let a = Fake::start("a", "", 0).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let row = || store.with_library(|l| l.continue_watching.clone());
+    let film = ItemRef::of(&row()[0]);
+    while events.try_recv().is_ok() {}
+
+    // The refresh asked before the removal, and is told after it.
+    let hold = |path| {
+        let gate = Arc::new(Notify::new());
+        a.set(&[(path, Rule::Hold(gate.clone()))]);
+        gate
+    };
+    let old = hold("/Items/Resume");
+    let asked = a.saw("/Items/Resume");
+    store.refresh();
+    a.until_asked("/Items/Resume", asked).await;
+    a.set(&[]);
+    let removed = store.remove_from_row(&film, HomeRow::ContinueWatching);
+    removed.await.unwrap();
+    let (_, undo) = toast(&mut events).await;
+    assert_eq!(row().len(), 0);
+    let asked = a.saw("/Items/Resume");
+    old.notify_one();
+    until_store(&store, &mut events, loaded).await;
+    assert_eq!(row().len(), 0);
+    // What the refresh would have brought is asked for again.
+    a.until_asked("/Items/Resume", asked).await;
+
+    // The same with Undo: the title stays.
+    let old = hold("/Items/Resume");
+    let asked = a.saw("/Items/Resume");
+    store.refresh();
+    a.until_asked("/Items/Resume", asked).await;
+    a.set(&[]);
+    store.undo(undo.unwrap()).await;
+    assert_eq!(row().len(), 1);
+    old.notify_one();
+    until_store(&store, &mut events, loaded).await;
+    assert_eq!(row().len(), 1);
+}
+
+#[tokio::test]
+async fn a_removal_under_way_does_not_hold_up_the_next_profile() {
+    let a = Fake::start("a", "", 0).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let row = || store.with_library(|l| l.continue_watching.clone());
+    let film = ItemRef::of(&row()[0]);
+    let writing = Arc::new(Notify::new());
+    a.set(&[("UserItems/a-arrival", Rule::Hold(writing.clone()))]);
+    let removed = store.remove_from_row(&film, HomeRow::ContinueWatching);
+    tokio::join!(async { drop(removed.await) }, async {
+        a.until_asked("UserItems/a-arrival", 0).await;
+        a.left_at.lock().unwrap().remove("a-arrival");
+        sign_in(&store, &a, false).await;
+        until_store(&store, &mut events, loaded).await;
+        assert_eq!(row().len(), 1);
+        // Cleared on another device.
+        a.left_at.lock().unwrap().insert("a-arrival".into(), 0);
+        store.refresh();
+        until_store(&store, &mut events, loaded).await;
+        assert_eq!(row().len(), 0);
+        writing.notify_one();
+    });
+}
+
+#[tokio::test]
+async fn undo_leaves_no_more_than_next_up_holds() {
+    let a = Fake::start("a", "", 0).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let episode = store.with_library(|l| l.next_up[0].clone());
+    let item = ItemRef::of(&episode);
+    let removed = store.remove_from_row(&item, HomeRow::NextUp);
+    removed.await.unwrap();
+    let (_, undo) = toast(&mut events).await;
+    // The row was filled up meanwhile.
+    store.lock().lib.next_up = (0..RESUME_LIMIT)
+        .map(|n| MediaItem {
+            id: format!("other-{n}"),
+            merged_origins: Vec::new(),
+            ..episode.clone()
+        })
+        .collect();
+    store.undo(undo.unwrap()).await;
+    let shown = store.with_library(|l| l.next_up.clone());
+    assert_eq!((shown.len(), &shown[0].id), (RESUME_LIMIT, &episode.id));
+}
+
+#[tokio::test]
 async fn a_restarted_app_picks_up_where_it_was() {
     let a = Fake::start("a", "/jf", 0).await;
     let cache = Arc::new(memory_cache());
