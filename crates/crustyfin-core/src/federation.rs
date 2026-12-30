@@ -10,7 +10,7 @@
 //! only", kept here because titles are combined in many places, some off the UI thread.
 
 use crate::i18n::tr;
-use crate::library::SPOTLIGHT_TITLES;
+use crate::library::{SPOTLIGHT_TITLES, ViewCategory, classify_library};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -948,8 +948,12 @@ fn view_key(v: &LibraryView, by_type: bool) -> (String, String) {
     (kind, name)
 }
 
-/// The tab name for a kind of library that can be combined by kind: movies and shows.
+/// The tab name for a kind of library that can be combined by kind: movies and shows. YouTube
+/// libraries have tabs of their own, whatever kind Jellyfin says they are.
 fn kind_tab_name(v: &LibraryView) -> Option<&'static str> {
+    if classify_library(v) == ViewCategory::YouTube {
+        return None;
+    }
     match v.collection_type.as_deref()?.to_ascii_lowercase().as_str() {
         "movies" => Some(tr("Movies")),
         "tvshows" => Some(tr("Shows")),
@@ -1957,6 +1961,19 @@ mod tests {
         assert_eq!(movie_views, ["m1", "k1", "m2"]);
         assert_eq!(tabs[1].id, "t1");
         assert_eq!(tabs[1].federated_sources.len(), 2);
+        // A YouTube library keeps its tab, which another server's of that name still joins.
+        let mut with_youtube = per_server();
+        with_youtube[0].1.insert(0, view("y1", "YouTube", "movies"));
+        with_youtube[1].1.push(view("y2", "YouTube", "movies"));
+        with_youtube[1].1.push(view("y3", "YouTube Kids", "movies"));
+        let youtube = merge_views(with_youtube, "nas", true);
+        let names: Vec<&str> = youtube.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["YouTube", "Movies", "Shows", "Music", "Albums", "YouTube Kids"]
+        );
+        assert_eq!(youtube[0].federated_sources.len(), 2);
+        assert_eq!(youtube[1].federated_sources.len(), 3);
         // Music still goes by name.
         assert_eq!(tabs[3].id, "cloud::mu2");
 

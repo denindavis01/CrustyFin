@@ -1543,7 +1543,6 @@ impl InbuiltPlayerView {
             state.main_window_handle = Some(main_handle);
             cx.notify();
         });
-        CrustyFinState::give_window_back(&self.app_state, cx);
 
         window.defer(cx, move |_win, app| {
             if let Err(err) = open_pip_window(
@@ -1558,6 +1557,8 @@ impl InbuiltPlayerView {
                     s.show_toast(trf("Failed opening PiP: {}", &[&crate::backend::jellyfin::user_facing_error(&err)]), true, cx);
                     s.activate_inbuilt_session(sess, cx);
                 });
+            } else {
+                CrustyFinState::give_window_back(&state_entity, app);
             }
         });
     }
@@ -1852,7 +1853,7 @@ impl InbuiltPlayerView {
         } else {
             let fonts = subtitle_font_choices(cx.text_system().all_font_names());
             let at = self.app_state.read(cx).subtitle_font.as_ref().and_then(|font| {
-                fonts.iter().position(|name| name.as_ref() == font.as_str())
+                fonts.iter().position(|name| name.to_lowercase() == font.to_lowercase())
             });
             // The first line is for the subtitles' own.
             self.subtitle_fonts_scroll
@@ -1876,10 +1877,11 @@ impl InbuiltPlayerView {
         const LINE: f32 = 28.;
         const SHOWN: usize = 7;
         let chosen = self.app_state.read(cx).subtitle_font.clone().map(SharedString::from);
+        let chosen_key = chosen.as_ref().map(|f| f.to_lowercase());
         let own = SharedString::from(tr("The subtitles' own"));
         let open = self.subtitle_fonts.is_some();
         let list = self.subtitle_fonts.clone().map(|fonts| {
-            let (chosen, own) = (chosen.clone(), own.clone());
+            let own = own.clone();
             let count = fonts.len() + 1;
             let lines = gpui::uniform_list(
                 "ip-sub-fonts",
@@ -1888,7 +1890,7 @@ impl InbuiltPlayerView {
                     range
                         .map(|i| {
                             let font = i.checked_sub(1).and_then(|i| fonts.get(i).cloned());
-                            let active = font == chosen;
+                            let active = font.as_ref().map(|f| f.to_lowercase()) == chosen_key;
                             let name = font.clone().unwrap_or_else(|| own.clone());
                             div()
                                 .id(i)

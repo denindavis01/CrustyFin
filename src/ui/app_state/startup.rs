@@ -118,11 +118,16 @@ impl CrustyFinState {
 
     /// A server's Home rows are there while its libraries are still on their way. When they are
     /// known from an earlier load, everything changes at once instead.
-    pub(super) fn apply_home_snapshot(&mut self, snap: MemberSnapshot, cx: &mut Context<Self>) {
+    pub(super) fn apply_home_snapshot(
+        &mut self,
+        snap: MemberSnapshot,
+        edits: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let known = self.federation_snapshots.get(&snap.tag.server_id);
         if known.is_none_or(|s| s.movies.is_empty() && s.shows.is_empty()) {
             self.startup.early.insert(snap.tag.server_id.clone());
-            self.apply_member_snapshot(snap, cx);
+            self.apply_member_snapshot(snap, edits, cx);
         }
     }
 
@@ -253,7 +258,7 @@ impl CrustyFinState {
         if !self.is_loading_content
             && matches!(
                 self.active_view_category(),
-                ViewCategory::Movies | ViewCategory::TvShows
+                ViewCategory::Movies | ViewCategory::TvShows | ViewCategory::YouTube
             )
         {
             self.ensure_active_view_loaded(cx);
