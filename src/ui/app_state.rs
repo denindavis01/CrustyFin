@@ -4497,18 +4497,26 @@ impl CrustyFinState {
         cx: &mut Context<Self>,
     ) {
         // Someone closed the player meanwhile, or started something else.
-        if failed.is_stopped() || self.active_inbuilt_player.is_none() {
+        let Some(player) = self.active_inbuilt_player.clone().filter(|_| !failed.is_stopped())
+        else {
             return;
-        }
+        };
         let Some(download) = self.downloaded_anyway(&item) else {
             return;
         };
+        if let Some(snap) = player.update(cx, |player, _| player.forget_failed()) {
+            self.video_left_at(&snap);
+        }
         let (source, prefs) = (Some(key_of(download)), self.media_prefs.clone());
         let mpv_cfg = self.mpv_settings.clone();
         self.spawn_mpv_for_item(
             item, source, None, None, resume, prefs, mpv_cfg, PlayedAs::Chosen, cx,
         );
-        self.show_toast(crustyfin_core::store::downloaded_one_plays(), true, cx);
+        // Nothing plays there when it couldn't be started.
+        if let Some(player) = self.active_inbuilt_player.clone() {
+            let news = crustyfin_core::store::downloaded_one_plays();
+            player.update(cx, |player, _| player.say_when_loaded(news));
+        }
     }
 
     fn spawn_mpv_for_item(

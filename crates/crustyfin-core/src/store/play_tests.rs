@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::cues::Cue;
+use crate::jellyfin::JellyfinService;
 use crate::playback::VideoDecoder;
-use crate::reporter::PlayMethod;
+use crate::reporter::{PlayMethod, PlaybackReportMeta, PlaybackSessionReporter, ReporterPolicy};
 use crate::store::{PlayRequest, Playback, TrackPick};
 
 pub(super) fn caps() -> DeviceCaps {
@@ -718,6 +719,25 @@ async fn ended(server: &Fake, count: usize) {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(server.saw("DELETE /Videos/ActiveEncodings"), count);
+}
+
+/// The desktop drops a playback that never loaded when it plays the download instead.
+#[tokio::test]
+async fn a_playback_that_is_dropped_unstarted_only_ends_its_stream() {
+    let a = Fake::start("a", "", 1).await;
+    let meta = PlaybackReportMeta {
+        play_method: PlayMethod::Transcode,
+        ..PlaybackReportMeta::new("a-arrival", None)
+    };
+    assert_eq!(meta.policy, ReporterPolicy::DesktopLegacy);
+    let jf = Arc::new(JellyfinService::new());
+    let handle = tokio::runtime::Handle::current();
+    let url = a.url.clone();
+    let reporter =
+        PlaybackSessionReporter::spawn_with_handle(jf, url, "tok-a".into(), meta, 300.0, handle);
+    drop(reporter);
+    ended(&a, 1).await;
+    assert_eq!(a.saw("Sessions/Playing"), 0);
 }
 
 const FIVE: Option<u32> = Some(5_000_000);
