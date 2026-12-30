@@ -13,6 +13,8 @@ use gpui::Context;
 use super::CrustyFinState;
 use crate::backend::cache::{CacheManager, default_cache_dir};
 use crate::backend::federation;
+use crate::backend::inbuilt_player::InbuiltPlaybackRequest;
+use crate::library::TrackOverrides;
 use crate::backend::models::{JellyfinSession, MediaItem, SeasonItem, SourceKey};
 use crate::i18n::tr;
 
@@ -177,6 +179,22 @@ impl CrustyFinState {
         }
         let (item, session) = self.playback_target(item, source)?;
         Some((item, Some(session), None))
+    }
+
+    /// Say so when the sound that `req` was to play `item` with is in a file that isn't here.
+    pub fn tell_lacking_sound(
+        &mut self,
+        req: &InbuiltPlaybackRequest,
+        item: &MediaItem,
+        audio: Option<i32>,
+        cx: &mut Context<Self>,
+    ) {
+        let overrides = TrackOverrides { audio, ..TrackOverrides::default() };
+        let lacks = |files: &Arc<LocalFiles>| files.lacks_sound(item, &self.media_prefs, overrides);
+        if req.local.as_ref().is_some_and(lacks) {
+            let text = tr("The chosen sound track is a separate file that isn't downloaded, so another one plays");
+            self.show_toast(text, true, cx);
+        }
     }
 
     /// The downloaded episode to go on with in `show`, for when its servers can't say.

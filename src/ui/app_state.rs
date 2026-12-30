@@ -4520,7 +4520,7 @@ impl CrustyFinState {
             if self.active_pip_session.is_some() || self.active_pip_window.is_some() {
                 self.close_active_pip_window(true, cx);
             }
-            let Some((mut req, resolved_source_id, is_local, _)) = self
+            let Some((mut req, resolved_source_id, is_local, played)) = self
                 .build_inbuilt_playback_request(
                     &item,
                     source_override.as_ref(),
@@ -4533,6 +4533,7 @@ impl CrustyFinState {
                 return;
             };
             adapt(&mut req);
+            self.tell_lacking_sound(&req, &played, audio_override, cx);
             let reporter = make_reporter(self, &item, &req, resolved_source_id.clone());
             match InbuiltPlaybackSession::start(
                 req, item, resolved_source_id, is_local, reporter, AskedStream::default(),
@@ -4559,7 +4560,7 @@ impl CrustyFinState {
 
         let mpv_cfg = self.mpv_settings.clone();
         self.shutdown_active_music_session(cx);
-        let Some((mut req, resolved_source_id, _, _)) = self.build_inbuilt_playback_request(
+        let Some((mut req, resolved_source_id, _, played)) = self.build_inbuilt_playback_request(
             &item,
             source_override.as_ref(),
             audio_override,
@@ -4588,6 +4589,7 @@ impl CrustyFinState {
             false,
             cx,
         );
+        self.tell_lacking_sound(&req, &played, audio_override, cx);
 
         let generation = self.content_generation;
         let open = self.remote.external_player();

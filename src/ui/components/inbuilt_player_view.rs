@@ -918,6 +918,7 @@ impl InbuiltPlayerView {
                 state.stop_inbuilt_session(prev, &live_snap, false, cx);
             });
         }
+        self.app_state.update(cx, |s, cx| s.tell_lacking_sound(&req, &played, None, cx));
         let reporter = self.app_state.read(cx).create_playback_reporter(
             &played,
             source_id.clone(),
