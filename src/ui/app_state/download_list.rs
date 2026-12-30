@@ -726,9 +726,16 @@ fn use_chosen_folder(downloads: &Downloads, folder: Option<PathBuf>) -> Result<(
 }
 
 fn missing_folder(folder: &Path) -> String {
+    const SHOWN: usize = 48;
+    // The message is one line, and a long path would push its beginning out of the window.
+    let mut path = folder.display().to_string();
+    let more = path.chars().count().saturating_sub(SHOWN);
+    if more > 0 {
+        path = format!("…{}", path.chars().skip(more).collect::<String>());
+    }
     trf(
         "The folder for downloads isn't there: {}. Connect its drive, or choose another folder on the Downloads page.",
-        &[&folder.display()],
+        &[&path],
     )
 }
 
