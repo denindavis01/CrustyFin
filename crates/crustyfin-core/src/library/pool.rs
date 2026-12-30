@@ -12,8 +12,8 @@ use crate::federation::{self, MergeBase, OriginTag};
 use crate::i18n::tr;
 use crate::jellyfin::{JellyfinService, PersonFilter, PublicServerInfo, user_facing_error};
 use crate::models::{
-    FederatedItemRef, JellyfinServer, JellyfinSession, LibraryView, MediaItem, SeasonItem,
-    SourceKey,
+    FederatedItemRef, JellyfinServer, JellyfinSession, LibraryView, MediaItem, MediaSourceItem,
+    SeasonItem, SourceKey,
 };
 use crate::normalizer::normalize_jellyfin_item;
 
@@ -32,15 +32,22 @@ pub enum UserChange {
 impl UserChange {
     /// Note the change on `item`, if it has this copy.
     pub fn apply_to(self, item: &mut MediaItem, server: &str, id: &str) {
+        let now = chrono::Utc::now().timestamp();
         item.update_copy(server, id, |state| match self {
+            // Either mark takes the place away, and Jellyfin forgets when an unwatched title was
+            // played.
             Self::Watched(played) => {
                 state.played = Some(played);
-                if played {
-                    state.progress = Some(0);
-                }
+                state.progress = Some(0);
+                state.last_played = played.then_some(now);
             }
             Self::Favorite(favorite) => state.favorite = Some(favorite),
-            Self::Progress(pos) => state.progress = Some(pos),
+            Self::Progress(pos) => {
+                state.progress = Some(pos);
+                if pos > 0 {
+                    state.last_played = Some(now);
+                }
+            }
         });
     }
 }
@@ -580,8 +587,8 @@ impl PoolView {
         Ok(federation::merge_episodes(lists))
     }
 
-    /// The copy of `item` to play: the version picked (else the first), on its own server, with
-    /// that server's ids. Other servers' versions are dropped from the copy, so the player only
+    /// The copy of `item` to play: the version picked (else the one to go on with, else the
+    /// first), on its own server, with that server's ids. Other servers' versions are dropped from the copy, so the player only
     /// offers files on the server it streams from.
     pub fn playback_target(
         &self,
@@ -592,14 +599,16 @@ impl PoolView {
         let src = match source_override {
             Some(key) => Some(sources.iter().find(|s| s.matches(key))?),
             None if sources.is_empty() => None,
-            None => Some(sources.iter().find(|s| {
-                self.get(
-                    s.origin_server_id
-                        .as_deref()
-                        .or(item.origin_server_id.as_deref()),
-                )
-                .is_some()
-            })?),
+            None => {
+                let usual = item.origin_server_id.as_deref();
+                let reachable = |s: &&MediaSourceItem| {
+                    self.get(s.origin_server_id.as_deref().or(usual)).is_some()
+                };
+                let begun = item.copy_in_progress();
+                let begun = begun.and_then(|c| sources.iter().find(|s| s.is_of(c)));
+                let first = || sources.iter().find(reachable);
+                Some(begun.filter(reachable).or_else(first)?)
+            }
         };
         let origin = src
             .and_then(|s| s.origin_server_id.clone())

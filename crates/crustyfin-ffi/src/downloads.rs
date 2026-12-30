@@ -152,7 +152,7 @@ fn shown(store: &LibraryStore, d: downloads::Download) -> Download {
         season: item.season_number,
         episode: item.episode_number,
         poster: Some(item.poster_url.clone()).filter(|url| !url.is_empty()),
-        watched: item.is_played == Some(true),
+        watched: item.is_watched(),
         server: item.origin_server_name.clone().unwrap_or_default(),
         state: d.state.into(),
         received: d.received(),

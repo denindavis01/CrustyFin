@@ -223,7 +223,7 @@ pub fn render_thumbnail_feed(
                         0
                     };
                     let is_fav = item.is_favorite.unwrap_or(false);
-                    let is_played = item.is_played.unwrap_or(false);
+                    let is_played = item.is_watched();
 
                     let subtitle = if let Some(series) = &item.series_title {
                         let sn = item.season_number.unwrap_or(1);

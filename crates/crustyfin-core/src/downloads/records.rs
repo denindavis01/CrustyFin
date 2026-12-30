@@ -96,6 +96,8 @@ fn with_place(cache: &CacheManager, mut download: Download) -> Result<Download> 
     if let Some(place) = cache.place(&download.account, &download.item_id)? {
         download.title.item.playback_position_seconds = Some(place.position_secs);
         download.title.item.is_played = Some(place.watched);
+        let last_played = place.marks.and_then(|m| m.last_played());
+        download.title.item.set_last_played(last_played);
     }
     Ok(download)
 }

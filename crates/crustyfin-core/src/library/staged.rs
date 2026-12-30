@@ -125,7 +125,7 @@ async fn fetch_recent(
         .fetch_recent_media(url, uid, tok, library, kind, ask_for, unwatched)
         .await?;
     if unwatched {
-        items.retain(|m| m.is_played != Some(true));
+        items.retain(|m| !m.is_watched());
         items.truncate(limit as usize);
     }
     Ok(items)

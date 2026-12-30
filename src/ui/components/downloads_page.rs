@@ -70,7 +70,7 @@ fn status(state: &CrustyFinState, row: &DownloadRow) -> (String, bool) {
         State::Waiting | State::Failed => (reason(), true),
         State::Done => {
             let size = bytes(d.size().unwrap_or(d.received()));
-            let watched = d.title.item.is_played == Some(true);
+            let watched = d.title.item.is_watched();
             let changed = d.changed.map(|c| match c {
                 Change::Newer => tr("Newer file on the server"),
                 Change::Gone => tr("No longer on the server"),

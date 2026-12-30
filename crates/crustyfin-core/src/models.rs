@@ -222,8 +222,24 @@ pub struct FederatedViewSource {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopyState {
     pub progress: Option<i64>,
+    /// As its server has it, also while the title is being watched again. What the app shows is
+    /// [`Self::is_watched`].
     pub played: Option<bool>,
     pub favorite: Option<bool>,
+    /// When something last happened to it, in Unix seconds.
+    pub last_played: Option<i64>,
+}
+
+impl CopyState {
+    pub fn is_in_progress(&self) -> bool {
+        self.progress.is_some_and(|at| at > 0)
+    }
+
+    /// Whether it shows as watched. A title is that or in progress, never both: one that was
+    /// started again after it was watched is in progress.
+    pub fn is_watched(&self) -> bool {
+        self.played == Some(true) && !self.is_in_progress()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +264,12 @@ impl MediaSourceItem {
             item_id: self.origin_item_id.clone(),
             source_id: self.id.clone(),
         }
+    }
+
+    /// Whether it is a file of that copy.
+    pub fn is_of(&self, copy: &FederatedItemRef) -> bool {
+        self.origin_server_id.as_ref() == Some(&copy.server_id)
+            && self.origin_item_id.as_ref() == Some(&copy.item_id)
     }
 
     pub fn matches(&self, key: &SourceKey) -> bool {
@@ -1212,7 +1234,45 @@ impl MediaItem {
             progress: self.playback_position_seconds,
             played: self.is_played,
             favorite: self.is_favorite,
+            last_played: self.last_played(),
         }
+    }
+
+    fn last_played(&self) -> Option<i64> {
+        let at = chrono::DateTime::parse_from_rfc3339(self.last_played_date.as_deref()?);
+        Some(at.ok()?.timestamp())
+    }
+
+    pub fn set_last_played(&mut self, at: Option<i64>) {
+        // Of the same second, the server's own date is the more exact one.
+        if at != self.last_played() {
+            let date = at.and_then(|at| chrono::DateTime::from_timestamp(at, 0));
+            self.last_played_date = date.map(|date| date.to_rfc3339());
+        }
+    }
+
+    /// [`CopyState::is_watched`] for the title with all its copies. `is_played` is what the
+    /// servers have, for what is told to them.
+    pub fn is_watched(&self) -> bool {
+        self.copy_state().is_watched()
+    }
+
+    /// Of several copies, the one that makes the title show as watched or in progress.
+    pub fn shown_copy(&self) -> Option<&FederatedItemRef> {
+        let shown = self.copy_state();
+        let copies = self.merged_origins.iter().filter(|o| {
+            if shown.is_in_progress() {
+                o.state.progress == shown.progress
+            } else {
+                shown.is_watched() && o.state.is_watched()
+            }
+        });
+        copies.max_by_key(|o| o.state.last_played)
+    }
+
+    /// Of several copies, the one to go on with.
+    pub fn copy_in_progress(&self) -> Option<&FederatedItemRef> {
+        self.shown_copy().filter(|o| o.state.is_in_progress())
     }
 
     pub fn state_for(&self, server: Option<&str>, id: &str) -> CopyState {
@@ -1226,6 +1286,7 @@ impl MediaItem {
         self.playback_position_seconds = state.progress;
         self.is_played = state.played;
         self.is_favorite = state.favorite;
+        self.set_last_played(state.last_played);
     }
 
     pub fn update_copy(&mut self, server: &str, id: &str, update: impl Fn(&mut CopyState)) {
@@ -1245,11 +1306,24 @@ impl MediaItem {
         }
     }
 
+    /// Between a watched copy and a partly watched one, what happened last counts. When that
+    /// isn't known, the title is watched.
     pub fn aggregate_copy_state(&mut self) {
         let copies = &self.merged_origins;
+        let watched = copies.iter().filter(|o| o.state.is_watched());
+        let watched: Vec<_> = watched.map(|o| o.state.last_played).collect();
+        let is_newer = |at: Option<i64>| watched.iter().all(|w| w.is_some() && *w < at);
+        let current = copies
+            .iter()
+            .filter(|o| !o.state.is_in_progress() || is_newer(o.state.last_played));
+        let progress = current.filter_map(|o| o.state.progress).max();
+        let last_played = copies.iter().filter_map(|o| o.state.last_played).max();
         self.is_played = copies.iter().filter_map(|o| o.state.played).max();
         self.is_favorite = copies.iter().filter_map(|o| o.state.favorite).max();
-        self.playback_position_seconds = copies.iter().filter_map(|o| o.state.progress).max();
+        self.playback_position_seconds = progress;
+        if last_played.is_some() {
+            self.set_last_played(last_played);
+        }
     }
 
     #[cfg(test)]

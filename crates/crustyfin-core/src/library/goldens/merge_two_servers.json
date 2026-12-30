@@ -1,6 +1,6 @@
 {
   "continue_watching": {
-    "all_fields": "7c1fc2b865db1775",
+    "all_fields": "85fa91feafc94a11",
     "items": [
       "srv-a/a-s9e3 Part 3 [srv-a/a-s9e3 srv-b/b-s9e3]",
       "srv-b/b-s13e3 Part 3 []",
@@ -21,7 +21,7 @@
     ]
   },
   "hero": {
-    "all_fields": "1ddd4cf7fc6908a1",
+    "all_fields": "941fc8ef9668f573",
     "items": [
       "srv-b/b-m37 Movie 19 []",
       "srv-a/a-show5 Show 5 [srv-a/a-show5 srv-b/b-show5]",
@@ -36,7 +36,7 @@
     ]
   },
   "movies": {
-    "all_fields": "ab51b8973a4b1c17",
+    "all_fields": "1227e19a3b244b4f",
     "items": [
       "srv-a/a-m0 Movie 00 []",
       "srv-b/b-m40 Movie 00 []",
@@ -127,7 +127,7 @@
     ]
   },
   "recent": {
-    "all_fields": "b3cc102dcbccfcf9",
+    "all_fields": "dafb2a2d078a42d5",
     "items": [
       "srv-a/a-m23 Movie 01 []",
       "srv-b/b-m23 Movie 01 []",
@@ -164,7 +164,7 @@
     ]
   },
   "recent_movies": {
-    "all_fields": "467c854e6c181bf7",
+    "all_fields": "f29f3136fe157367",
     "items": [
       "srv-a/a-m23 Movie 01 []",
       "srv-b/b-m23 Movie 01 []",
@@ -193,7 +193,7 @@
     ]
   },
   "recent_shows": {
-    "all_fields": "836a47656b992fb8",
+    "all_fields": "578d6c2350aa3474",
     "items": [
       "srv-a/a-show0 Show 0 [srv-a/a-show0 srv-b/b-show0]",
       "srv-a/a-show1 Show 1 [srv-a/a-show1 srv-b/b-show1]",
@@ -222,7 +222,7 @@
     ]
   },
   "shows": {
-    "all_fields": "7ef11da0fc1f986c",
+    "all_fields": "954a927fd757b7d6",
     "items": [
       "srv-a/a-show0 Show 0 []",
       "srv-a/a-show1 Show 1 []",

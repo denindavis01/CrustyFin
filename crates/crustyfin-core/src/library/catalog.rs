@@ -107,7 +107,7 @@ pub fn build_hero_spotlight(
     // The whole libraries go through here, so only the few that are picked are copied.
     let mut pool: Vec<&MediaItem> = Vec::new();
     for item in recent.iter().chain(movies.iter()).chain(shows.iter()) {
-        if item.is_played.unwrap_or(false) {
+        if item.is_watched() {
             continue;
         }
         if item.backdrop_url.is_empty() {
@@ -161,7 +161,7 @@ pub fn renew_spotlight(
             return true;
         }
         let now = movies.iter().chain(shows).find(|m| m.same_card(card));
-        match now.filter(|m| !m.is_played.unwrap_or(false)) {
+        match now.filter(|m| !m.is_watched()) {
             Some(now) => {
                 *card = now.clone();
                 true
@@ -198,7 +198,7 @@ pub fn filter_and_sort_catalog_uncached<'a>(
         .iter()
         .filter(|m| match filter {
             CatalogFilterMode::All => true,
-            CatalogFilterMode::Unwatched => !m.is_played.unwrap_or(false),
+            CatalogFilterMode::Unwatched => !m.is_watched(),
             CatalogFilterMode::Favorites => m.is_favorite.unwrap_or(false),
         })
         .filter(|m| {

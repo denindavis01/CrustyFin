@@ -149,7 +149,7 @@ pub fn render_youtube_catalog(
                             let fallback_thumb = vid.poster_url.clone();
                             let yt_img_id = SharedString::from(format!("yt-img-{}", vid.id));
                             let is_fav = vid.is_favorite.unwrap_or(false);
-                            let is_played = vid.is_played.unwrap_or(false);
+                            let is_played = vid.is_watched();
                             let dur_str = format_duration_colon(
                                 vid.total_duration_seconds
                                     .filter(|&s| s > 0)

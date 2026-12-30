@@ -367,7 +367,7 @@ pub fn render_hero_foreground_sized(
         }
     };
 
-    let is_played = item.is_played.unwrap_or(false);
+    let is_played = item.is_watched();
     let is_fav = item.is_favorite.unwrap_or(false);
     let st_hover_prev = entity.clone();
     let st_hover_next = entity.clone();

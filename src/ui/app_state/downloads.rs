@@ -141,9 +141,10 @@ impl CrustyFinState {
                 o.item_id == *id && (o.server_id == *server || o.server_id.is_empty())
             })
         });
-        if let Some(shown) = shown
+        if let Some(at) = self.progress.changed_at(server, &account.user_id, id) {
+            item.set_last_played(Some(at));
+        } else if let Some(shown) = shown
             && self.is_reachable(account)
-            && !self.progress.knows_more(server, &account.user_id, id)
         {
             item.set_copy_state(shown.state_for(Some(server), id));
         }
@@ -266,6 +267,7 @@ impl CrustyFinState {
         } else if let Some(download) = self.downloaded(item, None) {
             let shown = self.downloaded_item(&download, Some(item));
             self.selected_source = shown.media_sources.iter().flatten().next().map(|s| s.key());
+            self.source_by_hand = false;
             self.selected_media_for_details = Some(shown);
         } else {
             return false;

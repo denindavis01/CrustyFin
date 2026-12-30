@@ -233,7 +233,7 @@ impl Downloads {
     pub fn next_in_show(&self, account: &Account, series_id: &str) -> Option<Download> {
         let mut episodes = self.episodes(account, series_id);
         let special = |d: &Download| d.title.item.season_number == Some(0);
-        episodes.sort_by_key(|d| (d.title.item.is_played == Some(true), special(d)));
+        episodes.sort_by_key(|d| (d.title.item.is_watched(), special(d)));
         episodes.into_iter().next()
     }
 
