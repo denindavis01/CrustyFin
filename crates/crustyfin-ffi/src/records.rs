@@ -603,6 +603,8 @@ pub struct Details {
     pub episodes: Vec<Episode>,
     /// What is in it, when it is a collection.
     pub titles: Vec<Card>,
+    /// They couldn't be listed.
+    pub titles_failed: bool,
     /// Other servers have it too and weren't asked yet.
     pub more_copies: bool,
     /// Which sign-in it was made under. It goes with `play`.
@@ -644,6 +646,7 @@ pub(crate) fn details(page: &DetailsPage, generation: u64, shows_servers: bool) 
             })
             .collect(),
         titles: page.titles.iter().map(|t| card(t, shows_servers)).collect(),
+        titles_failed: page.titles_failed,
         more_copies: page.more_copies,
         generation,
     }

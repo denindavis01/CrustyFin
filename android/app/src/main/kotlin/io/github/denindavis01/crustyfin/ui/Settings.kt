@@ -76,7 +76,6 @@ import io.github.denindavis01.crustyfin.core.ColorScheme
 import io.github.denindavis01.crustyfin.core.CoreEvent
 import io.github.denindavis01.crustyfin.core.HomeSection
 import io.github.denindavis01.crustyfin.core.HomeSectionChoice
-import io.github.denindavis01.crustyfin.core.HomeSettings
 import io.github.denindavis01.crustyfin.core.PlaybackSettings
 import io.github.denindavis01.crustyfin.core.Profile
 import io.github.denindavis01.crustyfin.core.RemoteSetting
@@ -95,14 +94,12 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
     var server by remember { mutableStateOf<Server?>(null) }
     var linking by remember { mutableStateOf<Server?>(null) }
     val language by app.language.collectAsStateWithLifecycle()
-    var home by remember { mutableStateOf<HomeSettings?>(null) }
+    val home by app.home.collectAsStateWithLifecycle()
     var playback by remember { mutableStateOf<PlaybackSettings?>(null) }
     // Their names are in the app's language too.
     LaunchedEffect(language) {
-        core.events.attempt {
-            home = core.ask { homeSettings() }
-            playback = core.ask { playbackSettings() }
-        }
+        app.loadHome()
+        core.events.attempt { playback = core.ask { playbackSettings() } }
     }
     // Only a TV can be controlled.
     var remote by remember { mutableStateOf<RemoteSetting?>(null) }
@@ -114,10 +111,6 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
     val updates = core.updates
     var looksForUpdates by remember { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(Unit) { core.events.attempt { looksForUpdates = core.ask { looksForUpdates() } } }
-    fun save(next: HomeSettings) {
-        home = next
-        core.act { setHomeSettings(next) }
-    }
     SettingsPage(tr("Settings"), focus) {
         panel(tr("Profiles")) {
             accounts.profiles.forEach {
@@ -219,7 +212,7 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
         panel(tr("Appearance")) {
             Appearance(app)
             home?.let { now ->
-                Percent("card-size", tr("Card size"), CardSizes, now.cardPercent) { save(now.copy(cardPercent = it)) }
+                Percent("card-size", tr("Card size"), CardSizes, now.cardPercent) { app.changeHome { copy(cardPercent = it) } }
             }
             language?.let { now ->
                 val codes = listOf(null) + now.choices.map { it.code }
@@ -232,21 +225,21 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
 
         home?.let { now ->
             panel(tr("Home")) {
-                HomeRows(now.sections, focus, { save(now.copy(sections = it)) }) {
-                    Percent("spotlight-size", tr("Spotlight size"), SpotlightSizes, now.spotlightPercent) { save(now.copy(spotlightPercent = it)) }
+                HomeRows(now.sections, focus, { app.changeHome { copy(sections = it) } }) {
+                    Percent("spotlight-size", tr("Spotlight size"), SpotlightSizes, now.spotlightPercent) { app.changeHome { copy(spotlightPercent = it) } }
                 }
                 if (now.sections.any { it.section == HomeSection.LIBRARIES && it.enabled }) now.libraries.forEach { library ->
                     Toggle(library.name, tr("Has a card on Home"), library.shown, "libraries/${library.id}") { on ->
-                        save(now.copy(libraries = now.libraries.map { if (it.id == library.id) it.copy(shown = on) else it }))
+                        app.changeHome { copy(libraries = libraries.map { if (it.id == library.id) it.copy(shown = on) else it }) }
                     }
                 }
                 if (now.sections.any { it.section == HomeSection.RECENT_LIBRARIES && it.enabled }) now.recentLibraries.forEach { library ->
                     Toggle(library.name, tr("Has a Recently Added row"), library.shown, "recent/${library.id}") { on ->
-                        save(now.copy(recentLibraries = now.recentLibraries.map { if (it.id == library.id) it.copy(shown = on) else it }))
+                        app.changeHome { copy(recentLibraries = recentLibraries.map { if (it.id == library.id) it.copy(shown = on) else it }) }
                     }
                 }
                 Toggle(tr("Hide watched"), tr("Leave what you have watched out of Home's Recently Added rows"), now.hideWatchedRecent, "hide-watched") {
-                    save(now.copy(hideWatchedRecent = it))
+                    app.changeHome { copy(hideWatchedRecent = it) }
                 }
             }
         }

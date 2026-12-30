@@ -187,6 +187,8 @@ struct State {
     revision: u64,
     removal: Option<rows::RowRemoval>,
     next_removal_id: u64,
+    /// Counts the changes to Continue Watching made by hand.
+    row_edits: u64,
     /// Servers whose sign-in is being checked after they refused it.
     confirming: HashSet<String>,
 }
@@ -494,7 +496,11 @@ impl State {
         self.pages
             .iter()
             .rev()
-            .flat_map(|page| std::iter::once(&page.item).chain(&page.episodes).chain(&page.titles))
+            .flat_map(|page| {
+                std::iter::once(&page.item)
+                    .chain(&page.episodes)
+                    .chain(&page.titles)
+            })
             .chain(&lib.movies)
             .chain(&lib.shows)
             .chain(&lib.youtube)

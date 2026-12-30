@@ -11,7 +11,7 @@
 
 use crate::i18n::tr;
 use crate::library::SPOTLIGHT_TITLES;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::models::{
@@ -158,6 +158,7 @@ enum TitleKind {
     Series,
     Episode,
     Album,
+    Collection,
 }
 
 fn title_kind(item: &MediaItem) -> Option<TitleKind> {
@@ -167,6 +168,7 @@ fn title_kind(item: &MediaItem) -> Option<TitleKind> {
         "series" => Some(TitleKind::Series),
         "episode" => Some(TitleKind::Episode),
         "musicalbum" => Some(TitleKind::Album),
+        "boxset" => Some(TitleKind::Collection),
         _ => None,
     }
 }
@@ -178,6 +180,7 @@ fn providers_for(kind: TitleKind) -> &'static [&'static str] {
         TitleKind::Series => &["Tvdb", "Tmdb", "Imdb"],
         TitleKind::Episode => &["Tvdb", "Imdb", "Tmdb"],
         TitleKind::Album => &["MusicBrainzAlbum", "MusicBrainzReleaseGroup"],
+        TitleKind::Collection => &["Tmdb"],
     }
 }
 
@@ -187,6 +190,7 @@ fn kind_prefix(kind: TitleKind) -> &'static str {
         TitleKind::Series => "series",
         TitleKind::Episode => "episode",
         TitleKind::Album => "album",
+        TitleKind::Collection => "collection",
     }
 }
 
@@ -232,6 +236,8 @@ fn fallback_key(item: &MediaItem, kind: TitleKind) -> Option<String> {
             let artist = normalize_title(item.album_artist.as_deref().unwrap_or_default());
             (!title.is_empty()).then(|| format!("{artist}::{title}"))
         }
+        // Anyone can name a collection anything.
+        TitleKind::Collection => None,
     }
 }
 
@@ -661,10 +667,12 @@ pub fn exclude_resumable_next_up(
         .flat_map(item_origins)
         .map(|r| (r.server_id, r.item_id))
         .collect();
-    let resuming: Vec<_> = continue_watching
-        .iter()
-        .map(|item| (item, identity_keys(item, false)))
-        .collect();
+    let with_keys = |item: &MediaItem| (item.clone(), identity_keys(item, false));
+    let mut rows: Vec<_> = continue_watching.iter().map(with_keys).collect();
+    rows.extend(next_up.iter().map(with_keys));
+    // Two shows of one name: the name doesn't tell which of them is being watched.
+    let ambiguous = ambiguous_keys(&rows);
+    let resuming = &rows[..continue_watching.len()];
 
     next_up
         .into_iter()
@@ -680,9 +688,23 @@ pub fn exclude_resumable_next_up(
             }
             let keys = identity_keys(item, false);
             !resuming.iter().any(|(other, theirs)| {
-                keys.iter().any(|k| theirs.contains(k)) && compatible(item, other, false)
+                keys.iter()
+                    .any(|k| theirs.contains(k) && !ambiguous.contains(k))
+                    && compatible(item, other, false)
             })
         })
+        .collect()
+}
+
+/// The ids of every copy of `titles` on `server`.
+pub fn copies_on<'a>(
+    titles: impl IntoIterator<Item = &'a MediaItem>,
+    server: &str,
+) -> BTreeSet<String> {
+    let copies = titles.into_iter().flat_map(item_origins);
+    copies
+        .filter(|o| o.server_id == server)
+        .map(|o| o.item_id)
         .collect()
 }
 
@@ -1218,6 +1240,43 @@ mod tests {
     }
 
     #[test]
+    fn collections_are_one_only_by_their_provider_id() {
+        let set = |id: &str, name: &str, ids: serde_json::Value| {
+            let mut set = movie(id, id, name, 0, ids, 1080);
+            set.media_type = Some("BoxSet".into());
+            set
+        };
+        let cards = |a, b| merge_catalog(vec![vec![a], vec![b]]).len();
+        let tmdb = |id: &str| serde_json::json!({ "Tmdb": id });
+        let none = || serde_json::json!({});
+        assert_eq!(
+            cards(
+                set("a", "Alien", tmdb("8091")),
+                set("b", "Alien Saga", tmdb("8091"))
+            ),
+            1
+        );
+        assert_eq!(
+            cards(
+                set("a", "Alien", tmdb("8091")),
+                set("b", "Alien", tmdb("1"))
+            ),
+            2
+        );
+        assert_eq!(
+            cards(set("a", "Favorites", none()), set("b", "Favorites", none())),
+            2
+        );
+        assert_eq!(
+            cards(set("a", "Alien", tmdb("8091")), set("b", "Alien", none())),
+            2
+        );
+        // A film's number means something else.
+        let film = movie("b", "b", "Alien", 0, tmdb("8091"), 1080);
+        assert_eq!(cards(set("a", "Alien", tmdb("8091")), film), 2);
+    }
+
+    #[test]
     fn one_agreeing_provider_does_not_override_a_conflict() {
         let a = movie(
             "a",
@@ -1276,7 +1335,10 @@ mod tests {
             )
         };
         let start = |titles| choose_collection_title(titles).map(|m| m.id);
-        let (seen, album) = (title("seen", "Movie", true), title("album", "MusicAlbum", false));
+        let (seen, album) = (
+            title("seen", "Movie", true),
+            title("album", "MusicAlbum", false),
+        );
         let show = title("show", "Series", false);
         let some = vec![album.clone(), seen.clone(), show];
         assert_eq!(start(some).as_deref(), Some("show"));
@@ -1304,19 +1366,64 @@ mod tests {
     #[test]
     fn a_filmography_from_two_servers_is_one_list_newest_first() {
         let nas = vec![
-            movie("nas", "a1", "Old One", 1999, serde_json::json!({"Tmdb": "1"}), 1080),
-            movie("nas", "a2", "Shared", 2015, serde_json::json!({"Tmdb": "2"}), 720),
+            movie(
+                "nas",
+                "a1",
+                "Old One",
+                1999,
+                serde_json::json!({"Tmdb": "1"}),
+                1080,
+            ),
+            movie(
+                "nas",
+                "a2",
+                "Shared",
+                2015,
+                serde_json::json!({"Tmdb": "2"}),
+                720,
+            ),
         ];
         let cloud = vec![
-            movie("cloud", "b1", "Shared", 2015, serde_json::json!({"Tmdb": "2"}), 2160),
-            movie("cloud", "b2", "Newest", 2023, serde_json::json!({"Tmdb": "3"}), 1080),
-            movie("cloud", "b3", "Undated", 0, serde_json::json!({"Tmdb": "4"}), 1080),
-            movie("cloud", "b4", "Also 2015", 2015, serde_json::json!({"Tmdb": "5"}), 1080),
+            movie(
+                "cloud",
+                "b1",
+                "Shared",
+                2015,
+                serde_json::json!({"Tmdb": "2"}),
+                2160,
+            ),
+            movie(
+                "cloud",
+                "b2",
+                "Newest",
+                2023,
+                serde_json::json!({"Tmdb": "3"}),
+                1080,
+            ),
+            movie(
+                "cloud",
+                "b3",
+                "Undated",
+                0,
+                serde_json::json!({"Tmdb": "4"}),
+                1080,
+            ),
+            movie(
+                "cloud",
+                "b4",
+                "Also 2015",
+                2015,
+                serde_json::json!({"Tmdb": "5"}),
+                1080,
+            ),
         ];
         let mut all = merge_catalog(vec![nas, cloud]);
         sort_newest_first(&mut all);
         let titles: Vec<&str> = all.iter().map(|m| m.title.as_str()).collect();
-        assert_eq!(titles, ["Newest", "Also 2015", "Shared", "Old One", "Undated"]);
+        assert_eq!(
+            titles,
+            ["Newest", "Also 2015", "Shared", "Old One", "Undated"]
+        );
         let shared = all.iter().find(|m| m.title == "Shared").unwrap();
         assert_eq!(shared.server_count(), 2);
     }
@@ -1777,7 +1884,11 @@ mod tests {
         assert_eq!(merged[0].id, "m1");
         assert_eq!(merged[0].federated_sources.len(), 2);
         assert_eq!(merged[0].federated_sources[1].view_id, "m2");
-        assert_eq!(merged[0].image_url.as_deref(), Some("m2.jpg"), "the one there is");
+        assert_eq!(
+            merged[0].image_url.as_deref(),
+            Some("m2.jpg"),
+            "the one there is"
+        );
         assert_eq!(merged[1].image_url.as_deref(), Some("t1.jpg"));
         assert_eq!(merged[2].id, "cloud::a2");
         assert_eq!(merged[2].federated_sources[0].view_id, "a2");
@@ -1908,14 +2019,22 @@ mod tests {
     #[test]
     fn best_quality_only_breaks_a_tie_on_bitrate_only_when_every_copy_reports_one() {
         let ids = serde_json::json!({"Tmdb": "603"});
-        let low = with_bitrate(movie("nas", "a", "The Matrix", 1999, ids.clone(), 2160), 20_000_000);
-        let high =
-            with_bitrate(movie("cloud", "b", "The Matrix", 1999, ids.clone(), 2160), 60_000_000);
+        let low = with_bitrate(
+            movie("nas", "a", "The Matrix", 1999, ids.clone(), 2160),
+            20_000_000,
+        );
+        let high = with_bitrate(
+            movie("cloud", "b", "The Matrix", 1999, ids.clone(), 2160),
+            60_000_000,
+        );
         let best = merge_group_with(vec![low.clone(), high.clone()], MergeBase::First, true);
         assert_eq!(version_servers(&best), ["cloud"]);
 
         // Same file on two servers: both stay, so either server can play it.
-        let twin = with_bitrate(movie("box", "c", "The Matrix", 1999, ids.clone(), 2160), 60_000_000);
+        let twin = with_bitrate(
+            movie("box", "c", "The Matrix", 1999, ids.clone(), 2160),
+            60_000_000,
+        );
         let both = merge_group_with(vec![high.clone(), twin], MergeBase::First, true);
         assert_eq!(version_servers(&both), ["cloud", "box"]);
 
@@ -1953,7 +2072,12 @@ mod tests {
         let every = merge_group_with(vec![m.clone()], MergeBase::First, false);
         assert_eq!(every.media_sources.as_ref().map(Vec::len), Some(2));
         let best = merge_group_with(vec![m], MergeBase::First, true);
-        let ids: Vec<&str> = best.media_sources.iter().flatten().map(|s| s.id.as_str()).collect();
+        let ids: Vec<&str> = best
+            .media_sources
+            .iter()
+            .flatten()
+            .map(|s| s.id.as_str())
+            .collect();
         assert_eq!(ids, ["x-uhd"]);
     }
 
@@ -1965,7 +2089,12 @@ mod tests {
         let mut cut = movie("cloud", "b", "The Matrix", 1999, ids, 1080);
         cut.total_duration_seconds = Some(7200);
         let card = merge_group_with(vec![long, cut], MergeBase::First, false);
-        let lengths: Vec<_> = card.media_sources.iter().flatten().map(|s| s.runtime_secs(&card)).collect();
+        let lengths: Vec<_> = card
+            .media_sources
+            .iter()
+            .flatten()
+            .map(|s| s.runtime_secs(&card))
+            .collect();
         assert_eq!(lengths, [9000.0, 7200.0]);
     }
 

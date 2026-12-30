@@ -7,7 +7,9 @@ import androidx.lifecycle.viewModelScope
 import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.CoreEvent
 import io.github.denindavis01.crustyfin.core.Details
+import io.github.denindavis01.crustyfin.core.HomeSettings
 import io.github.denindavis01.crustyfin.core.ItemKey
+import io.github.denindavis01.crustyfin.core.LibraryChoice
 import io.github.denindavis01.crustyfin.core.LibraryPart
 import io.github.denindavis01.crustyfin.core.LibraryQuery
 import io.github.denindavis01.crustyfin.core.NoHandle
@@ -303,6 +305,90 @@ class ModelTest {
         core.change(CoreEvent.ItemChanged("server", "m2"))
         runCurrent()
         assertEquals(listOf("m2"), model.page?.titles?.filter { it.played }?.map { it.id })
+    }
+
+    // Home's settings
+
+    /** Saves as the core does: libraries that are left out stay as they are. */
+    private open class HomeCore : FakeCore() {
+        var saved = HomeSettings(emptyList(), 100u, 100u, libraries = listOf(LibraryChoice("films", "Films", true), LibraryChoice("kids", "Kids", false)))
+        val changes = mutableListOf<HomeSettings>()
+
+        override suspend fun homeSettings() = saved
+
+        override suspend fun setHomeSettings(settings: HomeSettings) {
+            changes += settings
+            saved = settings.copy(libraries = saved.libraries.map { old -> settings.libraries.find { it.id == old.id } ?: old })
+            events.onEvent(CoreEvent.LibraryChanged)
+        }
+    }
+
+    @Test fun `only the library that was switched is saved`() = check {
+        val core = HomeCore()
+        val model = AppModel(app(core)).used()
+        runCurrent()
+        model.changeHome { copy(cardPercent = 80u) }
+        model.changeHome { copy(libraries = libraries.map { if (it.id == "films") it.copy(shown = false) else it }) }
+        runCurrent()
+        assertEquals(listOf(80u, 80u), core.changes.map { it.cardPercent })
+        assertEquals(listOf(emptyList(), listOf(LibraryChoice("films", "Films", false))), core.changes.map { it.libraries })
+    }
+
+    @Test fun `libraries that are combined or arrive show up in the settings`() = check {
+        val core = HomeCore()
+        val model = AppModel(app(core)).used()
+        runCurrent()
+        for (event in listOf(CoreEvent.LibraryChanged, CoreEvent.AccountChanged)) {
+            core.saved = core.saved.copy(libraries = listOf(LibraryChoice("films", "$event", true)))
+            core.events.onEvent(event)
+            runCurrent()
+            assertEquals(core.saved, model.home.value)
+        }
+    }
+
+    @Test fun `loading again does not undo a change that is being saved`() = check {
+        val gate = CompletableDeferred<Unit>()
+        val core = object : HomeCore() {
+            var slowly = false
+
+            override suspend fun homeSettings() = saved.also { if (slowly) delay(100) }
+
+            override suspend fun setHomeSettings(settings: HomeSettings) {
+                gate.await()
+                super.setHomeSettings(settings)
+            }
+        }
+        val model = AppModel(app(core)).used()
+        runCurrent()
+        // One change while the settings are being read, one before that.
+        core.slowly = true
+        core.events.onEvent(CoreEvent.LibraryChanged)
+        runCurrent()
+        model.changeHome { copy(cardPercent = 80u) }
+        advanceTimeBy(1_000)
+        assertEquals(80u, model.home.value?.cardPercent)
+        core.events.onEvent(CoreEvent.LibraryChanged)
+        model.changeHome { copy(spotlightPercent = 70u) }
+        advanceTimeBy(1_000)
+        assertEquals(80u to 70u, model.home.value?.run { cardPercent to spotlightPercent })
+        core.saved = core.saved.copy(libraries = listOf(LibraryChoice("films", "Movies", true)))
+        gate.complete(Unit)
+        advanceTimeBy(1_000)
+        assertEquals(core.saved, model.home.value)
+        assertEquals(80u to 70u, core.saved.run { cardPercent to spotlightPercent })
+        assertEquals("Movies", core.saved.libraries.single().name)
+    }
+
+    @Test fun `a change that can't be saved is taken back`() = check {
+        val core = object : HomeCore() {
+            override suspend fun setHomeSettings(settings: HomeSettings) = throw failure("The disk is full")
+        }
+        val model = AppModel(app(core)).used()
+        runCurrent()
+        model.changeHome { copy(cardPercent = 80u) }
+        runCurrent()
+        assertEquals("The disk is full", core.events.message()?.text)
+        assertEquals(100u, model.home.value?.cardPercent)
     }
 
     // Language

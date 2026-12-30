@@ -3,7 +3,7 @@
 use crate::i18n::{tr, trf};
 use crate::backend::models::SourceKey;
 
-use gpui::{AppContext, Context, Entity, Pixels, Point, Subscription, WeakEntity};
+use gpui::{App, AppContext, Context, Entity, Pixels, Point, Subscription, WeakEntity};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -377,6 +377,8 @@ pub struct CrustyFinState {
     /// Counts changes to `pip_placement`, so only the last of a burst (a drag) is saved.
     pip_placement_gen: u64,
     pub main_window_handle: Option<gpui::AnyWindowHandle>,
+    /// Whether the main window filled the screen before the player opened, while one is open.
+    full_screen_before_player: Option<bool>,
     pub remote: remote::RemoteControl,
     pub season_scroll_epoch: u64,
     pub toast: Option<ToastMessage>,
@@ -387,12 +389,22 @@ pub struct CrustyFinState {
     /// The last title taken off Continue Watching or Next Up, until its Undo is used or replaced.
     row_removal: Option<home_rows::RowRemoval>,
     next_removal_id: u64,
+    /// Counts the changes to Continue Watching made by hand.
+    row_edits: u64,
     startup: startup::Startup,
 }
 
 /// The app setting holding the interface language's code.
 const UI_LANGUAGE_KEY: &str = "ui_language";
 const SUBTITLE_FONT_KEY: &str = "subtitle_font";
+
+fn set_full_screen(window: gpui::AnyWindowHandle, full: bool, cx: &mut App) {
+    let _ = window.update(cx, |_, window, _| {
+        if window.is_fullscreen() != full {
+            window.toggle_fullscreen();
+        }
+    });
+}
 
 impl CrustyFinState {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -588,6 +600,7 @@ impl CrustyFinState {
             pip_placement,
             pip_placement_gen: 0,
             main_window_handle: None,
+            full_screen_before_player: None,
             remote,
             season_scroll_epoch: 0,
             toast: None,
@@ -596,6 +609,7 @@ impl CrustyFinState {
             next_up_hidden: Vec::new(),
             row_removal: None,
             next_removal_id: 1,
+            row_edits: 0,
             startup: Default::default(),
         };
 
@@ -1517,6 +1531,16 @@ impl CrustyFinState {
                 && self.active_shows_items().is_empty())
     }
 
+    pub fn active_youtube_items(&self) -> &[MediaItem] {
+        if let Some(items) = self.library_items.get(&self.active_view_id) {
+            return items;
+        }
+        if self.library_loading.contains(&self.active_view_id) {
+            return &[];
+        }
+        &self.youtube_catalog
+    }
+
     pub fn active_custom_items(&self) -> &[MediaItem] {
         self.library_items
             .get(&self.active_view_id)
@@ -1622,11 +1646,9 @@ impl CrustyFinState {
 
         let jf = self.jellyfin.clone();
         let pool = self.pool_view();
-        let ct = view.collection_type.clone();
-        let yt_fallback = if ct.is_none() && view.name.to_lowercase().contains("youtube") {
-            Some("youtube".to_string())
-        } else {
-            ct
+        let kind = match classify_library(&view) {
+            ViewCategory::YouTube => Some("youtube".to_string()),
+            _ => view.collection_type.clone(),
         };
         let sources = view.targets();
 
@@ -1634,7 +1656,7 @@ impl CrustyFinState {
             let lists = crate::tokio_rt::run_tokio(async move {
                 pool.fan_out(sources, move |_, sess, view_id| {
                     let jf = jf.clone();
-                    let kind = yt_fallback.clone();
+                    let kind = kind.clone();
                     async move {
                         jf.fetch_library_media(
                             &sess.server_url,
@@ -1762,11 +1784,12 @@ impl CrustyFinState {
             return;
         }
         match cat {
-            ViewCategory::Movies | ViewCategory::TvShows => {
-                let catalog_empty = if cat == ViewCategory::Movies {
-                    self.movies_catalog.is_empty()
-                } else {
-                    self.shows_catalog.is_empty()
+            ViewCategory::Movies | ViewCategory::TvShows | ViewCategory::YouTube => {
+                let catalog_empty = match cat {
+                    ViewCategory::Movies => self.movies_catalog.is_empty(),
+                    ViewCategory::TvShows => self.shows_catalog.is_empty(),
+                    // An only YouTube library comes with Home.
+                    _ => false,
                 };
                 let multi_libraries = self
                     .library_views
@@ -2523,11 +2546,13 @@ impl CrustyFinState {
         self.load_details_no_history(item, season_id, cx);
     }
 
-    /// Rows such as Continue Watching can contain a subset of a title's versions.
+    /// Rows such as Continue Watching can contain a subset of a title's versions. Collections are
+    /// only in the library tabs.
     fn full_card(&self, item: &MediaItem) -> Option<&MediaItem> {
         self.movies_catalog
             .iter()
             .chain(&self.shows_catalog)
+            .chain(self.library_items.values().flatten())
             .find(|m| {
                 m.merged_origins.len() > item.merged_origins.len()
                     && m.has_origin(item.origin_server_id.as_deref(), &item.id)
@@ -2615,9 +2640,9 @@ impl CrustyFinState {
             let fetched = crate::tokio_rt::run_tokio(async move {
                 let page = pool.fetch_details_bundle(&jf, &item, season_id).await?;
                 let titles = if page.0.is_collection() {
-                    pool.fetch_collection_titles(&jf, &page.0).await?
+                    pool.fetch_collection_titles(&jf, &page.0).await
                 } else {
-                    Vec::new()
+                    Ok(Vec::new())
                 };
                 anyhow::Ok((page, titles))
             })
@@ -2658,7 +2683,8 @@ impl CrustyFinState {
                     state.selected_season_id = first_sid;
                     state.details_episode_chunk = Self::default_episode_chunk(&episodes);
                     state.details_episodes = episodes;
-                    state.details_titles = titles;
+                    state.details_fetch_failed = titles.is_err();
+                    state.details_titles = titles.unwrap_or_default();
                 }
                 cx.notify();
             });
@@ -2666,7 +2692,7 @@ impl CrustyFinState {
         .detach();
     }
 
-    /// The open details page (or person's page) could not be fetched.
+    /// The open details page (or person's page), or what is in a collection, could not be fetched.
     pub fn details_fetch_failed(&self) -> bool {
         self.details_fetch_failed
     }
@@ -2897,8 +2923,13 @@ impl CrustyFinState {
         let epoch = self.details_epoch;
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let fetched = crate::tokio_rt::run_tokio(async move {
-                pool.fetch_details_bundle(&jf, &current, kept_season_id)
-                    .await
+                let page = pool.fetch_details_bundle(&jf, &current, kept_season_id).await?;
+                let titles = if page.0.is_collection() {
+                    pool.fetch_collection_titles(&jf, &page.0).await.ok()
+                } else {
+                    None
+                };
+                anyhow::Ok((page, titles))
             })
             .await;
 
@@ -2906,7 +2937,7 @@ impl CrustyFinState {
                 if state.content_generation != generation || state.details_epoch != epoch {
                     return;
                 }
-                if let Ok((details, seasons, sid, episodes)) = fetched
+                if let Ok(((details, seasons, sid, episodes), titles)) = fetched
                     && state
                         .selected_media_for_details
                         .as_ref()
@@ -2917,6 +2948,10 @@ impl CrustyFinState {
                         state.details_seasons = seasons;
                         state.selected_season_id = sid;
                         state.details_episodes = episodes;
+                    }
+                    if let Some(titles) = titles {
+                        state.details_titles = titles;
+                        state.details_fetch_failed = false;
                     }
                     cx.notify();
                 }
@@ -2997,8 +3032,20 @@ impl CrustyFinState {
         }
         let generation = self.content_generation;
         let jf = self.jellyfin.clone();
+        let card = card.clone();
+        let open = self.selected_media_for_details.as_ref();
+        let listed = match open.is_some_and(|m| m.has_origin(Some(server), id)) {
+            true => self.details_titles.clone(),
+            false => Vec::new(),
+        };
         cx.spawn(async move |this:WeakEntity<Self>,cx| {
-            let results = crate::tokio_rt::run_tokio(crate::library::send_changes(jf, targets, change, None)).await;
+            let (results, along) = crate::tokio_rt::run_tokio(async move {
+                tokio::join!(
+                    crate::library::send_changes(jf.clone(), targets, change, None),
+                    pool.marked_along(&jf, &card, change, listed),
+                )
+            })
+            .await;
             let _=this.update(cx,|state,cx| {
                 if state.content_generation!=generation {return;}
                 let total=results.len();
@@ -3006,6 +3053,10 @@ impl CrustyFinState {
                 for (server,id,ok) in results {
                     if ok {
                         state.apply_user_change(&server,&id,change);
+                        // Jellyfin marks a collection with everything in it.
+                        for id in crate::backend::federation::copies_on(&along, &server) {
+                            state.apply_user_change(&server, &id, change);
+                        }
                         saved+=1;
                     }
                 }
@@ -3079,16 +3130,6 @@ impl CrustyFinState {
                 self.continue_watching.retain(|m| {
                     !m.has_origin(Some(server), id) || m.playback_position_seconds.unwrap_or(0) > 0
                 });
-            }
-            // Jellyfin marks a collection with everything in it.
-            let page = self.selected_media_for_details.as_ref();
-            if page.is_some_and(|m| m.is_collection() && m.has_origin(Some(server), id)) {
-                for title in &mut self.details_titles {
-                    if title.origin_server_id.as_deref() == Some(server) {
-                        let id = title.id.clone();
-                        change.apply_to(title, server, &id);
-                    }
-                }
             }
             for s in &mut self.details_seasons {
                 if s.id == id && s.origin_server_id.as_deref() == Some(server) {
@@ -3338,6 +3379,8 @@ impl CrustyFinState {
         stopped_inbuilt: Option<(InbuiltPlaybackSession, PlayerSnapshot)>,
     ) {
         self.active_inbuilt_player = None;
+        // The window is about to go.
+        self.full_screen_before_player = None;
         if let Some((sess, snap)) = stopped_inbuilt {
             let pos_secs = effective_playback_stop_secs(
                 snap.position_secs,
@@ -3429,26 +3472,53 @@ impl CrustyFinState {
         self.text_input_menu = None;
         self.details_more_menu_open = false;
         if let Some(main_win) = self.main_window_handle {
+            let state = cx.entity();
             cx.defer(move |app| {
-                let _ = main_win.update(app, |_, win, _| {
+                let full = main_win.update(app, |_, win, _| {
                     win.activate_window();
+                    win.is_fullscreen()
+                });
+                state.update(app, |state, _| {
+                    // Not for the next video in an open player.
+                    if state.active_inbuilt_player.is_some()
+                        && state.full_screen_before_player.is_none()
+                    {
+                        state.full_screen_before_player = full.ok();
+                    }
                 });
             });
         }
         cx.notify();
     }
 
-    /// Fill the screen with the main window. The player leaves full screen when it closes.
+    /// Fill the screen with the main window for the player that just opened.
     fn enter_full_screen(&self, cx: &mut Context<Self>) {
-        if let Some(main_win) = self.main_window_handle {
-            cx.defer(move |app| {
-                let _ = main_win.update(app, |_, win, _| {
-                    if !win.is_fullscreen() {
-                        win.toggle_fullscreen();
-                    }
-                });
+        let state = cx.entity();
+        cx.defer(move |app| {
+            let now = state.read(app);
+            if now.active_inbuilt_player.is_some()
+                && let Some(main_win) = now.main_window_handle
+            {
+                set_full_screen(main_win, true, app);
+            }
+        });
+    }
+
+    /// Once the current update is over, make the main window fill the screen or not, as it did
+    /// before the player opened. Nothing changes if another video plays there by then.
+    pub fn give_window_back(state: &Entity<Self>, cx: &mut App) {
+        let state = state.clone();
+        cx.defer(move |app| {
+            let (before, main_win) = state.update(app, |state, _| {
+                if state.active_inbuilt_player.is_some() {
+                    return (None, None);
+                }
+                (state.full_screen_before_player.take(), state.main_window_handle)
             });
-        }
+            if let (Some(before), Some(main_win)) = (before, main_win) {
+                set_full_screen(main_win, before, app);
+            }
+        });
     }
 
     /// Everything mpv needs to play `item`, plus the version picked, whether the server is on the
