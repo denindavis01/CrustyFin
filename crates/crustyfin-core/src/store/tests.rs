@@ -324,7 +324,12 @@ impl Fake {
                     left.insert(id.clone(), ticks / 10_000_000);
                 }
                 let secs = left.get(&id).copied().unwrap_or(0);
-                json!({ "PlaybackPositionTicks": secs * 10_000_000, "Played": false })
+                // Jellyfin dates a title as soon as it is begun.
+                let begun = self.sent("/Sessions/Playing");
+                let is_begun = begun.iter().any(|b| b["ItemId"] == id.as_str());
+                let date = is_begun.then(|| chrono::Utc::now().to_rfc3339());
+                json!({ "PlaybackPositionTicks": secs * 10_000_000, "Played": false,
+                    "LastPlayedDate": date })
             }
             _ if route.starts_with("/Sessions/") || route == "/Videos/ActiveEncodings" => {
                 if route == "/Sessions/Playing/Stopped" {
