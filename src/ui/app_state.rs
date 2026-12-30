@@ -1517,6 +1517,16 @@ impl CrustyFinState {
                 && self.active_shows_items().is_empty())
     }
 
+    pub fn active_youtube_items(&self) -> &[MediaItem] {
+        if let Some(items) = self.library_items.get(&self.active_view_id) {
+            return items;
+        }
+        if self.library_loading.contains(&self.active_view_id) {
+            return &[];
+        }
+        &self.youtube_catalog
+    }
+
     pub fn active_custom_items(&self) -> &[MediaItem] {
         self.library_items
             .get(&self.active_view_id)
@@ -1622,11 +1632,9 @@ impl CrustyFinState {
 
         let jf = self.jellyfin.clone();
         let pool = self.pool_view();
-        let ct = view.collection_type.clone();
-        let yt_fallback = if ct.is_none() && view.name.to_lowercase().contains("youtube") {
-            Some("youtube".to_string())
-        } else {
-            ct
+        let kind = match classify_library(&view) {
+            ViewCategory::YouTube => Some("youtube".to_string()),
+            _ => view.collection_type.clone(),
         };
         let sources = view.targets();
 
@@ -1634,7 +1642,7 @@ impl CrustyFinState {
             let lists = crate::tokio_rt::run_tokio(async move {
                 pool.fan_out(sources, move |_, sess, view_id| {
                     let jf = jf.clone();
-                    let kind = yt_fallback.clone();
+                    let kind = kind.clone();
                     async move {
                         jf.fetch_library_media(
                             &sess.server_url,
@@ -1762,11 +1770,12 @@ impl CrustyFinState {
             return;
         }
         match cat {
-            ViewCategory::Movies | ViewCategory::TvShows => {
-                let catalog_empty = if cat == ViewCategory::Movies {
-                    self.movies_catalog.is_empty()
-                } else {
-                    self.shows_catalog.is_empty()
+            ViewCategory::Movies | ViewCategory::TvShows | ViewCategory::YouTube => {
+                let catalog_empty = match cat {
+                    ViewCategory::Movies => self.movies_catalog.is_empty(),
+                    ViewCategory::TvShows => self.shows_catalog.is_empty(),
+                    // An only YouTube library comes with Home.
+                    _ => false,
                 };
                 let multi_libraries = self
                     .library_views

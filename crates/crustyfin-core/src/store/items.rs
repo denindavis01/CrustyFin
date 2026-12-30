@@ -97,7 +97,10 @@ impl LibraryStore {
                 }
                 (view.clone(), st.epoch(), online(&st))
             };
-            let kind = view.collection_type.clone();
+            let kind = match classify_library(&view) {
+                ViewCategory::YouTube => Some("youtube".to_owned()),
+                _ => view.collection_type.clone(),
+            };
             let (pool, _) = self.pool();
             let jf = self.0.jf.clone();
             let lists = pool
@@ -141,7 +144,7 @@ impl LibraryStore {
             (Some(own), _) => own,
             (None, ViewCategory::Movies) => &st.lib.movies,
             (None, ViewCategory::TvShows) => &st.lib.shows,
-            (None, ViewCategory::YouTube) => &st.lib.youtube,
+            (None, ViewCategory::YouTube) if !st.needs_own_request(view) => &st.lib.youtube,
             (None, _) => &[],
         };
         let loading = match own {
@@ -575,14 +578,15 @@ impl State {
 
     fn needs_own_request(&self, view: &LibraryView) -> bool {
         let category = classify_library(view);
+        let alike = |v: &&LibraryView| classify_library(v) == category;
+        let several = self.lib.views.iter().filter(alike).count() > 1;
         let catalog = match category {
             ViewCategory::Movies => &self.lib.movies,
             ViewCategory::TvShows => &self.lib.shows,
-            ViewCategory::YouTube => return false,
+            // Home brings the first one's videos.
+            ViewCategory::YouTube => return several,
             _ => return true,
         };
-        let alike = |v: &&LibraryView| classify_library(v) == category;
-        let several = self.lib.views.iter().filter(alike).count() > 1;
         several || (catalog.is_empty() && !self.members.iter().any(|m| m.catalogs_pending))
     }
 
