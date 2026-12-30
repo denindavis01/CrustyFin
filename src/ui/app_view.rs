@@ -1748,6 +1748,10 @@ impl Render for CrustyFinApp {
             // Bottom-right Toast Banner
             .when_some(toast, |root, t| {
                 let action_t = transitions::is_hover_animated("toast-action");
+                // A letter is 0.6 em wide in this font. Only a message too long for the window is
+                // broken into lines.
+                let letters = t.message.chars().count() as f32 + if t.action.is_some() { 16. } else { 0. };
+                let is_long = letters * crate::ui::theme::ft(12.) * 0.6 + 110. > f32::from(window.viewport_size().width);
                 let st_action = entity.clone();
                 root.child(
                     div()
@@ -1756,6 +1760,7 @@ impl Render for CrustyFinApp {
                         .absolute()
                         .bottom(px(if has_music_bar { bar_h + 18.0 } else { 24.0 }))
                         .right(px(24.))
+                        .when(is_long, |el| el.left(px(24.)))
                         .px(px(16.))
                         .py(px(11.))
                         .rounded(radii::control())
@@ -1790,7 +1795,7 @@ impl Render for CrustyFinApp {
                                 colors::emerald_light()
                             },
                         ))
-                        .child(t.message)
+                        .child(div().when(is_long, |el| el.flex_1().min_w_0()).child(t.message))
                         .when_some(t.action, |el, action| {
                             el.child(
                                 div()

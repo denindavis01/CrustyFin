@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crustyfin_core::downloads::{Account, Download, Downloads, Reason, State, Wanted, not_allowed};
@@ -43,6 +44,8 @@ pub struct DownloadList {
     pub free: Option<u64>,
     /// The folder someone chose.
     pub folder: Option<PathBuf>,
+    /// The same, for work in the background: it can change before that needs it.
+    folder_now: Arc<Mutex<Option<PathBuf>>>,
     /// That folder isn't there, so nothing new can be downloaded.
     pub folder_missing: bool,
     /// The one whose delete button was clicked once.
@@ -50,6 +53,11 @@ pub struct DownloadList {
 }
 
 impl DownloadList {
+    fn set_folder(&mut self, folder: Option<PathBuf>) {
+        *self.folder_now.lock().unwrap_or_else(|e| e.into_inner()) = folder.clone();
+        self.folder = folder;
+    }
+
     fn set_rows(&mut self, rows: Vec<DownloadRow>) {
         self.by_item.clear();
         for (at, row) in rows.iter().enumerate() {
@@ -170,7 +178,7 @@ impl CrustyFinState {
             return;
         };
         let folder = self.cache.get_setting(FOLDER_KEY).ok().flatten();
-        self.download_list.folder = folder.filter(|f| !f.is_empty()).map(PathBuf::from);
+        self.download_list.set_folder(folder.filter(|f| !f.is_empty()).map(PathBuf::from));
         let mut changes = downloads.changes();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             loop {
@@ -342,7 +350,7 @@ impl CrustyFinState {
             self.show_toast(text, is_error, cx);
             return;
         }
-        let (jf, folder) = (self.jellyfin.clone(), self.download_list.folder.clone());
+        let (jf, folder) = (self.jellyfin.clone(), self.download_list.folder_now.clone());
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let done = crate::tokio_rt::run_tokio(async move {
                 let (mut wanted, mut failed) = (Vec::new(), None);
@@ -356,7 +364,7 @@ impl CrustyFinState {
                 let sizes = wanted.iter().filter_map(|w| w.source.size);
                 let size: i64 = sizes.filter(|n| *n > 0).sum();
                 let added = tokio::task::spawn_blocking(move || {
-                    use_chosen_folder(&downloads, folder)?;
+                    use_chosen_folder(&downloads, &folder)?;
                     downloads.add(wanted).map_err(|err| {
                         log::warn!("Titles can't be put on the list: {err:#}");
                         tr("The download couldn't be saved. Is this drive full?").to_owned()
@@ -455,9 +463,9 @@ impl CrustyFinState {
         let Some(downloads) = self.downloads.clone() else {
             return;
         };
-        let (id, folder) = (id.to_owned(), self.download_list.folder.clone());
+        let (id, folder) = (id.to_owned(), self.download_list.folder_now.clone());
         let updated = cx.background_executor().spawn(async move {
-            use_chosen_folder(&downloads, folder)?;
+            use_chosen_folder(&downloads, &folder)?;
             downloads.update(&id).map_err(|err| {
                 log::warn!("The newer file can't be put on the list: {err:#}");
                 tr("The download couldn't be saved. Is this drive full?").to_owned()
@@ -557,7 +565,7 @@ impl CrustyFinState {
         if self.cache.set_setting(FOLDER_KEY, text.as_deref().unwrap_or_default()).is_err() {
             self.show_toast(tr("The folder counts until you close CrustyFin, but couldn't be saved"), true, cx);
         }
-        self.download_list.folder = folder;
+        self.download_list.set_folder(folder);
         self.download_list.folder_missing = false;
         cx.notify();
     }
@@ -637,7 +645,7 @@ impl CrustyFinState {
             };
             for profile in profiles {
                 let session = JellyfinSession { server_url: url.clone(), ..profile };
-                progress.catch_up(&jf, &id, &session).await;
+                progress.catch_up_whole(&jf, &id, &session).await;
             }
         })
     }
@@ -718,11 +726,17 @@ impl CrustyFinState {
 }
 
 /// Never on another drive than the one that was chosen.
-fn use_chosen_folder(downloads: &Downloads, folder: Option<PathBuf>) -> Result<(), String> {
-    match folder {
-        Some(folder) => downloads.set_root(folder.clone()).map_err(|_| missing_folder(&folder)),
-        None => Ok(()),
-    }
+fn use_chosen_folder(
+    downloads: &Downloads,
+    chosen: &Mutex<Option<PathBuf>>,
+) -> Result<(), String> {
+    let chosen = chosen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let folder = chosen.unwrap_or_else(|| {
+        let own = default_root();
+        let _ = std::fs::create_dir_all(&own);
+        own
+    });
+    downloads.set_root(folder.clone()).map_err(|_| missing_folder(&folder))
 }
 
 fn missing_folder(folder: &Path) -> String {

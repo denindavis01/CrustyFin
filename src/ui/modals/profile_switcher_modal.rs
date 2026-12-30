@@ -115,6 +115,11 @@ pub(super) enum Btn {
 }
 
 pub(super) fn button(id: impl Into<ElementId>, kind: Btn) -> Stateful<Div> {
+    button_when(true, id, kind)
+}
+
+/// A button that looks as if nothing happens when it is clicked, unless `enabled`.
+pub(super) fn button_when(enabled: bool, id: impl Into<ElementId>, kind: Btn) -> Stateful<Div> {
     let (bg, hover, border, fg) = match kind {
         Btn::Primary => (colors::accent(), colors::accent_hover(), colors::accent(), colors::on_accent()),
         Btn::Plain => (
@@ -134,14 +139,14 @@ pub(super) fn button(id: impl Into<ElementId>, kind: Btn) -> Stateful<Div> {
     div()
         .id(id.into())
         .flex_shrink_0()
-        .cursor(CursorStyle::PointingHand)
         .h(px(34.))
         .px(px(14.))
         .rounded(radii::pill())
         .bg(bg)
         .border_1()
         .border_color(border)
-        .hover(move |s| s.bg(hover))
+        .when(enabled, |b| b.cursor(CursorStyle::PointingHand).hover(move |s| s.bg(hover)))
+        .when(!enabled, |b| b.opacity(0.5))
         .flex()
         .items_center()
         .gap(px(6.))

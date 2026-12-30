@@ -32,10 +32,9 @@ use crustyfin_core::models::{
 use crustyfin_core::normalizer::{build_user_avatar_url, set_client_device_id, strip_url_api_key};
 use crustyfin_core::secrets::SecretStore;
 use crustyfin_core::store::{self, LibraryStore, StoreEvent};
-use crustyfin_core::tokio_rt::runtime;
+use crustyfin_core::tokio_rt::{AbortOnDrop, runtime};
 use crustyfin_core::{ClientIdentity, CorePlatform};
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
 use url::Url;
 
 pub use downloads::*;
@@ -180,15 +179,6 @@ pub struct CrustyCore {
     releases: Arc<Releases>,
     /// `None` when they can't be kept, as when the database didn't open.
     downloads: Option<Downloads>,
-}
-
-/// Stops the work when Kotlin stops waiting for it, as when its screen is closed.
-struct AbortOnDrop<T>(JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 fn crashed(err: tokio::task::JoinError) -> CoreError {

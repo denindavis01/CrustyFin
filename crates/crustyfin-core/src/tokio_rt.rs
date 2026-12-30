@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::sync::OnceLock;
 use tokio::runtime::{Builder, Runtime};
+use tokio::task::JoinHandle;
 
 static TOKIO_RT: OnceLock<Runtime> = OnceLock::new();
 
@@ -12,6 +13,15 @@ pub fn runtime() -> &'static Runtime {
             .build()
             .expect("Failed to initialize Tokio runtime")
     })
+}
+
+/// Stops the work when whoever waits for it is gone, as when its screen is closed.
+pub struct AbortOnDrop<T>(pub JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Run `future` on the shared Tokio runtime and await its output from any executor.

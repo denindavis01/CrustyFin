@@ -295,7 +295,11 @@ impl LibraryStore {
                     server_url: url.clone(),
                     ..profile
                 };
-                self.catch_up(&server_id, &session).await;
+                let progress = &self.0.progress;
+                progress
+                    .catch_up_whole(&self.0.jf, &server_id, &session)
+                    .await;
+                self.tell_of_gone();
             }
             Some(())
         };

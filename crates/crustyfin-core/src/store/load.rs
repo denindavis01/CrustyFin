@@ -150,13 +150,18 @@ impl LibraryStore {
     pub(super) async fn catch_up(&self, server_id: &str, session: &JellyfinSession) -> bool {
         let Inner { progress, jf, .. } = &*self.0;
         let told = progress.catch_up(jf, server_id, session).await;
-        if progress.take_gone() {
+        self.tell_of_gone();
+        told
+    }
+
+    /// Say when something was dropped because its server doesn't have it any more.
+    pub(super) fn tell_of_gone(&self) {
+        if self.0.progress.take_gone() {
             let text = tr(
                 "Something you watched isn't on its server any more, so your place in it was dropped",
             );
             self.update(|_, events| events.push(StoreEvent::info(text)));
         }
-        told
     }
 
     async fn load_member(&self, target: MemberTarget, at: Epoch) {

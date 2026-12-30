@@ -10,6 +10,7 @@ mod tests;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
@@ -496,6 +497,32 @@ impl Progress {
             }
             self.drop_run(run);
             self.look(jf, SignIn::of(session), &key).await;
+        }
+    }
+
+    /// Like [`Self::catch_up`], for someone who leaves and has to know what is still missing. When
+    /// the server is being told already, it waits for that instead of returning at once.
+    pub async fn catch_up_whole(
+        &self,
+        jf: &JellyfinService,
+        server_id: &str,
+        session: &JellyfinSession,
+    ) {
+        self.until_told(server_id, &session.user_id).await;
+        self.catch_up(jf, server_id, session).await;
+        // Someone else may have begun just before.
+        self.until_told(server_id, &session.user_id).await;
+    }
+
+    async fn until_told(&self, server_id: &str, user_id: &str) {
+        let is_telling = || {
+            let notes = locked(&self.0.notes);
+            notes
+                .iter()
+                .any(|n| n.is_of(server_id, user_id) && n.stage == Stage::Telling)
+        };
+        while is_telling() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 

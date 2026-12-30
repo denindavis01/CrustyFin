@@ -3,10 +3,11 @@
 
 use std::time::Duration;
 
-use gpui::{Context, Entity, IntoElement, Render, Window, div, prelude::*, px};
+use gpui::{Context, Entity, IntoElement, Render, Task, Window, div, prelude::*, px};
 
-use super::profile_switcher_modal::{Btn, button};
+use super::profile_switcher_modal::{Btn, button_when};
 use crate::i18n::{tr, trf};
+use crate::tokio_rt::{AbortOnDrop, runtime};
 use crate::ui::app_state::download_list::{LeftBehind, delete};
 use crate::ui::app_state::{ActiveModal, CrustyFinState, Leaving};
 use crate::ui::icons::{IconName, icon, spinner};
@@ -21,6 +22,8 @@ pub struct LeaveModal {
     left: LeftBehind,
     /// The server is being told what was watched.
     sending: bool,
+    /// Stops when the dialog closes.
+    _send: Option<Task<()>>,
     deleting: bool,
     error: Option<String>,
 }
@@ -33,6 +36,7 @@ impl LeaveModal {
             leaving,
             left,
             sending: false,
+            _send: None,
             deleting: false,
             error: None,
         };
@@ -49,9 +53,10 @@ impl LeaveModal {
             return;
         };
         self.sending = true;
-        cx.spawn(async move |this, cx| {
+        self._send = Some(cx.spawn(async move |this, cx| {
             let sent = async move { tokio::time::timeout(PATIENCE, send).await.is_ok() };
-            crate::tokio_rt::run_tokio(sent).await;
+            let mut sent = AbortOnDrop(runtime().spawn(sent));
+            let _ = (&mut sent.0).await;
             let _ = this.update(cx, |this, cx| {
                 this.sending = false;
                 this.left = this.app_state.read(cx).left_behind(&this.leaving);
@@ -61,8 +66,7 @@ impl LeaveModal {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn leave(&mut self, keep: bool, cx: &mut Context<Self>) {
@@ -240,14 +244,14 @@ impl Render for LeaveModal {
                         .flex_wrap()
                         .justify_end()
                         .gap(px(10.))
-                        .child(button("leave-cancel", Btn::Plain).when(busy, |b| b.opacity(0.5)).child(tr("Cancel")).on_click(
+                        .child(button_when(!busy, "leave-cancel", Btn::Plain).child(tr("Cancel")).on_click(
                             cx.listener(|this, _, _, cx| {
                                 if !this.deleting {
                                     this.app_state.update(cx, |s, cx| s.open_profile_switcher(None, cx));
                                 }
                             }),
                         ))
-                        .child(button("leave-delete", Btn::Danger).when(waits, |b| b.opacity(0.5)).child(delete_label).on_click(
+                        .child(button_when(!waits, "leave-delete", Btn::Danger).child(delete_label).on_click(
                             cx.listener(|this, _, _, cx| {
                                 if !this.sending && !this.deleting {
                                     this.delete_and_leave(cx);
@@ -256,7 +260,7 @@ impl Render for LeaveModal {
                         ))
                         .when(!removes, |row| {
                             row.child(
-                                button("leave-keep", Btn::Primary).when(waits, |b| b.opacity(0.5)).child(tr("Keep for next time")).on_click(
+                                button_when(!waits, "leave-keep", Btn::Primary).child(tr("Keep for next time")).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         if !this.sending && !this.deleting {
                                             this.leave(true, cx);

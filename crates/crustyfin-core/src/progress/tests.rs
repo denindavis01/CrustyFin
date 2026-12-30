@@ -550,6 +550,28 @@ async fn a_playback_that_begins_meanwhile_goes_first() {
 }
 
 #[tokio::test]
+async fn who_leaves_waits_for_what_is_being_told() {
+    let fake = Fake::start(&[("film", Title::default())]).await;
+    locked(&fake.state).slow = Duration::from_millis(150);
+    let (progress, jf, to) = (progress(), JellyfinService::new(), session(&fake));
+    progress.away("film", Some(Title::default()), 3000.0, HOUR);
+    let leave = async {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        progress.catch_up_whole(&jf, "s", &to).await;
+        assert_eq!(progress.left(), 0);
+    };
+    tokio::join!(progress.reach(&fake), leave);
+
+    // Whoever gives up halfway leaves the note to the next one.
+    progress.away("film", Some(fake.title("film")), 4000.0, 0);
+    let given_up = progress.catch_up_whole(&jf, "s", &to);
+    let given_up = tokio::time::timeout(Duration::from_millis(60), given_up);
+    assert!(given_up.await.is_err());
+    progress.catch_up_whole(&jf, "s", &to).await;
+    assert_eq!((progress.left(), fake.title("film").secs), (0, 4000));
+}
+
+#[tokio::test]
 async fn what_is_done_while_the_server_is_told_isnt_lost() {
     let fake = Fake::start(&[("film", Title::default())]).await;
     locked(&fake.state).slow = Duration::from_millis(150);
