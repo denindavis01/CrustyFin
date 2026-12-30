@@ -11,7 +11,8 @@ use reqwest::Url;
 use super::play::{Now, OnDisk};
 use super::{DetailsPage, Health, ItemRef, LibraryStore, PlayRequest, Playback, StoreEvent};
 use crate::downloads::{
-    Account, Download, Downloads, LocalFiles, Next, missing_episode, seasons_of,
+    Account, Download, Downloads, LocalFiles, Next, download_to_play, missing_episode, seasons_of,
+    with_downloads,
 };
 use crate::federation;
 use crate::i18n::tr;
@@ -121,8 +122,8 @@ impl LibraryStore {
         known.unwrap_or_else(|| self.stub(item))
     }
 
-    /// The finished download that plays for `item`: of the version `source` names, or of any
-    /// when none is named.
+    /// The finished download that plays for `item`: of the version `source` names. When none is
+    /// named, of any, unless the title goes on in a copy on a server that answers.
     pub(super) fn downloaded(
         &self,
         item: &MediaItem,
@@ -136,14 +137,29 @@ impl LibraryStore {
             let server = key.server_id.as_deref().or(usual)?;
             return downloads.playable(account_on(server)?, &key.source_id);
         }
-        let found = downloads.copies(&accounts, item).into_iter();
-        // The best version comes first in the title's list.
-        found.min_by_key(|d| {
-            let mut sources = item.media_sources.iter().flatten();
-            sources
-                .position(|s| s.id == d.source_id)
-                .unwrap_or(usize::MAX)
-        })
+        let found = downloads.copies(&accounts, item);
+        let card = self.with_downloads(item.clone(), &found);
+        download_to_play(&card, found, |server| self.is_online(server))
+    }
+
+    /// Like [`Self::downloaded`] without a source, for when no server can be asked.
+    pub(super) fn downloaded_anyway(&self, item: &MediaItem) -> Option<Download> {
+        let downloads = self.0.downloads.get()?;
+        let found = downloads.copies(&self.download_accounts(), item);
+        let card = self.with_downloads(item.clone(), &found);
+        download_to_play(&card, found, |_| false)
+    }
+
+    fn with_downloads(&self, item: MediaItem, found: &[Download]) -> MediaItem {
+        let copies = found.iter().map(|d| {
+            let Account { server_id, user_id } = &d.account;
+            let progress = &self.0.progress;
+            (
+                self.downloaded_item(d, None),
+                progress.knows_more(server_id, user_id, &d.item_id),
+            )
+        });
+        with_downloads(item, copies)
     }
 
     /// A download as a title. `shown` is how the app has it, which counts for as long as the
@@ -220,7 +236,7 @@ impl LibraryStore {
             more_copies: false,
             loaded: None,
         };
-        if let Some(download) = self.downloaded(&page.item, None) {
+        if let Some(download) = self.downloaded_anyway(&page.item) {
             page.item = self.downloaded_item(&download, Some(&page.item));
             let mut sources = page.item.media_sources.iter().flatten();
             page.source = sources.next().map(|s| s.key());
@@ -252,22 +268,31 @@ impl LibraryStore {
         (!is_there).then(|| self.page_from_disk(item, season))?
     }
 
-    /// Have `page` begin with the version that is on this device, as that is what plays.
+    /// Have `page` begin with the version that plays, which is the one on this device unless the
+    /// title goes on elsewhere.
     pub(super) fn with_download_first(&self, mut page: DetailsPage) -> DetailsPage {
-        if let Some(download) = self.downloaded(&page.item, None) {
-            // Its server may be away while another one with the title answered.
-            page.item = federation::with_copy(page.item, self.downloaded_item(&download, None));
-            let server = Some(&*download.account.server_id);
-            let mut sources = page.item.media_sources.iter().flatten();
-            let source = sources.find(|s| {
-                s.id == download.source_id
-                    && s.origin_server_id
-                        .as_deref()
-                        .or(page.item.origin_server_id.as_deref())
-                        == server
-            });
-            page.source = source.map(|s| s.key()).or(page.source);
+        let Some(downloads) = self.0.downloads.get() else {
+            return page;
+        };
+        let found = downloads.copies(&self.download_accounts(), &page.item);
+        if found.is_empty() {
+            return page;
         }
+        page.item = self.with_downloads(page.item, &found);
+        let first = download_to_play(&page.item, found, |server| self.is_online(server));
+        let usual = page.item.origin_server_id.as_deref();
+        let mut sources = page.item.media_sources.iter().flatten();
+        let source = match first {
+            Some(download) => sources.find(|s| {
+                s.id == download.source_id
+                    && s.origin_server_id.as_deref().or(usual) == Some(&download.account.server_id)
+            }),
+            None => page
+                .item
+                .copy_in_progress()
+                .and_then(|copy| sources.find(|s| s.is_of(copy))),
+        };
+        page.source = source.map(|s| s.key()).or(page.source);
         page
     }
 

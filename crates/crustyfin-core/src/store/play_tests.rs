@@ -170,6 +170,69 @@ async fn what_happened_last_says_where_a_film_starts_and_what_is_marked() {
 }
 
 #[tokio::test]
+async fn a_title_is_not_unmarked_on_another_server_than_the_one_that_has_it_watched() {
+    let (a, b) = (Fake::start("a", "", 1).await, Fake::start("b", "", 1).await);
+    let (store, mut events, [first, second]) = unified(&a, &b).await;
+    let set = |on_a: (bool, i64, i64), on_b: (bool, i64, i64)| {
+        store.update(|st, _| {
+            for film in &mut st.lib.movies {
+                for (server, id, (played, secs, at)) in
+                    [(&first, "a-arrival", on_a), (&second, "b-arrival", on_b)]
+                {
+                    film.update_copy(server, id, |s| {
+                        (s.played, s.progress, s.last_played) =
+                            (Some(played), Some(secs), Some(at));
+                    });
+                }
+            }
+        });
+    };
+    b.set(&[("", Rule::Drop)]);
+    store.check_servers(true);
+    toast(&mut events).await;
+    set((false, 600, 1000), (true, 0, 2000));
+    let film = shared(&store);
+    while events.try_recv().is_ok() {}
+    store.set_watched(&copy_on(&film, &first), false).await;
+    let (said, _) = toast(&mut events).await;
+    assert_eq!(said, "This version's server is offline");
+    assert_eq!(a.saw("PlayedItems"), 0);
+    let card = shared(&store);
+    assert!(card.is_watched());
+    let left = card.state_for(Some(&first), "a-arrival");
+    assert_eq!((left.progress, left.last_played), (Some(600), Some(1000)));
+
+    // The copy that has it watched is there, though the one the card is of isn't.
+    set((true, 0, 2000), (false, 0, 1000));
+    store.set_watched(&copy_on(&film, &second), false).await;
+    assert_eq!(a.saw("DELETE /Users/u-a/PlayedItems/a-arrival"), 1);
+    assert!(!shared(&store).is_watched());
+}
+
+#[tokio::test]
+async fn a_watched_film_that_is_only_looked_into_stays_watched() {
+    let a = Fake::start("a", "", 1).await;
+    let (store, mut events) = new_store();
+    let server = sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    // The server drops the first 5 %, but it is told again of what is worth coming back to.
+    for (left_at, shown) in [(30.0, 0), (200.0, 200), (400.0, 400)] {
+        store
+            .set_watched(&copy_on(&shared(&store), &server), true)
+            .await;
+        let playing = play(&store, ItemRef::of(&shared(&store))).await;
+        playing.started(0.0, false);
+        playing.stop(left_at, 7200.0, false, false).await;
+        let film = shared(&store);
+        assert_eq!(film.playback_position_seconds, Some(shown), "{left_at}");
+        assert_eq!(film.is_watched(), shown == 0);
+        // The server hears where it was, whatever is shown.
+        let told = a.sent("/Stopped").pop().unwrap();
+        assert_eq!(told["PositionTicks"], left_at as i64 * 10_000_000);
+    }
+}
+
+#[tokio::test]
 async fn a_film_resumes_and_its_server_hears_of_it() {
     let (a, b) = (
         Fake::start("a", "", 1).await,

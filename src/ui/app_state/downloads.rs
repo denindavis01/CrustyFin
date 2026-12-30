@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crustyfin_core::downloads::{
-    Account, Download, Downloads, LocalFiles, Next, season_of, seasons_of,
+    Account, Download, Downloads, LocalFiles, Next, download_to_play, season_of, seasons_of,
+    with_downloads,
 };
 use gpui::Context;
 
@@ -114,11 +115,25 @@ impl CrustyFinState {
             return downloads.playable(account_of(server)?, &key.source_id);
         }
         let found = downloads.copies(&accounts, item);
-        let order = |d: &Download| {
-            let mut sources = item.media_sources.iter().flatten();
-            sources.position(|s| s.id == d.source_id).unwrap_or(usize::MAX)
-        };
-        found.into_iter().min_by_key(order)
+        let card = self.with_downloads(item.clone(), &found);
+        let pool = self.pool_view();
+        download_to_play(&card, found, |server| pool.get(Some(server)).is_some())
+    }
+
+    /// Like [`Self::downloaded`] without a source, for when no server can be asked.
+    fn downloaded_anyway(&self, item: &MediaItem) -> Option<Download> {
+        let found = self.downloads.as_ref()?.copies(&self.download_accounts(), item);
+        let card = self.with_downloads(item.clone(), &found);
+        download_to_play(&card, found, |_| false)
+    }
+
+    fn with_downloads(&self, item: MediaItem, found: &[Download]) -> MediaItem {
+        let copies = found.iter().map(|d| {
+            let Account { server_id, user_id } = &d.account;
+            let knows_more = self.progress.knows_more(server_id, user_id, &d.item_id);
+            (self.downloaded_item(d, None), knows_more)
+        });
+        with_downloads(item, copies)
     }
 
     /// The server of `account` can be asked now.
@@ -151,18 +166,17 @@ impl CrustyFinState {
         item
     }
 
-    /// `page` with the copy that is on the disk, whose server may be away while another one with
-    /// the title answered.
+    /// `page` with the copies that are on the disk, whose server may be away while another one
+    /// with the title answered.
     pub(super) fn with_downloaded_copy(&self, page: MediaItem) -> MediaItem {
-        match self.downloaded(&page, None) {
-            Some(download) => {
-                federation::with_copy(page, self.downloaded_item(&download, None))
-            }
-            None => page,
-        }
+        let Some(downloads) = self.downloads.as_ref() else {
+            return page;
+        };
+        let found = downloads.copies(&self.download_accounts(), &page);
+        self.with_downloads(page, &found)
     }
 
-    /// Where `item` plays from: its download when there is one, else its server.
+    /// Where `item` plays from: its download when that is what plays, else its server.
     pub(super) fn plays_from(
         &self,
         item: &MediaItem,
@@ -249,7 +263,7 @@ impl CrustyFinState {
 
     /// The title is downloaded, or an episode of it is.
     pub fn is_on_disk(&self, item: &MediaItem) -> bool {
-        self.downloaded(item, None).is_some() || self.downloaded_seasons(item, None).is_some()
+        self.downloaded_anyway(item).is_some() || self.downloaded_seasons(item, None).is_some()
     }
 
     /// Fill the open details page from the disk. `false` when nothing of the title is there.
@@ -264,7 +278,7 @@ impl CrustyFinState {
             self.selected_season_id = Some(chosen);
             self.details_episode_chunk = Self::default_episode_chunk(&episodes);
             self.details_episodes = episodes;
-        } else if let Some(download) = self.downloaded(item, None) {
+        } else if let Some(download) = self.downloaded_anyway(item) {
             let shown = self.downloaded_item(&download, Some(item));
             self.selected_source = shown.media_sources.iter().flatten().next().map(|s| s.key());
             self.source_by_hand = false;

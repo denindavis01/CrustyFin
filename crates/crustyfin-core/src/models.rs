@@ -1254,7 +1254,8 @@ impl MediaItem {
     /// [`CopyState::is_watched`] for the title with all its copies. `is_played` is what the
     /// servers have, for what is told to them.
     pub fn is_watched(&self) -> bool {
-        self.copy_state().is_watched()
+        // Asked for every title of a list while it is drawn, so the date isn't read.
+        self.is_played == Some(true) && self.playback_position_seconds.is_none_or(|at| at <= 0)
     }
 
     /// Of several copies, the one that makes the title show as watched or in progress.
@@ -1301,18 +1302,23 @@ impl MediaItem {
             .iter_mut()
             .find(|o| o.server_id == server && o.item_id == id)
         {
+            let had_date = copy.state.last_played.is_some();
             update(&mut copy.state);
             self.aggregate_copy_state();
+            // A title from an older version's cache has a date though its copies have none.
+            if had_date && self.merged_origins.iter().all(|o| o.state.last_played.is_none()) {
+                self.set_last_played(None);
+            }
         }
     }
 
-    /// Between a watched copy and a partly watched one, what happened last counts. When that
-    /// isn't known, the title is watched.
+    /// Between a watched copy and a partly watched one, what happened last counts. One with a
+    /// date is newer than one without, and when neither has one, the title is watched.
     pub fn aggregate_copy_state(&mut self) {
         let copies = &self.merged_origins;
         let watched = copies.iter().filter(|o| o.state.is_watched());
         let watched: Vec<_> = watched.map(|o| o.state.last_played).collect();
-        let is_newer = |at: Option<i64>| watched.iter().all(|w| w.is_some() && *w < at);
+        let is_newer = |at: Option<i64>| watched.iter().all(|w| *w < at);
         let current = copies
             .iter()
             .filter(|o| !o.state.is_in_progress() || is_newer(o.state.last_played));

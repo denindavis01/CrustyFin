@@ -150,6 +150,60 @@ impl Download {
     }
 }
 
+/// `item` with its `downloads`, whose servers may be away while another one with the title
+/// answered. With each goes whether something was done with it here that its server hasn't heard
+/// of, which counts over what the server says.
+pub fn with_downloads(
+    item: MediaItem,
+    downloads: impl IntoIterator<Item = (MediaItem, bool)>,
+) -> MediaItem {
+    downloads
+        .into_iter()
+        .fold(item, |item, (copy, knows_more)| {
+            let (server, id) = (copy.origin_server_id.clone(), copy.id.clone());
+            let here = copy.copy_state();
+            let mut item = federation::with_copy(item, copy);
+            if knows_more && let Some(server) = server {
+                item.update_copy(&server, &id, |state| {
+                    state.progress = here.progress;
+                    state.played = here.played;
+                    state.last_played = here.last_played;
+                });
+            }
+            item
+        })
+}
+
+/// Which of the downloads `found` of `item` plays when no version is picked. `item` has them all
+/// ([`with_downloads`]). `None` when the title goes on in another copy, whose server `answers`:
+/// what a title shows is what plays.
+pub fn download_to_play(
+    item: &MediaItem,
+    found: Vec<Download>,
+    answers: impl Fn(&str) -> bool,
+) -> Option<Download> {
+    let sources = || item.media_sources.iter().flatten();
+    if let Some(begun) = item.copy_in_progress() {
+        let is_begun =
+            |d: &&Download| d.item_id == begun.item_id && d.account.server_id == begun.server_id;
+        if !found.iter().any(|d| is_begun(&d))
+            && answers(&begun.server_id)
+            && sources().any(|s| s.is_of(begun))
+        {
+            return None;
+        }
+        if let Some(own) = found.iter().find(is_begun) {
+            return Some(own.clone());
+        }
+    }
+    // The best version comes first in the title's list.
+    found.into_iter().min_by_key(|d| {
+        sources()
+            .position(|s| s.id == d.source_id)
+            .unwrap_or(usize::MAX)
+    })
+}
+
 /// What to say when the next episode isn't here.
 pub fn missing_episode(season: Option<i32>, episode: Option<i32>) -> String {
     match (season, episode) {
@@ -178,7 +232,7 @@ pub fn season_of(episode: &MediaItem) -> SeasonItem {
         overview: None,
         poster_url: Some(episode.poster_url.clone()).filter(|p| !p.is_empty()),
         backdrop_url: None,
-        is_played: episode.is_played,
+        is_played: episode.is_played.map(|_| episode.is_watched()),
         episode_count: Some(1),
         primary_image_tag: None,
         origin_server_id: episode.origin_server_id.clone(),

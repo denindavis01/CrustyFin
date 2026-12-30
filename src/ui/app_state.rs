@@ -50,7 +50,7 @@ use crate::ui::components::inbuilt_player_view::{
 };
 use crustyfin_core::live_channel::TunedChannel;
 use crustyfin_core::downloads::{Account, Downloads};
-use crustyfin_core::progress::{Heard, PlayedTitle, Progress};
+use crustyfin_core::progress::{Heard, PlayedTitle, Progress, place_to_show};
 use crustyfin_core::{playback, quality};
 use futures::FutureExt as _;
 use crate::ui::stream_change::AskedStream;
@@ -2344,6 +2344,42 @@ impl CrustyFinState {
         shown_source(item, self.selected_source.as_ref())
     }
 
+    /// The version of `item` that plays when none is picked: the one on the disk, unless the title
+    /// goes on in a copy on a server that is there. `None` when it is neither here nor begun.
+    fn source_to_go_on_with(&self, item: &MediaItem) -> Option<SourceKey> {
+        let sources = || item.media_sources.iter().flatten();
+        if let Some(d) = self.downloaded(item, None) {
+            let key = SourceKey {
+                user_id: Some(d.account.user_id),
+                server_id: Some(d.account.server_id),
+                item_id: Some(d.item_id),
+                source_id: d.source_id,
+            };
+            if sources().any(|s| s.matches(&key)) {
+                return Some(key);
+            }
+        }
+        let copy = item.copy_in_progress()?;
+        let source = sources().find(|s| s.is_of(copy))?;
+        let pool = self.pool_view();
+        pool.get(source.origin_server_id.as_deref()).map(|_| source.key())
+    }
+
+    /// Another copy may be the one that the open details page shows by now, and then that plays,
+    /// unless a version was picked by hand.
+    fn follow_shown_copy(&mut self) {
+        let open = self.selected_media_for_details.as_ref();
+        let Some(source) = open.and_then(|item| self.source_to_go_on_with(item)) else {
+            return;
+        };
+        if !self.source_by_hand && self.selected_source.as_ref() != Some(&source) {
+            self.selected_source = Some(source);
+            // Track numbers mean nothing in another file.
+            self.selected_audio_stream_index = None;
+            self.selected_subtitle_stream_index = None;
+        }
+    }
+
     /// The sound and subtitles the open details page shows for `item`, and plays: the tracks
     /// picked by hand on it, the others as the settings choose them now.
     pub fn details_tracks(&self, item: &MediaItem) -> TrackChoice {
@@ -2687,28 +2723,14 @@ impl CrustyFinState {
         let prefer_clicked = merged.is_some();
         let item = merged.unwrap_or(item);
         let available = self.pool_view();
-        // What is on the disk plays, unless another version is picked by hand.
-        let on_disk = self.downloaded(&item, None).map(|d| SourceKey {
-            user_id: Some(d.account.user_id),
-            server_id: Some(d.account.server_id),
-            item_id: Some(d.item_id),
-            source_id: d.source_id,
-        });
-        let pick_source = move |media: &MediaItem| -> Option<SourceKey> {
+        let pick_source = move |state: &Self, media: &MediaItem| -> Option<SourceKey> {
+            if let Some(source) = state.source_to_go_on_with(media) {
+                return Some(source);
+            }
             let sources = media.media_sources.as_ref()?;
             let mut online = sources
                 .iter()
                 .filter(|s| available.get(s.origin_server_id.as_deref()).is_some());
-            if let Some(key) = &on_disk
-                && sources.iter().any(|s| s.matches(key))
-            {
-                return Some(key.clone());
-            }
-            if let Some(copy) = media.copy_in_progress()
-                && let Some(src) = online.clone().find(|s| s.is_of(copy))
-            {
-                return Some(src.key());
-            }
             if prefer_clicked
                 && let Some(src) = online.clone().find(|s| {
                     s.origin_server_id == clicked_server
@@ -2719,7 +2741,7 @@ impl CrustyFinState {
             }
             online.next().map(|s| s.key())
         };
-        self.selected_source = pick_source(&item);
+        self.selected_source = pick_source(self, &item);
         self.source_by_hand = false;
         self.selected_audio_stream_index = None;
         self.selected_subtitle_stream_index = None;
@@ -2796,7 +2818,7 @@ impl CrustyFinState {
                             .flatten()
                             .any(|s| s.matches(key))
                     }) {
-                        state.selected_source = pick_source(&details);
+                        state.selected_source = pick_source(state, &details);
                         state.source_by_hand = false;
                         // Track numbers mean nothing in another file.
                         state.selected_audio_stream_index = None;
@@ -2806,6 +2828,7 @@ impl CrustyFinState {
                     // hand from the settings each time it is drawn (`details_tracks`), so a
                     // change in Settings shows on it at once.
                     state.selected_media_for_details = Some(details);
+                    state.follow_shown_copy();
                     state.details_seasons = seasons;
                     state.selected_season_id = first_sid;
                     state.details_episode_chunk = Self::default_episode_chunk(&episodes);
@@ -3082,6 +3105,7 @@ impl CrustyFinState {
                         .is_some_and(|m| m.same_card(&details))
                 {
                     state.selected_media_for_details = Some(state.with_downloaded_copy(details));
+                    state.follow_shown_copy();
                     if !seasons.is_empty() {
                         state.details_seasons = seasons;
                         state.selected_season_id = sid;
@@ -3103,11 +3127,13 @@ impl CrustyFinState {
         // The mark goes to the copy that makes the title show as it does, or nothing would change
         // on it.
         let shown = item.shown_copy().filter(|_| !self.is_version_picked(&item));
-        if let Some(copy) = shown.filter(|c| self.pool_view().get(Some(&c.server_id)).is_some()) {
+        let played = !self.shown_state(&item).is_watched();
+        // It can be marked as watched on another copy, but not unmarked.
+        let counts = |server: &str| !played || self.pool_view().get(Some(server)).is_some();
+        if let Some(copy) = shown.filter(|c| counts(&c.server_id)) {
             (origin, id) = (Some(copy.server_id.clone()), copy.item_id.clone());
         }
         let server = origin.as_deref().unwrap_or_default();
-        let played = !self.shown_state(&item).is_watched();
         self.write_copies(&item, server, &id, UserChange::Watched(played), false, cx);
     }
 
@@ -3308,6 +3334,7 @@ impl CrustyFinState {
             .iter_mut()
             .chain(self.music_drill_item.iter_mut())
             .for_each(update);
+        self.follow_shown_copy();
         if let Some(mp) = self.music_player.as_mut() {
             update(&mut mp.current_item);
             mp.queue.iter_mut().for_each(update);
@@ -3567,6 +3594,11 @@ impl CrustyFinState {
         );
         // A title a phone sent that never started keeps its place, here as on the server.
         if !sess_info.reporter.is_untold() {
+            // One that never loaded keeps its place too.
+            let place = match snap.file_loaded {
+                true => place_to_show(pos_secs, snap.duration_secs),
+                false => pos_secs,
+            };
             self.update_local_playback_position(
                 sess_info
                     .item
@@ -3574,7 +3606,7 @@ impl CrustyFinState {
                     .as_deref()
                     .unwrap_or_default(),
                 &sess_info.item.id,
-                pos_secs.round() as i64,
+                place.round() as i64,
             );
         }
         let completed = snap.eof_reached
@@ -4747,10 +4779,14 @@ impl CrustyFinState {
                                     state
                                         .active_external_sessions
                                         .retain(|r| !r.lock().map(|g| g.finished).unwrap_or(true));
+                                    let duration = played_item
+                                        .total_duration_seconds
+                                        .unwrap_or(played_item.duration_minutes * 60);
+                                    let place = place_to_show(pos_secs, duration as f64);
                                     state.update_local_playback_position(
                                         &server,
                                         &item_id,
-                                        pos_secs.round() as i64,
+                                        place.round() as i64,
                                     );
                                     if completed {
                                         state.mirror_completed(&played_item, cx);

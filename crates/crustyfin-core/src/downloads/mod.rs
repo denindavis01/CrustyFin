@@ -35,7 +35,10 @@ use crate::models::{FederatedItemRef, JellyfinSession, MediaItem, MediaSourceIte
 use files::Manifest;
 use transfer::{End, Mark, Pace, Trouble};
 
-pub use offline::{EpisodeAfter, LocalFiles, Next, missing_episode, season_of, seasons_of};
+pub use offline::{
+    EpisodeAfter, LocalFiles, Next, download_to_play, missing_episode, season_of, seasons_of,
+    with_downloads,
+};
 pub use title::{Extras, SavedSubtitle, SavedTitle};
 
 pub(crate) const TABLES: [&str; 2] = [records::TABLES, places::TABLES];

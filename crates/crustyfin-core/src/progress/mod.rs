@@ -51,6 +51,21 @@ impl<'a> SignIn<'a> {
     }
 }
 
+fn is_worth_keeping(position_secs: f64, duration_secs: f64) -> bool {
+    position_secs >= WORTH_KEEPING_SECS && duration_secs > SHORT_VIDEO_SECS
+}
+
+/// The place to show for a title that was left at `position_secs`: 0 when it isn't kept, neither
+/// here nor by its server. A place in the first 5 %, which a server drops, is sent to it again.
+pub fn place_to_show(position_secs: f64, duration_secs: f64) -> f64 {
+    let is_known = duration_secs > 0.0;
+    if is_known && !is_worth_keeping(position_secs, duration_secs) {
+        0.0
+    } else {
+        position_secs
+    }
+}
+
 /// Server, user and title.
 type Key = (String, String, String);
 
@@ -83,10 +98,12 @@ impl Left {
 
     /// Where to go on from; 0 when it isn't worth it.
     fn resume_secs(&self) -> f64 {
-        let worth_it = self.position_secs >= WORTH_KEEPING_SECS
-            && self.duration_secs > SHORT_VIDEO_SECS
-            && !self.seen_through();
-        if worth_it { self.position_secs } else { 0.0 }
+        let worth_it = is_worth_keeping(self.position_secs, self.duration_secs);
+        if worth_it && !self.seen_through() {
+            self.position_secs
+        } else {
+            0.0
+        }
     }
 
     fn resume_ticks(&self) -> i64 {
