@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Downloads** (desktop and Android): take movies and episodes with you and watch them without your server. A title's page and its menu have **Download**, and a show has **Download season**. The new **Downloads** page shows what is on its way and what is here, where you can pause, go on, play and delete.
+  - You get the original file, with its subtitles, chapters and markers for intros. A download that breaks off goes on where it stopped, also after a restart. On Android it goes on while the app isn't on screen, and only on Wi-Fi unless you allow mobile data on the Downloads page.
+  - What you watch without the server is kept on the device and sent when the server answers again. Something you watched elsewhere since then is never overwritten.
+  - Choose on the Downloads page where new ones go: a folder on the desktop, an SD card or USB drive on Android. That last choice hasn't been tried on a real card yet.
+  - When you sign out, CrustyFin asks whether to keep or delete your downloads. Other profiles don't see them. A server can forbid downloads for your account, and CrustyFin says so then.
+  - Music isn't included, and neither are smaller, converted files. ([#51](https://github.com/denindavis01/CrustyFin/issues/51))
 - **Your libraries on Home** (desktop and Android): turn on **Libraries** among Home's sections in **Settings → Home & Interface** (on Android, **Settings → Home**) for a row with a card for each library, which opens it. Choose below the sections which libraries have a card; new ones get one by themselves. They are in your server's order, or on the desktop in the order you gave the top bar's tabs, and a library without a tab can still have a card. Off by default, and kept for each profile. ([#52](https://github.com/denindavis01/CrustyFin/issues/52))
 - **Recently Added without what you have watched** (desktop and Android): turn on **Hide watched** in **Settings → Home & Interface** (on Android, **Settings → Home**), and Home's Recently Added rows show unwatched titles only. A title leaves as soon as you mark it as watched. Off by default. ([#43](https://github.com/denindavis01/CrustyFin/issues/43))
 - **A Recently Added row for each library** (desktop and Android): turn on **Recently Added by Library** among Home's sections, and choose below them which libraries get a row. New libraries get one by themselves. Off by default. ([#43](https://github.com/denindavis01/CrustyFin/issues/43))

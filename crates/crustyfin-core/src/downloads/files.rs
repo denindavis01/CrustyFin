@@ -198,6 +198,13 @@ pub(super) fn make_private(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether files can be made in `root`. A card can be there and still be locked.
+pub(super) fn try_writing(root: &Path) -> io::Result<()> {
+    let trial = root.join(".trial");
+    std::fs::File::create(&trial)?;
+    std::fs::remove_file(trial)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

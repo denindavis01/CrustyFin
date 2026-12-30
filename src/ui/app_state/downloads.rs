@@ -16,16 +16,10 @@ use crate::backend::federation;
 use crate::backend::models::{JellyfinSession, MediaItem, SeasonItem, SourceKey};
 use crate::i18n::tr;
 
-/// Downloads are being built. Until they are complete, only who sets this sees them.
-const SWITCH: &str = "CRUSTYFIN_DOWNLOADS";
-
 /// What plays, on which sign-in if its server is there, and from which files if from the disk.
 pub(super) type PlaysFrom = (MediaItem, Option<JellyfinSession>, Option<Arc<LocalFiles>>);
 
 pub(super) fn open(cache: &Arc<CacheManager>) -> Option<Downloads> {
-    if std::env::var_os(SWITCH).is_none_or(|v| v != "1") {
-        return None;
-    }
     let free = Arc::new(|path: &Path| crate::platform::free_space(path));
     let root = default_root();
     Downloads::open(cache.clone(), root, free)

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 
+use super::downloading::Held;
 use super::offline::{file_address, local_stream};
 use super::{Epoch, ItemRef, LibraryStore, State, TitleAt};
 use crate::chapters::{self, Chapter};
@@ -21,8 +22,8 @@ use crate::models::{
     matching_source, next_episode_after,
 };
 use crate::playback::{
-    DeviceCaps, NotConverted, StreamRequest, VideoStream, choose_stream,
-    device_profile, playback_info_body,
+    DeviceCaps, NotConverted, StreamRequest, VideoStream, choose_stream, device_profile,
+    playback_info_body,
 };
 use crate::player_prefs::PlayerPreferences;
 use crate::progress::{Heard, PlayedTitle};
@@ -118,6 +119,7 @@ pub struct Playback {
 pub(super) struct OnDisk {
     pub download: Download,
     pub files: LocalFiles,
+    pub held: Mutex<Option<Held>>,
 }
 
 pub(super) struct Now {
@@ -501,7 +503,7 @@ impl LibraryStore {
         .await
     }
 
-    async fn negotiate(
+    pub(super) async fn negotiate(
         &self,
         generation: u64,
         server_id: &str,
@@ -842,6 +844,9 @@ impl Playback {
         let pos =
             effective_playback_stop_secs(position_secs, duration, seen, ended, self.start_secs);
         self.reporter.set_duration(duration);
+        if let Some(disk) = &self.disk {
+            *locked(&disk.held) = None;
+        }
         let Some(stopped) = self.reporter.stop_with(pos, failed) else {
             return;
         };
@@ -913,7 +918,10 @@ impl Playback {
 
     /// Load the chapters and the parts to skip.
     pub async fn load_chapters(&self) {
-        if let Some(OnDisk { download, files }) = &self.disk {
+        if let Some(OnDisk {
+            download, files, ..
+        }) = &self.disk
+        {
             let extras = download.title.extras.as_ref();
             let chapters = extras.map(|e| e.chapters.clone()).unwrap_or_default();
             let mut segments = files.segments.clone();

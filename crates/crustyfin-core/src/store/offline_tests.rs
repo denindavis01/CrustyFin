@@ -6,7 +6,7 @@ use crate::downloads::tests::finished;
 use crate::downloads::{EpisodeAfter, Extras, SavedSubtitle, Wanted};
 use crate::normalizer::normalize_jellyfin_item;
 use crate::reporter::PlayMethod;
-use crate::store::{PlayRequest, TrackPick};
+use crate::store::{Asked, Leaving, PlayRequest, TrackPick};
 
 /// A folder with the database and the downloads, gone with the test.
 struct Place(std::path::PathBuf);
@@ -271,4 +271,120 @@ async fn downloads_belong_to_who_is_signed_in() {
     let film = request(&store, item(&first, "a-arrival"));
     let playing = store.play(&film, caps()).await.unwrap();
     assert!(playing.is_local());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_what_may_be_downloaded_and_plays_here_goes_on_the_list() {
+    let a = Fake::start("a", "", 0).await;
+    let place = Place::new("asked");
+    let (store, mut events, downloads) = place.open();
+    downloads.set_gate(crate::downloads::Gate::Closed);
+    let server = sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let show = item(&server, "a-show");
+    store.details(&show, None, false).await.unwrap();
+    let now = store.generation();
+    let titles = [item(&server, "a-arrival"), item(&server, "a-s1e1")];
+    let count = || downloads.of_server(&server).len();
+
+    // The server would have to convert them.
+    a.convert.store(true, Ordering::Relaxed);
+    let asked = store.download(&titles, None, now, Some(&caps())).await;
+    assert_eq!(asked.unwrap(), Asked::CantPlay { count: 2 });
+    assert_eq!(count(), 0);
+    // Nothing is known of a server that doesn't say, and that's no reason to refuse.
+    a.set(&[("/PlaybackInfo", Rule::Status("500 Internal Server Error"))]);
+    let film = &titles[..1];
+    let asked = store.download(film, None, now, Some(&caps())).await;
+    assert!(matches!(asked.unwrap(), Asked::Added { count: 1, title, .. } if title == "Arrival"));
+    a.set(&[]);
+    // Someone wants it anyway. What is on the list already isn't added twice.
+    let asked = store.download(&titles, None, now, None).await;
+    assert!(matches!(asked.unwrap(), Asked::Added { count: 1, .. }));
+    let asked = store.download(&titles, None, now, None).await;
+    assert_eq!(asked.unwrap(), Asked::Known);
+    assert_eq!(count(), 2);
+
+    // The chosen storage isn't there. Nothing goes to another one instead.
+    let card = place.0.join("card");
+    std::fs::create_dir_all(&card).unwrap();
+    store.set_download_folder(&card).unwrap();
+    std::fs::remove_dir_all(&card).unwrap();
+    let other = [item(&server, "a-s1e2")];
+    let refused = store.download(&other, None, now, None).await.unwrap_err();
+    assert!(refused.to_string().contains("storage"), "{refused}");
+    assert_eq!(count(), 2);
+    std::fs::create_dir_all(&card).unwrap();
+    store.download(&other, None, now, None).await.unwrap();
+    let added = downloads.of_server(&server).pop().unwrap();
+    assert!(added.folder().starts_with(&card));
+
+    a.no_downloads.store(true, Ordering::Relaxed);
+    store.refresh();
+    let refuses = |s: &LibraryStore| s.members()[0].can_download == Some(false);
+    until_store(&store, &mut events, refuses).await;
+    let other = [item(&server, "a-s1e4")];
+    let refused = store.download(&other, None, store.generation(), None).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("doesn't let your account"), "{refused}");
+    assert_eq!(count(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn who_leaves_keeps_or_deletes_what_is_left() {
+    let a = Fake::start("a", "", 0).await;
+    let place = Place::new("leaves");
+    let (store, mut events, downloads) = place.open();
+    let server = sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    keep(&store, &downloads, &a.movies[0], None);
+    let film = item(&server, "a-arrival");
+    let id = downloads.of_server(&server)[0].id.clone();
+    let folder = downloads.get(&id).unwrap().folder();
+
+    // Not while it plays.
+    a.set(&[("", Rule::Drop)]);
+    let playing = store.play(&request(&store, film.clone()), caps()).await;
+    let playing = playing.unwrap();
+    assert!(store.remove_download(&id).await.is_err());
+    playing.started(0.0, false);
+    playing.stop(1800.0, 7200.0, false, false).await;
+    let left = store.left_behind(&Leaving::SignOut);
+    assert_eq!((left.downloads.len(), left.unsent), (1, 1));
+
+    // Kept, both are there for the same user, and for nobody else.
+    store.leave(&Leaving::SignOut, true).await.unwrap();
+    assert!(store.download_accounts().is_empty());
+    assert_eq!(store.unsent_titles(), 0);
+    assert!(folder.is_dir());
+    a.set(&[]);
+    assert_eq!(sign_in(&store, &a, false).await, server);
+    assert_eq!(store.download_accounts().len(), 1);
+    // The server hears of it before anyone leaves for good.
+    store.catch_up_before(&Leaving::SignOut).await;
+    let unsent = async {
+        while store.unsent_titles() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), unsent)
+        .await
+        .unwrap();
+    assert_eq!(a.left_at.lock().unwrap().get("a-arrival"), Some(&1800));
+
+    store.set_watched(&film, true).await;
+    store.leave(&Leaving::SignOut, false).await.unwrap();
+    assert!(downloads.of_server(&server).is_empty());
+    assert!(!folder.exists());
+
+    // With the server go everyone's.
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    keep(&store, &downloads, &a.movies[0], None);
+    let whole = Leaving::RemoveServer {
+        server_id: server.clone(),
+    };
+    store.leave(&whole, true).await.unwrap();
+    assert!(downloads.of_server(&server).is_empty());
+    assert!(store.servers().is_empty());
 }

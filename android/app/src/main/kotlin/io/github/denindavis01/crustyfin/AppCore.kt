@@ -19,10 +19,11 @@ class AppCore(
     private val background: CoroutineDispatcher = Dispatchers.Default,
     net: StateFlow<Net> = MutableStateFlow(Net.NONE),
     keeper: Keeper = NoKeeper,
+    places: () -> List<Place> = { emptyList() },
 ) {
     val devices = Devices(this)
     val updates = Updates(this)
-    val downloads = Downloads(this, net, keeper)
+    val downloads = Downloads(this, net, keeper, places)
 
     /** Asks the core something. Unpacking a long answer takes a while, so not on the main thread. */
     suspend fun <T> ask(question: suspend CrustyCoreInterface.() -> T): T =

@@ -448,8 +448,9 @@ impl LibraryStore {
         self.activate(session)
     }
 
-    /// Forget a saved profile that isn't the signed-in one.
-    pub fn forget_profile(&self, server_id: &str, user_id: &str) -> anyhow::Result<()> {
+    /// Forget a saved profile that isn't the signed-in one. With `keep` what its server hasn't
+    /// heard of waits until the same user signs in again.
+    pub fn forget_profile(&self, server_id: &str, user_id: &str, keep: bool) -> anyhow::Result<()> {
         let server = self.server(server_id)?;
         let profiles = self.profiles();
         let profile = profiles
@@ -460,14 +461,17 @@ impl LibraryStore {
             .cache
             .delete_profile(Some(&profile.server_url), user_id)
             .context(tr("Could not remove this profile"))?;
-        self.0.progress.forget_user(&server.id, user_id);
+        if !keep {
+            self.0.progress.forget_user(&server.id, user_id);
+        }
         let loads = self.update(|st, events| self.accounts_changed(st, false, events));
         self.run_loads(loads);
         Ok(())
     }
 
-    /// Sign out here and on the server, and forget the profile.
-    pub fn sign_out(&self) -> anyhow::Result<()> {
+    /// Sign out here and on the server, and forget the profile. `keep` is as for
+    /// [`Self::forget_profile`].
+    pub fn sign_out(&self, keep: bool) -> anyhow::Result<()> {
         let Some(session) = self.active_session() else {
             return Ok(());
         };
@@ -489,7 +493,9 @@ impl LibraryStore {
             .cache
             .delete_profile(Some(&session.server_url), &session.user_id);
         let server_id = origin_tag_for_session(&self.lock().servers, &session).server_id;
-        self.0.progress.forget_user(&server_id, &session.user_id);
+        if !keep {
+            self.0.progress.forget_user(&server_id, &session.user_id);
+        }
         self.update(|st, events| self.forget_active(st, events));
         deleted.context(tr("Could not remove the saved sign-in from this device"))
     }
@@ -616,7 +622,7 @@ impl LibraryStore {
         events.push(StoreEvent::AccountChanged);
     }
 
-    fn server(&self, server_id: &str) -> anyhow::Result<JellyfinServer> {
+    pub(super) fn server(&self, server_id: &str) -> anyhow::Result<JellyfinServer> {
         self.lock()
             .servers
             .iter()
@@ -627,7 +633,7 @@ impl LibraryStore {
 
     /// The address where `server` answers as itself, and its identity. A password is only sent
     /// after this.
-    async fn reach(&self, server: &JellyfinServer) -> anyhow::Result<(String, String)> {
+    pub(super) async fn reach(&self, server: &JellyfinServer) -> anyhow::Result<(String, String)> {
         let (local, remote) = self
             .lock()
             .addresses_to_try(&server.id, server.normalized_endpoints());

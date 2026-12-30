@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 
 use crate::cache::CacheManager;
+use crate::i18n::trf;
 use crate::jellyfin::{HttpStatusError, JellyfinService, is_unauthorized, never_arrived};
 use crate::library::linked_profile;
 use crate::models::{JellyfinSession, MediaItem, MediaSourceItem};
@@ -160,6 +161,14 @@ impl Download {
             _ => Err(Reason::Damaged),
         }
     }
+}
+
+/// Why a server refuses downloads, and who can change that.
+pub fn not_allowed(server: &str) -> String {
+    trf(
+        "{} doesn't let your account download. Its administrator can allow it in the user's settings, with \"Allow media downloads\".",
+        &[&server],
+    )
 }
 
 /// What to download: `item` as shown, and the version of it.
@@ -429,12 +438,15 @@ impl Downloads {
             chosen.join(FOLDER)
         };
         files::make_private(&root)?;
-        // Better said now than at the first download.
-        let trial = root.join(".trial");
-        std::fs::write(&trial, "x")?;
-        std::fs::remove_file(trial)?;
-        self.set_root(root.clone())?;
+        self.keep_right_in(root.clone())?;
         Ok(root)
+    }
+
+    /// Keep new downloads in `root` itself, if it can be written to. Better said now than at the
+    /// first download.
+    pub fn keep_right_in(&self, root: PathBuf) -> Result<()> {
+        files::try_writing(&root)?;
+        self.set_root(root)
     }
 
     /// Put titles at the end of the queue. Those that are on the list already stay as they are.
@@ -809,6 +821,8 @@ impl Downloads {
         if !download.root.is_dir() {
             return Err(Stop::Wait(Reason::DriveMissing));
         }
+        // Before the server is asked for something that can't be kept.
+        files::try_writing(&download.root).map_err(|err| disk_trouble(&err, &download.root))?;
         let (session, jellyfin_id) = self.connect(&download.account).await?;
         self.describe(download, &session).await?;
         Ok((session, jellyfin_id))
@@ -989,6 +1003,8 @@ fn disk_trouble(err: &io::Error, root: &Path) -> Stop {
         _ if !root.is_dir() => Stop::Wait(Reason::DriveMissing),
         io::ErrorKind::StorageFull => Stop::Wait(Reason::Space { needed: 0, free: 0 }),
         io::ErrorKind::FileTooLarge => Stop::Fail(Reason::FileTooLarge),
+        // It is locked, or being pulled out. It goes on by itself when that has changed.
+        _ if files::try_writing(root).is_err() => Stop::Wait(Reason::Drive),
         _ => Stop::Fail(Reason::Drive),
     }
 }

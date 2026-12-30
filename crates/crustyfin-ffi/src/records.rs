@@ -85,6 +85,8 @@ pub struct Card {
     /// How much has been watched, from 0 to 1, when it was left part way.
     pub progress: Option<f32>,
     pub minutes_left: Option<i64>,
+    /// Where it is, when that is on several servers. [`Self::key`] is one of them.
+    pub copies: Vec<CardCopy>,
     /// Which server it is on, when several are shown together.
     pub server: Option<String>,
 }
@@ -107,8 +109,28 @@ pub(crate) fn card(item: &MediaItem, shows_servers: bool) -> Card {
         favorite: item.is_favorite.unwrap_or(false),
         progress: started.then(|| (position as f32 / total as f32).clamp(0.01, 0.99)),
         minutes_left: started.then(|| ((total - position) / 60).max(1)),
+        copies: copies(item),
         server: shows_servers.then(|| server_badge(item)).flatten(),
     }
+}
+
+/// One server's copy of a title.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CardCopy {
+    pub server_id: String,
+    pub item_id: String,
+}
+
+fn copies(item: &MediaItem) -> Vec<CardCopy> {
+    let copies = crustyfin_core::federation::item_origins(item);
+    if copies.len() < 2 {
+        return Vec::new();
+    }
+    let copies = copies.into_iter().map(|c| CardCopy {
+        server_id: c.server_id,
+        item_id: c.item_id,
+    });
+    copies.collect()
 }
 
 pub(crate) fn cards<'a>(

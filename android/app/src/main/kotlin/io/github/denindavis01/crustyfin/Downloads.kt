@@ -3,9 +3,11 @@ package io.github.denindavis01.crustyfin
 import io.github.denindavis01.crustyfin.core.Download
 import io.github.denindavis01.crustyfin.core.DownloadProblem
 import io.github.denindavis01.crustyfin.core.DownloadState
-import io.github.denindavis01.crustyfin.core.ItemKey
-import io.github.denindavis01.crustyfin.core.VersionKey
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import kotlin.time.Duration.Companion.minutes
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -18,6 +20,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** The network in use. */
 enum class Net { NONE, METERED, FREE }
@@ -63,7 +66,7 @@ val Download.goesOn
     }
 
 /** Titles that are kept on this device. The core fetches them; this says when it may. */
-class Downloads(private val core: AppCore, val net: StateFlow<Net>, private val keeper: Keeper) {
+class Downloads(private val core: AppCore, val net: StateFlow<Net>, private val keeper: Keeper, private val findPlaces: () -> List<Place>) {
     private val listed = MutableStateFlow<List<Download>?>(null)
 
     /** In the order they are fetched. `null` until it was read. */
@@ -75,9 +78,31 @@ class Downloads(private val core: AppCore, val net: StateFlow<Net>, private val 
     val permit get() = keeper.permit
     val onScreen = MutableStateFlow(false)
 
-    fun add(item: ItemKey, version: VersionKey? = null, page: ULong? = null): Job = core.act { download(item, version, page) }
+    /** Where downloads can be kept, as of the last look. */
+    var places by mutableStateOf(emptyList<Place>())
+        private set
+
+    /** Where new ones go. `null` while that storage isn't there. */
+    var place by mutableStateOf<Place?>(null)
+        private set
+
+    suspend fun lookAtPlaces() {
+        core.events.attempt {
+            val chosen = core.ask { downloadFolder() }
+            val found = withContext(Dispatchers.IO) { findPlaces() }
+            places = found
+            place = if (chosen == null) found.firstOrNull() else found.find { it.folder == chosen }
+        }
+    }
+
+    fun keepIn(place: Place): Job = core.outlasting {
+        core.events.attempt { core.ask { setDownloadFolder(place.folder) } }
+        lookAtPlaces()
+    }
+
     fun pause(id: String): Job = core.act { pauseDownload(id) }
     fun pauseAll(): Job = core.act { pauseDownloads() }
+    fun resumeAll(): Job = core.act { downloads().filter { it.state == DownloadState.PAUSED }.forEach { resumeDownload(it.id) } }
     fun resume(id: String): Job = core.act { resumeDownload(id) }
     fun remove(id: String): Job = core.act { removeDownload(id) }
 
@@ -126,7 +151,7 @@ class Downloads(private val core: AppCore, val net: StateFlow<Net>, private val 
         combine(list.filterNotNull(), net, metered) { all, net, metered -> notice(all, net, metered == true, size) }.distinctUntilChanged()
 }
 
-private fun Net.serves(metered: Boolean) = this == Net.FREE || this == Net.METERED && metered
+fun Net.serves(metered: Boolean) = this == Net.FREE || this == Net.METERED && metered
 
 /** How many bytes are still to come. Not known unless it is for all of them. */
 fun List<Download>.left(): Long? = filter { it.goesOn }.takeIf { it.isNotEmpty() }?.fold(0L as Long?) { sum, one ->

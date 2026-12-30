@@ -90,6 +90,7 @@ import io.github.denindavis01.crustyfin.R
 import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.Card
 import io.github.denindavis01.crustyfin.core.CoreEvent
+import io.github.denindavis01.crustyfin.core.DownloadState
 import io.github.denindavis01.crustyfin.core.HomeSection
 import io.github.denindavis01.crustyfin.core.ItemKey
 import io.github.denindavis01.crustyfin.core.ItemKind
@@ -112,7 +113,7 @@ import kotlinx.serialization.Serializable
 
 @Serializable object PlayerSettingsRoute
 
-@Serializable object DownloadsTrialRoute
+@Serializable object DownloadsRoute
 
 /** Signing in to another profile, or with [link] adding a server to the Unified Library. */
 @Serializable data class SignInRoute(val serverId: String? = null, val link: Boolean = false)
@@ -170,7 +171,6 @@ class Navigator(private val nav: NavHostController, private val core: AppCore, p
 
     fun signIn(serverId: String? = null, link: Boolean = false) = nav.navigate(SignInRoute(serverId, link))
     fun playerSettings() = nav.navigate(PlayerSettingsRoute)
-    fun downloadsTrial() = nav.navigate(DownloadsTrialRoute)
     fun back() = nav.popBackStack()
 
     /** Unless someone just left it. */
@@ -193,8 +193,9 @@ class RailState {
 
 private class Destination(@param:DrawableRes val icon: Int, val name: String, val route: Any)
 
+/** [onSignIn] is there when the server turned the sign-in down: then only what is on this device works. */
 @Composable
-fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
+fun Main(app: AppModel, accounts: Accounts, onSignIn: (() -> Unit)? = null, onPlay: (PlayOrder) -> Unit) {
     val core = app.core
     val devices = core.devices
     val nav = rememberNavController()
@@ -202,13 +203,14 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
     val libraries by app.libraries.collectAsStateWithLifecycle()
     val entry by nav.currentBackStackEntryAsState()
     val here = entry?.destination
-    val under = listOf(DetailsRoute::class, PersonRoute::class, SignInRoute::class, PlayerSettingsRoute::class, DownloadsTrialRoute::class)
+    val under = listOf(DetailsRoute::class, PersonRoute::class, SignInRoute::class, PlayerSettingsRoute::class)
     val isTop = here != null && under.none { here.hasRoute(it) }
     val libraryHere = entry?.takeIf { here?.hasRoute<LibraryRoute>() == true }?.toRoute<LibraryRoute>()
 
     fun isHere(route: Any) = when (route) {
         HomeRoute -> here?.hasRoute<HomeRoute>() == true
         SearchRoute -> here?.hasRoute<SearchRoute>() == true
+        DownloadsRoute -> here?.hasRoute<DownloadsRoute>() == true
         SettingsRoute -> here?.hasRoute<SettingsRoute>() == true
         is LibraryRoute -> libraryHere != null && (route.id == null || route.id == libraryHere.id)
         else -> false
@@ -234,7 +236,7 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
             page<SearchRoute> { SearchScreen(viewModel { SearchModel(core) }) }
             page<SettingsRoute> { SettingsScreen(app, accounts) }
             page<PlayerSettingsRoute> { PlayerSettingsScreen(core) }
-            if (TRIALS) page<DownloadsTrialRoute> { DownloadsTrialScreen(core) }
+            page<DownloadsRoute> { DownloadsScreen(core, onSignIn) }
             page<DetailsRoute> { at ->
                 val key = at.toRoute<DetailsRoute>().key
                 DetailsScreen(viewModel { DetailsModel(core, key, at.savedStateHandle) })
@@ -254,8 +256,21 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
         }
     }
 
+    val downloader = rememberDownloader(core)
+    val kept by core.downloads.list.collectAsStateWithLifecycle()
+    val health = accounts.servers.mapNotNull { it.health }
+    LaunchedEffect(health, kept == null, entry) {
+        if (app.isPlaced || entry == null || kept == null) return@LaunchedEffect
+        val away = health.isNotEmpty() && health.all { it == ServerHealth.OFFLINE }
+        if (onSignIn == null && !away && health.none { it == ServerHealth.ONLINE } && isHere(HomeRoute)) return@LaunchedEffect
+        // Only at the start: nobody is moved from where they are.
+        app.isPlaced = true
+        val hasSome = kept.orEmpty().any { it.state == DownloadState.DONE }
+        if (hasSome && (away || onSignIn != null) && isHere(HomeRoute)) navigator.top(DownloadsRoute)
+    }
+
     val reachable = remember(accounts) { accounts.servers.filter { it.health == ServerHealth.ONLINE }.map { it.id }.toSet() }
-    CompositionLocalProvider(LocalNavigator provides navigator, LocalReachable provides reachable) {
+    CompositionLocalProvider(LocalNavigator provides navigator, LocalDownloader provides downloader, LocalReachable provides reachable) {
         if (sizes.isTv) {
             val rail = remember { RailState() }
             Row(Modifier.fillMaxSize()) {
@@ -264,6 +279,7 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
                         add(Destination(R.drawable.ic_search, tr("Search"), SearchRoute))
                         add(Destination(R.drawable.ic_home, tr("Home"), HomeRoute))
                         libraries.forEach { add(Destination(it.kind.icon(), it.name, LibraryRoute(it.id))) }
+                        add(Destination(R.drawable.ic_cloud_download, tr("Downloads"), DownloadsRoute))
                         add(Destination(R.drawable.ic_settings, tr("Settings"), SettingsRoute))
                     }
                     Rail(rail, places, ::isHere, navigator::top)
@@ -297,12 +313,14 @@ fun Main(app: AppModel, accounts: Accounts, onPlay: (PlayOrder) -> Unit) {
                     Destination(R.drawable.ic_home, tr("Home"), HomeRoute),
                     Destination(R.drawable.ic_film, tr("Library"), LibraryRoute()),
                     Destination(R.drawable.ic_search, tr("Search"), SearchRoute),
+                    Destination(R.drawable.ic_cloud_download, tr("Downloads"), DownloadsRoute),
                     Destination(R.drawable.ic_settings, tr("Settings"), SettingsRoute),
                 )
                 BottomBar(places, ::isHere, navigator::top)
             }
         }
         navigator.Menu(core)
+        downloader.Dialogs(navigator)
     }
 }
 
@@ -405,6 +423,8 @@ private class Action(@param:DrawableRes val icon: Int, val name: String, val run
 @Composable
 private fun CardMenu(core: AppCore, card: Card, section: HomeSection?, navigator: Navigator, onClose: () -> Unit) {
     val key = card.key
+    val downloader = LocalDownloader.current
+    val kept by core.downloads.list.collectAsStateWithLifecycle()
     val actions = buildList {
         add(Action(R.drawable.ic_play_filled, card.playName()) { navigator.play(PlayOrder(key)) })
         add(Action(R.drawable.ic_info, tr("Details")) { navigator.open(key) })
@@ -415,6 +435,16 @@ private fun CardMenu(core: AppCore, card: Card, section: HomeSection?, navigator
         add(Action(R.drawable.ic_check, if (card.played) tr("Mark as unwatched") else tr("Mark as watched")) {
             core.act { setWatched(key, !card.played) }
         })
+        if (card.kind == ItemKind.MOVIE || card.kind == ItemKind.EPISODE) {
+            val here = kept.orEmpty().of(card)
+            add(
+                if (here == null) {
+                    Action(R.drawable.ic_cloud_download, tr("Download")) { downloader.get(listOf(key)) }
+                } else {
+                    Action(R.drawable.ic_hard_drive, if (here.state == DownloadState.DONE) tr("Downloaded") else tr("Downloading")) { downloader.open(here) }
+                },
+            )
+        }
         val heart = if (card.favorite) R.drawable.ic_heart_filled else R.drawable.ic_heart
         add(Action(heart, if (card.favorite) tr("Remove from favorites") else tr("Add to favorites")) {
             core.act { setFavorite(key, !card.favorite) }

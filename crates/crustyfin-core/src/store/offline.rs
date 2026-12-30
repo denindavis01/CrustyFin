@@ -113,7 +113,7 @@ impl LibraryStore {
     }
 
     /// The title `item` names, or only its name.
-    fn card_of(&self, item: &ItemRef) -> MediaItem {
+    pub(super) fn card_of(&self, item: &ItemRef) -> MediaItem {
         let known = {
             let st = self.lock();
             st.find(item).map(|m| st.full_card(m).clone())
@@ -152,11 +152,7 @@ impl LibraryStore {
 
     /// A download as a title. `shown` is how the app has it, which counts for as long as the
     /// server knows everything that was done with it.
-    pub(super) fn downloaded_item(
-        &self,
-        download: &Download,
-        shown: Option<&MediaItem>,
-    ) -> MediaItem {
+    pub fn downloaded_item(&self, download: &Download, shown: Option<&MediaItem>) -> MediaItem {
         let Account { server_id, user_id } = &download.account;
         let name = {
             let st = self.lock();
@@ -364,7 +360,11 @@ impl LibraryStore {
             card,
             server_id,
             session,
-            disk: Some(OnDisk { download, files }),
+            disk: Some(OnDisk {
+                held: Mutex::new(Some(self.hold(&download.id))),
+                download,
+                files,
+            }),
             source,
             caps,
             start_secs,

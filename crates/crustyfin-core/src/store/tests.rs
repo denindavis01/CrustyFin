@@ -54,6 +54,8 @@ struct Fake {
     no_converting: AtomicBool,
     /// It may have no video converted. Jellyfin offers it all the same, and sends the full size.
     no_video_converting: AtomicBool,
+    /// The account may not download.
+    no_downloads: AtomicBool,
     /// It also has the libraries YouTube Kids and YouTube Archive.
     youtube: AtomicBool,
     /// The first rule whose text a request's "METHOD path" contains applies.
@@ -154,6 +156,7 @@ impl Fake {
             dub: AtomicBool::new(false),
             no_converting: AtomicBool::new(false),
             no_video_converting: AtomicBool::new(false),
+            no_downloads: AtomicBool::new(false),
             youtube: AtomicBool::new(false),
             rules: Mutex::default(),
             sessions: Mutex::new(json!([])),
@@ -269,7 +272,10 @@ impl Fake {
             "/Users/Me" => {
                 let converts = !self.no_video_converting.load(Ordering::Relaxed);
                 let mut user = user;
-                user["Policy"] = json!({ "EnableVideoPlaybackTranscoding": converts });
+                user["Policy"] = json!({
+                    "EnableVideoPlaybackTranscoding": converts,
+                    "EnableContentDownloading": !self.no_downloads.load(Ordering::Relaxed),
+                });
                 user
             }
             _ if route.ends_with("/master.m3u8") => {
@@ -612,7 +618,7 @@ async fn a_linked_profile_that_leaves_is_told_like_a_sign_out() {
     assert_eq!(told(), 1);
     store.link_profile(&second, Some(&user)).unwrap();
     assert_eq!(told(), 0, "nobody left");
-    store.forget_profile(&second, &user).unwrap();
+    store.forget_profile(&second, &user, false).unwrap();
     assert_eq!(told(), 1);
 }
 
@@ -670,7 +676,7 @@ async fn home_is_there_at_the_next_launch_before_the_server_answers() {
     let turn = cache.home_turn();
     cache.save_home(&server, "u-a", &late, turn).unwrap();
     assert!(cache.saved_home(&server, "u-a").is_some());
-    store.sign_out().unwrap();
+    store.sign_out(false).unwrap();
     assert!(cache.saved_home(&server, "u-a").is_none());
     let turn = cache.home_turn();
     cache.save_home(&server, "u-a", &late, turn).unwrap();
@@ -1217,7 +1223,7 @@ async fn a_restarted_app_picks_up_where_it_was() {
     let page = store.details(&film, None, false).await.unwrap();
     assert_eq!(page.item.title, "Arrival");
 
-    store.sign_out().unwrap();
+    store.sign_out(false).unwrap();
     assert!(store.active_session().is_none() && store.profiles().is_empty());
     assert_eq!(store.servers().len(), 1, "the server stays saved");
 }

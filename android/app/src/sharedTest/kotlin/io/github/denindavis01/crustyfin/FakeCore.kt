@@ -11,7 +11,10 @@ import io.github.denindavis01.crustyfin.core.CrustyCoreInterface
 import io.github.denindavis01.crustyfin.core.Details
 import io.github.denindavis01.crustyfin.core.DeviceCaps
 import io.github.denindavis01.crustyfin.core.Download
+import io.github.denindavis01.crustyfin.core.DownloadAnswer
+import io.github.denindavis01.crustyfin.core.DownloadProblem
 import io.github.denindavis01.crustyfin.core.DownloadProgress
+import io.github.denindavis01.crustyfin.core.DownloadState
 import io.github.denindavis01.crustyfin.core.ErrorKind
 import io.github.denindavis01.crustyfin.core.Facts
 import io.github.denindavis01.crustyfin.core.Home
@@ -21,6 +24,8 @@ import io.github.denindavis01.crustyfin.core.ItemKey
 import io.github.denindavis01.crustyfin.core.ItemKind
 import io.github.denindavis01.crustyfin.core.Language
 import io.github.denindavis01.crustyfin.core.LanguageChoice
+import io.github.denindavis01.crustyfin.core.LeftBehind
+import io.github.denindavis01.crustyfin.core.Leaving
 import io.github.denindavis01.crustyfin.core.LibraryKind
 import io.github.denindavis01.crustyfin.core.LibraryPart
 import io.github.denindavis01.crustyfin.core.LibraryQuery
@@ -62,7 +67,7 @@ fun key(id: String) = ItemKey("server", "user", id, null, null)
 
 fun card(id: String, progress: Float? = null) = Card(
     key(id), id, ItemKind.MOVIE, "Title $id", "2020", null, null, null, played = false, favorite = false, progress = progress,
-    minutesLeft = null, server = null,
+    minutesLeft = null, copies = emptyList(), server = null,
 )
 
 val NoFacts = Facts("", null, null, null, null, null, null, emptyList(), null, null)
@@ -221,7 +226,37 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
         running = run
     }
 
-    override suspend fun download(item: ItemKey, version: VersionKey?, page: ULong?): Boolean = steered.add("add ${item.itemId}")
+    /** What comes of asking for downloads. Without `device` someone wants them anyway. */
+    var answer: DownloadAnswer = DownloadAnswer.Known
+    var folder: String? = null
+    var left = LeftBehind(0u, 0u, 0u, false)
+
+    override suspend fun download(items: List<ItemKey>, version: VersionKey?, page: ULong?, device: DeviceCaps?): DownloadAnswer {
+        steered += "add ${items.joinToString { it.itemId }}${if (device == null) " anyway" else ""}"
+        return answer
+    }
+
+    override suspend fun downloadFolder() = folder
+
+    override suspend fun setDownloadFolder(folder: String) {
+        this.folder = folder
+    }
+
+    override suspend fun unsentTitles() = left.unsent
+
+    override suspend fun leftBehind(leaving: Leaving) = left
+
+    override suspend fun catchUpBefore(leaving: Leaving) {
+        steered += "catch up"
+    }
+
+    override suspend fun leave(leaving: Leaving, keep: Boolean) {
+        steered += "leave $keep"
+    }
+
+    override suspend fun resumeDownload(id: String) {
+        steered += "resume $id"
+    }
 
     override suspend fun pauseDownloads() {
         steered += "pause all"
@@ -339,3 +374,8 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
         change()
     }
 }
+
+fun download(id: String, state: DownloadState, received: Long = 0, size: Long? = 1000, problem: DownloadProblem? = null) = Download(
+    id, "Title $id", "2020", key(id), VersionKey(null, key(id).serverId, id, "source-$id"), null, null, null, null, false, "Attic",
+    state, problem, received.toULong(), size?.toULong(),
+)

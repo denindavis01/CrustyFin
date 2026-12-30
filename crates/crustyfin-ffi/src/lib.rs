@@ -421,11 +421,6 @@ impl CrustyCore {
         blocking(move || store.choose_address(&server_id, address.as_deref())).await
     }
 
-    pub async fn remove_server(&self, server_id: String) -> Result<()> {
-        let store = self.store.clone();
-        blocking(move || store.remove_server(&server_id)).await
-    }
-
     pub async fn public_users(&self, server_id: String) -> Result<Vec<PublicUser>> {
         let store = self.store.clone();
         run(async move {
@@ -475,16 +470,6 @@ impl CrustyCore {
     pub async fn switch_profile(&self, server_id: String, user_id: String) -> Result<()> {
         let store = self.store.clone();
         blocking(move || store.switch_profile(&server_id, &user_id)).await
-    }
-
-    pub async fn forget_profile(&self, server_id: String, user_id: String) -> Result<()> {
-        let store = self.store.clone();
-        blocking(move || store.forget_profile(&server_id, &user_id)).await
-    }
-
-    pub async fn sign_out(&self) -> Result<()> {
-        let store = self.store.clone();
-        blocking(move || store.sign_out()).await
     }
 
     pub async fn set_unified_library(&self, enabled: bool) -> Result<()> {

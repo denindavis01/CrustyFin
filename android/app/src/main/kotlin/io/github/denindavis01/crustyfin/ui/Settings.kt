@@ -76,6 +76,7 @@ import io.github.denindavis01.crustyfin.core.ColorScheme
 import io.github.denindavis01.crustyfin.core.CoreEvent
 import io.github.denindavis01.crustyfin.core.HomeSection
 import io.github.denindavis01.crustyfin.core.HomeSectionChoice
+import io.github.denindavis01.crustyfin.core.Leaving
 import io.github.denindavis01.crustyfin.core.PlaybackSettings
 import io.github.denindavis01.crustyfin.core.Profile
 import io.github.denindavis01.crustyfin.core.RemoteSetting
@@ -93,6 +94,7 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
     var profile by remember { mutableStateOf<Profile?>(null) }
     var server by remember { mutableStateOf<Server?>(null) }
     var linking by remember { mutableStateOf<Server?>(null) }
+    var leaving by remember { mutableStateOf<Leave?>(null) }
     val language by app.language.collectAsStateWithLifecycle()
     val home by app.home.collectAsStateWithLifecycle()
     var playback by remember { mutableStateOf<PlaybackSettings?>(null) }
@@ -250,9 +252,6 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
             Line(title, detail, Modifier.keepsFocus(focus, "update"), R.drawable.ic_cloud_download) {
                 if (updates.found == null) updates.check() else updates.open = true
             }
-            if (TRIALS) Line("Downloads (trial)", "Only in test builds", Modifier.keepsFocus(focus, "downloads-trial"), R.drawable.ic_cloud_download) {
-                navigator.downloadsTrial()
-            }
             looksForUpdates?.let { on ->
                 Toggle(tr("Look for new versions"), tr("Once a day, on GitHub"), on, "look-for-updates") {
                     looksForUpdates = it
@@ -262,8 +261,9 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
         }
     }
 
-    profile?.let { ProfileMenu(core, it, accounts, navigator) { profile = null } }
-    server?.let { ServerDialog(core, it, accounts, onLink = { linking = it }) { server = null } }
+    leaving?.let { LeaveDialog(core, it) { leaving = null } }
+    profile?.let { ProfileMenu(core, it, accounts, navigator, { leave -> leaving = leave }) { profile = null } }
+    server?.let { ServerDialog(core, it, accounts, { leave -> leaving = leave }, onLink = { linking = it }) { server = null } }
     linking?.let { LinkMenu(core, it, accounts, navigator) { linking = null } }
 }
 
@@ -362,7 +362,7 @@ fun SettingsPage(title: String, focus: FocusKeeper, onBack: (() -> Unit)? = null
     }
 }
 
-private val PanelShape = RoundedCornerShape(16.dp)
+val PanelShape = RoundedCornerShape(16.dp)
 private val RowHeight = 58.dp
 
 /** Which rows Home has, and their order. A finger drags a row by its handle; a remote picks it up there, moves it and puts it down. */
@@ -463,7 +463,7 @@ private fun HomeRows(
 }
 
 @Composable
-private fun ToggleLine(title: String, detail: String, on: Boolean, modifier: Modifier = Modifier, onChange: (Boolean) -> Unit) = Line(
+fun ToggleLine(title: String, detail: String, on: Boolean, modifier: Modifier = Modifier, onChange: (Boolean) -> Unit) = Line(
     title, detail,
     modifier.semantics {
         role = Role.Switch
@@ -531,13 +531,15 @@ private fun Appearance(app: AppModel) {
 }
 
 @Composable
-private fun ProfileMenu(core: AppCore, profile: Profile, accounts: Accounts, navigator: Navigator, onClose: () -> Unit) {
+private fun ProfileMenu(
+    core: AppCore, profile: Profile, accounts: Accounts, navigator: Navigator, onLeave: (Leave) -> Unit, onClose: () -> Unit,
+) {
     val here = profile.serverId == accounts.active?.serverId && profile.userId == accounts.active?.userId
     MenuDialog(profile.name, onClose) { first ->
         if (here) {
             MenuLine(tr("Sign out"), first, R.drawable.ic_log_out) {
                 onClose()
-                core.act { signOut() }
+                onLeave(Leave(Leaving.SignOut, tr("Sign out?")))
             }
         } else {
             MenuLine(if (profile.signedIn) tr("Switch to this profile") else tr("Sign in"), first, R.drawable.ic_user) {
@@ -546,7 +548,7 @@ private fun ProfileMenu(core: AppCore, profile: Profile, accounts: Accounts, nav
             }
             MenuLine(tr("Forget this profile"), icon = R.drawable.ic_trash2) {
                 onClose()
-                core.act { forgetProfile(profile.serverId, profile.userId) }
+                onLeave(Leave(Leaving.ForgetProfile(profile.serverId, profile.userId), trf("Forget {}?", profile.name)))
             }
         }
     }
@@ -554,7 +556,7 @@ private fun ProfileMenu(core: AppCore, profile: Profile, accounts: Accounts, nav
 
 /** Everything there is to change about a server. */
 @Composable
-private fun ServerDialog(core: AppCore, server: Server, accounts: Accounts, onLink: () -> Unit, onClose: () -> Unit) {
+private fun ServerDialog(core: AppCore, server: Server, accounts: Accounts, onLeave: (Leave) -> Unit, onLink: () -> Unit, onClose: () -> Unit) {
     var name by remember { mutableStateOf(server.name) }
     var address by remember { mutableStateOf(server.address) }
     var other by remember { mutableStateOf(server.otherAddress.orEmpty()) }
@@ -588,7 +590,7 @@ private fun ServerDialog(core: AppCore, server: Server, accounts: Accounts, onLi
                 }
                 MenuLine(tr("Remove this server"), icon = R.drawable.ic_trash2) {
                     onClose()
-                    core.act { removeServer(server.id) }
+                    onLeave(Leave(Leaving.RemoveServer(server.id), trf("Remove {}?", server.label)))
                 }
             }
         }

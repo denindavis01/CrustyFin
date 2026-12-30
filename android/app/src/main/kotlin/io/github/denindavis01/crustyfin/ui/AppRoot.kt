@@ -13,8 +13,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -28,6 +31,7 @@ import io.github.denindavis01.crustyfin.Graph
 import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.ColorScheme
 import io.github.denindavis01.crustyfin.core.CoreEvent
+import io.github.denindavis01.crustyfin.core.DownloadState
 import io.github.denindavis01.crustyfin.core.HomeSettings
 import io.github.denindavis01.crustyfin.core.MediaLibrary
 import io.github.denindavis01.crustyfin.core.Theme
@@ -60,6 +64,9 @@ class AppModel(val core: AppCore) : ViewModel() {
     val theme = themeNow.asStateFlow()
     val messagePlace = MessagePlace()
     private var systemIsLight = false
+
+    /** It is settled which screen the app opened with. */
+    var isPlaced = false
     private val languageNow = MutableStateFlow<Language?>(null)
     val language = languageNow.asStateFlow()
     private val homeNow = MutableStateFlow<HomeSettings?>(null)
@@ -188,11 +195,25 @@ fun AppRoot(graph: Graph) {
         Box(Modifier.fillMaxSize().background(colors.canvas)) {
             val now = accounts
             val active = now?.active
+            val kept by core.downloads.list.collectAsStateWithLifecycle()
+            // What is on this device needs no server, so not its sign-in either.
+            var withoutSignIn by rememberSaveable { mutableStateOf(false) }
+            LaunchedEffect(now?.expired) { if (now?.expired == false) withoutSignIn = false }
             when {
                 now == null || language == null || home == null -> {}
-                active == null || now.expired -> SignInScreen(core, now, expired = active.takeIf { now.expired })
+                active == null || now.expired && !withoutSignIn -> {
+                    val hasSome = active != null && kept.orEmpty().any { it.state == DownloadState.DONE }
+                    val toDownloads = {
+                        app.isPlaced = false
+                        withoutSignIn = true
+                    }
+                    SignInScreen(core, now, expired = active.takeIf { now.expired }, onDownloads = toDownloads.takeIf { hasSome })
+                }
                 // Another profile starts over at its own Home.
-                else -> key(active.serverId, active.userId) { Main(app, now) { PlayerActivity.start(context, it) } }
+                else -> key(active.serverId, active.userId) {
+                    val signIn = { withoutSignIn = false }
+                    Main(app, now, signIn.takeIf { now.expired }) { PlayerActivity.start(context, it) }
+                }
             }
             Messages(core, app.messagePlace)
             if (core.updates.open) UpdateCard(core.updates)

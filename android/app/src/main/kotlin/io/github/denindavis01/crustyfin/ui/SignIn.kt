@@ -166,6 +166,7 @@ fun SignInScreen(
     serverId: String? = null,
     link: Boolean = false,
     expired: Profile? = null,
+    onDownloads: (() -> Unit)? = null,
     onDone: (() -> Unit)? = null,
 ) {
     val model = viewModel(key = "sign-in/${expired?.userId}") {
@@ -193,6 +194,7 @@ fun SignInScreen(
                 is SignInStep.User -> User(model, accounts.servers.find { it.id == step.serverId }, step.serverId, expired, link)
                 is SignInStep.Code -> Code(step.code) { model.back() }
             }
+            if (onDownloads != null) PillButton(tr("Open Downloads"), onDownloads, Modifier.offset(x = (-3).dp), R.drawable.ic_hard_drive)
             model.problem?.let {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Glyph(R.drawable.ic_alert_circle, colors.error)

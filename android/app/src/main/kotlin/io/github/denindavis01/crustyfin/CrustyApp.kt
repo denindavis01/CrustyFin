@@ -90,7 +90,7 @@ class Graph(app: Application) : Stage {
     val keeper = keeper(app)
 
     /** The core as all screens use it. */
-    val app: Deferred<AppCore> = scope.async { AppCore(core.await(), events, scope, net = watchNetwork(app), keeper = keeper) }
+    val app: Deferred<AppCore> = scope.async { AppCore(core.await(), events, scope, net = watchNetwork(app), keeper = keeper, places = app::downloadPlaces) }
 
     override var order: PlayOrder? = null
 

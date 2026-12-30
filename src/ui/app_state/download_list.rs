@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crustyfin_core::downloads::{Account, Download, Reason, State, Wanted};
+use crustyfin_core::downloads::{Account, Download, Reason, State, Wanted, not_allowed};
 use gpui::{Context, PathPromptOptions, WeakEntity};
 
 use super::downloads::{default_root, picture};
@@ -90,13 +90,6 @@ pub fn percent(download: &Download) -> u8 {
 
 fn bytes(n: u64) -> String {
     format_bytes(Some(i64::try_from(n).unwrap_or(i64::MAX)))
-}
-
-pub fn not_allowed(server: &str) -> String {
-    trf(
-        "{} doesn't let your account download. Its administrator can allow it in the user's settings, with \"Allow media downloads\".",
-        &[&server],
-    )
 }
 
 /// Why a download waits or failed, and what helps.

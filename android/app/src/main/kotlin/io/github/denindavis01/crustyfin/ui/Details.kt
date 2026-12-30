@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.dropUnlessResumed
 import androidx.lifecycle.viewModelScope
 import io.github.denindavis01.crustyfin.AppCore
@@ -48,6 +49,7 @@ import io.github.denindavis01.crustyfin.Shown
 import io.github.denindavis01.crustyfin.core.Card
 import io.github.denindavis01.crustyfin.core.CoreEvent
 import io.github.denindavis01.crustyfin.core.Details
+import io.github.denindavis01.crustyfin.core.DownloadState
 import io.github.denindavis01.crustyfin.core.Episode
 import io.github.denindavis01.crustyfin.core.ItemKey
 import io.github.denindavis01.crustyfin.core.ItemKind
@@ -281,6 +283,7 @@ private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modif
             if (card.favorite) tr("Remove from favorites") else tr("Add to favorites"), { model.setFavorite(!card.favorite) },
             Modifier.keepsFocus(focus, "favorite"), loved,
         )
+        if (card.kind == ItemKind.MOVIE || card.kind == ItemKind.EPISODE) DownloadButton(model, page, Modifier.keepsFocus(focus, "download"))
         if (!sizes.isTv) PlayOnButton(model, card)
         card.server?.let { Label(it, Modifier.padding(start = 6.dp), fonts.small, colors.textMuted) }
     }
@@ -302,6 +305,45 @@ private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modif
         Credits(tr("Written by"), "writer", page.writers, focus)
         Credits(tr("Cinematography"), "cinematographer", page.cinematographers, focus)
     }
+}
+
+/** Keeps the chosen file on this device, or shows what can be done with it there. */
+@Composable
+private fun DownloadButton(model: DetailsModel, page: Details, modifier: Modifier) {
+    val downloader = LocalDownloader.current
+    val kept by model.core.downloads.list.collectAsStateWithLifecycle()
+    val here = kept.orEmpty().of(page.card, model.version)
+    if (here == null) {
+        val get = { downloader.get(listOf(page.card.key), model.version, page.generation) }
+        return RoundButton(R.drawable.ic_cloud_download, tr("Download"), get, modifier)
+    }
+    val (icon, name) = when (here.state) {
+        DownloadState.DONE -> R.drawable.ic_hard_drive to tr("Downloaded")
+        DownloadState.RUNNING -> R.drawable.ic_cloud_download to trf("Downloading… {}%", here.percent)
+        DownloadState.FAILED -> R.drawable.ic_alert_circle to tr("The download failed")
+        DownloadState.PAUSED -> R.drawable.ic_pause to tr("Paused")
+        else -> R.drawable.ic_clock to tr("Waiting for its turn")
+    }
+    val tint = when (here.state) {
+        DownloadState.DONE -> colors.success
+        DownloadState.FAILED -> colors.error
+        else -> colors.text
+    }
+    RoundButton(icon, name, { downloader.open(here) }, modifier, tint)
+    if (here.state == DownloadState.RUNNING) Label("${here.percent}%", style = fonts.small, color = colors.textSecondary)
+}
+
+/** All of the season's episodes that aren't on the list yet. */
+@Composable
+private fun SeasonButton(model: DetailsModel, page: Details, focus: FocusKeeper) {
+    val downloader = LocalDownloader.current
+    val kept by model.core.downloads.list.collectAsStateWithLifecycle()
+    val missing = page.episodes.map { it.card }.filter { kept.orEmpty().of(it) == null }
+    if (kept == null || missing.isEmpty()) return
+    PillButton(
+        tr("Download season"), { downloader.get(missing.map { it.key }, page = page.generation) },
+        Modifier.padding(horizontal = sizes.buttonMargin).keepsFocus(focus, "download-season"), R.drawable.ic_cloud_download,
+    )
 }
 
 /** Plays the title on another device. It is there when one is. */
@@ -373,6 +415,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.seasons(model: Detail
         }
         return
     }
+    item("download-season") { SeasonButton(model, page, focus) }
     item("strip") {
         if (sizes.isTv) {
             val cards = remember(page.episodes) { page.episodes.map { it.card.copy(title = it.name(), subtitle = it.minutes?.let(::duration).orEmpty()) } }
@@ -380,20 +423,22 @@ private fun androidx.compose.foundation.lazy.LazyListScope.seasons(model: Detail
         }
     }
     items(page.episodes, { it.card.id }) { episode ->
-        if (!sizes.isTv) EpisodeLine(episode, navigator)
+        if (!sizes.isTv) EpisodeLine(model.core, episode, navigator)
     }
 }
 
 private fun Episode.name() = listOfNotNull(number?.toString(), card.title).joinToString(". ")
 
 @Composable
-private fun EpisodeLine(episode: Episode, navigator: Navigator) = Row(
+private fun EpisodeLine(core: AppCore, episode: Episode, navigator: Navigator) = Row(
     Modifier
         .pressable(CardShape, { navigator.open(episode.card) }, { navigator.openMenu(episode.card) }, grow = 1f)
         .fillMaxWidth()
         .padding(horizontal = sizes.sideMargin),
     Arrangement.spacedBy(12.dp),
 ) {
+    val kept by core.downloads.list.collectAsStateWithLifecycle()
+    val here = kept.orEmpty().of(episode.card)
     Box(Modifier.width(132.dp).aspectRatio(16f / 9f).clip(CardShape)) {
         Picture(episode.card.wide, 132.dp, Modifier.fillMaxSize(), fallback = episode.card.wideFallback)
         episode.card.progress?.let { ProgressBar(it, Modifier.align(Alignment.BottomCenter).padding(6.dp)) }
@@ -402,6 +447,10 @@ private fun EpisodeLine(episode: Episode, navigator: Navigator) = Row(
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             Label(episode.name(), Modifier.weight(1f, fill = false), fonts.label)
             if (episode.card.played) Glyph(R.drawable.ic_check, colors.success, 14.dp)
+            if (here != null) {
+                val done = here.state == DownloadState.DONE
+                Glyph(if (done) R.drawable.ic_hard_drive else R.drawable.ic_cloud_download, if (done) colors.success else colors.textMuted, 14.dp)
+            }
         }
         episode.minutes?.let { Label(duration(it), style = fonts.small, color = colors.textMuted) }
         Label(episode.overview, style = fonts.small, color = colors.textSecondary, lines = 2)

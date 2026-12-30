@@ -812,6 +812,39 @@ async fn a_drive_that_is_away_keeps_its_downloads() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_card_that_is_pulled_out_or_locked_costs_nothing() {
+    let s = Setup::new(1_000_000).await;
+    s.fake.faults.lock().unwrap().stalls_at = Some(300_000);
+    let id = s.add();
+    s.until(&id, |d| d.state == State::Running && d.folder().exists())
+        .await;
+    let waits = |reason: Reason| {
+        move |d: &Download| d.state == State::Waiting && d.reason.as_ref() == Some(&reason)
+    };
+
+    // Pulled out halfway.
+    s.downloads.close().await;
+    let (root, away) = (s.place.root(), s.place.0.join("away"));
+    std::fs::rename(&root, &away).unwrap();
+    s.downloads.set_gate(Gate::Open);
+    s.until(&id, waits(Reason::DriveMissing)).await;
+    assert!(!root.exists(), "it was made on another drive");
+    assert!(s.downloads.keep_right_in(root.clone()).is_err());
+
+    // Back, but locked: nothing can be made there.
+    let lock = away.join(".trial");
+    std::fs::create_dir(&lock).unwrap();
+    std::fs::rename(&away, &root).unwrap();
+    s.until(&id, waits(Reason::Drive)).await;
+    assert!(s.downloads.keep_right_in(root.clone()).is_err());
+
+    // It goes on by itself.
+    s.fake.faults.lock().unwrap().stalls_at = None;
+    std::fs::remove_dir(root.join(".trial")).unwrap();
+    s.assert_whole(&s.until_state(&id, State::Done).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn finished_downloads_are_found_again_when_the_database_was_lost() {
     let s = Setup::new(300_000).await;
     let id = s.add();
@@ -1052,4 +1085,92 @@ async fn a_downloaded_title_shows_and_plays_what_is_here() {
     assert_eq!(s.downloads.versions(&s.account, "film").len(), 1);
     std::fs::write(&files.video, b"cut").unwrap();
     assert!(s.downloads.versions(&s.account, "film").is_empty());
+}
+
+/// Keeps what is logged, by every test there is.
+struct Kept(Mutex<String>);
+
+static LOGGED: Kept = Kept(Mutex::new(String::new()));
+
+impl log::Log for Kept {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *all += &format!("{} {}\n", record.target(), record.args());
+    }
+
+    fn flush(&self) {}
+}
+
+/// Every file in `folder` whose bytes have `text` in them.
+fn files_with(folder: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_with(&path, text));
+        } else {
+            let bytes = std::fs::read(&path).unwrap();
+            let has = bytes.windows(text.len()).any(|w| w == text.as_bytes());
+            found.extend(has.then_some(path));
+        }
+    }
+    found
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_sign_in_is_written_with_the_downloads() {
+    log::set_logger(&LOGGED).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+    let s = Setup::new(400_000).await;
+    // A server that puts it where it doesn't belong.
+    *s.fake.source.lock().unwrap() = json!({
+        "DirectStreamUrl": format!("/videos/film/stream?ApiKey={TOKEN}"),
+        "TranscodingUrl": format!("/videos/film/master.m3u8?api_key={TOKEN}"),
+    });
+    s.fake.faults.lock().unwrap().cuts = vec![100_000, 0];
+    let id = s.add();
+    let done = s.until_state(&id, State::Done).await;
+    assert!(done.folder().join("title.json").is_file());
+    assert_eq!(files_with(&s.place.root(), TOKEN), Vec::<PathBuf>::new());
+
+    // Whatever goes wrong is written down without it.
+    for status in [500, 403, 404] {
+        s.downloads.remove(&id).await.unwrap();
+        let id = s.add();
+        s.fake.faults.lock().unwrap().status = Some(status);
+        s.until(&id, |d| d.reason.is_some()).await;
+        s.fake.faults.lock().unwrap().status = None;
+        s.downloads.remove(&id).await.unwrap();
+    }
+    s.fake.knows_token.store(false, SeqCst);
+    let id = s.add();
+    s.until(&id, |d| d.reason == Some(Reason::SignIn)).await;
+    let progress = crate::progress::Progress::open(s.cache.clone());
+    progress.mark(&s.account.server_id, USER, "film", true, None);
+
+    for table in ["downloads", "download_places", "progress"] {
+        let db = s.cache.db_lock();
+        let mut rows = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let columns = rows.column_count();
+        let mut rows = rows.query([]).unwrap();
+        let mut count = 0;
+        while let Some(row) = rows.next().unwrap() {
+            count += 1;
+            for i in 0..columns {
+                let value = format!("{:?}", row.get_ref(i).unwrap());
+                let text = row.get_ref(i).unwrap().as_bytes_or_null();
+                let text = text.ok().flatten().map(String::from_utf8_lossy);
+                assert!(!value.contains(TOKEN) && !text.is_some_and(|t| t.contains(TOKEN)));
+            }
+        }
+        assert!(count > 0 || table == "download_places", "{table} is empty");
+    }
+    let logged = LOGGED.0.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!logged.is_empty());
+    let line = logged.lines().find(|l| l.contains(TOKEN));
+    assert_eq!(line, None);
 }

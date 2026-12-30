@@ -8,12 +8,13 @@ use anyhow::Context as _;
 use crustyfin_core::cache::CacheManager;
 use crustyfin_core::downloads::{self, Downloads, Gate, Reason, State};
 use crustyfin_core::i18n::tr;
-use crustyfin_core::store::{LibraryStore, PlayRequest};
+use crustyfin_core::store::{self, Asked, ItemRef, LibraryStore};
 use crustyfin_core::tokio_rt::runtime;
 use tokio::sync::Notify;
 
 use crate::{
-    CoreEvent, CoreEvents, CrustyCore, ItemKey, Result, VersionKey, blocking, finish, records, run,
+    CoreEvent, CoreEvents, CrustyCore, DeviceCaps, ItemKey, Result, VersionKey, blocking, finish,
+    records, run,
 };
 
 /// Whether downloads may use a network that costs by the byte.
@@ -69,6 +70,16 @@ pub struct Download {
     pub title: String,
     /// The line below the title: the show and episode, or the year.
     pub subtitle: String,
+    pub key: ItemKey,
+    pub version: VersionKey,
+    /// Of an episode, for the order of the list.
+    pub show: Option<String>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub poster: Option<String>,
+    pub watched: bool,
+    /// What people call its server.
+    pub server: String,
     pub state: DownloadState,
     pub problem: Option<DownloadProblem>,
     /// In bytes.
@@ -108,18 +119,102 @@ impl From<Reason> for DownloadProblem {
     }
 }
 
-impl From<downloads::Download> for Download {
-    fn from(d: downloads::Download) -> Self {
-        Self {
-            title: d.title.item.title.clone(),
-            subtitle: records::subtitle(&d.title.item, false),
-            state: d.state.into(),
-            received: d.received(),
-            size: d.size(),
-            problem: d.reason.map(Into::into),
-            id: d.id,
+fn shown(store: &LibraryStore, d: downloads::Download) -> Download {
+    let item = store.downloaded_item(&d, None);
+    let mut version: VersionKey = d.source().key().into();
+    version.server_id = Some(d.account.server_id.clone());
+    Download {
+        title: item.title.clone(),
+        subtitle: records::subtitle(&item, false),
+        key: ItemRef::of(&item).into(),
+        version,
+        show: item
+            .series_title
+            .clone()
+            .filter(|_| item.series_id.is_some()),
+        season: item.season_number,
+        episode: item.episode_number,
+        poster: Some(item.poster_url.clone()).filter(|url| !url.is_empty()),
+        watched: item.is_played == Some(true),
+        server: item.origin_server_name.clone().unwrap_or_default(),
+        state: d.state.into(),
+        received: d.received(),
+        size: d.size(),
+        problem: d.reason.map(Into::into),
+        id: d.id,
+    }
+}
+
+/// What came of asking for downloads.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum DownloadAnswer {
+    Added {
+        count: u32,
+        /// The first one's name.
+        title: String,
+        /// Of all together in bytes; 0 when it isn't known.
+        size: u64,
+        /// Why some of them weren't added.
+        failed: Option<String>,
+    },
+    /// All of them were on the list.
+    Known,
+    /// Nothing was added: this many of them only play here with the server's help.
+    CantPlay { count: u32 },
+}
+
+impl From<Asked> for DownloadAnswer {
+    fn from(asked: Asked) -> Self {
+        match asked {
+            Asked::Added {
+                count,
+                title,
+                size,
+                failed,
+            } => Self::Added {
+                count: count as u32,
+                title,
+                size,
+                failed,
+            },
+            Asked::Known => Self::Known,
+            Asked::CantPlay { count } => Self::CantPlay {
+                count: count as u32,
+            },
         }
     }
+}
+
+/// Leaving a server, which can leave downloads and unsent progress behind.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum Leaving {
+    SignOut,
+    ForgetProfile { server_id: String, user_id: String },
+    RemoveServer { server_id: String },
+}
+
+impl From<Leaving> for store::Leaving {
+    fn from(leaving: Leaving) -> Self {
+        match leaving {
+            Leaving::SignOut => Self::SignOut,
+            Leaving::ForgetProfile { server_id, user_id } => {
+                Self::ForgetProfile { server_id, user_id }
+            }
+            Leaving::RemoveServer { server_id } => Self::RemoveServer { server_id },
+        }
+    }
+}
+
+/// What someone who leaves would lose.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LeftBehind {
+    pub downloads: u32,
+    /// What there is of them, in bytes.
+    pub size: u64,
+    /// Titles watched here that the server hasn't heard of.
+    pub unsent: u32,
+    /// Some of it is on a storage that isn't connected, and would stay there.
+    pub some_away: bool,
 }
 
 /// The bytes the app can write at `path`.
@@ -196,33 +291,83 @@ impl CrustyCore {
             let all = store.download_accounts().into_iter();
             Ok(all
                 .flat_map(|account| downloads.list(&account))
-                .map(Into::into)
+                .map(|download| shown(&store, download))
                 .collect())
         })
         .await
     }
 
-    /// Put a title at the end of the queue; of a show, the episode to go on with. `page` is as
-    /// for `play`. Returns whether it wasn't there yet.
+    /// Put titles at the end of the queue; of a show, the episode to go on with. `version` names
+    /// the file of a single title, and `page` is as for `play`. With `device` nothing is added
+    /// when that can't play one of them without the server.
     pub async fn download(
         &self,
-        item: ItemKey,
+        items: Vec<ItemKey>,
         version: Option<VersionKey>,
         page: Option<u64>,
-    ) -> Result<bool> {
-        let (kept, store) = (self.kept()?, self.store.clone());
-        run(async move {
-            let wanted = store
-                .wanted(&PlayRequest {
-                    item: item.into(),
-                    source: version.map(Into::into),
-                    generation: page.unwrap_or_else(|| store.generation()),
-                    from_start: false,
-                })
-                .await?;
-            Ok(kept.add(vec![wanted])? > 0)
+        device: Option<DeviceCaps>,
+    ) -> Result<DownloadAnswer> {
+        let store = self.store.clone();
+        finish(async move {
+            let items: Vec<ItemRef> = items.into_iter().map(Into::into).collect();
+            let generation = page.unwrap_or_else(|| store.generation());
+            let caps = device.map(Into::into);
+            let asked = store.download(&items, version.map(Into::into), generation, caps.as_ref());
+            Ok(asked.await?.into())
         })
         .await
+    }
+
+    /// The folder someone chose for new downloads. `None`: the usual one.
+    pub async fn download_folder(&self) -> Result<Option<String>> {
+        let store = self.store.clone();
+        let folder = move || Ok(store.download_folder());
+        let folder = blocking(folder).await?;
+        Ok(folder.map(|f| f.to_string_lossy().into_owned()))
+    }
+
+    /// Keep new downloads in `folder`, one of the app's own on some storage.
+    pub async fn set_download_folder(&self, folder: String) -> Result<()> {
+        let store = self.store.clone();
+        blocking(move || store.set_download_folder(Path::new(&folder))).await
+    }
+
+    /// Titles watched here that the servers haven't heard of.
+    pub async fn unsent_titles(&self) -> Result<u32> {
+        let store = self.store.clone();
+        blocking(move || Ok(store.unsent_titles() as u32)).await
+    }
+
+    /// What `leave` would leave behind.
+    pub async fn left_behind(&self, leaving: Leaving) -> Result<LeftBehind> {
+        let store = self.store.clone();
+        blocking(move || {
+            let left = store.left_behind(&leaving.into());
+            Ok(LeftBehind {
+                downloads: left.downloads.len() as u32,
+                size: left.downloads.iter().map(|d| d.received()).sum(),
+                unsent: left.unsent as u32,
+                some_away: left.downloads.iter().any(|d| d.is_away()),
+            })
+        })
+        .await
+    }
+
+    /// Tell the servers what was watched before someone leaves. Takes some seconds at most.
+    pub async fn catch_up_before(&self, leaving: Leaving) -> Result<()> {
+        let store = self.store.clone();
+        run(async move {
+            store.catch_up_before(&leaving.into()).await;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Sign out, forget a profile or remove a server. With `keep` downloads and what the server
+    /// hasn't heard of wait, unseen, until the same user signs in again; else they are deleted.
+    pub async fn leave(&self, leaving: Leaving, keep: bool) -> Result<()> {
+        let store = self.store.clone();
+        finish(async move { store.leave(&leaving.into(), keep).await }).await
     }
 
     /// Go on with a paused download, or try a failed one again.
@@ -260,8 +405,8 @@ impl CrustyCore {
 
     /// Take a download off the list and delete what there is of it.
     pub async fn remove_download(&self, id: String) -> Result<()> {
-        let kept = self.kept()?;
-        finish(async move { kept.remove(&id).await }).await
+        let store = self.store.clone();
+        finish(async move { store.remove_download(&id).await }).await
     }
 
     /// Whether downloads may run now. They begin when this says so, and stop when it doesn't.
