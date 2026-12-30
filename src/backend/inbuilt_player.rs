@@ -1283,6 +1283,8 @@ impl InbuiltMpvPlayer {
             sid: req.subtitle_id.clone().unwrap_or_else(|| "no".into()),
             sub_visible: !req.subtitle_hidden,
             paused: req.initial_paused,
+            volume: req.initial_volume.map_or(100.0, |volume| volume.clamp(0.0, 100.0)),
+            muted: req.initial_muted,
             speed: req.initial_speed.unwrap_or(1.0),
             duration_secs: req.initial_duration,
             ..PlayerSnapshot::default()
@@ -2060,15 +2062,9 @@ fn run_mpv_session(
             if let Some(vol) = req.initial_volume {
                 let clamped = vol.clamp(0.0, 100.0);
                 let _ = api.set_opt(mpv, "volume", &format!("{:.1}", clamped));
-                if let Ok(mut s) = snapshot.lock() {
-                    s.volume = clamped;
-                }
             }
             if req.initial_muted {
                 let _ = api.set_opt(mpv, "mute", "yes");
-                if let Ok(mut s) = snapshot.lock() {
-                    s.muted = true;
-                }
             }
             if req.initial_paused {
                 let _ = api.set_opt(mpv, "pause", "yes");
@@ -4303,6 +4299,19 @@ mod tests {
             initial_duration: 0.0,
             // These tests are about the software renderer; the GL tests ask for the GPU.
             gpu_renderer: false,
+        }
+    }
+
+    #[test]
+    fn the_volume_shows_before_the_engine_has_started() {
+        for (volume, muted, shown) in [(None, false, 100.0), (Some(35.0), true, 35.0)] {
+            let mut req = video_request("https://example.invalid/video");
+            (req.initial_volume, req.initial_muted) = (volume, muted);
+            let player =
+                InbuiltMpvPlayer::start_with_loader(req, || bail!("test engine failed")).unwrap();
+            let snap = player.snapshot();
+            assert_eq!((snap.volume, snap.muted), (shown, muted));
+            player.shutdown();
         }
     }
 

@@ -66,6 +66,8 @@ pub use home_rows::HomeRow;
 pub mod remote;
 mod startup;
 use startup::Wait;
+mod video_volume;
+use video_volume::VideoVolume;
 
 /// What asked for a title, where that changes how it plays.
 enum PlayedAs {
@@ -381,6 +383,7 @@ pub struct CrustyFinState {
     pub music_drill_item: Option<MediaItem>,
     pub music_drill_items: Vec<MediaItem>,
     pub music_player: Option<MusicPlayerState>,
+    video_volume: VideoVolume,
     pub music_volume: f64,
     pub music_muted: bool,
 
@@ -485,6 +488,7 @@ impl CrustyFinState {
         let subtitle_settings = cache.get_subtitle_settings();
         let subtitle_font = cache.get_setting(SUBTITLE_FONT_KEY).ok().flatten();
         let subtitle_font = subtitle_font.filter(|font| !font.is_empty());
+        let video_volume = VideoVolume::saved(&cache);
         let theme_prefs = cache.get_theme_preferences();
         let federation_settings = FederationSettings::default();
         crate::ui::theme::apply_theme_preferences(&theme_prefs, false);
@@ -616,6 +620,7 @@ impl CrustyFinState {
             music_drill_item: None,
             music_drill_items: Vec::new(),
             music_player: None,
+            video_volume,
             music_volume: 85.0,
             music_muted: false,
             active_modal: initial_modal,
@@ -3533,6 +3538,7 @@ impl CrustyFinState {
         refresh_after_stop: bool,
         cx: &mut Context<Self>,
     ) {
+        self.video_left_at(snap);
         let pos_secs = effective_playback_stop_secs(
             snap.position_secs,
             snap.duration_secs,
@@ -3596,6 +3602,7 @@ impl CrustyFinState {
         // The window is about to go.
         self.full_screen_before_player = None;
         if let Some((sess, snap)) = stopped_inbuilt {
+            self.video_left_at(&snap);
             let pos_secs = effective_playback_stop_secs(
                 snap.position_secs,
                 snap.duration_secs,
@@ -3609,6 +3616,7 @@ impl CrustyFinState {
         }
         if let Some(pip_sess) = self.active_pip_session.take() {
             let snap = pip_sess.player.snapshot();
+            self.video_left_at(&snap);
             pip_sess.player.shutdown();
             let pos_secs = effective_playback_stop_secs(
                 snap.position_secs,
@@ -4040,7 +4048,11 @@ impl CrustyFinState {
             starts_with: (choice.audio, choice.subtitle),
             limited,
             audio_only,
-            initial_volume: audio_only.then_some(self.music_volume),
+            initial_volume: if audio_only {
+                Some(self.music_volume)
+            } else {
+                self.video_volume.for_next_video()
+            },
             initial_muted: audio_only && self.music_muted,
             initial_paused: false,
             initial_speed: None,
