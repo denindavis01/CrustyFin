@@ -93,6 +93,28 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(test)]
+impl Unfinished {
+    pub(super) fn push_for_test(&self, server: &str, user: &str, item: &str) {
+        locked(&self.list).push(Left {
+            server_id: server.into(),
+            user_id: user.into(),
+            item_id: item.into(),
+            source_id: String::new(),
+            play_session_id: String::new(),
+            position_secs: 900.0,
+            duration_secs: 7200.0,
+            was_played: false,
+            noted: chrono::Utc::now().timestamp(),
+            stage: Stage::Waiting,
+        });
+    }
+
+    pub(super) fn count_for_test(&self) -> usize {
+        locked(&self.list).len()
+    }
+}
+
 impl Unfinished {
     pub(super) fn load(cache: &CacheManager) -> Self {
         let saved = cache.get_setting(KEY).ok().flatten();

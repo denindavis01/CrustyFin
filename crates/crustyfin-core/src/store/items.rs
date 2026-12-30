@@ -445,16 +445,20 @@ impl LibraryStore {
             send_changes(self.0.jf.clone(), targets, change, Some(&sink)),
             along
         );
-        // The copies of a collection's titles that were marked with it.
-        let along = |server: &str| federation::copies_on(&along, server);
+        let along = |server: &str| {
+            let along = along.iter().filter(move |a| a.server_id == server);
+            along.cloned().collect::<Vec<_>>()
+        };
         if let UserChange::Watched(_) = change {
             // Where it was left doesn't count any more, even if the server hasn't heard of it.
             for (server, id, _) in results.iter().filter(|(_, _, ok)| *ok) {
                 if let Some((_, session)) = pool.get(Some(server)) {
-                    let ids = along(server);
+                    let along = along(server);
+                    let sure = along.iter().filter(|a| a.confirmed);
+                    let ids: Vec<_> = sure.flat_map(|a| &a.ids).chain([id]).collect();
                     self.drop_left(|l| {
-                        let is = |id: &String| l.is_about(server, &session.user_id, id);
-                        is(id) || ids.iter().any(is)
+                        ids.iter()
+                            .any(|id| l.is_about(server, &session.user_id, id))
                     });
                 }
             }
@@ -465,8 +469,8 @@ impl LibraryStore {
             for (server, id, ok) in results {
                 if ok {
                     st.apply(&server, &id, change, events);
-                    for id in along(&server) {
-                        st.apply(&server, &id, change, events);
+                    for id in along(&server).iter().flat_map(|a| &a.ids) {
+                        st.apply(&server, id, change, events);
                     }
                     saved += 1;
                 }
@@ -685,6 +689,10 @@ impl State {
         change: UserChange,
         events: &mut Events,
     ) {
+        let snap = self.snapshots.get(server);
+        for episode in snap.map_or(Vec::new(), |s| s.watched_along(id, change)) {
+            self.apply(server, &episode, change, events);
+        }
         let lib = &mut self.lib;
         for list in [
             &mut lib.continue_watching,
