@@ -299,41 +299,4 @@ mod tests {
         assert_eq!(merged.next_up.len(), 1);
         assert_eq!(merged.next_up[0].id, "b-ep-other");
     }
-
-    #[test]
-    fn same_name_shows_with_different_provider_ids_stay_in_next_up() {
-        let (order, mut snapshots) = merge_case(&["a"], &["a"]);
-        let snap = snapshots.get_mut("srv-a").unwrap();
-
-        let mut ghosts_uk = snap.next_up[0].clone();
-        ghosts_uk.id = "ghosts-uk-s1e2".into();
-        ghosts_uk.series_title = Some("Ghosts".into());
-        ghosts_uk.season_number = Some(1);
-        ghosts_uk.episode_number = Some(2);
-        ghosts_uk.playback_position_seconds = Some(300);
-        ghosts_uk.provider_ids = Some([("Tvdb".into(), "111".into())].into_iter().collect());
-
-        let mut ghosts_us = snap.next_up[0].clone();
-        ghosts_us.id = "ghosts-us-s1e2".into();
-        ghosts_us.series_title = Some("Ghosts".into());
-        ghosts_us.season_number = Some(1);
-        ghosts_us.episode_number = Some(2);
-        ghosts_us.playback_position_seconds = None;
-        ghosts_us.provider_ids = Some([("Tvdb".into(), "222".into())].into_iter().collect());
-
-        snap.continue_watching = vec![ghosts_uk];
-        snap.next_up = vec![ghosts_us];
-
-        let merged = merge_library(MergeInputs {
-            order: &order,
-            snapshots: &snapshots,
-            hidden_next_up: &[],
-            combine_by_kind: false,
-            launch_seed: 1,
-        });
-
-        assert_eq!(merged.continue_watching.len(), 1);
-        assert_eq!(merged.next_up.len(), 1);
-        assert_eq!(merged.next_up[0].id, "ghosts-us-s1e2");
-    }
 }

@@ -524,30 +524,24 @@ impl LibraryStore {
         choose_stream(url, item_id, request, &answer)
     }
 
-    /// Ask one server again for the rows that change with watching.
+    /// Ask one server again for the rows that change with watching. A removal or Undo that isn't
+    /// through yet asks itself when it is.
     pub(super) async fn reload_watching(&self, server_id: &str, at: Epoch) {
-        self.reload_watching_if(server_id, at, |_| true).await;
-    }
-
-    /// The same, unless `still` says that the answer is out of date by the time it comes.
-    pub(super) async fn reload_watching_if(
-        &self,
-        server_id: &str,
-        at: Epoch,
-        still: impl Fn(&State) -> bool,
-    ) {
-        let target = {
+        let (target, edits) = {
             let st = self.lock();
-            st.member(server_id).map(|m| st.target(m))
+            (
+                st.member(server_id).map(|m| st.target(m)),
+                st.settled_edits(),
+            )
         };
-        let Some(target) = target else {
+        let (Some(target), Some(edits)) = (target, edits) else {
             return;
         };
         let (watching, next_up) = load_watching(&self.0.jf, &target).await;
         let errors = [watching.as_ref().err(), next_up.as_ref().err()];
         self.note_errors(server_id, at.generation, errors.into_iter().flatten());
         self.update_at(at, |st, events| {
-            if !still(st) {
+            if st.row_edits != edits {
                 return;
             }
             self.watching_arrived(st, server_id, watching, next_up);
