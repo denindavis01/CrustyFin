@@ -340,7 +340,9 @@ impl Progress {
     /// Whether something happened to a title here that its server hasn't heard of.
     pub fn knows_more(&self, server_id: &str, user_id: &str, item_id: &str) -> bool {
         let notes = locked(&self.0.notes);
-        notes.iter().any(|n| n.is_about(server_id, user_id, item_id))
+        notes
+            .iter()
+            .any(|n| n.is_about(server_id, user_id, item_id))
     }
 
     fn forget_where(&self, which: impl Fn(&Note) -> bool) {
