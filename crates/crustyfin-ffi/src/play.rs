@@ -110,6 +110,9 @@ pub struct NowPlaying {
     /// The sound track the settings ask for is a file next to the video that the server doesn't
     /// stream to this account, so another one plays.
     pub without_audio_file: bool,
+    /// It is a download, so nothing of it depends on the server.
+    #[uniffi(default = false)]
+    pub downloaded: bool,
 }
 
 /// How the player gets a subtitle track.
@@ -143,6 +146,9 @@ pub struct PlayStream {
     /// The server draws [`Self::subtitle`] into the picture.
     pub drawn: bool,
     pub subtitles: Vec<SubtitleSource>,
+    /// It is a file on this device.
+    #[uniffi(default = false)]
+    pub local: bool,
 }
 
 /// Why progress is reported.
@@ -216,6 +222,7 @@ impl Playback {
 
     fn describe(&self, stream: playback::VideoStream) -> PlayStream {
         PlayStream {
+            local: stream.url.starts_with("file:"),
             url: stream.url,
             converted: stream.method == PlayMethod::Transcode,
             limit: self.playing.limited(),
@@ -280,7 +287,10 @@ impl Playback {
         let item = self.playing.item();
         let source = self.playing.source();
         let tracks = |kind| tracks(&source.media_streams, kind);
-        let limits = std::iter::once(None).chain(levels_for(source.bitrate).map(Some));
+        let downloaded = self.playing.is_local();
+        // Only its server makes others.
+        let others = levels_for(source.bitrate).filter(|_| !downloaded);
+        let limits = std::iter::once(None).chain(others.map(Some));
         NowPlaying {
             item: store::ItemRef::of(item).into(),
             title: item.title.clone(),
@@ -299,6 +309,7 @@ impl Playback {
             look: look(self.store.cache().get_subtitle_settings()),
             without_subtitle: self.playing.without_subtitle(),
             without_audio_file: self.playing.without_audio_file(),
+            downloaded,
         }
     }
 
@@ -475,6 +486,11 @@ impl Playback {
     /// Don't go on to the next episode.
     pub fn stay(&self) {
         self.playing.stay();
+    }
+
+    /// What to say at the end of a download when the next episode isn't on this device.
+    pub fn missing_next(&self) -> Option<String> {
+        self.playing.missing_next()
     }
 
     /// Whether the end of this one starts the next episode.

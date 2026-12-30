@@ -35,6 +35,7 @@ import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -99,7 +100,7 @@ class ExoEngine(private val context: Context, http: OkHttpClient) : VideoEngine,
     override var listener: VideoEngine.Listener? = null
     // What the device can't decode itself, android/ffmpeg does.
     private val player = ExoPlayer.Builder(context, DefaultRenderersFactory(context).setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON))
-        .setMediaSourceFactory(DefaultMediaSourceFactory(OkHttpDataSource.Factory(http), FileReaders()))
+        .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(context, OkHttpDataSource.Factory(http)), FileReaders()))
         .setLoadControl(DefaultLoadControl.Builder().setTargetBufferBytes(context.bufferBytes()).build())
         .setAudioAttributes(
             AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),

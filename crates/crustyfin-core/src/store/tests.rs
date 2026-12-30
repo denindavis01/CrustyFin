@@ -13,6 +13,8 @@ use super::*;
 use crate::library::{HomeRow, UserChange};
 use crate::playback::DeviceCaps;
 
+#[path = "offline_tests.rs"]
+mod offline;
 #[path = "play_tests.rs"]
 mod play;
 #[path = "remote_tests.rs"]

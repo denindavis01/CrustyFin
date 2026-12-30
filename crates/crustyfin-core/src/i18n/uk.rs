@@ -1370,4 +1370,8 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("{} downloads from this server ({}) will be deleted, for all of its profiles.", "Завантаження з цього сервера буде видалено для всіх його профілів: {} ({})."),
     ("Watched", "Переглянуто"),
     ("The server hasn't heard yet of everything you watched. What it hasn't heard is lost when you remove it.", "Сервер ще не знає про все, що ви переглянули. Те, чого він не знає, зникне, коли ви його приберете."),
+    ("The chosen sound track is a separate file that isn't downloaded, so another one plays", "Вибрана звукова доріжка — окремий файл, який не завантажено, тому відтворюється інша"),
+    ("This device can't show these subtitles without the server", "Цей пристрій не може показати ці субтитри без сервера"),
+    ("This device can't play this file without the server", "Цей пристрій не може відтворити цей файл без сервера"),
+    ("The downloaded file can't be read", "Не вдалося прочитати завантажений файл"),
 ];

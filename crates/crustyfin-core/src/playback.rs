@@ -147,12 +147,12 @@ pub fn device_profile(caps: &DeviceCaps, burn_in: bool) -> Value {
         .collect();
     let mut subtitles = Vec::new();
     if !burn_in {
-        for format in ["srt", "subrip", "vtt", "webvtt", "ass", "ssa"] {
+        for format in TEXTS {
             for method in ["Embed", "External"] {
                 subtitles.push(json!({ "Format": format, "Method": method }));
             }
         }
-        for format in ["mov_text", "pgssub", "dvdsub"] {
+        for format in TEXTS_INSIDE {
             subtitles.push(json!({ "Format": format, "Method": "Embed" }));
         }
     }
@@ -418,22 +418,42 @@ pub fn choose_stream(
     })
 }
 
+impl VideoStream {
+    /// The player shows this subtitle track by itself. `None`: they are off.
+    pub(crate) fn player_shows(&self, subtitle: Option<i32>) -> bool {
+        subtitle.is_none_or(|index| {
+            let way = self.subtitles.iter().find(|(i, _)| *i == index);
+            way.is_some_and(|(_, way)| *way != SubtitleDelivery::BurnedIn)
+        })
+    }
+}
+
+/// Subtitle formats the player reads in a file and on their own, and those only in a file.
+const TEXTS: [&str; 6] = ["srt", "subrip", "vtt", "webvtt", "ass", "ssa"];
+const TEXTS_INSIDE: [&str; 3] = ["mov_text", "pgssub", "dvdsub"];
+
+/// Whether the player reads subtitles of this format in the file it plays.
+pub(crate) fn player_reads(format: &str) -> bool {
+    let mut known = TEXTS.iter().chain(&TEXTS_INSIDE);
+    known.any(|f| f.eq_ignore_ascii_case(format))
+}
+
+/// What the player calls a subtitle file with this ending.
+pub(crate) fn subtitle_mime(ending: &str) -> Option<&'static str> {
+    Some(match ending.to_ascii_lowercase().as_str() {
+        "srt" | "subrip" => "application/x-subrip",
+        "vtt" | "webvtt" => "text/vtt",
+        "ass" | "ssa" => "text/x-ssa",
+        _ => return None,
+    })
+}
+
 fn external_subtitle(server_url: &str, raw: &str) -> anyhow::Result<SubtitleDelivery> {
     let url = resolve_server_url(server_url, raw)?;
     let path = url.split('?').next().unwrap_or("");
     // The server sends every format as "a file", so the player has to be told.
-    let mime = match path
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "srt" | "subrip" => "application/x-subrip",
-        "vtt" | "webvtt" => "text/vtt",
-        "ass" | "ssa" => "text/x-ssa",
-        other => bail!("unknown format {other}"),
-    };
+    let ending = path.rsplit('.').next().unwrap_or("");
+    let mime = subtitle_mime(ending).with_context(|| format!("unknown format {ending}"))?;
     Ok(SubtitleDelivery::External { url, mime })
 }
 

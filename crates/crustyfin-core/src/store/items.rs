@@ -179,6 +179,15 @@ impl LibraryStore {
 
     /// The page as far as it is known without asking a server.
     pub fn known_details(&self, item: &ItemRef) -> Option<DetailsPage> {
+        let known = self.remembered_details(item);
+        let season = known.as_ref().and_then(|p| p.season.as_deref());
+        if let Some(page) = self.page_without_servers(item, season) {
+            return Some(page);
+        }
+        known.map(|page| self.with_download_first(page))
+    }
+
+    fn remembered_details(&self, item: &ItemRef) -> Option<DetailsPage> {
         let st = self.lock();
         if let Some(page) = st.page(item) {
             return Some(page.clone());
@@ -200,8 +209,33 @@ impl LibraryStore {
     /// Load a title's page, with the episodes of `season` (a season's key) for a show. Without
     /// `merged` only the copy that was opened is asked, so a slow server doesn't hold the page
     /// up; ask again with it when the page says there are more copies. What a show has so far is
-    /// told of with [`StoreEvent::PageArrived`].
+    /// told of with [`StoreEvent::PageArrived`]. Of a downloaded title there is always a page.
     pub async fn details(
+        &self,
+        item: &ItemRef,
+        season: Option<String>,
+        merged: bool,
+    ) -> anyhow::Result<DetailsPage> {
+        let generation = self.generation();
+        // A slow server with another copy doesn't hold the page up.
+        self.settled(&item.server_id).await;
+        if !self.is_online(&item.server_id) {
+            self.copies_settled(item).await;
+        }
+        if let Some(page) = self.page_without_servers(item, season.as_deref()) {
+            return Ok(page);
+        }
+        match self.ask_for_details(item, season.clone(), merged).await {
+            Ok(page) => Ok(self.with_download_first(page)),
+            Err(err) if generation == self.generation() => {
+                let page = self.page_from_disk(item, season.as_deref());
+                page.ok_or(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn ask_for_details(
         &self,
         item: &ItemRef,
         season: Option<String>,
@@ -285,6 +319,20 @@ impl LibraryStore {
 
     /// Switch a show's page to another season.
     pub async fn select_season(&self, item: &ItemRef, season: &str) -> anyhow::Result<DetailsPage> {
+        let generation = self.generation();
+        if let Some(page) = self.page_without_servers(item, Some(season)) {
+            return Ok(page);
+        }
+        let asked = self.ask_for_season(item, season).await;
+        asked.or_else(|err| {
+            let page = self.page_from_disk(item, Some(season));
+            // Another season isn't what was asked for.
+            let page = page.filter(|p| p.season.as_deref() == Some(season));
+            page.filter(|_| generation == self.generation()).ok_or(err)
+        })
+    }
+
+    async fn ask_for_season(&self, item: &ItemRef, season: &str) -> anyhow::Result<DetailsPage> {
         let generation = self.generation();
         let mut page = self
             .lock()
@@ -377,7 +425,7 @@ impl LibraryStore {
     }
 
     /// A title nothing is known about but its ids, as after the app was restarted on its page.
-    fn stub(&self, item: &ItemRef) -> MediaItem {
+    pub(super) fn stub(&self, item: &ItemRef) -> MediaItem {
         let st = self.lock();
         let member = st.member(&item.server_id);
         let url = member.map_or("", |m| m.session.server_url.as_str());
@@ -429,6 +477,11 @@ impl LibraryStore {
             vec![(item.server_id.clone(), item.item_id.clone(), session)]
         });
         if pool.get(Some(&item.server_id)).is_none() {
+            if let UserChange::Watched(watched) = change
+                && self.mark_download(item, watched)
+            {
+                return;
+            }
             self.update(|_, events| {
                 events.push(StoreEvent::error(tr("This version's server is offline")));
             });

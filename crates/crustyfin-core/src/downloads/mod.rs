@@ -15,7 +15,7 @@ mod title;
 mod transfer;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::HashMap;
 use std::io;
@@ -34,7 +34,7 @@ use crate::models::{JellyfinSession, MediaItem, MediaSourceItem};
 use files::Manifest;
 use transfer::{End, Mark, Pace, Trouble};
 
-pub use offline::{EpisodeAfter, LocalFiles, Next};
+pub use offline::{EpisodeAfter, LocalFiles, Next, missing_episode, season_of, seasons_of};
 pub use title::{Extras, SavedSubtitle, SavedTitle};
 
 pub(crate) const TABLES: [&str; 2] = [records::TABLES, places::TABLES];

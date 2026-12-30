@@ -5,14 +5,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crustyfin_core::downloads::{Account, Download, Downloads, LocalFiles, Next};
+use crustyfin_core::downloads::{
+    Account, Download, Downloads, LocalFiles, Next, season_of, seasons_of,
+};
 use gpui::Context;
 
 use super::CrustyFinState;
 use crate::backend::cache::{CacheManager, default_cache_dir};
 use crate::backend::federation;
 use crate::backend::models::{JellyfinSession, MediaItem, SeasonItem, SourceKey};
-use crate::i18n::{tr, trf};
+use crate::i18n::tr;
 
 /// Downloads are being built. Until they are complete, only who sets this sees them.
 const SWITCH: &str = "CRUSTYFIN_DOWNLOADS";
@@ -217,17 +219,7 @@ impl CrustyFinState {
                 }
             }
         }
-        let mut seasons: Vec<SeasonItem> = Vec::new();
-        for episode in &episodes {
-            let season = season_of(episode);
-            match seasons.iter_mut().find(|s| s.key() == season.key()) {
-                Some(known) => {
-                    known.is_played = Some(known.is_played == Some(true) && season.is_played == Some(true));
-                    known.episode_count = known.episode_count.map(|n| n + 1);
-                }
-                None => seasons.push(season),
-            }
-        }
+        let seasons = seasons_of(&episodes);
         let chosen = season.and_then(|key| seasons.iter().find(|s| s.contains_key(key)));
         let chosen = chosen.or(seasons.first())?.key();
         episodes.retain(|e| season_of(e).key() == chosen);
@@ -290,36 +282,5 @@ impl CrustyFinState {
         self.show_toast(text, false, cx);
         cx.notify();
         true
-    }
-}
-
-fn season_of(episode: &MediaItem) -> SeasonItem {
-    let number = episode.season_number.unwrap_or(0);
-    SeasonItem {
-        origin_user_id: episode.origin_user_id.clone(),
-        id: episode.season_id.clone().unwrap_or_else(|| format!("season-{number}")),
-        name: if number == 0 { tr("Specials").to_owned() } else { trf("Season {}", &[&number]) },
-        series_id: episode.series_id.clone().unwrap_or_default(),
-        series_name: episode.series_title.clone(),
-        season_number: number,
-        overview: None,
-        poster_url: Some(episode.poster_url.clone()).filter(|p| !p.is_empty()),
-        backdrop_url: None,
-        is_played: episode.is_played,
-        episode_count: Some(1),
-        primary_image_tag: None,
-        origin_server_id: episode.origin_server_id.clone(),
-        merged_origins: Vec::new(),
-    }
-}
-
-/// What to say when the next episode isn't here.
-pub fn missing_episode(season: Option<i32>, episode: Option<i32>) -> String {
-    match (season, episode) {
-        (Some(season), Some(episode)) => {
-            let number = format!("S{season:02}E{episode:02}");
-            trf("The next episode, {}, isn't downloaded", &[&number])
-        }
-        _ => tr("The next episode isn't downloaded").to_owned(),
     }
 }

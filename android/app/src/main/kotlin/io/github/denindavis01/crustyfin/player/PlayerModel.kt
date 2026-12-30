@@ -257,10 +257,20 @@ class PlayerModel(
         toldSound = null
         tellSound()
         if (ready.playing.withoutAudioFile) {
-            core.events.say(tr("The chosen sound track is a separate file the server won't stream to your account, so another one plays"), isError = true)
+            val why = if (ready.playing.downloaded) {
+                tr("The chosen sound track is a separate file that isn't downloaded, so another one plays")
+            } else {
+                tr("The chosen sound track is a separate file the server won't stream to your account, so another one plays")
+            }
+            core.events.say(why, isError = true)
         }
         if (ready.playing.withoutSubtitle) {
-            core.events.say(tr("This device can't show these subtitles, and the server can't draw them"), isError = true)
+            val why = if (ready.playing.downloaded) {
+                tr("This device can't show these subtitles without the server")
+            } else {
+                tr("This device can't show these subtitles, and the server can't draw them")
+            }
+            core.events.say(why, isError = true)
         }
         open(ready.stream, ready.playing.startSecs.millis())
         sayNews(ready.playback)
@@ -394,7 +404,9 @@ class PlayerModel(
         if (aim != null) return land()
         if (stream?.limit != null && endsEarly()) return giveUpQuality()
         ended = true
-        if (playback.goesOn()) playNext(byItself = true) else close()
+        if (playback.goesOn()) return playNext(byItself = true)
+        playback.missingNext()?.let { core.events.say(it, isError = true) }
+        close()
     }
 
     /** How long the played version is, as the server knows it. */
@@ -436,7 +448,8 @@ class PlayerModel(
     private fun offerRetry(again: () -> Unit = engine::retry) {
         // Otherwise the server, and a remote with it, takes it to play on.
         report(PlayChange.PAUSED, paused = true)
-        problem = Problem(tr("The server stopped sending the video")) {
+        val why = if (stream?.local == true) tr("The downloaded file can't be read") else tr("The server stopped sending the video")
+        problem = Problem(why) {
             problem = null
             report(PlayChange.TIME)
             waiting = true

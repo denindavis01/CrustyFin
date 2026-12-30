@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use crustyfin_core::cache::CacheManager;
-use crustyfin_core::downloads::{self, Account, Downloads, Gate, Reason, State};
+use crustyfin_core::downloads::{self, Downloads, Gate, Reason, State};
 use crustyfin_core::i18n::tr;
 use crustyfin_core::store::{LibraryStore, PlayRequest};
 use crustyfin_core::tokio_rt::runtime;
@@ -157,22 +157,11 @@ pub(crate) fn open(
     Some(downloads)
 }
 
-/// The signed-in profile, and those linked to it on other servers.
-fn accounts(store: &LibraryStore) -> Vec<Account> {
-    let members = store.members().into_iter();
-    members
-        .map(|m| Account {
-            server_id: m.tag.server_id,
-            user_id: m.session.user_id,
-        })
-        .collect()
-}
-
 /// Keep `downloads` to those who are signed in. `changed` says when to look again.
 pub(crate) fn follow_accounts(downloads: Downloads, store: LibraryStore, changed: Arc<Notify>) {
     let mut known = None;
     let mut look = move || {
-        let now = Some(accounts(&store));
+        let now = Some(store.download_accounts());
         // Each time the ones that wait are tried at once, so not without a reason.
         if now != known {
             downloads.set_accounts(now.clone().unwrap_or_default());
@@ -204,7 +193,7 @@ impl CrustyCore {
         };
         let store = self.store.clone();
         blocking(move || {
-            let all = accounts(&store).into_iter();
+            let all = store.download_accounts().into_iter();
             Ok(all
                 .flat_map(|account| downloads.list(&account))
                 .map(Into::into)
@@ -259,7 +248,7 @@ impl CrustyCore {
     pub async fn pause_downloads(&self) -> Result<()> {
         let (kept, store) = (self.kept()?, self.store.clone());
         blocking(move || {
-            let all = accounts(&store).into_iter();
+            let all = store.download_accounts().into_iter();
             let mut all: Vec<_> = all.flat_map(|account| kept.list(&account)).collect();
             // The running one last, or the next would begin in its place.
             all.sort_by_key(|d| d.state == State::Running);

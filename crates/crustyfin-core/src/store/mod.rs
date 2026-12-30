@@ -9,6 +9,7 @@ pub(crate) mod accounts;
 mod handover;
 mod items;
 mod load;
+mod offline;
 mod people;
 mod play;
 mod remote;
@@ -25,6 +26,7 @@ use anyhow::Context as _;
 use reqwest::Url;
 
 use crate::cache::CacheManager;
+use crate::downloads::Downloads;
 use crate::federation::{self, OriginTag};
 use crate::host_policy::is_under;
 use crate::i18n::{self, tr};
@@ -226,6 +228,8 @@ struct Inner {
     remote: std::sync::OnceLock<crate::remote::RemoteTarget>,
     hand_overs: handover::HandOvers,
     progress: Progress,
+    /// Titles kept on this device, where the app has that.
+    downloads: std::sync::OnceLock<Downloads>,
     /// When the app left the screen.
     away_since: Mutex<Option<SystemTime>>,
     /// Pages are loaded ahead a few at a time.
@@ -264,6 +268,7 @@ impl LibraryStore {
             headers: RwLock::default(),
             foreground: AtomicBool::new(true),
             remote: std::sync::OnceLock::new(),
+            downloads: std::sync::OnceLock::new(),
             hand_overs: handover::HandOvers::default(),
             launch_seed,
         }));

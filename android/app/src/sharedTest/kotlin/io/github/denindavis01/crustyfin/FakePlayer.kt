@@ -28,6 +28,8 @@ open class FakePlayback(val name: String = "a", private val start: Double = 0.0)
     var now = PlayMoment(null, null, false)
     var after: FakePlayback? = null
     var goesOn = false
+    var missing: String? = null
+    var downloaded = false
     var converted = false
     var extras = false
     protected var picked = PlayStream(
@@ -54,6 +56,7 @@ open class FakePlayback(val name: String = "a", private val start: Double = 0.0)
         SubtitleLook(1f, 0xFFFFFFFFu, 0u, false, true),
         withoutSubtitle = false,
         withoutAudioFile = false,
+        downloaded = downloaded,
     )
 
     override fun stream() = picked
@@ -139,6 +142,8 @@ open class FakePlayback(val name: String = "a", private val start: Double = 0.0)
     }
 
     override fun goesOn() = goesOn
+
+    override fun missingNext() = missing
 }
 
 class FakeLoudness : Loudness {

@@ -38,9 +38,8 @@ use crate::backend::models::FederatedItemRef;
 use crate::backend::normalizer::build_image_url;
 use crate::ui::app_state::CrustyFinState;
 use crate::ui::icons::{IconName, icon, spinner};
-use crate::ui::app_state::downloads::missing_episode;
 use crate::ui::stream_change::{self, AskedStream};
-use crustyfin_core::downloads::{LocalFiles, Next};
+use crustyfin_core::downloads::{LocalFiles, Next, missing_episode};
 use crate::ui::theme::{
     self, format_bytes, format_kbps, format_runtime_hm, hover_pill_layer, lerp_hsla,
     player_colors as colors, radii,

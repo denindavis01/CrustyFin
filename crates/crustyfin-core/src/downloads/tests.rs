@@ -860,30 +860,37 @@ fn episode(s: &Setup, season: i32, number: i32, after: Option<(i32, i32)>) -> Do
     item.series_id = Some("show".into());
     (item.season_number, item.episode_number) = (Some(season), Some(number));
     wanted.source.id = item.id.clone();
-    let item_id = item.id.clone();
-    s.downloads.set_gate(Gate::Closed);
-    s.downloads.add(vec![wanted]).unwrap();
-    let list = s.downloads.list(&s.account);
-    let mut d = list.into_iter().find(|d| d.item_id == item_id).unwrap();
-    d.title.extras = Some(Extras {
+    let extras = Extras {
         after: after.map(|(season, number)| EpisodeAfter {
             item_id: id(season, number),
             season: Some(season),
             episode: Some(number),
         }),
         ..Extras::default()
-    });
-    s.cache.describe_download(&d).unwrap();
+    };
+    finished(&s.downloads, wanted, extras)
+}
+
+/// Put a title in `downloads` as if it had been fetched.
+pub(crate) fn finished(downloads: &Downloads, wanted: Wanted, extras: Extras) -> Download {
+    let cache = &downloads.0.cache;
+    let (account, item_id) = (wanted.account.clone(), wanted.item.id.clone());
+    downloads.set_gate(Gate::Closed);
+    downloads.add(vec![wanted]).unwrap();
+    let list = downloads.list(&account);
+    let mut d = list.into_iter().find(|d| d.item_id == item_id).unwrap();
+    d.title.extras = Some(extras);
+    cache.describe_download(&d).unwrap();
     d.mark = Mark {
         committed: 4,
         total: Some(4),
         last_modified: None,
     };
-    s.cache.note_download(&d.id, &d.mark).unwrap();
+    cache.note_download(&d.id, &d.mark).unwrap();
     std::fs::create_dir_all(d.folder()).unwrap();
     std::fs::write(d.media_file(), b"film").unwrap();
-    s.cache.finish_download(&d.id, 1).unwrap();
-    s.downloads.get(&d.id).unwrap()
+    cache.finish_download(&d.id, 1).unwrap();
+    downloads.get(&d.id).unwrap()
 }
 
 fn next(s: &Setup, of: &Download) -> String {

@@ -6,9 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{Account, Download, Downloads, State};
 use crate::federation::{self, OriginTag};
+use crate::i18n::{tr, trf};
 use crate::library::{TrackOverrides, is_audio_file, playback_selection};
 use crate::models::{
-    MediaItem, MediaSegment, MediaSourceItem, MediaStreamTrack, TrickplayInfo, UserMediaPreferences,
+    MediaItem, MediaSegment, MediaSourceItem, MediaStreamTrack, SeasonItem, TrickplayInfo,
+    UserMediaPreferences,
 };
 
 /// The episode after a downloaded one, as the server had them then.
@@ -122,6 +124,58 @@ impl Download {
         let of = |n: Option<i32>| n.unwrap_or(i32::MAX);
         (of(item.season_number), of(item.episode_number))
     }
+}
+
+/// What to say when the next episode isn't here.
+pub fn missing_episode(season: Option<i32>, episode: Option<i32>) -> String {
+    match (season, episode) {
+        (Some(season), Some(episode)) => {
+            let number = format!("S{season:02}E{episode:02}");
+            trf("The next episode, {}, isn't downloaded", &[&number])
+        }
+        _ => tr("The next episode isn't downloaded").to_owned(),
+    }
+}
+
+/// The season an episode is of, as far as the episode tells.
+pub fn season_of(episode: &MediaItem) -> SeasonItem {
+    let number = episode.season_number.unwrap_or(0);
+    let id = episode.season_id.clone();
+    SeasonItem {
+        origin_user_id: episode.origin_user_id.clone(),
+        id: id.unwrap_or_else(|| format!("season-{number}")),
+        name: match number {
+            0 => tr("Specials").to_owned(),
+            _ => trf("Season {}", &[&number]),
+        },
+        series_id: episode.series_id.clone().unwrap_or_default(),
+        series_name: episode.series_title.clone(),
+        season_number: number,
+        overview: None,
+        poster_url: Some(episode.poster_url.clone()).filter(|p| !p.is_empty()),
+        backdrop_url: None,
+        is_played: episode.is_played,
+        episode_count: Some(1),
+        primary_image_tag: None,
+        origin_server_id: episode.origin_server_id.clone(),
+        merged_origins: Vec::new(),
+    }
+}
+
+/// The seasons that `episodes`, which are in their order, belong to.
+pub fn seasons_of(episodes: &[MediaItem]) -> Vec<SeasonItem> {
+    let mut seasons: Vec<SeasonItem> = Vec::new();
+    for season in episodes.iter().map(season_of) {
+        match seasons.iter_mut().find(|s| s.key() == season.key()) {
+            Some(known) => {
+                let played = |s: &SeasonItem| s.is_played == Some(true);
+                known.is_played = Some(played(known) && played(&season));
+                known.episode_count = known.episode_count.map(|n| n + 1);
+            }
+            None => seasons.push(season),
+        }
+    }
+    seasons
 }
 
 impl Downloads {

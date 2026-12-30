@@ -189,6 +189,7 @@ impl LibraryStore {
         let Some(Some(youtube)) = youtube else {
             return;
         };
+        self.look_at_downloads(&id);
         if picks.is_err() {
             // They come too late for this spotlight. The next one takes them.
             let (store, id, youtube) = (self.clone(), id.clone(), youtube.clone());

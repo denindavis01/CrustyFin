@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 
+use super::offline::{file_address, local_stream};
 use super::{Epoch, ItemRef, LibraryStore, State, TitleAt};
 use crate::chapters::{self, Chapter};
 use crate::cues::{Cues, Moment, Offer};
-use crate::downloads::{Account, Wanted};
+use crate::downloads::{Account, Download, LocalFiles, Wanted};
 use crate::federation;
 use crate::i18n::tr;
 use crate::library::{
@@ -20,7 +21,7 @@ use crate::models::{
     matching_source, next_episode_after,
 };
 use crate::playback::{
-    DeviceCaps, NotConverted, StreamRequest, SubtitleDelivery, VideoStream, choose_stream,
+    DeviceCaps, NotConverted, StreamRequest, VideoStream, choose_stream,
     device_profile, playback_info_body,
 };
 use crate::player_prefs::PlayerPreferences;
@@ -36,7 +37,7 @@ use crate::reporter::{
 /// About the width a seek preview is shown at.
 const PREVIEW_WIDTH: u32 = 320;
 /// Resume points before this are the beginning.
-const MIN_RESUME_SECS: i64 = 5;
+pub(super) const MIN_RESUME_SECS: i64 = 5;
 
 /// What was chosen on a title's page.
 #[derive(Debug, Clone)]
@@ -96,20 +97,30 @@ pub struct Playback {
     pub(super) item: MediaItem,
     pub(super) card: MediaItem,
     pub(super) server_id: String,
-    session: JellyfinSession,
+    /// `None` for a download whose server was out of reach when it began.
+    pub(super) session: Option<JellyfinSession>,
+    pub(super) disk: Option<OnDisk>,
     pub(super) source: MediaSourceItem,
-    caps: DeviceCaps,
-    start_secs: f64,
-    reporter: PlaybackSessionReporter,
-    now: Mutex<Now>,
-    cues: Mutex<Cues>,
-    next: Mutex<Option<MediaItem>>,
-    chapters: Mutex<Vec<Chapter>>,
-    without_subtitle: bool,
-    without_audio_file: bool,
+    pub(super) caps: DeviceCaps,
+    pub(super) start_secs: f64,
+    pub(super) reporter: PlaybackSessionReporter,
+    pub(super) now: Mutex<Now>,
+    pub(super) cues: Mutex<Cues>,
+    pub(super) next: Mutex<Option<MediaItem>>,
+    /// What to say at the end when the next episode isn't on this device.
+    pub(super) missing: Mutex<Option<String>>,
+    pub(super) chapters: Mutex<Vec<Chapter>>,
+    pub(super) without_subtitle: bool,
+    pub(super) without_audio_file: bool,
 }
 
-struct Now {
+/// The download being played.
+pub(super) struct OnDisk {
+    pub download: Download,
+    pub files: LocalFiles,
+}
+
+pub(super) struct Now {
     stream: VideoStream,
     /// The most bits per second wanted. `None` again once the server didn't deliver.
     level: Option<u32>,
@@ -123,14 +134,54 @@ struct Now {
     convert: bool,
 }
 
+impl Now {
+    /// A file as it is, without a limit.
+    pub(super) fn of(stream: VideoStream) -> Self {
+        Self {
+            stream,
+            level: None,
+            limited: None,
+            picked: None,
+            news: None,
+            burn_in: false,
+            convert: false,
+        }
+    }
+}
+
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl LibraryStore {
     /// Get a title ready to play. A show plays the episode to go on with.
+    /// What is downloaded plays from this device, unless another version is asked for.
     pub async fn play(&self, request: &PlayRequest, caps: DeviceCaps) -> anyhow::Result<Playback> {
-        let choice = self.choose_when_ready(request).await?;
+        let (generation, from_start) = (request.generation, request.from_start);
+        if let Some((download, card)) = self.download_for(request) {
+            return self.open_download(download, card, generation, from_start, caps);
+        }
+        let on_disk = || {
+            let download = self.downloaded_episode_of(&request.item)?;
+            let card = self.downloaded_item(&download, None);
+            Some(self.open_download(download, card, generation, from_start, caps.clone()))
+        };
+        if self.downloaded_episode_of(&request.item).is_some()
+            && !self.answers_soon(&request.item).await
+            && let Some(playing) = on_disk()
+        {
+            return playing;
+        }
+        let choice = match self.choose_when_ready(request).await {
+            Ok(choice) => choice,
+            Err(err) => return on_disk().unwrap_or(Err(err)),
+        };
+        // Which episode of a show it is was only known now.
+        if request.source.is_none()
+            && let Some(download) = self.downloaded(&choice.card, None)
+        {
+            return self.open_download(download, choice.card, generation, from_start, caps);
+        }
         let tracks = TrackOverrides::default();
         self.open(choice, request.generation, tracks, caps, Quality::default())
             .await
@@ -386,21 +437,14 @@ impl LibraryStore {
             Some((server_id.clone(), self.sink(generation))),
             Some(self.0.progress.play(title, heard)),
         );
-        let mut cues = Cues::default();
-        cues.auto_skip = prefs.auto_skip_intros_for(item.series_id.as_deref());
-        cues.auto_play = prefs.auto_play_next;
-        let player = PlayerPreferences::load(&self.0.cache);
-        cues.auto_skip_credits = player.skip_credits;
-        cues.offer = Offer {
-            parts: player.skip_offer,
-            secs: player.skip_offer_secs.into(),
-        };
+        let cues = self.cues_for(&item);
         Ok(Playback {
             store: self.clone(),
             generation,
             card,
             server_id,
-            session,
+            session: Some(session),
+            disk: None,
             source,
             caps,
             start_secs,
@@ -416,11 +460,27 @@ impl LibraryStore {
             }),
             cues: Mutex::new(cues),
             next: Mutex::default(),
+            missing: Mutex::default(),
             chapters: Mutex::default(),
             without_subtitle,
             without_audio_file,
             item,
         })
+    }
+
+    /// What to offer while `item` plays, as the settings say.
+    pub(super) fn cues_for(&self, item: &MediaItem) -> Cues {
+        let prefs = self.media_prefs();
+        let player = PlayerPreferences::load(&self.0.cache);
+        let mut cues = Cues::default();
+        cues.auto_skip = prefs.auto_skip_intros_for(item.series_id.as_deref());
+        cues.auto_play = prefs.auto_play_next;
+        cues.auto_skip_credits = player.skip_credits;
+        cues.offer = Offer {
+            parts: player.skip_offer,
+            secs: player.skip_offer_secs.into(),
+        };
+        cues
     }
 
     /// Ask for a stream within `request.max_bitrate`.
@@ -549,6 +609,19 @@ impl Playback {
         self.without_audio_file
     }
 
+    /// It plays from this device now, not from its server.
+    pub fn is_local(&self) -> bool {
+        let url = &locked(&self.now).stream.url;
+        self.disk
+            .as_ref()
+            .is_some_and(|d| *url == file_address(&d.files.video))
+    }
+
+    fn session(&self) -> anyhow::Result<&JellyfinSession> {
+        let session = self.session.as_ref();
+        session.context(tr("This device can't play this file without the server"))
+    }
+
     /// Where to begin.
     pub fn start_secs(&self) -> f64 {
         self.start_secs
@@ -572,19 +645,17 @@ impl Playback {
     /// Otherwise the server is asked for another stream: play it from the same position when its
     /// address differs from the one playing.
     pub async fn pick(&self, pick: TrackPick, position_secs: f64) -> anyhow::Result<VideoStream> {
+        let is_local = self.is_local();
         {
             let mut now = locked(&self.now);
-            let by_player = |index: Option<i32>, burn_in: bool| {
-                let way = |i| now.stream.subtitles.iter().find(|(index, _)| *index == i);
-                !burn_in
-                    && index.is_none_or(|i| {
-                        way(i).is_some_and(|(_, d)| *d != SubtitleDelivery::BurnedIn)
-                    })
-            };
-            if pick.audio == now.stream.audio
+            let by_player =
+                |index: Option<i32>, burn_in: bool| !burn_in && now.stream.player_shows(index);
+            // The player has all the sound of a file.
+            if (is_local || pick.audio == now.stream.audio)
                 && by_player(now.stream.subtitle, now.burn_in)
                 && by_player(pick.subtitle, pick.burn_in)
             {
+                now.stream.audio = pick.audio;
                 now.stream.subtitle = pick.subtitle;
                 self.reporter
                     .tracks_changed(pick.audio, Some(pick.subtitle.unwrap_or(-1)));
@@ -680,6 +751,18 @@ impl Playback {
         convert: bool,
         position_secs: f64,
     ) -> anyhow::Result<VideoStream> {
+        if let Some(disk) = &self.disk
+            && !convert
+            && !pick.burn_in
+        {
+            let stream = local_stream(&disk.files, &self.source, pick.audio, pick.subtitle);
+            if stream.player_shows(pick.subtitle) {
+                self.reporter.rebind(Rebind::from(&stream));
+                *locked(&self.now) = Now::of(stream.clone());
+                return Ok(stream);
+            }
+        }
+        let session = self.session()?;
         let limit = limit_for(self.source.bitrate, level);
         let mut news = None;
         let mut request = StreamRequest {
@@ -694,7 +777,7 @@ impl Playback {
         let limited = match limit {
             Some(_) => {
                 let (store, id) = (&self.store, &self.item.id);
-                let asked = store.limited(&self.session, id, &request, &self.caps, PATIENCE);
+                let asked = store.limited(session, id, &request, &self.caps, PATIENCE);
                 asked.await.map(Some)
             }
             None => Ok(None),
@@ -713,7 +796,7 @@ impl Playback {
                     .negotiate(
                         self.generation,
                         &self.server_id,
-                        &self.session,
+                        session,
                         &self.item.id,
                         &request,
                         &self.caps,
@@ -775,9 +858,20 @@ impl Playback {
             }
             st.epoch()
         });
-        if stopped.await {
+        let told = stopped.await;
+        let session = match &self.session {
+            Some(session) => told.then(|| session.clone()),
+            // Its server may have come back meanwhile.
+            None => self
+                .disk
+                .as_ref()
+                .and_then(|d| self.store.session_of(&d.download.account)),
+        };
+        if let Some(session) = &session {
             // What waited because this one played.
-            self.store.catch_up(server, &self.session).await;
+            self.store.catch_up(server, session).await;
+        } else if self.session.is_none() {
+            return;
         }
         let Some(at) = at else {
             return;
@@ -819,11 +913,25 @@ impl Playback {
 
     /// Load the chapters and the parts to skip.
     pub async fn load_chapters(&self) {
+        if let Some(OnDisk { download, files }) = &self.disk {
+            let extras = download.title.extras.as_ref();
+            let chapters = extras.map(|e| e.chapters.clone()).unwrap_or_default();
+            let mut segments = files.segments.clone();
+            if self.item.series_id.is_some() {
+                chapters::add_skips(&mut segments, &chapters, self.runtime_secs());
+            }
+            *locked(&self.chapters) = chapters;
+            locked(&self.cues).know(segments);
+            return;
+        }
+        let Some(session) = &self.session else {
+            return;
+        };
         let jf = &self.store.0.jf;
-        let (url, token) = (&self.session.server_url, &self.session.token);
+        let (url, token) = (&session.server_url, &session.token);
         let (segments, chapters) = tokio::join!(
             jf.fetch_media_segments(url, &self.item.id, token),
-            jf.fetch_chapters(url, &self.session.user_id, &self.source.id, token),
+            jf.fetch_chapters(url, &session.user_id, &self.source.id, token),
         );
         let mut segments = noted(segments, "the parts to skip").unwrap_or_default();
         let (chapters, duration) = noted(chapters, "the chapters").unwrap_or_default();
@@ -838,23 +946,62 @@ impl Playback {
 
     /// Load the next episode. Returns the pictures for seeking, if the server has them.
     pub async fn load_extras(&self) -> Option<TrickplayInfo> {
+        if let Some(disk) = &self.disk {
+            self.look_for_next(disk).await;
+            return disk.files.trickplay;
+        }
+        let session = self.session.as_ref()?;
         let jf = &self.store.0.jf;
-        let (url, token) = (&self.session.server_url, &self.session.token);
+        let (url, token) = (&session.server_url, &session.token);
         let (id, source) = (&self.item.id, Some(self.source.id.as_str()));
-        let user = &self.session.user_id;
+        let user = &session.user_id;
         let next = async {
             let next = noted(self.find_next().await, "the next episode").flatten();
-            locked(&self.cues).has_next = next.is_some();
-            *locked(&self.next) = next;
+            self.know_next(next);
         };
         let pictures = jf.fetch_trickplay_info(url, user, id, source, PREVIEW_WIDTH, token);
         let (_, pictures) = tokio::join!(next, pictures);
         noted(pictures, "the seek pictures").flatten()
     }
 
+    fn know_next(&self, next: Option<MediaItem>) {
+        locked(&self.cues).has_next = next.is_some();
+        *locked(&self.next) = next;
+    }
+
+    /// What comes after a download: the server says so, and without it the downloads do.
+    async fn look_for_next(&self, disk: &OnDisk) {
+        if self.item.series_id.is_none() {
+            return;
+        }
+        if self.store.session_of(&disk.download.account).is_some()
+            && let Some(next) = noted(self.find_next().await, "the next episode").flatten()
+        {
+            return self.know_next(Some(next));
+        }
+        match self.store.next_download(&disk.download) {
+            Ok(next) => self.know_next(next),
+            Err(missing) => {
+                self.know_next(None);
+                let is_away = self.store.session_of(&disk.download.account).is_none();
+                *locked(&self.missing) = is_away.then_some(missing);
+            }
+        }
+    }
+
+    /// Why nothing plays after a downloaded episode, when the viewer expects the next one.
+    pub fn missing_next(&self) -> Option<String> {
+        let missing = locked(&self.missing).clone();
+        missing.filter(|_| locked(&self.cues).auto_play)
+    }
+
     /// The address of one sheet of seek pictures.
     pub fn picture_sheet_url(&self, pictures: &TrickplayInfo, sheet: u32) -> String {
-        let base = crate::normalizer::normalize_server_url(&self.session.server_url);
+        if let Some(disk) = &self.disk {
+            return file_address(&disk.files.trickplay_sheet(sheet));
+        }
+        let url = self.session.as_ref().map_or("", |s| s.server_url.as_str());
+        let base = crate::normalizer::normalize_server_url(url);
         let id = crate::normalizer::encode_path_segment(&self.item.id);
         let source = crate::normalizer::encode_path_segment(&self.source.id);
         let width = pictures.width;
@@ -915,9 +1062,17 @@ impl Playback {
             next.media_sources.as_deref().unwrap_or_default(),
         );
         let same = same.map(|s| s.key());
+        let (tracks, caps) = (TrackOverrides::default(), self.caps.clone());
+        // Someone who streams a version doesn't get another one because that is here.
+        let any = self.disk.is_some() || same.is_none();
+        let download = self.store.downloaded(&next, same.as_ref());
+        let download = download.or_else(|| self.store.downloaded(&next, None).filter(|_| any));
+        if let Some(download) = download {
+            let store = &self.store;
+            return store.open_download(download, next, self.generation, false, caps);
+        }
         let pool = self.store.pool_at(self.generation)?;
         let choice = self.store.choose_file(next, same.as_ref(), &pool)?;
-        let (tracks, caps) = (TrackOverrides::default(), self.caps.clone());
         let quality = Quality {
             picked: locked(&self.now).picked,
             ..Quality::default()

@@ -721,6 +721,26 @@ class PlayerModelTest {
         }
     }
 
+    @Test fun `a download says which episode isn't there to go on with`() = check {
+        playback.downloaded = true
+        playback.missing = "Episode 3 isn't on this device"
+        shows()
+        engine.position = 100_000
+        model.onEnded()
+        runCurrent()
+        assertEquals("Episode 3 isn't on this device", core.said())
+        assertTrue(model.closed)
+    }
+
+    @Test fun `a file that can't be read isn't blamed on the server`() = check {
+        playback.stream().local = true
+        shows()
+        model.onStopped(Trouble.CONNECTION)
+        assertEquals("The downloaded file can't be read", model.problem?.text)
+        model.problem!!.again!!()
+        assertEquals(listOf("retry"), engine.told)
+    }
+
     @Test fun `the next episode can be called off until it is there`() {
         for (callOff in listOf({ model.stay() }, { model.goTo(50.0) })) {
             val gate = CompletableDeferred<Unit>()

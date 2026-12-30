@@ -302,6 +302,7 @@ impl CrustyCore {
             },
         );
         if let Some(downloads) = &downloads {
+            store.set_downloads(downloads.clone());
             downloads::follow_accounts(downloads.clone(), store.clone(), signed_in);
         }
         store.start();
