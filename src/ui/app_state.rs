@@ -3602,6 +3602,11 @@ impl CrustyFinState {
         });
     }
 
+    /// Whether full screen was asked for and the window may not have it yet.
+    pub fn entering_full_screen(&self) -> bool {
+        self.entering_full_screen
+    }
+
     /// The main window was made to fill the screen or not by hand, which stays with no player open.
     pub fn full_screen_changed_by_hand(&mut self) {
         if self.active_inbuilt_player.is_none() {

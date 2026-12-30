@@ -1096,8 +1096,9 @@ impl Render for CrustyFinApp {
         let hide_setting = state.media_prefs.hide_title_bar_during_playback;
         let windowed = !window.is_fullscreen() && !window.is_maximized();
         if window_frame::can_take_over_title_bar() {
+            let settled = window_frame::at_normal_size(window, state.entering_full_screen());
             let own =
-                window_frame::own_frame_for_playback(self.own_frame, hide_setting, player_covers, windowed);
+                window_frame::own_frame_for_playback(self.own_frame, hide_setting, player_covers, settled);
             if self.own_frame != own {
                 self.own_frame = own;
                 window_frame::request_own_frame(own, window, cx);

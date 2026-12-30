@@ -84,6 +84,13 @@ pub fn own_frame_for_playback(now: bool, setting: bool, player_open: bool, windo
     if windowed { setting && player_open } else { now }
 }
 
+/// Whether the window is at its normal size and staying there. A window that opens a video in full
+/// screen says it isn't full until the desktop confirms it. COSMIC loses a change of decorations
+/// that arrives in between, as it no longer counts the window among those it draws a frame for.
+pub fn at_normal_size(window: &Window, entering_full_screen: bool) -> bool {
+    !entering_full_screen && !window.is_fullscreen() && !window.is_maximized()
+}
+
 /// Asks the desktop to leave the main window's frame to the app, or to draw it again. The desktop
 /// may refuse; `sync_main_window` goes by what the window reports. Not done at once, because GPUI
 /// calls back into the window from here on X11, which panics while it is drawing a frame.
@@ -449,13 +456,14 @@ mod tests {
         }
         struct Page {
             player_open: bool,
+            entering_full_screen: bool,
             own: bool,
         }
         impl Render for Page {
             fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 sync_main_window(window);
-                let windowed = !window.is_fullscreen() && !window.is_maximized();
-                let own = own_frame_for_playback(self.own, true, self.player_open, windowed);
+                let settled = at_normal_size(window, self.entering_full_screen);
+                let own = own_frame_for_playback(self.own, true, self.player_open, settled);
                 if own != self.own {
                     self.own = own;
                     request_own_frame(own, window, cx);
@@ -476,7 +484,7 @@ mod tests {
                         window_decorations: decorations_to_request(),
                         ..Default::default()
                     },
-                    |_, cx| cx.new(|_| Page { player_open: false, own: false }),
+                    |_, cx| cx.new(|_| Page { player_open: false, entering_full_screen: false, own: false }),
                 )
                 .unwrap();
             cx.spawn(async move |cx| {
@@ -490,7 +498,7 @@ mod tests {
                     ("fullscreen again", true, Press::Fullscreen, Expect::Fullscreen, false),
                     ("player closes in fullscreen", false, Nothing, Expect::Fullscreen, false),
                     ("back to a window", false, Press::Fullscreen, Desktop, false),
-                    // Both asked for at once, as with **Open in Full Screen** on.
+                    // As with **Open in Full Screen** on: the frame is left alone until later.
                     ("player opens in fullscreen", true, Press::Fullscreen, Expect::Fullscreen, false),
                     ("out of it, still playing", true, Press::Fullscreen, App, false),
                     ("player closes", false, Nothing, Desktop, false),
@@ -505,6 +513,8 @@ mod tests {
                 for (what, open, press, expect, maximized) in steps {
                     handle
                         .update(cx, |page, window, cx| {
+                            page.entering_full_screen =
+                                open && !page.player_open && press == Press::Fullscreen;
                             page.player_open = open;
                             match press {
                                 Nothing => {}
@@ -516,7 +526,11 @@ mod tests {
                         .unwrap();
                     cx.background_executor().timer(Duration::from_millis(1500)).await;
                     let size = handle
-                        .update(cx, |_, window, _| {
+                        .update(cx, |page, window, _| {
+                            if page.entering_full_screen {
+                                assert!(!page.own, "{what}: asked for the frame on the way");
+                                page.entering_full_screen = false;
+                            }
                             println!(
                                 "{what}: {:?}, {:?}, bar {}",
                                 window.window_decorations(),
