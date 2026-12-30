@@ -315,6 +315,7 @@ pub fn render_downloads_page(
     state: &CrustyFinState,
     entity: Entity<CrustyFinState>,
     metrics: &DisplayMetrics,
+    cx: &gpui::App,
 ) -> AnyElement {
     let list = &state.download_list;
     let (mut done, coming): (Vec<_>, Vec<_>) =
@@ -336,7 +337,7 @@ pub fn render_downloads_page(
     if let Some(free) = list.free {
         summary.push(trf("{} free", &[&bytes(free)]));
     }
-    let unsent = state.unsent_titles();
+    let unsent = state.unsent_titles(cx);
     let can_pause = coming.iter().any(|r| {
         matches!(r.download.state, State::Running | State::Queued | State::Waiting)
     });

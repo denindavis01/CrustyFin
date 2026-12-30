@@ -369,7 +369,7 @@ impl CrustyFinState {
     }
 
     /// The download that plays now, here or in the small window.
-    fn playing_download(&self, cx: &Context<Self>) -> Option<String> {
+    fn playing_download(&self, cx: &gpui::App) -> Option<String> {
         let player = self.active_inbuilt_player.as_ref();
         let here = player.and_then(|p| p.read(cx).local_files());
         let small = self.active_pip_session.as_ref().and_then(|s| s.local.clone());
@@ -533,10 +533,17 @@ impl CrustyFinState {
         self.download_list.folder.clone().unwrap_or_else(default_root)
     }
 
-    /// Titles watched here that the signed-in profiles' servers haven't heard of.
-    pub fn unsent_titles(&self) -> usize {
+    /// Titles watched here that the signed-in profiles' servers haven't heard of. The one that
+    /// plays now doesn't count: it is sent when it ends.
+    pub fn unsent_titles(&self, cx: &gpui::App) -> usize {
         let accounts = self.download_accounts();
-        accounts.iter().map(|a| self.progress.waiting(&a.server_id, &a.user_id)).sum()
+        let all: usize = accounts.iter().map(|a| self.progress.waiting(&a.server_id, &a.user_id)).sum();
+        let playing = self.playing_download(cx).and_then(|id| self.downloads.as_ref()?.get(&id));
+        let counted = playing.is_some_and(|d| {
+            let account = &d.account;
+            accounts.contains(account) && self.progress.knows_more(&account.server_id, &account.user_id, &d.item_id)
+        });
+        all.saturating_sub(usize::from(counted))
     }
 
     /// Whom `leaving` is about: a saved server, and one user of it or everyone.

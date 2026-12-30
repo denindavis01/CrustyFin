@@ -1307,6 +1307,7 @@ impl Render for CrustyFinApp {
                                 state,
                                 entity.clone(),
                                 &metrics,
+                                cx,
                             ));
                         }
                         if auth_failed {
