@@ -293,8 +293,8 @@ impl LiveReportThrottle {
         if !snap.file_loaded {
             return;
         }
-        self.note_heard(sess, snap);
         app_state.update(cx, |state, _| state.video_plays_at(snap));
+        self.note_heard(sess, snap);
         if !self.started_sent {
             self.started_sent = true;
             self.heard_sent = true;
