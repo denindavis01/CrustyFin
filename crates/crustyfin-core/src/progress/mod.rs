@@ -8,7 +8,7 @@ mod records;
 mod tests;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
@@ -16,6 +16,7 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use crate::cache::CacheManager;
+use crate::downloads::{Account, Download};
 use crate::jellyfin::{
     HttpStatusError, ItemMarks, JellyfinService, is_unauthorized, never_arrived,
 };
@@ -229,6 +230,7 @@ struct Inner {
     /// Held while a note is saved, so that an older one never overwrites a newer one.
     saving: Mutex<()>,
     runs: AtomicU64,
+    gone: AtomicBool,
 }
 
 impl std::fmt::Debug for Progress {
@@ -264,6 +266,7 @@ impl Progress {
             notes: Mutex::new(notes),
             saving: Mutex::default(),
             runs,
+            gone: AtomicBool::new(false),
         }))
     }
 
@@ -316,6 +319,42 @@ impl Progress {
             key
         };
         self.save(&key);
+    }
+
+    /// `download`'s title was marked, or watched to the end, without its server: the other copies
+    /// are to be marked as well, where one of `accounts` is signed in. Another server's only with
+    /// `cross_server`. Returns their servers and ids.
+    pub fn mark_copies(
+        &self,
+        download: &Download,
+        accounts: &[Account],
+        watched: bool,
+        cross_server: bool,
+    ) -> Vec<(String, String)> {
+        let own = &download.account;
+        let mut marked = Vec::new();
+        for copy in &download.title.copies {
+            let same_server = copy.server_id == own.server_id;
+            if copy.item_id == download.item_id && same_server || !(same_server || cross_server) {
+                continue;
+            }
+            let is_theirs = |a: &&Account| {
+                a.server_id == copy.server_id
+                    && copy.user_id.as_ref().is_none_or(|id| *id == a.user_id)
+            };
+            if let Some(account) = accounts.iter().find(is_theirs) {
+                let (server, item) = (&copy.server_id, &copy.item_id);
+                self.mark(server, &account.user_id, item, watched, None);
+                marked.push((server.clone(), item.clone()));
+            }
+        }
+        marked
+    }
+
+    /// Whether something that was watched here couldn't be told since the last time this was
+    /// asked, because its server doesn't have the title any more.
+    pub fn take_gone(&self) -> bool {
+        self.0.gone.swap(false, Ordering::Relaxed)
     }
 
     /// The server knows, or doesn't have to any more.
@@ -468,6 +507,7 @@ impl Progress {
         loop {
             let Some((there, way)) = read(jf, session, &note.item_id).await? else {
                 log::info!("A title that was watched isn't on its server any more");
+                self.0.gone.store(true, Ordering::Relaxed);
                 return Ok(told);
             };
             let now = there.read_at.unwrap_or_else(now);

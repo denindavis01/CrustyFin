@@ -2582,7 +2582,7 @@ impl CrustyFinState {
 
     /// Rows such as Continue Watching can contain a subset of a title's versions. Collections are
     /// only in the library tabs.
-    fn full_card(&self, item: &MediaItem) -> Option<&MediaItem> {
+    pub(super) fn full_card(&self, item: &MediaItem) -> Option<&MediaItem> {
         self.movies_catalog
             .iter()
             .chain(&self.shows_catalog)
@@ -3055,6 +3055,11 @@ impl CrustyFinState {
     fn mirror_completed(&mut self, item: &MediaItem, cx: &mut Context<Self>) {
         let server = item.origin_server_id.as_deref().unwrap_or_default();
         self.apply_user_change(server, &item.id, UserChange::Watched(true));
+        if self.session_for_item(item).is_none() {
+            // The reporter keeps this for its own server.
+            self.mark_copies_later(server, &item.id, true, cx);
+            return;
+        }
         self.write_copies(item, server, &item.id, UserChange::Watched(true), true, cx);
     }
 
@@ -3465,7 +3470,7 @@ impl CrustyFinState {
         }
         let completed = snap.eof_reached
             || (snap.duration_secs > 60.0 && pos_secs >= snap.duration_secs * 0.90);
-        if completed && self.session_for_item(&sess_info.item).is_some() {
+        if completed {
             self.mirror_completed(&sess_info.item, cx);
         }
 

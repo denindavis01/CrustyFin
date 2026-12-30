@@ -625,6 +625,10 @@ impl CrustyFinState {
             })
             .await;
             let _ = this.update(cx, |state, cx| {
+                if state.progress.take_gone() {
+                    let text = tr("Something you watched isn't on its server any more, so your place in it was dropped");
+                    state.show_toast(text, false, cx);
+                }
                 if told && state.content_generation == generation {
                     state.reload_active_item_after_edit(cx);
                 }

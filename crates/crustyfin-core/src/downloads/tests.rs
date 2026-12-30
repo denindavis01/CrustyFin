@@ -21,6 +21,7 @@ const QUICK: Timing = Timing {
     },
     retries: &[Duration::from_millis(5), Duration::from_millis(20)],
     recheck: Duration::from_millis(40),
+    look_every: Duration::from_millis(150),
     tell_every: Duration::ZERO,
 };
 
@@ -147,6 +148,7 @@ impl Fake {
             "/Users/user-1/Items/film" => self.film(),
             "/UserItems/film/UserData" => self.marks.lock().unwrap().clone(),
             "/Items" => json!({ "Items": [{ "Id": "film", "RunTimeTicks": 72_000_000_000_i64,
+                "MediaSources": self.film()["MediaSources"],
                 "UserData": *self.marks.lock().unwrap(),
                 "Chapters": [{ "Name": "One", "StartPositionTicks": 0 },
                              { "Name": "Two", "StartPositionTicks": 9_000_000_000_i64 }],
@@ -375,6 +377,7 @@ impl Setup {
         Wanted {
             account: self.account.clone(),
             source: sources.into_iter().find(|s| s.id == "film-4k").unwrap(),
+            copies: Vec::new(),
             item,
         }
     }
@@ -842,6 +845,60 @@ async fn a_card_that_is_pulled_out_or_locked_costs_nothing() {
     s.fake.faults.lock().unwrap().stalls_at = None;
     std::fs::remove_dir(root.join(".trial")).unwrap();
     s.assert_whole(&s.until_state(&id, State::Done).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_file_takes_the_place_of_the_old_one_once_it_is_whole() {
+    let s = Setup::new(300_000).await;
+    let id = s.add();
+    let old = s.until_state(&id, State::Done).await;
+    assert_eq!(old.changed, None);
+    let other = |n: u32| File {
+        bytes: content(n, 400_000),
+        date: "Tue, 06 Jan 2026 10:00:00 GMT",
+        etag: "e2",
+    };
+    *s.fake.file.lock().unwrap() = other(2);
+    s.until(&id, |d| d.changed == Some(Change::Newer)).await;
+
+    // The old one plays on while the new one comes, and is there until then.
+    s.fake.faults.lock().unwrap().stalls_at = Some(200_000);
+    let held = s.downloads.hold(&id);
+    assert!(s.downloads.update(&id).unwrap());
+    assert!(!s.downloads.update(&id).unwrap(), "it is on its way");
+    let new = s.downloads.list(&s.account).pop().unwrap();
+    assert!(new.is_update && new.id != id);
+    s.until(&new.id, |d| d.received() > 0).await;
+    let plays = |s: &Setup| s.downloads.playable(&s.account, "film-4k").unwrap().id;
+    assert_eq!(plays(&s), id);
+    assert_eq!(s.downloads.list(&s.account)[0].changed, None);
+
+    let whole = s.until_state(&new.id, State::Done).await;
+    s.assert_whole(&whole);
+    assert_eq!(plays(&s), new.id);
+    assert_eq!(s.downloads.list(&s.account).len(), 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(old.media_file().exists(), "it still plays");
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while old.folder().exists() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The old one can also be deleted before the new one is here.
+    s.downloads.set_gate(Gate::Closed);
+    assert!(s.downloads.update(&new.id).unwrap());
+    s.downloads.remove(&new.id).await.unwrap();
+    let last = s.downloads.list(&s.account).pop().unwrap();
+    assert!(!last.is_update);
+    s.downloads.set_gate(Gate::Open);
+    s.assert_whole(&s.until_state(&last.id, State::Done).await);
+
+    // What the server doesn't have any more still plays.
+    *s.fake.source.lock().unwrap() = json!({ "Id": "another" });
+    s.until(&last.id, |d| d.changed == Some(Change::Gone)).await;
+    assert_eq!(plays(&s), last.id);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -10,7 +10,9 @@ use serde_json::Value;
 use super::{EpisodeAfter, Reason, files};
 use crate::chapters::{self, Chapter};
 use crate::jellyfin::{ItemMarks, JellyfinService, is_unauthorized, never_arrived};
-use crate::models::{JellyfinSession, MediaItem, MediaSegment, MediaSourceItem, TrickplayInfo};
+use crate::models::{
+    FederatedItemRef, JellyfinSession, MediaItem, MediaSegment, MediaSourceItem, TrickplayInfo,
+};
 use crate::normalizer::{build_subtitle_stream_url, normalize_jellyfin_item};
 
 /// As wide as the players show the pictures for seeking.
@@ -26,6 +28,9 @@ pub struct SavedTitle {
     pub source: MediaSourceItem,
     /// `None` until the download has begun.
     pub extras: Option<Extras>,
+    /// Every copy of the title, on whichever server, as it was known when it was asked for.
+    #[serde(default)]
+    pub copies: Vec<FederatedItemRef>,
 }
 
 /// Files are named from the download's folder on.
@@ -75,6 +80,7 @@ impl SavedTitle {
             item,
             source,
             extras: None,
+            copies: Vec::new(),
         }
     }
 
@@ -99,18 +105,29 @@ pub(super) struct Found {
     pub marks: ItemMarks,
 }
 
+fn raw_source<'a>(raw: &'a Value, source_id: &str) -> Option<&'a Value> {
+    let mut sources = raw["MediaSources"].as_array()?.iter();
+    sources.find(|s| s["Id"].as_str() == Some(source_id))
+}
+
+/// Jellyfin makes a file's ETag from its date. What is said about the title isn't in it.
+fn tag(raw_source: &Value) -> String {
+    let etag = raw_source["ETag"].as_str().unwrap_or_default();
+    format!("{etag}-{}", raw_source["Size"].as_i64().unwrap_or(0))
+}
+
+/// The tag of a version of the title in the server's answer, if it still has that.
+pub(super) fn tag_of(raw: &Value, source_id: &str) -> Option<String> {
+    raw_source(raw, source_id).map(tag)
+}
+
 /// Read the server's answer, and tell whether that version can be downloaded.
 pub(super) fn found(raw: &Value, server_url: &str, source_id: &str) -> Result<Found, Reason> {
     let item = normalize_jellyfin_item(raw, server_url);
     let sources = item.media_sources.as_deref().unwrap_or_default();
     let source = sources.iter().find(|s| s.id == source_id).cloned();
     let source = source.ok_or(Reason::Gone)?;
-    let raw_sources = raw["MediaSources"].as_array();
-    let raw_source = raw_sources
-        .into_iter()
-        .flatten()
-        .find(|s| s["Id"].as_str() == Some(source_id))
-        .unwrap_or(&Value::Null);
+    let raw_source = raw_source(raw, source_id).unwrap_or(&Value::Null);
     let is_disc = matches!(raw_source["VideoType"].as_str(), Some("Dvd" | "BluRay"));
     let is_link = matches!(raw_source["Protocol"].as_str(), Some(p) if p != "File");
     // A film in several files would come without its end.
@@ -118,8 +135,7 @@ pub(super) fn found(raw: &Value, server_url: &str, source_id: &str) -> Result<Fo
     if is_disc || is_link || in_parts {
         return Err(Reason::NotAFile);
     }
-    let etag = raw_source["ETag"].as_str().unwrap_or_default();
-    let tag = format!("{etag}-{}", source.size.unwrap_or(0));
+    let tag = tag(raw_source);
     let marks = ItemMarks::deserialize(&raw["UserData"]).unwrap_or_default();
     Ok(Found {
         item,

@@ -1,10 +1,11 @@
 //! Downloaded titles as the pages and the players know titles, made from what is on this device.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Account, Download, Downloads, State};
+use super::{Account, Download, Downloads, Held, State};
 use crate::federation::{self, OriginTag};
 use crate::i18n::{tr, trf};
 use crate::library::{TrackOverrides, is_audio_file, playback_selection};
@@ -46,9 +47,19 @@ pub struct LocalFiles {
     /// The version's sound files beside the video, which aren't here.
     pub left_out: Vec<MediaStreamTrack>,
     folder: PathBuf,
+    _held: Option<Arc<Held>>,
 }
 
 impl LocalFiles {
+    /// Keep the files for as long as this is needed, also when a newer one comes.
+    pub fn held(self, downloads: &Downloads) -> Self {
+        let held = downloads.hold(&self.download_id);
+        Self {
+            _held: Some(held.into()),
+            ..self
+        }
+    }
+
     pub fn trickplay_sheet(&self, sheet: u32) -> PathBuf {
         self.folder.join(format!("trickplay/{sheet}.jpg"))
     }
@@ -83,6 +94,7 @@ impl Download {
             trickplay: extras.trickplay,
             left_out: self.sound_files().cloned().collect(),
             folder: self.folder(),
+            _held: None,
         }
     }
 

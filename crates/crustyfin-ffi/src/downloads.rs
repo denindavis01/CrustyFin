@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use crustyfin_core::cache::CacheManager;
-use crustyfin_core::downloads::{self, Downloads, Gate, Reason, State};
+use crustyfin_core::downloads::{self, Change, Downloads, Gate, Reason, State};
 use crustyfin_core::i18n::tr;
 use crustyfin_core::store::{self, Asked, ItemRef, LibraryStore};
 use crustyfin_core::tokio_rt::runtime;
@@ -86,6 +86,12 @@ pub struct Download {
     pub received: u64,
     /// Once it is known.
     pub size: Option<u64>,
+    /// It takes the place of an older file once it is whole.
+    pub is_update: bool,
+    /// Its server has another file for this one now.
+    pub has_newer: bool,
+    /// Its server doesn't have it any more.
+    pub gone: bool,
 }
 
 impl From<State> for DownloadState {
@@ -141,6 +147,9 @@ fn shown(store: &LibraryStore, d: downloads::Download) -> Download {
         received: d.received(),
         size: d.size(),
         problem: d.reason.map(Into::into),
+        is_update: d.is_update,
+        has_newer: d.changed == Some(Change::Newer),
+        gone: d.changed == Some(Change::Gone),
         id: d.id,
     }
 }
@@ -401,6 +410,12 @@ impl CrustyCore {
             Ok(())
         })
         .await
+    }
+
+    /// Fetch the file its server has now. What is here plays until the new one is whole.
+    pub async fn update_download(&self, id: String) -> Result<()> {
+        let kept = self.kept()?;
+        blocking(move || kept.update(&id).map(|_| ())).await
     }
 
     /// Take a download off the list and delete what there is of it.

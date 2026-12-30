@@ -10,7 +10,7 @@ use super::{Health, ItemRef, LibraryStore, PlayRequest};
 use crate::downloads::{Account, Download, Downloads, Wanted, not_allowed};
 use crate::federation;
 use crate::i18n::tr;
-use crate::library::{TrackOverrides, playback_selection};
+use crate::library::{TrackOverrides, UserChange, playback_selection};
 use crate::models::{JellyfinSession, SourceKey};
 use crate::playback::{DeviceCaps, NotConverted, StreamRequest};
 use crate::reporter::PlayMethod;
@@ -215,7 +215,7 @@ impl LibraryStore {
     /// Take a download off the list with its files, unless it plays.
     pub async fn remove_download(&self, id: &str) -> anyhow::Result<()> {
         ensure!(
-            !self.is_playing_download(id),
+            !self.downloads()?.is_held(id),
             tr("This title is playing. Close the player before you delete it.")
         );
         let removed = self.downloads()?.remove(id).await;
@@ -321,35 +321,27 @@ impl LibraryStore {
         Some(crate::library::server_display_label(&st.servers, server))
     }
 
-    fn is_playing_download(&self, id: &str) -> bool {
-        let playing = self.0.downloads_playing.lock();
-        playing
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|d| d == id)
-    }
-
-    /// Keep a download's files for as long as the answer lives.
-    pub(super) fn hold(&self, id: &str) -> Held {
-        let mut playing = self
-            .0
-            .downloads_playing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        playing.push(id.to_owned());
-        Held(self.clone(), id.to_owned())
-    }
-}
-
-/// A download that plays.
-pub(super) struct Held(LibraryStore, String);
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let playing = self.0.0.downloads_playing.lock();
-        let mut playing = playing.unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = playing.iter().position(|d| *d == self.1) {
-            playing.swap_remove(at);
+    /// `download`'s title was marked while its server was out of reach. Its other
+    /// copies hear of it when their servers answer, as the profile's settings say.
+    pub(super) fn mark_copies_later(&self, download: &Download, watched: bool) {
+        let cross_server = self.lock().links.sync_watched;
+        let accounts = self.download_accounts();
+        let progress = &self.0.progress;
+        let marked = progress.mark_copies(download, &accounts, watched, cross_server);
+        for (server, item) in &marked {
+            let change = UserChange::Watched(watched);
+            self.update(|st, events| st.apply(server, item, change, events));
+        }
+        for account in accounts {
+            let is_other = account != download.account;
+            let has_news = marked
+                .iter()
+                .any(|(server, _)| *server == account.server_id);
+            if let Some(session) = self.session_of(&account).filter(|_| is_other && has_news) {
+                let store = self.clone();
+                crate::tokio_rt::runtime()
+                    .spawn(async move { store.catch_up(&account.server_id, &session).await });
+            }
         }
     }
 }

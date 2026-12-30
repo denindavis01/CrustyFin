@@ -1,6 +1,6 @@
 //! The Downloads page: what is on this computer, what is on its way, and where it goes.
 
-use crustyfin_core::downloads::{Kind, State};
+use crustyfin_core::downloads::{Change, Kind, State};
 use gpui::{
     AnyElement, CursorStyle, ElementId, Entity, IntoElement, SharedString, Stateful, div,
     prelude::*, px,
@@ -71,7 +71,13 @@ fn status(state: &CrustyFinState, row: &DownloadRow) -> (String, bool) {
         State::Done => {
             let size = bytes(d.size().unwrap_or(d.received()));
             let watched = d.title.item.is_played == Some(true);
-            (if watched { format!("{size} · {}", tr("Watched")) } else { size }, false)
+            let changed = d.changed.map(|c| match c {
+                Change::Newer => tr("Newer file on the server"),
+                Change::Gone => tr("No longer on the server"),
+            });
+            let watched = watched.then(|| tr("Watched"));
+            let parts = [Some(size.as_str()), watched, changed];
+            (parts.into_iter().flatten().collect::<Vec<_>>().join(" · "), false)
         }
     }
 }
@@ -115,6 +121,9 @@ fn render_row(
             s.play_download(id, cx);
         })),
     };
+    let update = (done && d.changed == Some(Change::Newer)).then(|| {
+        act("update", IconName::RotateCw, tr("Update"), |s, id, cx| s.update_download(id, cx))
+    });
     let delete = {
         let (st, id) = (entity.clone(), id.clone());
         let color = if confirming { colors::white() } else { colors::text_muted() };
@@ -202,6 +211,7 @@ fn render_row(
                 }),
         )
         .children(main)
+        .children(update)
         .child(delete)
         .into_any_element()
 }

@@ -79,7 +79,10 @@ fun Download.status(net: Net, metered: Boolean, size: (Long) -> String): Pair<St
         state == DownloadState.DONE -> {
             val all = size((this.size ?: received).toLong())
             // Its storage may be away, or the file gone.
-            if (why != null) why to true else listOfNotNull(all, if (watched) tr("Watched") else null).joinToString(" • ") to false
+            if (why != null) why to true else listOfNotNull(
+                all, if (watched) tr("Watched") else null,
+                if (hasNewer) tr("Newer file on the server") else if (gone) tr("No longer on the server") else null,
+            ).joinToString(" • ") to false
         }
         state == DownloadState.PAUSED -> "${tr("Paused")} • $soFar" to false
         state == DownloadState.FAILED -> why.orEmpty() to true
@@ -178,6 +181,10 @@ class Downloader(private val core: AppCore, private val context: Context, privat
             MenuLine(main.name, first, main.icon) {
                 onClose()
                 one.act(core, navigator)
+            }
+            if (one.hasNewer) MenuLine(tr("Download the newer file"), icon = R.drawable.ic_refresh_cw) {
+                onClose()
+                downloads.update(one.id)
             }
             MenuLine(tr("Details"), icon = R.drawable.ic_info) {
                 onClose()

@@ -4,7 +4,7 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension as _, Row, params};
 
 use super::transfer::Mark;
-use super::{Account, Download, Kind, Reason, SavedTitle, State};
+use super::{Account, Change, Download, Kind, Reason, SavedTitle, State};
 use crate::cache::CacheManager;
 
 /// `kind` and `variant` leave room for music and for converted, smaller files.
@@ -29,11 +29,18 @@ pub(crate) const TABLES: &str = "
         source_tag TEXT,
         finished INTEGER,
         title TEXT NOT NULL,
-        UNIQUE (server_id, user_id, source_id, variant)
+        stage TEXT NOT NULL DEFAULT '',
+        changed TEXT,
+        UNIQUE (server_id, user_id, source_id, variant, stage)
     );";
 
+/// The `stage` of a file that will take another one's place once it is whole. What it replaced
+/// then has `replaced:` with its id until its files are gone. All others have none.
+const UPDATE: &str = "update";
+
 const COLUMNS: &str = "id, server_id, user_id, item_id, source_id, kind, state, reason, root, \
-                       folder, file, committed, size, last_modified, source_tag, finished, title";
+                       folder, file, committed, size, last_modified, source_tag, finished, title, \
+                       stage, changed";
 
 /// The names in the database are the ones serde gives.
 fn to_text<T: serde::Serialize>(value: &T) -> Result<String> {
@@ -55,6 +62,8 @@ fn number(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<u64>> {
 fn read(row: &Row<'_>) -> rusqlite::Result<Download> {
     let reason: Option<String> = row.get(7)?;
     let root: String = row.get(8)?;
+    let stage: String = row.get(17)?;
+    let changed: Option<String> = row.get(18)?;
     Ok(Download {
         id: row.get(0)?,
         account: Account {
@@ -77,6 +86,8 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Download> {
         source_tag: row.get(14)?,
         finished: row.get(15)?,
         title: from_text(row, 16)?,
+        is_update: stage == UPDATE,
+        changed: changed.and_then(|c| serde_json::from_str(&c).ok()),
     })
 }
 
@@ -94,8 +105,8 @@ impl CacheManager {
     pub(super) fn add_download(&self, d: &Download) -> Result<bool> {
         let added = self.db_lock().execute(
             "INSERT INTO downloads (id, server_id, user_id, item_id, source_id, kind, state, reason,
-                 root, folder, file, committed, size, last_modified, source_tag, finished, title, place)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                 root, folder, file, committed, size, last_modified, source_tag, finished, title, stage, place)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
                  (SELECT COALESCE(MAX(place), 0) + 1 FROM downloads)
              WHERE true
              ON CONFLICT DO NOTHING",
@@ -117,6 +128,7 @@ impl CacheManager {
                 d.source_tag,
                 d.finished,
                 to_text::<SavedTitle>(&d.title)?,
+                if d.is_update { UPDATE } else { "" },
             ],
         )?;
         Ok(added == 1)
@@ -126,9 +138,10 @@ impl CacheManager {
     pub(super) fn all_downloads(&self) -> Result<Vec<Download>> {
         let found: Vec<Download> = {
             let conn = self.db_lock();
-            let sql = format!("SELECT {COLUMNS} FROM downloads ORDER BY place");
+            let sql =
+                format!("SELECT {COLUMNS} FROM downloads WHERE stage IN ('', ?1) ORDER BY place");
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([], read)?;
+            let rows = stmt.query_map([UPDATE], read)?;
             rows.filter_map(|row| {
                 row.inspect_err(|err| log::warn!("A download can't be read: {err}"))
                     .ok()
@@ -207,17 +220,62 @@ impl CacheManager {
         Ok(())
     }
 
+    /// The file is whole. One that is an update takes the place of the file before it, whose
+    /// files are left to [`Self::replaced_downloads`].
     pub(super) fn finish_download(&self, id: &str, at: i64) -> Result<bool> {
-        let changed = self.db_lock().execute(
-            "UPDATE downloads SET state = ?1, reason = NULL, finished = ?2 WHERE id = ?3",
+        let mut conn = self.db_lock();
+        let all = conn.transaction()?;
+        all.execute(
+            "UPDATE downloads SET stage = 'replaced:' || id
+             WHERE stage = '' AND EXISTS (SELECT 1 FROM downloads AS new
+                 WHERE new.id = ?1 AND new.stage = ?2 AND new.server_id = downloads.server_id
+                 AND new.user_id = downloads.user_id AND new.source_id = downloads.source_id
+                 AND new.variant = downloads.variant)",
+            [id, UPDATE],
+        )?;
+        let changed = all.execute(
+            "UPDATE downloads SET state = ?1, reason = NULL, finished = ?2, stage = '',
+             changed = NULL WHERE id = ?3",
             params![to_text(&State::Done)?, at, id],
         )?;
+        all.commit()?;
         Ok(changed > 0)
     }
 
+    /// Those that a newer file took the place of, and that still have files.
+    pub(super) fn replaced_downloads(&self) -> Result<Vec<Download>> {
+        let conn = self.db_lock();
+        let sql = format!("SELECT {COLUMNS} FROM downloads WHERE stage LIKE 'replaced:%'");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], read)?;
+        Ok(rows.filter_map(|row| row.ok()).collect())
+    }
+
+    /// Note how a finished download compares with what its server has now. Returns whether that
+    /// is news.
+    pub(super) fn note_change(&self, id: &str, changed: Option<Change>) -> Result<bool> {
+        let changed = changed.as_ref().map(to_text).transpose()?;
+        let noted = self.db_lock().execute(
+            "UPDATE downloads SET changed = ?1 WHERE id = ?2 AND changed IS NOT ?1",
+            params![changed, id],
+        )?;
+        Ok(noted > 0)
+    }
+
+    /// An update of a file that is deleted goes on as an ordinary download.
     pub(super) fn delete_download(&self, id: &str) -> Result<()> {
-        self.db_lock()
-            .execute("DELETE FROM downloads WHERE id = ?1", [id])?;
+        let mut conn = self.db_lock();
+        let all = conn.transaction()?;
+        all.execute("DELETE FROM downloads WHERE id = ?1", [id])?;
+        all.execute(
+            "UPDATE downloads SET stage = '' WHERE stage = ?1 AND NOT EXISTS (
+                 SELECT 1 FROM downloads AS old
+                 WHERE old.stage = '' AND old.server_id = downloads.server_id
+                 AND old.user_id = downloads.user_id AND old.source_id = downloads.source_id
+                 AND old.variant = downloads.variant)",
+            [UPDATE],
+        )?;
+        all.commit()?;
         Ok(())
     }
 }

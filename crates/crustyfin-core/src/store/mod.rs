@@ -232,8 +232,6 @@ struct Inner {
     progress: Progress,
     /// Titles kept on this device, where the app has that.
     downloads: std::sync::OnceLock<Downloads>,
-    /// Those that play now, whose files have to stay.
-    downloads_playing: Mutex<Vec<String>>,
     /// When the app left the screen.
     away_since: Mutex<Option<SystemTime>>,
     /// Pages are loaded ahead a few at a time.
@@ -273,7 +271,6 @@ impl LibraryStore {
             foreground: AtomicBool::new(true),
             remote: std::sync::OnceLock::new(),
             downloads: std::sync::OnceLock::new(),
-            downloads_playing: Mutex::default(),
             hand_overs: handover::HandOvers::default(),
             launch_seed,
         }));

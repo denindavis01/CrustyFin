@@ -236,6 +236,10 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
         return answer
     }
 
+    override suspend fun updateDownload(id: String) {
+        steered += "update $id"
+    }
+
     override suspend fun downloadFolder() = folder
 
     override suspend fun setDownloadFolder(folder: String) {
@@ -377,5 +381,5 @@ open class FakeCore(val events: AppEvents = AppEvents(), movies: Int = 20) : Cru
 
 fun download(id: String, state: DownloadState, received: Long = 0, size: Long? = 1000, problem: DownloadProblem? = null) = Download(
     id, "Title $id", "2020", key(id), VersionKey(null, key(id).serverId, id, "source-$id"), null, null, null, null, false, "Attic",
-    state, problem, received.toULong(), size?.toULong(),
+    state, problem, received.toULong(), size?.toULong(), isUpdate = false, hasNewer = false, gone = false,
 )

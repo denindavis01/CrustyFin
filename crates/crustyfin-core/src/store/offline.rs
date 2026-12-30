@@ -361,7 +361,7 @@ impl LibraryStore {
             server_id,
             session,
             disk: Some(OnDisk {
-                held: Mutex::new(Some(self.hold(&download.id))),
+                held: Mutex::new(self.0.downloads.get().map(|d| d.hold(&download.id))),
                 download,
                 files,
             }),
@@ -388,7 +388,13 @@ impl LibraryStore {
         };
         let accounts = self.download_accounts();
         let account = accounts.iter().find(|a| a.server_id == item.server_id);
-        let Some(account) = account.filter(|a| !downloads.versions(a, &item.item_id).is_empty())
+        let Some(account) = account else {
+            return false;
+        };
+        let Some(download) = downloads
+            .versions(account, &item.item_id)
+            .into_iter()
+            .next()
         else {
             return false;
         };
@@ -404,6 +410,7 @@ impl LibraryStore {
                 tr("Marked as unwatched")
             }));
         });
+        self.mark_copies_later(&download, watched);
         true
     }
 

@@ -485,6 +485,7 @@ async fn trouble_with_one_title_doesnt_hold_up_the_others() {
     );
     // The one that is gone from the server is let go. The other waits.
     assert_eq!((told.len(), progress.left()), (2, 1));
+    assert!(progress.take_gone() && !progress.take_gone());
     fake.rules(&[]);
     assert!(progress.reach(&fake).await);
     assert_eq!((fake.title("bad").secs, progress.left()), (3000, 0));

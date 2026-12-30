@@ -1400,4 +1400,8 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("There are {} downloads on this device ({}).", "Há {} downloads neste dispositivo ({})."),
     ("Downloading", "Baixando"),
     ("Open Downloads", "Abrir Downloads"),
+    ("Something you watched isn't on its server any more, so your place in it was dropped", "Algo que você assistiu não está mais no servidor, então sua posição foi descartada"),
+    ("Newer file on the server", "Arquivo mais novo no servidor"),
+    ("No longer on the server", "Não está mais no servidor"),
+    ("Download the newer file", "Baixar o arquivo mais novo"),
 ];

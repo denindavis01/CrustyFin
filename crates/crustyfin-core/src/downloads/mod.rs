@@ -31,7 +31,7 @@ use crate::cache::CacheManager;
 use crate::i18n::trf;
 use crate::jellyfin::{HttpStatusError, JellyfinService, is_unauthorized, never_arrived};
 use crate::library::linked_profile;
-use crate::models::{JellyfinSession, MediaItem, MediaSourceItem};
+use crate::models::{FederatedItemRef, JellyfinSession, MediaItem, MediaSourceItem};
 use files::Manifest;
 use transfer::{End, Mark, Pace, Trouble};
 
@@ -120,6 +120,20 @@ pub struct Download {
     mark: Mark,
     /// Changes when the file on the server does.
     source_tag: Option<String>,
+    /// It takes another one's place once it is whole.
+    pub is_update: bool,
+    /// What its server has now, if not this file any more.
+    pub changed: Option<Change>,
+}
+
+/// How a file on a server differs from the one that was downloaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    /// There is another file in its place.
+    Newer,
+    /// The server doesn't have it any more.
+    Gone,
 }
 
 impl Download {
@@ -177,6 +191,8 @@ pub struct Wanted {
     pub account: Account,
     pub item: MediaItem,
     pub source: MediaSourceItem,
+    /// Every copy of the title, this one too.
+    pub copies: Vec<FederatedItemRef>,
 }
 
 /// Whether the network may be used now, which only the app can tell.
@@ -204,6 +220,8 @@ struct Timing {
     retries: &'static [Duration],
     /// What doesn't end by itself is looked at this often.
     recheck: Duration,
+    /// Whether the servers still have the same files is asked this often.
+    look_every: Duration,
     /// The app hears of progress this often.
     tell_every: Duration,
 }
@@ -221,6 +239,7 @@ impl Timing {
             Duration::from_secs(300),
         ],
         recheck: Duration::from_secs(60),
+        look_every: Duration::from_secs(6 * 3600),
         tell_every: Duration::from_millis(500),
     };
 }
@@ -253,6 +272,10 @@ struct Live {
     running: Option<Running>,
     /// Those that wait, and until when.
     waits: HashMap<String, Wait>,
+    /// When to ask each server next whether it still has the same files.
+    looks: HashMap<Account, Instant>,
+    /// Those that play, once for each player.
+    playing: Vec<String>,
 }
 
 struct Running {
@@ -314,6 +337,8 @@ impl Downloads {
                 gate: Gate::Open,
                 running: None,
                 waits: HashMap::new(),
+                looks: HashMap::new(),
+                playing: Vec::new(),
             }),
             wake: Notify::new(),
             rested: Notify::new(),
@@ -471,17 +496,60 @@ impl Downloads {
                 kind,
                 state: State::Queued,
                 reason: None,
-                title: SavedTitle::of(wanted.item, wanted.source),
+                title: SavedTitle {
+                    copies: wanted.copies,
+                    ..SavedTitle::of(wanted.item, wanted.source)
+                },
                 finished: None,
                 root: root.clone(),
                 mark: Mark::default(),
                 source_tag: None,
+                is_update: false,
+                changed: None,
             };
             added += usize::from(self.0.cache.add_download(&download)?);
         }
         self.0.wake.notify_one();
         self.tell();
         Ok(added)
+    }
+
+    /// Fetch the file that its server has now instead of a finished download. What is here plays
+    /// until the new one is whole.
+    pub fn update(&self, id: &str) -> Result<bool> {
+        let Some(old) = self.0.cache.download(id)? else {
+            return Ok(false);
+        };
+        let new = new_id();
+        let added = self.0.cache.add_download(&Download {
+            folder: files::folder_name(&old.title.item, &new),
+            id: new,
+            state: State::Queued,
+            reason: None,
+            title: SavedTitle {
+                extras: None,
+                ..old.title
+            },
+            finished: None,
+            mark: Mark::default(),
+            source_tag: None,
+            is_update: true,
+            changed: None,
+            ..old
+        })?;
+        self.0.wake.notify_one();
+        self.tell();
+        Ok(added)
+    }
+
+    /// Keep a download's files, also when a newer one comes, for as long as the answer lives.
+    pub fn hold(&self, id: &str) -> Held {
+        self.live().playing.push(id.to_owned());
+        Held(self.clone(), id.to_owned())
+    }
+
+    pub fn is_held(&self, id: &str) -> bool {
+        self.live().playing.iter().any(|p| p == id)
     }
 
     pub fn pause(&self, id: &str) {
@@ -546,8 +614,21 @@ impl Downloads {
         let mut all = all
             .inspect_err(|err| log::warn!("The downloads can't be read: {err:#}"))
             .unwrap_or_default();
+        let updates = all.iter().filter(|d| d.is_update);
+        let updates: Vec<_> = updates
+            .map(|d| (d.account.clone(), d.source_id.clone()))
+            .collect();
         let live = self.live();
-        all.iter_mut().for_each(|d| live.show_progress(d));
+        for d in &mut all {
+            live.show_progress(d);
+            // It is on its way.
+            if updates
+                .iter()
+                .any(|(a, s)| *a == d.account && *s == d.source_id)
+            {
+                d.changed = None;
+            }
+        }
         all
     }
 
@@ -581,9 +662,106 @@ impl Downloads {
         }
     }
 
+    /// Delete what newer files took the place of, unless it plays or its drive is away.
+    async fn clear_replaced(&self) {
+        let replaced = self.0.cache.replaced_downloads().unwrap_or_default();
+        for old in replaced {
+            if old.is_away() || self.is_held(&old.id) {
+                continue;
+            }
+            let id = old.id.clone();
+            let deleted = tokio::task::spawn_blocking(move || delete_files(&old)).await;
+            match deleted.map_err(io::Error::other).and_then(|d| d) {
+                Ok(()) => {
+                    let forgotten = self.0.cache.delete_download(&id);
+                    let _ = forgotten.inspect_err(|err| log::warn!("It is still noted: {err:#}"));
+                }
+                Err(err) => log::info!("A replaced download is deleted later: {err}"),
+            }
+        }
+    }
+
+    /// Whose finished downloads are to be compared with their server now.
+    fn next_look(&self) -> Option<Account> {
+        let now = Instant::now();
+        let due = {
+            let live = self.live();
+            if live.gate == Gate::Closed {
+                return None;
+            }
+            let due = |a: &&Account| live.looks.get(a).is_none_or(|at| *at <= now);
+            live.accounts
+                .iter()
+                .filter(due)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        due.into_iter()
+            .find(|a| self.list(a).iter().any(|d| d.state == State::Done))
+    }
+
+    /// See whether `account`'s server still has the files that were downloaded.
+    async fn look(&self, account: &Account) {
+        let news = match self.compare(account).await {
+            Ok(news) => news,
+            Err(()) => {
+                let again = Instant::now() + self.0.timing.look_every / 24;
+                self.live().looks.insert(account.clone(), again);
+                return;
+            }
+        };
+        let again = Instant::now() + self.0.timing.look_every;
+        self.live().looks.insert(account.clone(), again);
+        if news {
+            self.tell();
+        }
+    }
+
+    async fn compare(&self, account: &Account) -> std::result::Result<bool, ()> {
+        let (session, _) = self.connect(account).await.map_err(|_| ())?;
+        let done = self.list(account).into_iter();
+        let done: Vec<_> = done.filter(|d| d.state == State::Done).collect();
+        let mut news = false;
+        for some in done.chunks(50) {
+            let mut ids: Vec<_> = some.iter().map(|d| d.item_id.clone()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let (url, token) = (&session.server_url, &session.token);
+            let found = self.0.jf.items_by_id(url, &session.user_id, &ids, token);
+            let found = found
+                .await
+                .map_err(|err| log::info!("The downloads aren't compared now: {err:#}"))?;
+            for d in some {
+                // One that was found again after the database was lost has nothing to compare.
+                let Some(tag) = &d.source_tag else {
+                    continue;
+                };
+                let item = found.iter().find(|i| i["Id"].as_str() == Some(&d.item_id));
+                let there = item.map(|i| title::tag_of(i, &d.source_id));
+                let changed = match there.flatten() {
+                    None => Some(Change::Gone),
+                    Some(there) => (there != *tag).then_some(Change::Newer),
+                };
+                let noted = self.0.cache.note_change(&d.id, changed);
+                news |= noted.map_err(|err| log::warn!("A change isn't noted: {err:#}"))?;
+            }
+        }
+        Ok(news)
+    }
+
     /// Run the next download, or wait until there may be one.
     async fn work_once(self) {
         let Some((download, mut halt)) = self.take_next() else {
+            self.clear_replaced().await;
+            if let Some(account) = self.next_look() {
+                // A download that is asked for meanwhile doesn't wait for this.
+                tokio::select! {
+                    biased;
+                    _ = self.0.wake.notified() => {}
+                    _ = self.look(&account) => {}
+                }
+                return;
+            }
             let next = self.live().waits.values().map(|w| w.until).min();
             let pause = next.map_or(self.0.timing.recheck, |at| {
                 at.saturating_duration_since(Instant::now())
@@ -921,7 +1099,8 @@ impl Downloads {
             title::Trouble::Server(err) => server_trouble(&err),
             title::Trouble::Disk(err) => disk_trouble(&err, &root),
         })?;
-        download.title = title;
+        let copies = std::mem::take(&mut download.title.copies);
+        download.title = SavedTitle { copies, ..title };
         download.source_tag = Some(tag);
         let noted = self.0.cache.describe_download(download);
         noted.map_err(database_trouble)?;
@@ -929,6 +1108,24 @@ impl Downloads {
         let title = (&*account.server_id, &*account.user_id, &*download.item_id);
         let noted = self.0.cache.note_marks(title, &marks);
         noted.map(|_| ()).map_err(database_trouble)
+    }
+}
+
+/// A download that plays.
+pub struct Held(Downloads, String);
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut live = self.0.live();
+        if let Some(at) = live.playing.iter().position(|p| *p == self.1) {
+            live.playing.swap_remove(at);
+        }
     }
 }
 
@@ -1060,6 +1257,8 @@ fn adopt(cache: &CacheManager, root: &Path) {
                 last_modified: None,
             },
             source_tag: None,
+            is_update: false,
+            changed: None,
         };
         if download.check().is_ok()
             && let Err(err) = cache.add_download(&download)

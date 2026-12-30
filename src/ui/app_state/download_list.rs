@@ -11,7 +11,7 @@ use super::downloads::{default_root, picture};
 use super::{ActiveModal, CrustyFinState};
 use crate::backend::federation;
 use crate::backend::jellyfin::user_facing_error;
-use crate::backend::models::{JellyfinSession, MediaItem, SourceKey};
+use crate::backend::models::{FederatedItemRef, JellyfinSession, MediaItem, SourceKey};
 use crate::i18n::{tr, trf};
 use crate::ui::theme::format_bytes;
 
@@ -130,6 +130,7 @@ struct Asked {
     item: MediaItem,
     source: Option<SourceKey>,
     session: JellyfinSession,
+    copies: Vec<FederatedItemRef>,
 }
 
 impl CrustyFinState {
@@ -300,7 +301,8 @@ impl CrustyFinState {
                 continue;
             };
             if self.may_download(&account.server_id) {
-                asked.push(Asked { account, item: target, source, session });
+                let copies = federation::item_origins(self.full_card(&item).unwrap_or(&item));
+                asked.push(Asked { account, item: target, source, session, copies });
             } else {
                 refused_by = Some(self.download_server_name(&account));
             }
@@ -426,6 +428,17 @@ impl CrustyFinState {
     pub fn resume_download(&mut self, id: &str) {
         if let Some(downloads) = &self.downloads {
             downloads.resume(id);
+        }
+    }
+
+    /// Fetch the file the server has now. What is here plays until that one is whole.
+    pub fn update_download(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(downloads) = &self.downloads else {
+            return;
+        };
+        if let Err(err) = downloads.update(id) {
+            log::warn!("The newer file can't be put on the list: {err:#}");
+            self.show_toast(tr("The download couldn't be saved. Is this drive full?"), true, cx);
         }
     }
 
@@ -668,7 +681,7 @@ async fn with_source(
     jf: &crate::backend::jellyfin::JellyfinService,
     one: Asked,
 ) -> anyhow::Result<Wanted> {
-    let Asked { account, item, source, session } = one;
+    let Asked { account, item, source, session, copies } = one;
     let find = |item: &MediaItem| {
         let mut sources = item.media_sources.iter().flatten().filter(|s| {
             s.origin_server_id.as_ref().is_none_or(|id| *id == account.server_id)
@@ -680,13 +693,13 @@ async fn with_source(
         .cloned()
     };
     if let Some(source) = find(&item) {
-        return Ok(Wanted { account, item, source });
+        return Ok(Wanted { account, item, source, copies });
     }
     let (url, user, token) = (&session.server_url, &session.user_id, &session.token);
     let item = jf.fetch_typed_item_details(url, user, &item.id, token).await?;
     let found = find(&item);
     let source = found.ok_or_else(|| anyhow::anyhow!(tr("The server has no file for this title")))?;
-    Ok(Wanted { account, item, source })
+    Ok(Wanted { account, item, source, copies })
 }
 
 /// Delete downloads with their files, or say what is in the way.

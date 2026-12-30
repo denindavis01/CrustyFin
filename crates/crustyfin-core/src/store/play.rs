@@ -5,12 +5,11 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 
-use super::downloading::Held;
 use super::offline::{file_address, local_stream};
 use super::{Epoch, ItemRef, LibraryStore, State, TitleAt};
 use crate::chapters::{self, Chapter};
 use crate::cues::{Cues, Moment, Offer};
-use crate::downloads::{Account, Download, LocalFiles, Wanted};
+use crate::downloads::{Account, Download, Held, LocalFiles, Wanted};
 use crate::federation;
 use crate::i18n::tr;
 use crate::library::{
@@ -193,6 +192,7 @@ impl LibraryStore {
     /// on with.
     pub async fn wanted(&self, request: &PlayRequest) -> anyhow::Result<Wanted> {
         let choice = self.choose_when_ready(request).await?;
+        let copies = federation::item_origins(self.lock().full_card(&choice.item));
         Ok(Wanted {
             account: Account {
                 server_id: choice.server_id,
@@ -200,6 +200,7 @@ impl LibraryStore {
             },
             item: choice.item,
             source: choice.source,
+            copies,
         })
     }
 
@@ -863,6 +864,10 @@ impl Playback {
             }
             st.epoch()
         });
+        let away = self.disk.as_ref().filter(|_| self.session.is_none());
+        if let Some(disk) = away.filter(|_| completed && at.is_some()) {
+            self.store.mark_copies_later(&disk.download, true);
+        }
         let told = stopped.await;
         let session = match &self.session {
             Some(session) => told.then(|| session.clone()),

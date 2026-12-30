@@ -165,7 +165,11 @@ impl CrustyFinState {
             let session = self.is_reachable(&download.account);
             let session = session.then(|| self.session_for_origin(Some(&download.account.server_id)));
             let item = self.downloaded_item(&download, Some(item));
-            return Some((item, session.flatten(), Some(download.local_files().into())));
+            return Some((item, session.flatten(), {
+                let files = download.local_files();
+                let files = self.downloads.iter().fold(files, |files, d| files.held(d));
+                Some(files.into())
+            }));
         }
         let (item, session) = self.playback_target(item, source)?;
         Some((item, Some(session), None))
@@ -252,6 +256,28 @@ impl CrustyFinState {
 
     /// Someone marked a title whose server is out of reach. `false` when it isn't a downloaded
     /// one: what isn't here can't be marked without its server.
+    /// `item` was marked, or watched to the end, while its server was out of reach. The other copies hear of it when theirs answer.
+    pub(super) fn mark_copies_later(
+        &mut self,
+        server: &str,
+        id: &str,
+        watched: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let accounts = self.download_accounts();
+        let own = accounts.iter().find(|a| server.is_empty() || server == a.server_id);
+        let Some(download) = own.zip(self.downloads.as_ref()).and_then(|(account, downloads)| {
+            downloads.versions(account, id).into_iter().next()
+        }) else {
+            return;
+        };
+        let cross_server = self.federation_settings.sync_watched;
+        for (server, id) in self.progress.mark_copies(&download, &accounts, watched, cross_server) {
+            self.apply_user_change(&server, &id, crate::library::UserChange::Watched(watched));
+            self.send_waiting_progress(Some(&server), cx);
+        }
+    }
+
     pub(super) fn mark_downloaded(
         &mut self,
         server: &str,
@@ -272,6 +298,7 @@ impl CrustyFinState {
         let base = downloads.marks(account, id);
         self.progress.mark(server, &account.user_id, id, watched, base);
         self.apply_user_change(server, id, crate::library::UserChange::Watched(watched));
+        self.mark_copies_later(server, id, watched, cx);
         let text = if watched { tr("Marked as watched") } else { tr("Marked as unwatched") };
         self.show_toast(text, false, cx);
         cx.notify();

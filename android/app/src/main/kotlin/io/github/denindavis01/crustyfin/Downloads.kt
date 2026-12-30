@@ -104,6 +104,7 @@ class Downloads(private val core: AppCore, val net: StateFlow<Net>, private val 
     fun pauseAll(): Job = core.act { pauseDownloads() }
     fun resumeAll(): Job = core.act { downloads().filter { it.state == DownloadState.PAUSED }.forEach { resumeDownload(it.id) } }
     fun resume(id: String): Job = core.act { resumeDownload(id) }
+    fun update(id: String): Job = core.act { updateDownload(id) }
     fun remove(id: String): Job = core.act { removeDownload(id) }
 
     fun setMetered(on: Boolean): Job = core.act {

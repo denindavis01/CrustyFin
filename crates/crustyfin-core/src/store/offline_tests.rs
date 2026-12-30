@@ -56,6 +56,7 @@ fn keep(store: &LibraryStore, downloads: &Downloads, raw: &Value, after: Option<
     let account = store.download_accounts().remove(0);
     let wanted = Wanted {
         account,
+        copies: crate::federation::item_origins(&item),
         item,
         source,
     };
@@ -387,4 +388,54 @@ async fn who_leaves_keeps_or_deletes_what_is_left() {
     store.leave(&whole, true).await.unwrap();
     assert!(downloads.of_server(&server).is_empty());
     assert!(store.servers().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_other_copies_of_what_was_watched_away_hear_of_it_too() {
+    for sync in [true, false] {
+        let (a, b) = (Fake::start("a", "", 1).await, Fake::start("b", "", 1).await);
+        let place = Place::new(if sync { "in-step" } else { "each-alone" });
+        let server = {
+            let (store, mut events, downloads) = place.open();
+            let first = sign_in(&store, &a, false).await;
+            sign_in(&store, &b, true).await;
+            store.set_unified_library(true).unwrap();
+            store.set_sync(sync, false).unwrap();
+            until_store(&store, &mut events, loaded).await;
+            let film = ItemRef {
+                server_id: first.clone(),
+                ..copy_on(&shared(&store), &first)
+            };
+            let request = request(&store, film);
+            let mut wanted = store.wanted(&request).await.unwrap();
+            assert_eq!(wanted.copies.len(), 2);
+            wanted.item.origin_server_id = None;
+            finished(&downloads, wanted, Extras::default());
+            first
+        };
+        a.set(&[("", Rule::Drop)]);
+        b.set(&[("", Rule::Drop)]);
+        let (store, mut events, _downloads) = place.open();
+        store.start();
+        let film = request(&store, item(&server, "a-arrival"));
+        let playing = store.play(&film, caps());
+        let playing = playing.await.unwrap();
+        playing.started(0.0, false);
+        playing.progress(7000.0, false, "timeupdate");
+        playing.stop(7100.0, 7200.0, false, false).await;
+        assert_eq!(store.unsent_titles(), 1 + usize::from(sync));
+
+        // The other server comes back first.
+        b.set(&[]);
+        store.refresh();
+        until_store(&store, &mut events, |s| s.unsent_titles() == 1).await;
+        assert_eq!(
+            b.saw("POST /Users/u-b/PlayedItems/b-arrival"),
+            usize::from(sync)
+        );
+        a.set(&[]);
+        store.refresh();
+        until_store(&store, &mut events, |s| s.unsent_titles() == 0).await;
+        assert_eq!(a.saw("PlayedItems/a-arrival"), 1);
+    }
 }

@@ -8,7 +8,7 @@ use reqwest::Url;
 
 use super::{Epoch, Events, Health, Inner, ItemRef, LibraryStore, Member, State, StoreEvent};
 use crate::federation::{self, OriginTag};
-use crate::i18n::trf;
+use crate::i18n::{tr, trf};
 use crate::jellyfin::{JellyfinService, is_unauthorized, user_facing_error};
 use crate::library::{
     CatalogLists, HomeLists, MemberErrorSink, MemberSnapshot, MemberTarget, MemberUnavailable,
@@ -149,7 +149,14 @@ impl LibraryStore {
     /// something.
     pub(super) async fn catch_up(&self, server_id: &str, session: &JellyfinSession) -> bool {
         let Inner { progress, jf, .. } = &*self.0;
-        progress.catch_up(jf, server_id, session).await
+        let told = progress.catch_up(jf, server_id, session).await;
+        if progress.take_gone() {
+            let text = tr(
+                "Something you watched isn't on its server any more, so your place in it was dropped",
+            );
+            self.update(|_, events| events.push(StoreEvent::info(text)));
+        }
+        told
     }
 
     async fn load_member(&self, target: MemberTarget, at: Epoch) {
