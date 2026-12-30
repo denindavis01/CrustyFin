@@ -1763,9 +1763,11 @@ mod tests {
         assert_eq!(shown(&three), (false, 100, Some("c".into())));
 
         // Nobody knows what was last.
-        for (one, other) in [(None, None), (Some(9), None), (None, Some(9)), (Some(9), Some(9))] {
+        for (one, other) in [(None, None), (Some(9), None), (Some(9), Some(9))] {
             assert_eq!(shown(&[(true, 0, one), (false, 600, other)]), (true, 0, a()));
         }
+        // Only the one in progress has a date.
+        assert_eq!(shown(&[(true, 0, None), (false, 600, Some(9))]), (false, 600, b()));
         assert_eq!(shown(&[(false, 0, None), (false, 600, None)]), (false, 600, b()));
         assert_eq!(shown(&[(false, 0, None), (false, 0, None)]), (false, 0, None));
     }
@@ -1795,6 +1797,7 @@ mod tests {
             assert_eq!(change(last, UserChange::Watched(true)), (true, 0, Some(true)));
             change("a", UserChange::Watched(false));
             assert_eq!(change(last, UserChange::Watched(false)), (false, 0, Some(false)));
+            assert_eq!(card.last_played_date, None);
         }
     }
 

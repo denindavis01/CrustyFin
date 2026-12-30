@@ -283,6 +283,7 @@ impl CrustyFinState {
                 self.apply_user_change(&w.server_id, &w.item_id, UserChange::Progress(0));
             }
         }
+        self.drop_watched();
         self.show_toast(message, true, cx);
     }
 
@@ -433,6 +434,11 @@ impl CrustyFinState {
                 .extend(cards.into_iter().map(|(i, m)| (server.clone(), i, m)));
         }
         taken
+    }
+
+    /// A card that was put back may be watched, when not all of its copies could be written.
+    fn drop_watched(&mut self) {
+        self.continue_watching.retain(|m| !m.is_watched());
     }
 
     fn put_back(&mut self, row: HomeRow, taken: TakenCards) {

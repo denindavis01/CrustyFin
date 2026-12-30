@@ -130,6 +130,7 @@ impl LibraryStore {
                     st.apply(&write.server_id, &write.item_id, cleared, events);
                 }
             }
+            st.drop_watched();
             drop(writing);
             st.epoch()
         });
@@ -242,6 +243,7 @@ impl LibraryStore {
                     st.apply(&write.server_id, &write.item_id, restored, events);
                 }
             }
+            st.drop_watched();
             if let Some((place, err)) = failure(st, &results) {
                 events.push(StoreEvent::error(trf(
                     "Couldn't put {} back on Continue Watching{}: {}",
@@ -351,6 +353,11 @@ impl State {
             per_server.extend(taken.into_iter().map(|(i, m)| (server.clone(), i, m)));
         }
         TakenCards { shown, per_server }
+    }
+
+    /// A card that was put back may be watched, when not all of its copies could be written.
+    fn drop_watched(&mut self) {
+        self.lib.continue_watching.retain(|m| !m.is_watched());
     }
 
     fn put_back(&mut self, row: HomeRow, taken: TakenCards) {

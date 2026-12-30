@@ -454,7 +454,7 @@ impl LibraryStore {
             return;
         }
         let (pool, generation) = self.pool();
-        let (card, listed, targets) = {
+        let (card, listed, targets, target) = {
             let st = self.lock();
             let cross_server = st.members.len() > 1
                 && match change {
@@ -467,28 +467,37 @@ impl LibraryStore {
                 .map(|m| st.full_card(m).clone())
                 .or_else(|| st.season_card(item));
             // The mark goes to the copy that makes the title show as it does, or nothing would
-            // change on it.
+            // change on it. A title can be marked as watched on another copy, but not unmarked.
             let shown = card.as_ref().and_then(|card| card.shown_copy());
-            let shown = shown.filter(|copy| {
-                matches!(change, UserChange::Watched(_))
-                    && pool.get(Some(&copy.server_id)).is_some()
+            let shown = shown.filter(|copy| match change {
+                UserChange::Watched(true) => pool.get(Some(&copy.server_id)).is_some(),
+                UserChange::Watched(false) => true,
+                _ => false,
             });
-            let (server, id) = shown.map_or((&item.server_id, &item.item_id), |copy| {
-                (&copy.server_id, &copy.item_id)
-            });
+            let target = shown.map_or_else(
+                || item.clone(),
+                |copy| ItemRef {
+                    server_id: copy.server_id.clone(),
+                    user_id: copy.user_id.clone().unwrap_or_default(),
+                    item_id: copy.item_id.clone(),
+                    series_id: copy.series_id.clone(),
+                    season_id: copy.season_id.clone(),
+                },
+            );
+            let (server, id) = (&target.server_id, &target.item_id);
             let targets = card
                 .as_ref()
                 .map(|card| pool.write_targets(card, server, id, cross_server, false));
             let listed = st.page(item).map(|p| p.titles.clone()).unwrap_or_default();
-            (card, listed, targets)
+            (card, listed, targets, target)
         };
         let targets = targets.unwrap_or_else(|| {
             let session = pool.get(Some(&item.server_id)).map(|(_, s)| s.clone());
             vec![(item.server_id.clone(), item.item_id.clone(), session)]
         });
-        if pool.get(Some(&item.server_id)).is_none() {
+        if pool.get(Some(&target.server_id)).is_none() {
             if let UserChange::Watched(watched) = change
-                && self.mark_download(item, watched)
+                && self.mark_download(&target, watched)
             {
                 return;
             }

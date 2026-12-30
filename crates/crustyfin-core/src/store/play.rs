@@ -25,7 +25,7 @@ use crate::playback::{
     playback_info_body,
 };
 use crate::player_prefs::PlayerPreferences;
-use crate::progress::{Heard, PlayedTitle};
+use crate::progress::{Heard, PlayedTitle, place_to_show};
 use crate::quality::{
     KeepOriginal, LimitedStream, PATIENCE, first_from, limit_for, limited_stream,
 };
@@ -188,8 +188,18 @@ impl LibraryStore {
             return self.open_download(download, choice.card, generation, from_start, caps);
         }
         let tracks = TrackOverrides::default();
-        self.open(choice, request.generation, tracks, caps, Quality::default())
-            .await
+        let here = self.downloaded_anyway(&choice.card);
+        let here = here.filter(|_| request.source.is_none());
+        let card = choice.card.clone();
+        let opened = self.open(choice, generation, tracks, caps.clone(), Quality::default());
+        match (opened.await, here) {
+            // Its server doesn't answer after all.
+            (Err(err), Some(download)) => {
+                log::warn!("Playing the download instead: {err:#}");
+                self.open_download(download, card, generation, from_start, caps)
+            }
+            (opened, _) => opened,
+        }
     }
 
     /// What to download for a title: the file it would play from. A show gives the episode to go
@@ -856,8 +866,10 @@ impl Playback {
         }
         let completed = ended || (duration > 60.0 && pos >= duration * 0.90);
         let (server, id) = (&self.server_id, &self.item.id);
+        let place = place_to_show(pos, duration);
+        let place = UserChange::Progress(place.round() as i64);
         let at = self.store.update_for(self.generation, |st, events| {
-            st.apply(server, id, UserChange::Progress(pos.round() as i64), events);
+            st.apply(server, id, place, events);
             if completed {
                 st.apply(server, id, UserChange::Watched(true), events);
             }

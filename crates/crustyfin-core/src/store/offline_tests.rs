@@ -3,7 +3,8 @@
 use super::play::caps;
 use super::*;
 use crate::downloads::tests::finished;
-use crate::downloads::{Download, EpisodeAfter, Extras, SavedSubtitle, Wanted};
+use crate::downloads::{Account, Download, EpisodeAfter, Extras, SavedSubtitle, Wanted};
+use crate::models::{CopyState, SourceKey};
 use crate::normalizer::normalize_jellyfin_item;
 use crate::reporter::PlayMethod;
 use crate::store::{Asked, Leaving, PlayRequest, TrackPick};
@@ -39,6 +40,11 @@ impl Drop for Place {
 }
 
 fn keep(store: &LibraryStore, downloads: &Downloads, raw: &Value, after: Option<&str>) -> Download {
+    let account = store.download_accounts().remove(0);
+    keep_of(account, downloads, raw, after)
+}
+
+fn keep_of(account: Account, downloads: &Downloads, raw: &Value, after: Option<&str>) -> Download {
     let item = normalize_jellyfin_item(raw, "");
     let source = item.media_sources.as_ref().unwrap()[0].clone();
     let extras = Extras {
@@ -53,7 +59,6 @@ fn keep(store: &LibraryStore, downloads: &Downloads, raw: &Value, after: Option<
         }),
         ..Extras::default()
     };
-    let account = store.download_accounts().remove(0);
     let wanted = Wanted {
         account,
         copies: crate::federation::item_origins(&item),
@@ -505,4 +510,176 @@ async fn a_page_from_another_server_still_has_the_downloaded_copy() {
         ..request(&store, film)
     };
     assert!(store.play(&request, caps()).await.unwrap().is_local());
+}
+
+/// Film "Arrival" on two servers, with a download from the second one.
+struct OnTwo {
+    a: Arc<Fake>,
+    b: Arc<Fake>,
+    store: LibraryStore,
+    events: Seen,
+    first: String,
+    second: String,
+    _place: Place,
+}
+
+impl OnTwo {
+    async fn new(name: &str) -> Self {
+        let (a, b) = (Fake::start("a", "", 1).await, Fake::start("b", "", 1).await);
+        let place = Place::new(name);
+        let (store, mut events, downloads) = place.open();
+        let first = sign_in(&store, &a, false).await;
+        let second = sign_in(&store, &b, true).await;
+        store.set_unified_library(true).unwrap();
+        until_store(&store, &mut events, loaded).await;
+        let mut accounts = store.download_accounts().into_iter();
+        let account = accounts.find(|a| a.server_id == second).unwrap();
+        let film = b.movies.iter().find(|m| m["Id"] == "b-arrival").unwrap();
+        keep_of(account, &downloads, film, None);
+        Self {
+            a,
+            b,
+            store,
+            events,
+            first,
+            second,
+            _place: place,
+        }
+    }
+
+    /// Each copy with its played mark, its place and when that was.
+    fn set(&self, on_a: (bool, i64, Option<i64>), on_b: (bool, i64, Option<i64>)) {
+        let to = |(played, secs, at): (bool, i64, Option<i64>)| {
+            move |state: &mut CopyState| {
+                (state.played, state.progress, state.last_played) = (Some(played), Some(secs), at);
+            }
+        };
+        self.store.update(|st, _| {
+            let films = st.lib.movies.iter_mut();
+            for film in films.chain(&mut st.lib.continue_watching) {
+                film.update_copy(&self.first, "a-arrival", to(on_a));
+                film.update_copy(&self.second, "b-arrival", to(on_b));
+            }
+        });
+    }
+
+    fn on(&self, server: &str) -> ItemRef {
+        copy_on(&shared(&self.store), server)
+    }
+
+    /// What the page shows, and what plays then: the server, from the disk or not, and where.
+    async fn plays(&self) -> (Option<String>, Option<i64>, String, bool, f64) {
+        let film = self.on(&self.first);
+        let page = self.store.known_details(&film).unwrap();
+        let playing = self.store.play(&request(&self.store, film), caps()).await;
+        let playing = playing.unwrap();
+        let (server, id) = (playing.item().origin_server_id.clone(), &playing.item().id);
+        assert_eq!(server.as_deref() == Some(&*self.first), id == "a-arrival");
+        let source = page.source.and_then(|s| s.server_id);
+        assert_eq!(source, server, "the page names the version that plays");
+        (
+            source,
+            page.item.playback_position_seconds,
+            server.unwrap(),
+            playing.is_local(),
+            playing.start_secs(),
+        )
+    }
+
+    async fn goes(&mut self, server: &str) {
+        let fake = if server == self.first {
+            &self.a
+        } else {
+            &self.b
+        };
+        fake.set(&[("", Rule::Drop)]);
+        self.store.check_servers(true);
+        until_store(&self.store, &mut self.events, |s| {
+            let members = s.members();
+            let member = members.iter().find(|m| m.tag.server_id == server);
+            member.unwrap().health == Health::Offline
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_page_shows_plays_also_when_another_copy_is_downloaded() {
+    let mut two = OnTwo::new("shown").await;
+    let (first, second) = (two.first.clone(), two.second.clone());
+    let on = |server: &str, secs: i64, is_local: bool| {
+        let server = server.to_owned();
+        (
+            Some(server.clone()),
+            Some(secs),
+            server,
+            is_local,
+            secs as f64,
+        )
+    };
+    let begun = (false, 600, Some(2000));
+    // It was watched before, or never.
+    for of_download in [(true, 0, Some(1000)), (true, 0, None), (false, 0, None)] {
+        two.set(begun, of_download);
+        assert_eq!(two.plays().await, on(&first, 600, false), "{of_download:?}");
+    }
+    // The download is what was watched or begun last.
+    two.set(begun, (true, 0, Some(3000)));
+    assert_eq!(two.plays().await, on(&second, 0, true));
+    two.set(begun, (false, 900, Some(3000)));
+    assert_eq!(two.plays().await, on(&second, 900, true));
+    // Nothing was begun, so what is here goes first.
+    two.set((false, 0, None), (false, 0, None));
+    assert_eq!(two.plays().await, on(&second, 0, true));
+
+    // A version picked by hand is the one that plays.
+    two.set(begun, (true, 0, Some(1000)));
+    let film = shared(&two.store);
+    let of = |server: &str| -> Option<SourceKey> {
+        let mut sources = film.media_sources.iter().flatten();
+        let source = sources.find(|s| s.origin_server_id.as_deref() == Some(server));
+        source.map(|s| s.key())
+    };
+    let picked = PlayRequest {
+        source: of(&second),
+        ..request(&two.store, two.on(&first))
+    };
+    assert!(two.store.play(&picked, caps()).await.unwrap().is_local());
+
+    // The server of the other copy fails, and then it is known to be away.
+    two.a
+        .set(&[("/PlaybackInfo", Rule::Status("500 Internal Server Error"))]);
+    let film = request(&two.store, two.on(&first));
+    assert!(two.store.play(&film, caps()).await.unwrap().is_local());
+    two.goes(&first).await;
+    two.set(begun, (true, 0, Some(1000)));
+    let film = request(&two.store, two.on(&first));
+    assert!(two.store.play(&film, caps()).await.unwrap().is_local());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_is_unmarked_while_its_server_is_away() {
+    let mut two = OnTwo::new("unmark").await;
+    let second = two.second.clone();
+    two.goes(&second).await;
+    two.set((false, 600, Some(1000)), (true, 0, Some(2000)));
+    let film = two.on(&two.first);
+    two.store.set_watched(&film, false).await;
+    let card = shared(&two.store);
+    // What is left is the place on the other server, which wasn't touched.
+    assert!(!card.is_watched());
+    assert_eq!(card.playback_position_seconds, Some(600));
+    assert_eq!(two.a.saw("PlayedItems"), 0);
+}
+
+#[tokio::test]
+async fn a_season_is_not_watched_while_one_of_its_episodes_is_begun_again() {
+    let mut item = normalize_jellyfin_item(&episode("a", 1, 1), "");
+    let season = |item: &MediaItem| crate::downloads::season_of(item).is_played;
+    item.is_played = None;
+    assert_eq!(season(&item), None);
+    item.is_played = Some(true);
+    assert_eq!(season(&item), Some(true));
+    item.playback_position_seconds = Some(600);
+    assert_eq!(season(&item), Some(false));
 }
