@@ -36,6 +36,8 @@ pub struct DetailsPage {
     pub episodes: Vec<MediaItem>,
     /// What is in it, when it is a collection.
     pub titles: Vec<MediaItem>,
+    /// They couldn't be listed.
+    pub titles_failed: bool,
     /// Other servers have this title too, and [`LibraryStore::details`] with `merged` adds what
     /// they know.
     pub more_copies: bool,
@@ -190,6 +192,7 @@ impl LibraryStore {
             season: None,
             episodes: Vec::new(),
             titles: Vec::new(),
+            titles_failed: false,
             loaded: None,
         })
     }
@@ -251,11 +254,15 @@ impl LibraryStore {
             .fetch_details_telling(&self.0.jf, &asked, season, &early)
             .await?;
         let titles = if details.is_collection() {
-            pool.fetch_collection_titles(&self.0.jf, &details).await?
+            pool.fetch_collection_titles(&self.0.jf, &details).await
         } else {
-            Vec::new()
+            Ok(Vec::new())
         };
         self.update_for(generation, |st, _| {
+            let titles = titles.ok().or_else(|| {
+                let listed = st.page(item).map(|p| p.titles.clone());
+                listed.filter(|titles| !titles.is_empty())
+            });
             if let Some(season) = &season {
                 st.remember_season(season, &episodes);
             }
@@ -266,7 +273,8 @@ impl LibraryStore {
                 seasons,
                 season,
                 episodes,
-                titles,
+                titles_failed: titles.is_none(),
+                titles: titles.unwrap_or_default(),
                 loaded: Some(Instant::now()),
             };
             st.remember_page(page.clone());
@@ -398,7 +406,7 @@ impl LibraryStore {
             return;
         }
         let (pool, generation) = self.pool();
-        let targets = {
+        let (card, listed, targets) = {
             let st = self.lock();
             let cross_server = st.members.len() > 1
                 && match change {
@@ -406,12 +414,15 @@ impl LibraryStore {
                     UserChange::Watched(_) => st.links.sync_watched,
                     UserChange::Progress(_) => false,
                 };
-            st.find(item)
+            let card = st
+                .find(item)
                 .map(|m| st.full_card(m).clone())
-                .or_else(|| st.season_card(item))
-                .map(|card| {
-                    pool.write_targets(&card, &item.server_id, &item.item_id, cross_server, false)
-                })
+                .or_else(|| st.season_card(item));
+            let targets = card.as_ref().map(|card| {
+                pool.write_targets(card, &item.server_id, &item.item_id, cross_server, false)
+            });
+            let listed = st.page(item).map(|p| p.titles.clone()).unwrap_or_default();
+            (card, listed, targets)
         };
         let targets = targets.unwrap_or_else(|| {
             let session = pool.get(Some(&item.server_id)).map(|(_, s)| s.clone());
@@ -424,12 +435,27 @@ impl LibraryStore {
             return;
         }
         let sink = self.sink(generation);
-        let results = send_changes(self.0.jf.clone(), targets, change, Some(&sink)).await;
+        let along = async {
+            match &card {
+                Some(card) => pool.marked_along(&self.0.jf, card, change, listed).await,
+                None => Vec::new(),
+            }
+        };
+        let (results, along) = tokio::join!(
+            send_changes(self.0.jf.clone(), targets, change, Some(&sink)),
+            along
+        );
+        // The copies of a collection's titles that were marked with it.
+        let along = |server: &str| federation::copies_on(&along, server);
         if let UserChange::Watched(_) = change {
             // Where it was left doesn't count any more, even if the server hasn't heard of it.
             for (server, id, _) in results.iter().filter(|(_, _, ok)| *ok) {
                 if let Some((_, session)) = pool.get(Some(server)) {
-                    self.drop_left(|l| l.is_about(server, &session.user_id, id));
+                    let ids = along(server);
+                    self.drop_left(|l| {
+                        let is = |id: &String| l.is_about(server, &session.user_id, id);
+                        is(id) || ids.iter().any(is)
+                    });
                 }
             }
         }
@@ -439,6 +465,9 @@ impl LibraryStore {
             for (server, id, ok) in results {
                 if ok {
                     st.apply(&server, &id, change, events);
+                    for id in along(&server) {
+                        st.apply(&server, &id, change, events);
+                    }
                     saved += 1;
                 }
             }
@@ -544,6 +573,7 @@ impl State {
             season,
             episodes: shown.unwrap_or(episodes),
             titles: Vec::new(),
+            titles_failed: false,
             loaded: None,
         });
         events.push(StoreEvent::PageArrived {
@@ -590,13 +620,14 @@ impl State {
         several || (catalog.is_empty() && !self.members.iter().any(|m| m.catalogs_pending))
     }
 
-    /// The catalogs' card for `item`, when it lists more copies: rows such as Continue Watching
-    /// hold only the copies that belong there.
+    /// The catalogs' or a tab's card for `item`, when it lists more copies: rows such as Continue
+    /// Watching hold only the copies that belong there.
     pub(super) fn full_card<'a>(&'a self, item: &'a MediaItem) -> &'a MediaItem {
         self.lib
             .movies
             .iter()
             .chain(&self.lib.shows)
+            .chain(self.tabs.values().flatten())
             .find(|m| {
                 m.merged_origins.len() > item.merged_origins.len()
                     && m.has_origin(item.origin_server_id.as_deref(), &item.id)
@@ -703,15 +734,6 @@ impl State {
         }
         for page in &mut self.pages {
             if let UserChange::Watched(watched) = change {
-                // Jellyfin marks a collection with everything in it.
-                if page.item.is_collection() && page.item.has_origin(Some(server), id) {
-                    for title in &mut page.titles {
-                        if title.origin_server_id.as_deref() == Some(server) {
-                            let id = title.id.clone();
-                            change.apply_to(title, server, &id);
-                        }
-                    }
-                }
                 for season in &mut page.seasons {
                     if season.id == id && season.origin_server_id.as_deref() == Some(server) {
                         season.is_played = Some(watched);

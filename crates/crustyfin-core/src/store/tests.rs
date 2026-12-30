@@ -62,6 +62,10 @@ struct Fake {
     reacts: Mutex<Option<Reaction>>,
     /// Where titles were left, in seconds, by id.
     left_at: Mutex<HashMap<String, i64>>,
+    /// The fourth episode was left halfway, so it is in Continue Watching and not in Next Up.
+    halfway: AtomicBool,
+    /// It has a Collections library.
+    collections: AtomicBool,
     movies: Vec<Value>,
 }
 
@@ -83,6 +87,10 @@ fn movie(id: &str, name: &str, tmdb: &str) -> Value {
 /// A film both servers have, which only a person's page lists.
 fn short(key: &str) -> Value {
     movie(&format!("{key}-short"), "The Short", "77")
+}
+
+fn set(key: &str) -> Value {
+    json!({ "Id": format!("{key}-set"), "Name": "The Set", "Type": "BoxSet", "ProviderIds": { "Tmdb": "555" } })
 }
 
 fn episode(key: &str, season: i32, number: i32) -> Value {
@@ -149,6 +157,8 @@ impl Fake {
             sessions: Mutex::new(json!([])),
             reacts: Mutex::default(),
             left_at: Mutex::default(),
+            halfway: AtomicBool::new(false),
+            collections: AtomicBool::new(false),
             movies,
         });
         let (server, base) = (fake.clone(), base.to_owned());
@@ -225,6 +235,13 @@ impl Fake {
         self.left_at.lock().unwrap().insert(id, kept);
     }
 
+    /// Whether the fourth episode is halfway.
+    fn is_halfway(&self) -> bool {
+        let left = self.left_at.lock().unwrap();
+        let left = left.get(&format!("{}-s1e4", self.key)).copied();
+        self.halfway.load(Ordering::Relaxed) && left != Some(0)
+    }
+
     fn saw(&self, text: &str) -> usize {
         let seen = self.seen.lock().unwrap();
         seen.iter().filter(|line| line.contains(text)).count()
@@ -268,6 +285,7 @@ impl Fake {
             "/Shows/NextUp" if query.contains(&format!("{key}-show")) => {
                 json!({ "Items": [episode(key, 1, 2)] })
             }
+            "/Shows/NextUp" if self.is_halfway() => json!({ "Items": [] }),
             "/Shows/NextUp" => json!({ "Items": [episode(key, 1, 4)] }),
             _ if route.ends_with("/PlaybackInfo") => self.playback_info(request, route),
             _ if route.starts_with("/UserItems/") => {
@@ -336,12 +354,33 @@ impl Fake {
                         json!({ "Items": [{ "Id": name, "Name": name, "Type": "Video" }] })
                     }
                     "/Views" => {
-                        json!({ "Items": [{ "Id": format!("{key}-movies"), "Name": "Movies", "CollectionType": "movies" }] })
+                        let mut views = vec![
+                            json!({ "Id": format!("{key}-movies"), "Name": "Movies", "CollectionType": "movies" }),
+                        ];
+                        if self.collections.load(Ordering::Relaxed) {
+                            views.push(json!({ "Id": format!("{key}-sets"), "Name": "Collections", "CollectionType": "boxsets" }));
+                        }
+                        json!({ "Items": views })
                     }
                     "/Items/Resume" => {
-                        let mut film = self.movies[0].clone();
-                        film["UserData"]["PlaybackPositionTicks"] = json!(600 * 10_000_000_i64);
-                        json!({ "Items": [film] })
+                        let mut left = Vec::new();
+                        let film = &self.movies[0];
+                        let at = self.left_at.lock().unwrap();
+                        if at.get(film["Id"].as_str().unwrap()) != Some(&0) {
+                            left.push(film.clone());
+                        }
+                        drop(at);
+                        if self.is_halfway() {
+                            left.push(episode(key, 1, 4));
+                        }
+                        for title in &mut left {
+                            title["UserData"]["PlaybackPositionTicks"] =
+                                json!(600 * 10_000_000_i64);
+                        }
+                        json!({ "Items": left })
+                    }
+                    "/Items" if query.contains("IncludeItemTypes=BoxSet") => {
+                        json!({ "Items": [set(key)], "TotalRecordCount": 1 })
                     }
                     "/Items" if query.contains("IncludeItemTypes=Movie&SortBy=SortName") => {
                         let get = |name: &str| {
@@ -378,9 +417,7 @@ impl Fake {
                         "Id": format!("{key}-ana"), "Name": "Ana", "Type": "Person", "Overview": "An actor.",
                     }),
                     _ if path == format!("/Items/{key}-short") => short(key),
-                    _ if path == format!("/Items/{key}-set") => {
-                        json!({ "Id": format!("{key}-set"), "Name": "The Set", "Type": "BoxSet" })
-                    }
+                    _ if path == format!("/Items/{key}-set") => set(key),
                     // Asked recursively, Jellyfin lists the show's episodes too.
                     "/Items" if query.contains(&format!("ParentId={key}-set")) => {
                         assert!(!query.contains("Recursive"));
@@ -856,10 +893,18 @@ async fn a_collections_page_lists_what_is_in_it() {
     };
     let named = |played: [bool; 3]| {
         let names = ["The Short", "Arrival", "The Show"];
-        names.map(String::from).into_iter().zip(played).collect::<Vec<_>>()
+        names
+            .map(String::from)
+            .into_iter()
+            .zip(played)
+            .collect::<Vec<_>>()
     };
     assert_eq!(titles(&page), named([true, false, false]));
-    assert!(page.titles.iter().all(|m| m.origin_server_id == Some(first.clone())));
+    assert!(
+        page.titles
+            .iter()
+            .all(|m| m.origin_server_id == Some(first.clone()))
+    );
 
     // Its titles can be opened, though the short is in no list.
     let short = store.known_details(&ItemRef::of(&page.titles[0])).unwrap();
@@ -869,6 +914,114 @@ async fn a_collections_page_lists_what_is_in_it() {
     store.set_watched(&set, true).await;
     let page = store.known_details(&set).unwrap();
     assert_eq!(titles(&page), named([true, true, true]));
+}
+
+/// The collection both servers have, on `server`.
+fn set_on(store: &LibraryStore, server: &str) -> ItemRef {
+    let mut set = copy_on(&shared(store), server);
+    set.item_id = if set.item_id.starts_with('a') {
+        "a-set"
+    } else {
+        "b-set"
+    }
+    .into();
+    set
+}
+
+#[tokio::test]
+async fn a_collection_on_two_servers_is_one_collection() {
+    let (a, b) = (
+        Fake::start("a", "", 0).await,
+        Fake::start("b", "/jf", 0).await,
+    );
+    a.collections.store(true, Ordering::Relaxed);
+    b.collections.store(true, Ordering::Relaxed);
+    let (store, _events, [first, second]) = unified(&a, &b).await;
+    let view = store.with_library(|l| {
+        let view = l.views.iter().find(|v| v.name == "Collections").unwrap();
+        view.id.clone()
+    });
+    store.load_tab(&view).await.unwrap();
+    let cards = store.with_tab(&view, |tab| tab.items.to_vec()).unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].merged_origins.len(), 2);
+
+    // Its page asks one server first, then both.
+    let set = set_on(&store, &first);
+    let page = store.details(&set, None, false).await.unwrap();
+    assert!(page.more_copies);
+    assert_eq!(b.saw("ParentId=b-set"), 0);
+    let page = store.details(&set, None, true).await.unwrap();
+    assert_eq!(page.item.merged_origins.len(), 2);
+    let film = page.titles.iter().find(|m| m.title == "Arrival").unwrap();
+    assert!(film.has_origin(Some(&second), "b-arrival"));
+
+    // Play looks on both servers too, and a mark reaches both copies.
+    let before = b.saw("ParentId=b-set");
+    let card = store.known_details(&set).unwrap().item;
+    let next = store.pool().0.next_to_play(&store.0.jf, &card).await;
+    assert_eq!(next.unwrap().title, "Arrival");
+    assert_eq!(b.saw("ParentId=b-set"), before + 1);
+    store.set_watched(&set, true).await;
+    assert_eq!(b.saw("PlayedItems/b-set"), 1);
+    assert_eq!(a.saw("PlayedItems/a-set"), 1);
+}
+
+#[tokio::test]
+async fn marking_a_collection_marks_its_titles_everywhere() {
+    let (a, b) = (
+        Fake::start("a", "", 0).await,
+        Fake::start("b", "/jf", 0).await,
+    );
+    // Once with its page open, and once from its card.
+    for opened in [true, false] {
+        let (store, _events, [first, second]) = unified(&a, &b).await;
+        let set = set_on(&store, &first);
+        if opened {
+            store.details(&set, None, false).await.unwrap();
+        } else {
+            let mut card = shared(&store);
+            card.media_type = Some("BoxSet".into());
+            card.id = "a-set".into();
+            card.merged_origins.clear();
+            store.lock().tabs.insert("sets".into(), vec![card]);
+        }
+        store.set_watched(&set, true).await;
+        let film = shared(&store);
+        let played = |server: &str, id: &str| film.state_for(Some(server), id).played;
+        assert_eq!(played(&first, "a-arrival"), Some(true), "opened: {opened}");
+        assert_eq!(played(&second, "b-arrival"), Some(false));
+        let saved = store.lock().snapshots[&first].clone();
+        assert_eq!(saved.movies[0].is_played, Some(true));
+        assert_eq!(saved.shows[0].is_played, Some(true));
+        assert!(saved.continue_watching.is_empty());
+        // The other server's copy was left somewhere still.
+        assert_eq!(store.lock().snapshots[&second].continue_watching.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_collections_page_opens_without_its_titles() {
+    let (a, b) = (
+        Fake::start("a", "", 0).await,
+        Fake::start("b", "/jf", 0).await,
+    );
+    let (store, _events, [first, _]) = unified(&a, &b).await;
+    let set = set_on(&store, &first);
+    let broken = [("ParentId=a-set", Rule::Status("500 Internal Server Error"))];
+    a.set(&broken);
+    let page = store.details(&set, None, false).await.unwrap();
+    assert_eq!(page.item.title, "The Set");
+    assert!(page.titles.is_empty() && page.titles_failed);
+    assert!(store.known_details(&set).unwrap().titles_failed);
+
+    a.set(&[]);
+    let page = store.details(&set, None, false).await.unwrap();
+    assert!(page.titles.len() == 3 && !page.titles_failed);
+    // What was listed before stays when it can't be asked again.
+    a.set(&broken);
+    let page = store.details(&set, None, false).await.unwrap();
+    assert!(page.titles.len() == 3 && !page.titles_failed);
 }
 
 #[tokio::test]
@@ -984,6 +1137,61 @@ async fn titles_leave_a_row_and_come_back() {
     );
     assert!(undo.is_none());
     assert_eq!(rows(), (1, 1));
+}
+
+#[tokio::test]
+async fn an_episode_is_in_one_row_whatever_happens_to_it() {
+    let a = Fake::start("a", "", 0).await;
+    a.halfway.store(true, Ordering::Relaxed);
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let rows = || {
+        store.with_library(|l| {
+            let has = |row: &[MediaItem]| row.iter().any(|m| m.id == "a-s1e4");
+            (has(&l.continue_watching), has(&l.next_up))
+        })
+    };
+    let episode = store.with_library(|l| {
+        let mut row = l.continue_watching.iter();
+        ItemRef::of(row.find(|m| m.id == "a-s1e4").unwrap())
+    });
+    assert_eq!(rows(), (true, false));
+
+    // The episode is the show's next one again, without waiting for a refresh.
+    let remove = || store.remove_from_row(&episode, HomeRow::ContinueWatching);
+    remove().await.unwrap();
+    let (_, undo) = toast(&mut events).await;
+    assert_eq!(rows(), (false, true));
+    store.undo(undo.unwrap()).await;
+    assert_eq!(rows(), (true, false));
+    store.refresh();
+    until_store(&store, &mut events, loaded).await;
+    assert_eq!(rows(), (true, false));
+
+    // Undo comes before the rows are there: they are out of date then.
+    let gate = Arc::new(Notify::new());
+    let asked = a.saw("/Items/Resume");
+    a.set(&[("/Items/Resume", Rule::Hold(gate.clone()))]);
+    tokio::join!(async { remove().await.unwrap() }, async {
+        let (_, undo) = toast(&mut events).await;
+        while a.saw("/Items/Resume") == asked {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        store.undo(undo.unwrap()).await;
+        assert_eq!(rows(), (true, false));
+        gate.notify_one();
+    });
+    assert_eq!(rows(), (true, false));
+
+    // The server refuses while Next Up has it already, as when another device cleared it.
+    let mut next = store.with_library(|l| l.continue_watching.clone());
+    next.retain(|m| m.id == "a-s1e4");
+    next[0].playback_position_seconds = None;
+    a.set(&[("/UserData", Rule::Status("500 Internal Server Error"))]);
+    store.lock().lib.next_up = next;
+    remove().await.unwrap();
+    assert_eq!(rows(), (true, false));
 }
 
 #[tokio::test]
