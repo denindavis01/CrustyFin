@@ -260,13 +260,16 @@ fun Main(app: AppModel, accounts: Accounts, onSignIn: (() -> Unit)? = null, onPl
     val kept by core.downloads.list.collectAsStateWithLifecycle()
     val health = accounts.servers.mapNotNull { it.health }
     LaunchedEffect(health, kept == null, entry) {
-        if (app.isPlaced || entry == null || kept == null) return@LaunchedEffect
+        // Read here: the first screen can come between drawing and this, and then `here` is still empty.
+        val at = entry?.destination
+        if (app.isPlaced || at == null || kept == null) return@LaunchedEffect
+        val atHome = at.hasRoute<HomeRoute>()
         val away = health.isNotEmpty() && health.all { it == ServerHealth.OFFLINE || it == ServerHealth.NEEDS_SIGN_IN }
-        if (onSignIn == null && !away && health.none { it == ServerHealth.ONLINE } && isHere(HomeRoute)) return@LaunchedEffect
+        if (onSignIn == null && !away && health.none { it == ServerHealth.ONLINE } && atHome) return@LaunchedEffect
         // Only at the start: nobody is moved from where they are.
         app.isPlaced = true
         val hasSome = kept.orEmpty().any { it.state == DownloadState.DONE }
-        if (hasSome && (away || onSignIn != null) && isHere(HomeRoute)) navigator.top(DownloadsRoute)
+        if (hasSome && (away || onSignIn != null) && atHome) navigator.top(DownloadsRoute)
     }
 
     val reachable = remember(accounts) { accounts.servers.filter { it.health == ServerHealth.ONLINE }.map { it.id }.toSet() }
