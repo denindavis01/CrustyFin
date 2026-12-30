@@ -293,6 +293,7 @@ impl LiveReportThrottle {
         if !snap.file_loaded {
             return;
         }
+        app_state.update(cx, |state, _| state.video_plays_at(snap));
         self.note_heard(sess, snap);
         if !self.started_sent {
             self.started_sent = true;
@@ -793,6 +794,10 @@ impl InbuiltPlayerView {
         });
         // The quality picked in the player holds until it closes.
         let asked = self.session.as_ref().map(|s| s.asked.next_title()).unwrap_or_default();
+        // The next episode is to start at the volume this one has now.
+        if let Some(snap) = self.session.as_ref().map(|s| s.player.snapshot()) {
+            self.app_state.update(cx, |state, _| state.video_left_at(&snap));
+        }
         let state = self.app_state.read(cx);
         let req_opt = state.build_inbuilt_playback_request(
             &ep,
