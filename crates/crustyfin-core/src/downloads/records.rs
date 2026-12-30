@@ -80,6 +80,15 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Download> {
     })
 }
 
+/// Say where the title is by now.
+fn with_place(cache: &CacheManager, mut download: Download) -> Result<Download> {
+    if let Some(place) = cache.place(&download.account, &download.item_id)? {
+        download.title.item.playback_position_seconds = Some(place.position_secs);
+        download.title.item.is_played = Some(place.watched);
+    }
+    Ok(download)
+}
+
 impl CacheManager {
     /// Adds a download at the end of the queue, unless that file is there already.
     pub(super) fn add_download(&self, d: &Download) -> Result<bool> {
@@ -115,21 +124,24 @@ impl CacheManager {
 
     /// Every account's downloads, in the order of the queue. One that can't be read is left out.
     pub(super) fn all_downloads(&self) -> Result<Vec<Download>> {
-        let conn = self.db_lock();
-        let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM downloads ORDER BY place"))?;
-        let rows = stmt.query_map([], read)?;
-        Ok(rows
-            .filter_map(|row| {
+        let found: Vec<Download> = {
+            let conn = self.db_lock();
+            let sql = format!("SELECT {COLUMNS} FROM downloads ORDER BY place");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], read)?;
+            rows.filter_map(|row| {
                 row.inspect_err(|err| log::warn!("A download can't be read: {err}"))
                     .ok()
             })
-            .collect())
+            .collect()
+        };
+        found.into_iter().map(|d| with_place(self, d)).collect()
     }
 
     pub(super) fn download(&self, id: &str) -> Result<Option<Download>> {
-        let conn = self.db_lock();
         let sql = format!("SELECT {COLUMNS} FROM downloads WHERE id = ?1");
-        Ok(conn.query_row(&sql, [id], read).optional()?)
+        let found = self.db_lock().query_row(&sql, [id], read).optional()?;
+        found.map(|d| with_place(self, d)).transpose()
     }
 
     /// Whether there is any, readable or not.

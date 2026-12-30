@@ -18,6 +18,7 @@ use super::models::SubtitleStyleSettings;
 use super::mpv_runner::libmpv_candidates;
 use super::lower_quality::{LimitedQuestion, PLAYER_AGENT, StreamInfo, settle_limit, unless_closed};
 use super::track_map::{StartTracks, TrackMap};
+use crustyfin_core::downloads::LocalFiles;
 use crate::i18n::tr;
 use super::wake_lock::{WakeLockGuard, wake_mode_for};
 
@@ -986,6 +987,8 @@ pub struct InbuiltPlaybackRequest {
     pub cache_size: String,
     pub audio_passthrough: bool,
     pub token: Option<String>,
+    /// The download that plays. `stream_url` is then the path of its video.
+    pub local: Option<Arc<LocalFiles>>,
     pub audio_id: Option<String>,
     pub subtitle_id: Option<String>,
     /// Start with the `subtitle_id` track loaded but hidden (mpv's `sub-visibility=no`), so
@@ -1255,10 +1258,18 @@ impl InbuiltMpvPlayer {
         req: InbuiltPlaybackRequest,
         load: impl FnOnce() -> Result<Arc<LibMpvApi>> + Send + 'static,
     ) -> Result<Self> {
-        let url = url::Url::parse(&req.stream_url).ok();
-        if req.stream_url.contains('\0')
-            || !url.is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
-        {
+        let is_valid = match &req.local {
+            // Nothing a server says names a file: only a download does.
+            Some(local) => {
+                req.token.is_none()
+                    && local.video.is_absolute()
+                    && local.video.to_str() == Some(&req.stream_url)
+            }
+            None => url::Url::parse(&req.stream_url).is_ok_and(|u| {
+                matches!(u.scheme(), "http" | "https") && u.host_str().is_some()
+            }),
+        };
+        if req.stream_url.contains('\0') || !is_valid {
             bail!("Refusing invalid playback stream URL");
         }
         let snapshot = Arc::new(Mutex::new(PlayerSnapshot {
@@ -4198,6 +4209,7 @@ mod tests {
         InbuiltPlaybackRequest {
             item_id: "test".into(),
             stream_url: url.into(),
+            local: None,
             title: "Test".into(),
             start_seconds: None,
             hwdec: "no".into(),
@@ -4310,6 +4322,30 @@ mod tests {
                 panic!("must reject before dispatch")
             }).is_err());
         }
+        // A file plays only as the download it belongs to, and without a sign-in.
+        let file = std::env::temp_dir().join("film.mkv");
+        let local = |video: &std::path::Path, token: Option<&str>| {
+            let mut req = video_request(file.to_str().unwrap());
+            let mut files = LocalFiles::default();
+            files.video = video.into();
+            req.local = Some(Arc::new(files));
+            req.token = token.map(Into::into);
+            req
+        };
+        for req in [
+            video_request(file.to_str().unwrap()),
+            local(&std::env::temp_dir().join("other.mkv"), None),
+            local(&file, Some("tok")),
+        ] {
+            assert!(InbuiltMpvPlayer::start_with_loader(req, || panic!("must reject")).is_err());
+        }
+        let (tell, asked) = std::sync::mpsc::channel();
+        let player = InbuiltMpvPlayer::start_with_loader(local(&file, None), move || {
+            tell.send(()).unwrap();
+            bail!("no engine here")
+        });
+        asked.recv_timeout(Duration::from_secs(5)).expect("it gets to load");
+        player.unwrap().shutdown();
     }
 
     #[test]

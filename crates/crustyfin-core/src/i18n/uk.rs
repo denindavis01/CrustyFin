@@ -1305,4 +1305,7 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("Waiting for a network", "Очікування мережі"),
     ("Waiting for the server", "Очікування сервера"),
     ("Downloads can't be kept on this device right now", "Зараз завантаження не можна зберігати на цьому пристрої"),
+    ("The next episode, {}, isn't downloaded", "Наступну серію, {}, не завантажено"),
+    ("The next episode isn't downloaded", "Наступну серію не завантажено"),
+    ("The chosen sound track isn't part of the download, so another one plays", "Вибрана звукова доріжка не входить до завантаження, тому відтворюється інша"),
 ];

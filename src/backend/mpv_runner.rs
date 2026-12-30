@@ -2575,6 +2575,7 @@ pub fn spawn_external_player(
     title: &str,
     start_seconds: Option<u64>,
     token: Option<&str>,
+    is_file: bool,
     audio_id: Option<&str>,
     subtitle_id: Option<&str>,
     subtitle_hidden: bool,
@@ -2583,15 +2584,23 @@ pub fn spawn_external_player(
     external_subtitles: &[crate::backend::inbuilt_player::ExternalSubtitle],
     audio_files: &[String],
 ) -> std::result::Result<ExternalPlayerLaunch, String> {
-    let parsed_stream_url = url::Url::parse(stream_url.trim())
-        .map_err(|_| "Invalid playback stream URL".to_string())?;
-    if !matches!(parsed_stream_url.scheme(), "http" | "https")
-        || parsed_stream_url.host_str().is_none()
-    {
-        return Err("Unsupported stream URL scheme for external player".to_string());
-    }
-    let safe_url = parsed_stream_url.as_str();
-    let legacy_url = legacy_url_for_player(&parsed_stream_url, token);
+    let (safe_url, legacy_url) = if is_file {
+        if !Path::new(stream_url).is_file() {
+            return Err("The downloaded file isn't there".to_string());
+        }
+        (stream_url.to_owned(), stream_url.to_owned())
+    } else {
+        let parsed = url::Url::parse(stream_url.trim())
+            .map_err(|_| "Invalid playback stream URL".to_string())?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err("Unsupported stream URL scheme for external player".to_string());
+        }
+        let legacy_url = legacy_url_for_player(&parsed, token);
+        (parsed.to_string(), legacy_url)
+    };
+    let safe_url = safe_url.as_str();
+    // A file has nobody to sign in to.
+    let token = token.filter(|_| !is_file);
 
     let pref = settings.external_player_id.trim();
     if pref.eq_ignore_ascii_case("custom") {
@@ -2788,16 +2797,22 @@ fn mpv_command(
         external_subtitles,
         audio_files,
     } = *opts;
-    let parsed_url = url::Url::parse(stream_url.trim())
-        .map_err(|_| "Invalid playback stream URL".to_string())?;
-    if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
-        return Err("Unsupported stream URL scheme for mpv".to_string());
-    }
+    let is_file = Path::new(stream_url).is_absolute();
+    let address = if is_file {
+        stream_url.to_owned()
+    } else {
+        let parsed_url = url::Url::parse(stream_url.trim())
+            .map_err(|_| "Invalid playback stream URL".to_string())?;
+        if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
+            return Err("Unsupported stream URL scheme for mpv".to_string());
+        }
+        parsed_url.to_string()
+    };
     let header_field = token.and_then(crate::backend::inbuilt_player::build_mpv_http_header_fields);
     let safe_stream_url = if header_field.is_some() {
-        crate::backend::normalizer::strip_url_api_key(parsed_url.as_str())
+        crate::backend::normalizer::strip_url_api_key(&address)
     } else {
-        parsed_url.to_string()
+        address
     };
 
     let mut cmd = Command::new(mpv_path);
@@ -2879,11 +2894,15 @@ fn mpv_track_args(
     // after the stream's own subtitle tracks, which is the id the request computed.
     let mut subtitle_id = subtitle_id.map(str::to_string);
     for sub in external_subtitles {
-        let Ok(u) = url::Url::parse(&sub.url) else { continue };
-        if !matches!(u.scheme(), "http" | "https") {
-            continue;
-        }
-        args.push(format!("--sub-files-append={}", u));
+        let address = if Path::new(&sub.url).is_absolute() {
+            sub.url.clone()
+        } else {
+            match url::Url::parse(&sub.url) {
+                Ok(u) if matches!(u.scheme(), "http" | "https") => u.to_string(),
+                _ => continue,
+            }
+        };
+        args.push(format!("--sub-files-append={address}"));
         if sub.select {
             subtitle_id = Some(sub.mpv_track_id.to_string());
         }
@@ -2913,6 +2932,34 @@ fn mpv_track_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_is_played_from_its_file_and_nothing_else() {
+        let dir = std::env::temp_dir();
+        let (film, subs) = (dir.join("Film & 1.mkv"), dir.join("3.srt"));
+        let subtitles = [crate::backend::inbuilt_player::ExternalSubtitle {
+            url: subs.to_string_lossy().into_owned(),
+            title: "German".into(),
+            lang: Some("ger".into()),
+            mpv_track_id: 2,
+            select: true,
+        }];
+        let (settings, film) = (MpvEngineSettings::default(), film.to_string_lossy().into_owned());
+        let opts = MpvOptions::new(
+            &settings, &film, "Film", None, None, None, None, false, None, None, &subtitles, &[],
+        );
+        let (cmd, _) = mpv_command("mpv", "ipc", &opts).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args.last(), Some(&film));
+        assert!(args.contains(&format!("--sub-files-append={}", subtitles[0].url)));
+        assert!(args.contains(&"--sid=2".to_owned()));
+        assert!(!args.iter().any(|a| a.contains("http")), "{args:?}");
+
+        let gone = spawn_external_player(
+            &settings, &film, "Film", None, Some("tok"), true, None, None, false, None, None, &[], &[],
+        );
+        assert!(gone.err().unwrap().contains("isn't there"));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -3655,7 +3702,7 @@ mod tests {
             // Quote marks broke a batch file's options, and a line break stopped it starting.
             let title = "Film & \"Friends\" 100%\nPart 2";
             let mut launch = spawn_external_player(
-                &settings, &stream, title, Some(42), Some("tok123"), None, None, false, None, None,
+                &settings, &stream, title, Some(42), Some("tok123"), false, None, None, false, None, None,
                 &[], &[],
             )
             .unwrap();

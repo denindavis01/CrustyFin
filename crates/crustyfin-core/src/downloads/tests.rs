@@ -7,7 +7,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
-use crate::models::JellyfinServer;
+use crate::library::TrackOverrides;
+use crate::models::{JellyfinServer, MediaStreamTrack, UserMediaPreferences};
 
 const TOKEN: &str = "tok-very-secret";
 const JELLYFIN_ID: &str = "jellyfin-1";
@@ -64,6 +65,8 @@ struct Fake {
     knows_token: AtomicBool,
     source: Mutex<Value>,
     trickplay: AtomicBool,
+    /// How the film is for the user.
+    marks: Mutex<Value>,
 }
 
 impl Fake {
@@ -83,6 +86,7 @@ impl Fake {
             knows_token: AtomicBool::new(true),
             source: Mutex::new(json!({})),
             trickplay: AtomicBool::new(true),
+            marks: Mutex::new(json!({ "PlaybackPositionTicks": 0, "Played": false })),
         });
         let server = fake.clone();
         tokio::spawn(async move {
@@ -141,7 +145,9 @@ impl Fake {
             "/MediaSegments/film" => json!({ "Items": [
                 { "Type": "Intro", "StartTicks": 100_000_000, "EndTicks": 600_000_000 }] }),
             "/Users/user-1/Items/film" => self.film(),
+            "/UserItems/film/UserData" => self.marks.lock().unwrap().clone(),
             "/Items" => json!({ "Items": [{ "Id": "film", "RunTimeTicks": 72_000_000_000_i64,
+                "UserData": *self.marks.lock().unwrap(),
                 "Chapters": [{ "Name": "One", "StartPositionTicks": 0 },
                              { "Name": "Two", "StartPositionTicks": 9_000_000_000_i64 }],
                 "Trickplay": if self.trickplay.load(SeqCst) { json!({ "film-4k": { "320": {
@@ -177,7 +183,7 @@ impl Fake {
             "Id": "film", "Name": "Face/Off", "Type": "Movie", "ProductionYear": 1997,
             "RunTimeTicks": 72_000_000_000_i64, "ImageTags": { "Primary": "p", "Logo": "l" },
             "BackdropImageTags": ["b"], "People": [{ "Id": "x", "Name": "N", "Type": "Actor", "PrimaryImageTag": "t" }],
-            "UserData": { "PlaybackPositionTicks": 0, "Played": false, "IsFavorite": false },
+            "UserData": *self.marks.lock().unwrap(),
             "MediaSources": [{ "Id": "film", "Name": "1080p", "Size": 5, "MediaStreams": [] }, source],
         })
     }
@@ -818,4 +824,200 @@ fn a_temporary_database_allows_no_downloads() {
     let opened = Downloads::open(Arc::new(cache), place.root(), Arc::new(|_| None));
     assert!(opened.is_err());
     assert!(!place.root().exists());
+}
+
+/// A finished download that no server was asked for.
+fn episode(s: &Setup, season: i32, number: i32, after: Option<(i32, i32)>) -> Download {
+    let mut wanted = s.wanted();
+    let id = |season: i32, number: i32| format!("s{season}e{number}");
+    let item = &mut wanted.item;
+    item.id = id(season, number);
+    item.series_id = Some("show".into());
+    (item.season_number, item.episode_number) = (Some(season), Some(number));
+    wanted.source.id = item.id.clone();
+    let item_id = item.id.clone();
+    s.downloads.set_gate(Gate::Closed);
+    s.downloads.add(vec![wanted]).unwrap();
+    let list = s.downloads.list(&s.account);
+    let mut d = list.into_iter().find(|d| d.item_id == item_id).unwrap();
+    d.title.extras = Some(Extras {
+        after: after.map(|(season, number)| EpisodeAfter {
+            item_id: id(season, number),
+            season: Some(season),
+            episode: Some(number),
+        }),
+        ..Extras::default()
+    });
+    s.cache.describe_download(&d).unwrap();
+    d.mark = Mark {
+        committed: 4,
+        total: Some(4),
+        last_modified: None,
+    };
+    s.cache.note_download(&d.id, &d.mark).unwrap();
+    std::fs::create_dir_all(d.folder()).unwrap();
+    std::fs::write(d.media_file(), b"film").unwrap();
+    s.cache.finish_download(&d.id, 1).unwrap();
+    s.downloads.get(&d.id).unwrap()
+}
+
+fn next(s: &Setup, of: &Download) -> String {
+    match s.downloads.next_episode(of) {
+        Next::Episode(d) => d.item_id,
+        Next::Missing { season, episode } => {
+            format!("missing {}x{}", season.unwrap(), episode.unwrap())
+        }
+        Next::Nothing => "nothing".into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_episode_is_never_one_too_far() {
+    let s = Setup::new(1).await;
+    let first = episode(&s, 1, 1, Some((1, 2)));
+    let last = episode(&s, 1, 3, Some((2, 1)));
+    let new_season = episode(&s, 2, 1, None);
+    assert_eq!(next(&s, &first), "missing 1x2");
+    assert_eq!(next(&s, &last), "s2e1");
+    assert_eq!(next(&s, &new_season), "nothing");
+    // Episodes that came out after it was downloaded are known by their number only.
+    episode(&s, 2, 3, None);
+    assert_eq!(next(&s, &new_season), "missing 2x2");
+    episode(&s, 2, 2, Some((2, 3)));
+    assert_eq!(next(&s, &new_season), "s2e2");
+    // Its file is gone.
+    let second = episode(&s, 1, 2, Some((1, 3)));
+    assert_eq!(next(&s, &first), "s1e2");
+    std::fs::remove_file(second.media_file()).unwrap();
+    assert_eq!(next(&s, &first), "missing 1x2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_show_goes_on_with_what_wasnt_watched() {
+    let s = Setup::new(1).await;
+    let special = episode(&s, 0, 1, None);
+    let first = episode(&s, 1, 1, None);
+    episode(&s, 1, 2, None);
+    let go_on = || {
+        s.downloads
+            .next_in_show(&s.account, "show")
+            .unwrap()
+            .item_id
+    };
+    assert_eq!(go_on(), "s1e1");
+    let watch = |d: &Download| {
+        let title = (&*s.account.server_id, USER, &*d.item_id);
+        s.cache.note_place(title, 0, true).unwrap();
+    };
+    watch(&first);
+    assert_eq!(go_on(), "s1e2");
+    watch(&special);
+    assert_eq!(go_on(), "s1e2");
+    assert!(s.downloads.next_in_show(&s.account, "other").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_knows_its_place_without_the_server() {
+    let s = Setup::new(1000).await;
+    let at = |secs: i64, played: bool| json!({ "PlaybackPositionTicks": secs * 10_000_000, "Played": played, "PlayCount": 1 });
+    *s.fake.marks.lock().unwrap() = at(600, false);
+    let id = s.add();
+    s.until_state(&id, State::Done).await;
+    let place = || {
+        let item = s.downloads.get(&id).unwrap().title.item;
+        (
+            item.playback_position_seconds.unwrap(),
+            item.is_played.unwrap(),
+        )
+    };
+    assert_eq!(place(), (600, false));
+
+    // Watched here while the server is away.
+    let progress = crate::progress::Progress::open(s.cache.clone());
+    let base = s.downloads.marks(&s.account, "film");
+    assert_eq!(
+        base.as_ref().unwrap().playback_position_ticks,
+        6_000_000_000
+    );
+    let title = crate::progress::PlayedTitle {
+        server_id: s.account.server_id.clone(),
+        user_id: USER.into(),
+        item_id: "film".into(),
+        duration_secs: 7200.0,
+        ..Default::default()
+    };
+    let playing = progress.play(title, crate::progress::Heard::Nothing(base));
+    playing.at_last(900.0);
+    assert_eq!(place(), (900, false));
+    playing.stop(1000.0);
+    assert_eq!(place(), (1000, false));
+
+    // The server is back, but hasn't heard of it.
+    let session = serde_json::from_value(json!({
+        "serverUrl": s.fake.url, "userId": USER, "username": "u", "token": TOKEN,
+    }));
+    let session = session.unwrap();
+    s.downloads.look_again(&session, &s.account).await.unwrap();
+    assert_eq!(place(), (1000, false));
+    progress.forget(&s.account.server_id, USER, "film");
+    *s.fake.marks.lock().unwrap() = at(0, true);
+    s.downloads.look_again(&session, &s.account).await.unwrap();
+    assert_eq!(place(), (0, true));
+
+    // Marked here, and gone with the download.
+    progress.mark(&s.account.server_id, USER, "film", false, None);
+    assert_eq!(place(), (0, false));
+    s.downloads.remove(&id).await.unwrap();
+    assert!(s.downloads.marks(&s.account, "film").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_downloaded_title_shows_and_plays_what_is_here() {
+    let s = Setup::new(1000).await;
+    let id = s.add();
+    let done = s.until_state(&id, State::Done).await;
+    let item = done.item("Fake", |file| format!("shown:{}", file.display()));
+    assert_eq!(item.origin_server_id.as_ref(), Some(&s.account.server_id));
+    assert_eq!(item.origin_user_id.as_deref(), Some(USER));
+    let sources = item.media_sources.unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].id, "film-4k");
+    assert_eq!(sources[0].origin_item_id.as_deref(), Some("film"));
+    assert!(item.poster_url.starts_with("shown:"));
+    assert!(item.logo_url.is_none());
+
+    let files = done.local_files();
+    assert_eq!(files.subtitles.len(), 1);
+    assert_eq!(files.segments.len(), 1);
+    assert!(files.video.is_file() && files.subtitles[0].1.is_file());
+    assert!(files.trickplay_sheet(1).is_file());
+
+    // A dub in its own file isn't here, and it is said only when it would have played.
+    let mut with_dub = done.clone();
+    let tracks = &mut with_dub.title.source.media_streams;
+    let track = |index: i32, language: &str, is_external: bool| {
+        let track = json!({
+            "index": index, "streamType": "Audio", "codec": "aac", "language": language,
+            "isExternal": is_external, "isDefault": !is_external,
+        });
+        serde_json::from_value::<MediaStreamTrack>(track).unwrap()
+    };
+    tracks.extend([track(20, "eng", false), track(21, "fre", true)]);
+    let (files, item) = (
+        with_dub.local_files(),
+        with_dub.item("Fake", |_| String::new()),
+    );
+    let here = &item.media_sources.as_ref().unwrap()[0].media_streams;
+    assert!(here.iter().any(|t| t.index == 20) && !here.iter().any(|t| t.index == 21));
+    let prefs = UserMediaPreferences::default();
+    let pick = |audio: i32| TrackOverrides {
+        audio: Some(audio),
+        ..TrackOverrides::default()
+    };
+    assert!(files.lacks_sound(&item, &prefs, pick(21)));
+    assert!(!files.lacks_sound(&item, &prefs, pick(20)));
+
+    assert_eq!(s.downloads.versions(&s.account, "film").len(), 1);
+    std::fs::write(&files.video, b"cut").unwrap();
+    assert!(s.downloads.versions(&s.account, "film").is_empty());
 }

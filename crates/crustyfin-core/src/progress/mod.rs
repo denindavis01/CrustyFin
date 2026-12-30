@@ -166,6 +166,18 @@ impl Note {
         }
     }
 
+    /// Where the title is after all this, in seconds, and whether it counts as watched.
+    fn place(&self) -> (i64, bool) {
+        let marked = self.mark.is_some_and(|m| m.watched);
+        match &self.left {
+            Some(left) => (
+                left.resume_secs() as i64,
+                marked || left.seen_through() || left.was_played && self.mark.is_none(),
+            ),
+            None => (0, marked),
+        }
+    }
+
     fn since(&self) -> i64 {
         let mark = self.mark.map(|m| m.at);
         let left = self.left.as_ref().map(|l| l.at);
@@ -325,6 +337,12 @@ impl Progress {
         notes.iter().filter(|n| n.is_of(server_id, user_id)).count()
     }
 
+    /// Whether something happened to a title here that its server hasn't heard of.
+    pub fn knows_more(&self, server_id: &str, user_id: &str, item_id: &str) -> bool {
+        let notes = locked(&self.0.notes);
+        notes.iter().any(|n| n.is_about(server_id, user_id, item_id))
+    }
+
     fn forget_where(&self, which: impl Fn(&Note) -> bool) {
         let gone: Vec<Key> = {
             let mut notes = locked(&self.0.notes);
@@ -426,6 +444,7 @@ impl Progress {
                 Err(err) => log::warn!("The server didn't take what was watched: {err:#}"),
             }
             self.drop_run(run);
+            self.look(jf, SignIn::of(session), &key).await;
         }
     }
 
@@ -489,6 +508,22 @@ impl Progress {
                 return Ok(Told::Later);
             }
             self.save(&key);
+        }
+    }
+
+    /// Keep how a downloaded title is on its server, now that the server has heard everything.
+    async fn look(&self, jf: &JellyfinService, session: SignIn<'_>, (server, user, item): &Key) {
+        if !self.0.cache.is_downloaded(server, user, item) {
+            return;
+        }
+        match read(jf, session, item).await {
+            Ok(Some((marks, _))) => {
+                if let Err(err) = self.0.cache.note_marks((server, user, item), &marks) {
+                    log::warn!("Couldn't note where a downloaded title is: {err:#}");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => log::warn!("Couldn't ask where a downloaded title is: {err:#}"),
         }
     }
 
@@ -778,6 +813,7 @@ impl Playing {
                     log::warn!("The server didn't keep where the title was left: {err:#}");
                 }
                 self.progress.drop_run(self.run);
+                self.progress.look(jf, session, &key).await;
                 true
             }
         }

@@ -256,6 +256,7 @@ pub struct PlaybackSessionReporter {
     stop_now: Arc<Notify>,
     /// Keeps where it is on this device until the server has it.
     kept: Option<Arc<Playing>>,
+    no_server: bool,
 }
 
 /// Sends the requests, one after the other.
@@ -275,6 +276,17 @@ struct Worker {
     /// The server knows it began.
     started: bool,
     stopped: bool,
+}
+
+/// Answers in place of a server that isn't there: what was played is kept for it.
+async fn alone(mut rx: mpsc::UnboundedReceiver<Command>) {
+    while let Some(command) = rx.recv().await {
+        match command {
+            Command::Progress { ack: Some(ack), .. } => drop(ack.send(())),
+            Command::Stop { ack, .. } => drop(ack.send(false)),
+            _ => {}
+        }
+    }
 }
 
 impl Worker {
@@ -534,8 +546,14 @@ impl PlaybackSessionReporter {
             started: false,
             stopped: false,
         };
-        handle.spawn(worker.run(rx));
+        let no_server = worker.server_url.is_empty();
+        if no_server {
+            handle.spawn(alone(rx));
+        } else {
+            handle.spawn(worker.run(rx));
+        }
         Self {
+            no_server,
             tx,
             item_id,
             initial_position_secs: initial_position_secs.max(0.0),
@@ -563,6 +581,11 @@ impl PlaybackSessionReporter {
 
     pub fn is_started(&self) -> bool {
         self.status.lock().is_ok_and(|s| s.started)
+    }
+
+    /// It was begun without a server to report to.
+    pub fn has_no_server(&self) -> bool {
+        self.no_server
     }
 
     /// The server heard nothing of this playback, because it never got to its first picture.

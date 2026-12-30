@@ -74,7 +74,9 @@ impl CacheManager {
                 serde_json::to_string(note)?
             ],
         )?;
-        Ok(())
+        let (secs, watched) = note.place();
+        let title = (&*note.server_id, &*note.user_id, &*note.item_id);
+        self.note_place(title, secs, watched)
     }
 
     pub(super) fn delete_progress_note(&self, (server, user, item): &super::Key) -> Result<()> {

@@ -48,12 +48,14 @@ use crate::ui::components::inbuilt_player_view::{
     InbuiltPlaybackSession, InbuiltPlayerView,
 };
 use crustyfin_core::live_channel::TunedChannel;
+use crustyfin_core::downloads::{Account, Downloads};
 use crustyfin_core::progress::{Heard, PlayedTitle, Progress};
 use crustyfin_core::{playback, quality};
 use futures::FutureExt as _;
 use crate::ui::stream_change::AskedStream;
 use crate::ui::widgets::text_input::TextInputMenuRequest;
 
+pub mod downloads;
 mod federation;
 pub use federation::FederatedEndpointState;
 mod home_rows;
@@ -234,6 +236,8 @@ pub struct CrustyFinState {
     pub jellyfin: Arc<JellyfinService>,
     /// What was watched, until its server has it.
     pub progress: Progress,
+    /// `None`: this computer keeps none.
+    pub downloads: Option<Downloads>,
 
     // Auth / Servers / Profiles
     pub saved_servers: Vec<JellyfinServer>,
@@ -471,6 +475,7 @@ impl CrustyFinState {
 
         let mut state = Self {
             progress: Progress::open(cache.clone()),
+            downloads: downloads::open(&cache),
             cache,
             jellyfin,
             saved_servers,
@@ -1079,6 +1084,7 @@ impl CrustyFinState {
             return;
         }
         self.rebuild_federation_pool();
+        self.sync_downloads();
         let req_gen = self.content_generation;
         self.is_loading_content = true;
         self.startup.given_up.clear();
@@ -2257,7 +2263,8 @@ impl CrustyFinState {
         }
         let source = self.details_source(&item).map(|s| s.key());
         let chosen = source.as_ref().and_then(|s| s.server_id.as_deref());
-        let waits = self.still_connecting(&item) || chosen.is_some_and(|s| self.awaits(s));
+        let waits = (self.still_connecting(&item) || chosen.is_some_and(|s| self.awaits(s)))
+            && self.downloaded(&item, source.as_ref()).is_none();
         let (audio, subtitle) = if waits {
             // The file may be another by now, so only what was picked by hand counts.
             (self.selected_audio_stream_index, self.selected_subtitle_stream_index)
@@ -2571,11 +2578,23 @@ impl CrustyFinState {
         let prefer_clicked = merged.is_some();
         let item = merged.unwrap_or(item);
         let available = self.pool_view();
+        // What is on the disk plays, unless another version is picked by hand.
+        let on_disk = self.downloaded(&item, None).map(|d| SourceKey {
+            user_id: Some(d.account.user_id),
+            server_id: Some(d.account.server_id),
+            item_id: Some(d.item_id),
+            source_id: d.source_id,
+        });
         let pick_source = move |media: &MediaItem| -> Option<SourceKey> {
             let sources = media.media_sources.as_ref()?;
             let mut online = sources
                 .iter()
                 .filter(|s| available.get(s.origin_server_id.as_deref()).is_some());
+            if let Some(key) = &on_disk
+                && sources.iter().any(|s| s.matches(key))
+            {
+                return Some(key.clone());
+            }
             if prefer_clicked
                 && let Some(src) = online.clone().find(|s| {
                     s.origin_server_id == clicked_server
@@ -2598,13 +2617,21 @@ impl CrustyFinState {
         self.details_fetch_failed = false;
         cx.notify();
 
+        // Shown until the server answers, if it does.
+        let saved = self.pool_view().copies(&item).is_empty()
+            && self.show_downloaded_details(&item, season_id.as_deref(), cx);
         if self.active_session.is_none() {
             self.details_loading = false;
             cx.notify();
             return;
         }
+        if saved && !self.still_connecting(&item) {
+            return;
+        }
         if self.still_connecting(&item) {
-            self.selected_season_id = season_id.clone();
+            if !saved {
+                self.selected_season_id = season_id.clone();
+            }
             self.wait_for_server(Wait::Details, move |state, cx| {
                 if state.details_epoch == details_epoch && state.details_show(&item) {
                     state.load_details_no_history(item, season_id, cx);
@@ -2780,6 +2807,16 @@ impl CrustyFinState {
         self.details_episode_chunk = None;
         self.details_episodes_loading = true;
 
+        if let Some(show) = self.selected_media_for_details.clone()
+            && self.pool_view().copies(&show).is_empty()
+            && let Some((_, _, episodes)) = self.downloaded_seasons(&show, Some(&season_id))
+        {
+            self.details_episodes_loading = false;
+            self.details_episode_chunk = Self::default_episode_chunk(&episodes);
+            self.details_episodes = episodes;
+            cx.notify();
+            return;
+        }
         if self.active_session.is_none() {
             self.details_episodes_loading = false;
             cx.notify();
@@ -2989,6 +3026,11 @@ impl CrustyFinState {
         }
         let pool = self.pool_view();
         let Some((tag, _)) = pool.get(Some(server)) else {
+            if let UserChange::Watched(watched) = change
+                && self.mark_downloaded(server, id, watched, cx)
+            {
+                return;
+            }
             self.show_toast(tr("This version's server is offline"), true, cx);
             return;
         };
@@ -3125,13 +3167,15 @@ impl CrustyFinState {
         resume: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.active_session.is_none() {
+        // What is on the disk waits for nobody.
+        let on_disk = self.downloaded(&item, source_override.as_ref()).is_some();
+        if self.active_session.is_none() && !on_disk {
             self.show_toast(tr("Connect to a server first"), true, cx);
             return;
         }
         let chosen = source_override.as_ref().and_then(|s| s.server_id.as_deref());
         let saved = self.still_connecting(&item);
-        if saved || chosen.is_some_and(|server| self.awaits(server)) {
+        if !on_disk && (saved || chosen.is_some_and(|server| self.awaits(server))) {
             self.show_toast(tr("Connecting"), false, cx);
             self.play_when_connected(
                 item,
@@ -3156,7 +3200,14 @@ impl CrustyFinState {
             let pool = self.pool_view();
             let item = item.clone();
             if pool.copies(&item).is_empty() {
-                self.show_toast(tr("The server this show is on isn't connected"), true, cx);
+                let Some(episode) = self.downloaded_episode_of(&item) else {
+                    self.show_toast(tr("The server this show is on isn't connected"), true, cx);
+                    return;
+                };
+                let (prefs, mpv_cfg) = (self.media_prefs.clone(), self.mpv_settings.clone());
+                self.spawn_mpv_for_item(
+                    episode, None, None, None, true, prefs, mpv_cfg, PlayedAs::Chosen, cx,
+                );
                 return;
             }
             let jf = self.jellyfin.clone();
@@ -3288,20 +3339,34 @@ impl CrustyFinState {
     ) -> PlaybackSessionReporter {
         let pool = self.pool_view();
         let server = pool.get(item.origin_server_id.as_deref());
+        // Without a session it plays from the disk, and the server hears of it later.
+        let account = match (sess, server) {
+            (Some(sess), Some((tag, _))) => Some((tag.server_id.clone(), sess.user_id.clone())),
+            _ => item.origin_server_id.clone().zip(item.origin_user_id.clone()),
+        };
         // Music and channels aren't gone back to.
-        let kept = sess
-            .zip(server)
+        let kept = account
             .filter(|_| !meta.live && !is_audio(item))
-            .map(|(sess, (tag, _))| {
+            .map(|(server_id, user_id)| {
+                let heard = match sess {
+                    Some(_) => Heard::Live(meta.play_session_id.clone()),
+                    None => Heard::Nothing(self.downloads.as_ref().and_then(|d| {
+                        let account = Account {
+                            server_id: server_id.clone(),
+                            user_id: user_id.clone(),
+                        };
+                        d.marks(&account, &item.id)
+                    })),
+                };
                 let title = PlayedTitle {
-                    server_id: tag.server_id.clone(),
-                    user_id: sess.user_id.clone(),
+                    server_id,
+                    user_id,
                     item_id: item.id.clone(),
                     source_id: meta.media_source_id.clone(),
                     duration_secs: item.total_duration_seconds.unwrap_or(0) as f64,
                     was_played: item.is_played.unwrap_or(false),
                 };
-                self.progress.play(title, Heard::Live(meta.play_session_id.clone()))
+                self.progress.play(title, heard)
             });
         let (url, tok) = sess
             .map(|s| (s.server_url.clone(), s.token.clone()))
@@ -3351,8 +3416,10 @@ impl CrustyFinState {
 
         let generation = self.content_generation;
         let server = sess_info.item.origin_server_id.clone();
+        let untold = sess_info.reporter.has_no_server();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let settled = crate::tokio_rt::run_tokio(stop_fut).await;
+            // Without a server there is nothing to settle, but it may be there by now.
+            let settled = crate::tokio_rt::run_tokio(stop_fut).await || untold;
             let _ = this.update(cx, |state, cx| {
                 if state.content_generation != generation {
                     return;
@@ -3522,7 +3589,15 @@ impl CrustyFinState {
         audio_only: bool,
         limit: Option<u32>,
     ) -> Option<(InbuiltPlaybackRequest, Option<String>, bool, MediaItem)> {
-        let (target, sess) = self.playback_target(item, source_override)?;
+        let (target, sess, local) = if audio_only {
+            let (target, sess) = self.playback_target(item, source_override)?;
+            (target, Some(sess), None)
+        } else {
+            self.plays_from(item, source_override)?
+        };
+        // Only for what comes from the server.
+        let sess = sess.filter(|_| local.is_none());
+        let server_url = sess.as_ref().map(|s| s.server_url.clone()).unwrap_or_default();
         let item = &target;
         let is_audio = is_audio(item);
 
@@ -3542,7 +3617,9 @@ impl CrustyFinState {
         let mpv_cfg = &self.mpv_settings;
 
         let overrides = TrackOverrides {
-            audio: audio_override,
+            // A sound file beside the video isn't downloaded: the best track inside plays.
+            audio: audio_override
+                .filter(|i| local.is_none() || tracks.iter().any(|t| t.index == *i)),
             subtitle: subtitle_override,
             audio_only,
             // Only the sound of a video plays here, from inside it.
@@ -3568,13 +3645,21 @@ impl CrustyFinState {
         };
         if !is_audio && !audio_only {
             for t in tracks.iter().filter(is_sub).filter(|t| t.is_external) {
-                let Some(url) = crate::backend::normalizer::build_subtitle_stream_url(
-                    &sess.server_url,
-                    &item.id,
-                    resolved_source_id.as_deref(),
-                    t.index,
-                    &t.codec,
-                ) else {
+                let url = match &local {
+                    Some(local) => {
+                        let mut saved = local.subtitles.iter();
+                        let file = saved.find(|(index, _)| *index == t.index);
+                        file.map(|(_, file)| file.to_string_lossy().into_owned())
+                    }
+                    None => crate::backend::normalizer::build_subtitle_stream_url(
+                        &server_url,
+                        &item.id,
+                        resolved_source_id.as_deref(),
+                        t.index,
+                        &t.codec,
+                    ),
+                };
+                let Some(url) = url else {
                     continue;
                 };
                 let title = t
@@ -3601,7 +3686,8 @@ impl CrustyFinState {
             .map(|_| crustyfin_core::reporter::new_play_session_id());
         let audio_file = crate::library::audio_file(tracks, choice.audio)
             .zip(play_session_id.as_deref())
-            .map(|(track, play_session)| {
+            .zip(sess.as_ref())
+            .map(|((track, play_session), sess)| {
                 let source = resolved_source_id.clone().unwrap_or_else(|| item.id.clone());
                 let device = crate::backend::normalizer::client_device_id(&sess.server_url);
                 let url = playback::audio_file_url(
@@ -3661,12 +3747,15 @@ impl CrustyFinState {
             None
         };
 
-        let stream_url = crate::backend::normalizer::build_stream_url_with_options(
-            &sess.server_url,
-            &item.id,
-            resolved_source_id.as_deref(),
-            is_audio,
-        );
+        let stream_url = match &local {
+            Some(local) => local.video.to_string_lossy().into_owned(),
+            None => crate::backend::normalizer::build_stream_url_with_options(
+                &server_url,
+                &item.id,
+                resolved_source_id.as_deref(),
+                is_audio,
+            ),
+        };
 
         let start_secs = if resume {
             item.playback_position_seconds.filter(|&s| s > 5).map(|s| s as u64)
@@ -3683,7 +3772,8 @@ impl CrustyFinState {
         };
 
         let limit = limit.filter(|_| !is_audio && !audio_only);
-        let limited = quality::limit_for(selected_src.and_then(|s| s.bitrate), limit).map(|limit| {
+        let limit = quality::limit_for(selected_src.and_then(|s| s.bitrate), limit);
+        let limited = limit.zip(sess.as_ref()).map(|(limit, sess)| {
             let request = playback::StreamRequest {
                 media_source_id: resolved_source_id.clone().unwrap_or_else(|| item.id.clone()),
                 audio: choice.audio,
@@ -3721,7 +3811,8 @@ impl CrustyFinState {
             hwdec: mpv_cfg.hwdec.clone(),
             cache_size: mpv_cfg.cache_size.clone(),
             audio_passthrough: mpv_cfg.audio_passthrough,
-            token: Some(sess.token),
+            token: sess.as_ref().map(|s| s.token.clone()),
+            local: local.clone(),
             audio_id: aid_arg,
             subtitle_id: sid_arg,
             subtitle_hidden,
@@ -3743,7 +3834,7 @@ impl CrustyFinState {
             initial_duration: 0.0,
             gpu_renderer: mpv_cfg.gpu_renderer,
         };
-        let is_local = is_probable_local_url(&sess.server_url);
+        let is_local = local.is_some() || is_probable_local_url(&server_url);
         Some((req, resolved_source_id, is_local, target))
     }
 
@@ -4129,10 +4220,24 @@ impl CrustyFinState {
     ) {
         self.remote.call_off();
         // The copy to play: on the server holding the picked version, with that server's ids.
-        let Some((item, sess)) = self.playback_target(&item, source_override.as_ref()) else {
+        let from = match &played_as {
+            PlayedAs::Channel(_) => self
+                .playback_target(&item, source_override.as_ref())
+                .map(|(item, sess)| (item, Some(sess), None)),
+            _ => self.plays_from(&item, source_override.as_ref()),
+        };
+        let Some((item, sess, local)) = from else {
             self.show_toast(tr("The server this title is on isn't connected"), true, cx);
             return;
         };
+        let picked = TrackOverrides { audio: audio_override, ..TrackOverrides::default() };
+        if local.as_ref().is_some_and(|l| l.lacks_sound(&item, &prefs, picked)) {
+            self.show_toast(
+                tr("The chosen sound track isn't part of the download, so another one plays"),
+                false,
+                cx,
+            );
+        }
         let adapt = |req: &mut InbuiltPlaybackRequest| match &played_as {
             PlayedAs::Chosen => {}
             // A Live TV stream plays from where the server opened it, from "now".
@@ -4177,7 +4282,7 @@ impl CrustyFinState {
                     }
                     None => meta,
                 };
-                state.reporter_for(Some(&sess), item, meta, start)
+                state.reporter_for(sess.as_ref(), item, meta, start)
             };
 
         if mpv_cfg.playback_mode == PlaybackEngineMode::Inbuilt {
@@ -4260,7 +4365,7 @@ impl CrustyFinState {
         let start_secs = req.start_seconds;
         let alang_arg = req.audio_lang.clone();
 
-        let tok = sess.token.clone();
+        let tok = req.token.clone();
         let item_id = item.id.clone();
         let played_item = item.clone();
         let server = item.origin_server_id.clone().unwrap_or_default();
@@ -4307,7 +4412,8 @@ impl CrustyFinState {
                             &stream_url,
                             &title,
                             start_secs,
-                            Some(&tok),
+                            tok.as_deref(),
+                            local.is_some(),
                             req.audio_id.as_deref(),
                             req.subtitle_id.as_deref(),
                             req.subtitle_hidden,

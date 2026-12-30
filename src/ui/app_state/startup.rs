@@ -50,6 +50,7 @@ impl CrustyFinState {
             return;
         }
         self.rebuild_federation_pool();
+        self.sync_downloads();
         let mut picks = Vec::new();
         for m in &self.federated_sessions {
             match self.cache.saved_home(&m.tag.server_id, &m.tag.user_id) {

@@ -8,6 +8,8 @@
 //! download, and streaming the file instead would get around that.
 
 mod files;
+mod offline;
+mod places;
 mod records;
 mod title;
 mod transfer;
@@ -32,8 +34,10 @@ use crate::models::{JellyfinSession, MediaItem, MediaSourceItem};
 use files::Manifest;
 use transfer::{End, Mark, Pace, Trouble};
 
-pub(crate) use records::TABLES;
+pub use offline::{EpisodeAfter, LocalFiles, Next};
 pub use title::{Extras, SavedSubtitle, SavedTitle};
+
+pub(crate) const TABLES: [&str; 2] = [records::TABLES, places::TABLES];
 
 /// Someone's profile on a server, by the ids this installation uses.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -336,19 +340,18 @@ impl Downloads {
             .list(account)
             .into_iter()
             .find(|d| d.source_id == source_id && d.state == State::Done)?;
-        match found.check() {
-            Ok(()) => Some(found),
-            Err(Reason::Damaged) => {
-                self.change(
-                    &found.id,
-                    &[State::Done],
-                    State::Failed,
-                    Some(Reason::Damaged),
-                );
-                None
-            }
-            Err(_) => None,
+        self.is_there(&found).then_some(found)
+    }
+
+    /// Whether a finished download can be played. One whose file was changed or deleted is
+    /// marked so.
+    fn is_there(&self, download: &Download) -> bool {
+        let checked = download.check();
+        if checked == Err(Reason::Damaged) {
+            let damaged = Some(Reason::Damaged);
+            self.change(&download.id, &[State::Done], State::Failed, damaged);
         }
+        checked.is_ok()
     }
 
     /// Only these profiles' downloads run from now on. Call it again after a new sign-in.
@@ -463,6 +466,7 @@ impl Downloads {
         let deleted = tokio::task::spawn_blocking(move || delete_files(&download)).await?;
         deleted.context("Couldn't delete the files")?;
         self.0.cache.delete_download(id)?;
+        self.0.cache.drop_old_places()?;
         self.live().waits.remove(id);
         self.tell();
         Ok(())
@@ -862,14 +866,18 @@ impl Downloads {
         }
         let root = download.root.clone();
         let saved = title::fetch(&self.0.jf, session, found, &folder).await;
-        let (title, tag) = saved.map_err(|err| match err {
+        let (title, tag, marks) = saved.map_err(|err| match err {
             title::Trouble::Server(err) => server_trouble(&err),
             title::Trouble::Disk(err) => disk_trouble(&err, &root),
         })?;
         download.title = title;
         download.source_tag = Some(tag);
         let noted = self.0.cache.describe_download(download);
-        noted.map_err(database_trouble)
+        noted.map_err(database_trouble)?;
+        let account = &download.account;
+        let title = (&*account.server_id, &*account.user_id, &*download.item_id);
+        let noted = self.0.cache.note_marks(title, &marks);
+        noted.map(|_| ()).map_err(database_trouble)
     }
 }
 

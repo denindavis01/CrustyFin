@@ -1070,6 +1070,72 @@ impl JellyfinService {
         Ok(items)
     }
 
+    /// The episode that follows `episode_id` in its show, over the end of a season too.
+    pub(crate) async fn episode_after(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        series_id: &str,
+        episode_id: &str,
+        token: &str,
+    ) -> Result<Option<crate::downloads::EpisodeAfter>> {
+        let url = format!(
+            "{}/Shows/{}/Episodes?userId={}&startItemId={}&limit=2&isMissing=false&enableImages=false&enableUserData=false",
+            normalize_server_url(server_url),
+            crate::normalizer::encode_path_segment(series_id),
+            urlencoding::encode(user_id),
+            urlencoding::encode(episode_id)
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(server_url, Some(token)))
+            .send_tracked()
+            .await?;
+        let data: serde_json::Value = Self::send_json(resp, "Loading the next episode").await?;
+        let episodes = data["Items"].as_array().map(Vec::as_slice);
+        let Some([this, next, ..]) = episodes else {
+            return Ok(None);
+        };
+        if this["Id"].as_str() != Some(episode_id) {
+            return Ok(None);
+        }
+        let number = |key: &str| next[key].as_i64().and_then(|n| i32::try_from(n).ok());
+        Ok(next["Id"].as_str().map(|id| crate::downloads::EpisodeAfter {
+            item_id: id.to_owned(),
+            season: number("ParentIndexNumber"),
+            episode: number("IndexNumber"),
+        }))
+    }
+
+    /// Several titles at once, with their versions and what the user did with them.
+    pub(crate) async fn items_by_id(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        ids: &[String],
+        token: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let ids: Vec<_> = ids.iter().map(|id| urlencoding::encode(id)).collect();
+        let url = format!(
+            "{}/Items?ids={}&userId={}&Fields=MediaSources&enableImages=false",
+            normalize_server_url(server_url),
+            ids.join(","),
+            urlencoding::encode(user_id)
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .headers(Self::auth_headers(server_url, Some(token)))
+            .send_tracked()
+            .await?;
+        let mut data: serde_json::Value = Self::send_json(resp, "Loading titles").await?;
+        Ok(match data["Items"].take() {
+            serde_json::Value::Array(items) => items,
+            _ => Vec::new(),
+        })
+    }
+
     /// Mark an item (movie, series, season, episode) as played
     pub async fn mark_played(
         &self,

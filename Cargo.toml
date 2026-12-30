@@ -49,6 +49,7 @@ unicode-segmentation = "1.10"
 chrono = { workspace = true }
 raw-window-handle = "0.6"
 url = { workspace = true }
+urlencoding = { workspace = true }
 sha2 = { workspace = true }
 base64 = "0.22"
 # Already in the tree through gpui's rand 0.9; OS randomness for per-launch player secrets.
@@ -59,6 +60,9 @@ libloading = "0.8"
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "=0.26.0"
@@ -104,6 +108,7 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
     "Win32_System_Memory",
     "Win32_System_Power",
     "Win32_System_Registry",

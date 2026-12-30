@@ -1812,7 +1812,10 @@ impl Render for CrustyFinApp {
 pub fn finish_playback_before_close(state: &Entity<CrustyFinState>, cx: &mut gpui::App) {
     let player_view = state.read(cx).active_inbuilt_player.clone();
     let stopped_inbuilt = player_view.and_then(|pv| pv.update(cx, |v, cx| v.close_from_state(cx)));
-    state.update(cx, |s, _| s.flush_active_playback_on_app_close(stopped_inbuilt));
+    state.update(cx, |s, _| {
+        s.flush_active_playback_on_app_close(stopped_inbuilt);
+        s.close_downloads();
+    });
 }
 
 /// What the app-drawn close button does: the same as the desktop's close button.

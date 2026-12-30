@@ -7,9 +7,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Reason, files};
+use super::{EpisodeAfter, Reason, files};
 use crate::chapters::{self, Chapter};
-use crate::jellyfin::{JellyfinService, is_unauthorized, never_arrived};
+use crate::jellyfin::{ItemMarks, JellyfinService, is_unauthorized, never_arrived};
 use crate::models::{JellyfinSession, MediaItem, MediaSegment, MediaSourceItem, TrickplayInfo};
 use crate::normalizer::{build_subtitle_stream_url, normalize_jellyfin_item};
 
@@ -41,6 +41,9 @@ pub struct Extras {
     pub chapters: Vec<Chapter>,
     /// The pictures for seeking, in `trickplay/0.jpg` and on.
     pub trickplay: Option<TrickplayInfo>,
+    /// `None` also when the server had no later episode.
+    #[serde(default)]
+    pub after: Option<EpisodeAfter>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +96,7 @@ pub(super) struct Found {
     pub source: MediaSourceItem,
     /// Another one when the file changed.
     pub tag: String,
+    pub marks: ItemMarks,
 }
 
 /// Read the server's answer, and tell whether that version can be downloaded.
@@ -116,7 +120,13 @@ pub(super) fn found(raw: &Value, server_url: &str, source_id: &str) -> Result<Fo
     }
     let etag = raw_source["ETag"].as_str().unwrap_or_default();
     let tag = format!("{etag}-{}", source.size.unwrap_or(0));
-    Ok(Found { item, source, tag })
+    let marks = ItemMarks::deserialize(&raw["UserData"]).unwrap_or_default();
+    Ok(Found {
+        item,
+        source,
+        tag,
+        marks,
+    })
 }
 
 pub(super) enum Trouble {
@@ -131,9 +141,14 @@ pub(super) async fn fetch(
     session: &JellyfinSession,
     found: Found,
     folder: &Path,
-) -> Result<(SavedTitle, String), Trouble> {
+) -> Result<(SavedTitle, String, ItemMarks), Trouble> {
     let (url, user, token) = (&session.server_url, &session.user_id, &session.token);
-    let Found { item, source, tag } = found;
+    let Found {
+        item,
+        source,
+        tag,
+        marks,
+    } = found;
     let duration = source.runtime_secs(&item);
     let mut extras = Extras::default();
 
@@ -149,6 +164,10 @@ pub(super) async fn fetch(
         chapters::add_skips(&mut extras.segments, &chapters, length);
     }
     extras.chapters = chapters;
+    if let Some(show) = &item.series_id {
+        let after = jf.episode_after(url, user, show, &item.id, token).await;
+        extras.after = optional(after, "the next episode")?.flatten();
+    }
 
     let get = Files {
         jf,
@@ -199,7 +218,7 @@ pub(super) async fn fetch(
 
     let mut title = SavedTitle::of(item, source);
     title.extras = Some(extras);
-    Ok((title, tag))
+    Ok((title, tag, marks))
 }
 
 struct Files<'a> {

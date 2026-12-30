@@ -23,7 +23,7 @@ pub fn audio_file(tracks: &[MediaStreamTrack], index: Option<i32>) -> Option<&Me
     tracks.iter().find(|t| t.index == index && is_audio_file(t))
 }
 
-fn is_audio_file(track: &MediaStreamTrack) -> bool {
+pub fn is_audio_file(track: &MediaStreamTrack) -> bool {
     track.is_external && track.stream_type.eq_ignore_ascii_case("Audio")
 }
 

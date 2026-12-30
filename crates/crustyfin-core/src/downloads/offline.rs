@@ -1,0 +1,198 @@
+//! Downloaded titles as the pages and the players know titles, made from what is on this device.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::{Account, Download, Downloads, State};
+use crate::federation::{self, OriginTag};
+use crate::library::{TrackOverrides, is_audio_file, playback_selection};
+use crate::models::{
+    MediaItem, MediaSegment, MediaSourceItem, MediaStreamTrack, TrickplayInfo, UserMediaPreferences,
+};
+
+/// The episode after a downloaded one, as the server had them then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeAfter {
+    pub item_id: String,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+}
+
+/// What comes after a downloaded episode when only downloads can be played.
+#[derive(Debug, Clone)]
+pub enum Next {
+    Episode(Box<Download>),
+    /// This one isn't downloaded, though a later one may be.
+    Missing {
+        season: Option<i32>,
+        episode: Option<i32>,
+    },
+    /// Nothing is known to come after it.
+    Nothing,
+}
+
+/// All a player needs to play a download, without any address.
+#[derive(Debug, Clone, Default)]
+pub struct LocalFiles {
+    pub download_id: String,
+    pub video: PathBuf,
+    /// The subtitle files, by their track's number.
+    pub subtitles: Vec<(i32, PathBuf)>,
+    pub segments: Vec<MediaSegment>,
+    pub trickplay: Option<TrickplayInfo>,
+    /// The version's sound files beside the video, which aren't here.
+    pub left_out: Vec<MediaStreamTrack>,
+    folder: PathBuf,
+}
+
+impl LocalFiles {
+    pub fn trickplay_sheet(&self, sheet: u32) -> PathBuf {
+        self.folder.join(format!("trickplay/{sheet}.jpg"))
+    }
+
+    /// The sound asked for, by hand or by the settings, is in a file that isn't here.
+    pub fn lacks_sound(
+        &self,
+        item: &MediaItem,
+        prefs: &UserMediaPreferences,
+        overrides: TrackOverrides,
+    ) -> bool {
+        if self.left_out.is_empty() {
+            return false;
+        }
+        let here = item.media_sources.iter().flatten().next();
+        let mut tracks = here.map(|s| s.media_streams.clone()).unwrap_or_default();
+        tracks.extend(self.left_out.iter().cloned());
+        let wanted = playback_selection(item, &tracks, prefs, overrides).audio;
+        self.left_out.iter().any(|t| Some(t.index) == wanted)
+    }
+}
+
+impl Download {
+    pub fn local_files(&self) -> LocalFiles {
+        let extras = self.title.extras.clone().unwrap_or_default();
+        let subtitles = extras.subtitles.iter();
+        LocalFiles {
+            download_id: self.id.clone(),
+            video: self.media_file(),
+            subtitles: subtitles.map(|s| (s.index, self.file(&s.file))).collect(),
+            segments: extras.segments,
+            trickplay: extras.trickplay,
+            left_out: self.sound_files().cloned().collect(),
+            folder: self.folder(),
+        }
+    }
+
+    fn sound_files(&self) -> impl Iterator<Item = &MediaStreamTrack> {
+        let tracks = self.title.source.media_streams.iter();
+        tracks.filter(|t| is_audio_file(t))
+    }
+
+    /// The version that is here. Sound files beside the video aren't.
+    pub fn source(&self) -> MediaSourceItem {
+        let mut source = self.title.source.clone();
+        source.media_streams.retain(|t| !is_audio_file(t));
+        source
+    }
+
+    /// The title with this version only and its saved pictures. `address` makes a picture's file
+    /// something the app can show.
+    pub fn item(&self, server_name: &str, address: impl Fn(&Path) -> String) -> MediaItem {
+        let mut item = self.title.item.clone();
+        item.media_sources = Some(vec![self.source()]);
+        if let Some(extras) = &self.title.extras {
+            let at = |name: &Option<String>| Some(address(&self.file(name.as_ref()?)));
+            item.poster_url = at(&extras.poster).unwrap_or_default();
+            item.backdrop_url = at(&extras.backdrop).unwrap_or_default();
+            item.thumb_url = at(&extras.thumb);
+            item.logo_url = at(&extras.logo);
+        }
+        let tag = OriginTag {
+            server_id: self.account.server_id.clone(),
+            user_id: self.account.user_id.clone(),
+            server_name: server_name.to_owned(),
+        };
+        federation::tag_item(&mut item, &tag);
+        item
+    }
+
+    fn order(&self) -> (i32, i32) {
+        let item = &self.title.item;
+        let of = |n: Option<i32>| n.unwrap_or(i32::MAX);
+        (of(item.season_number), of(item.episode_number))
+    }
+}
+
+impl Downloads {
+    /// Finished downloads of a title, whichever version, whose files are there.
+    pub fn versions(&self, account: &Account, item_id: &str) -> Vec<Download> {
+        let mut found = self.list(account);
+        found.retain(|d| d.item_id == item_id && d.state == State::Done);
+        found.retain(|d| self.is_there(d));
+        found
+    }
+
+    /// A show's downloaded episodes, in their order.
+    pub fn episodes(&self, account: &Account, series_id: &str) -> Vec<Download> {
+        let mut found = self.list(account);
+        found.retain(|d| {
+            d.title.item.series_id.as_deref() == Some(series_id) && d.state == State::Done
+        });
+        found.retain(|d| self.is_there(d));
+        found.sort_by_key(Download::order);
+        found
+    }
+
+    /// The downloaded episode to go on with in a show: the first one not watched, else the first.
+    pub fn next_in_show(&self, account: &Account, series_id: &str) -> Option<Download> {
+        let mut episodes = self.episodes(account, series_id);
+        let special = |d: &Download| d.title.item.season_number == Some(0);
+        episodes.sort_by_key(|d| (d.title.item.is_played == Some(true), special(d)));
+        episodes.into_iter().next()
+    }
+
+    pub fn next_episode(&self, current: &Download) -> Next {
+        let Some(series) = current.title.item.series_id.as_deref() else {
+            return Next::Nothing;
+        };
+        let mut episodes = self.episodes(&current.account, series);
+        let same_version = |d: &Download| d.title.source.name == current.title.source.name;
+        let mut take = |id: &str| {
+            let of_id = |d: &&Download| d.item_id == id;
+            let best = episodes.iter().find(|d| of_id(d) && same_version(d));
+            let best = best.or(episodes.iter().find(of_id))?.id.clone();
+            let at = episodes.iter().position(|d| d.id == best)?;
+            Some(episodes.swap_remove(at))
+        };
+        let after = current.title.extras.as_ref().and_then(|e| e.after.clone());
+        if let Some(after) = after {
+            return match take(&after.item_id) {
+                Some(next) => Next::Episode(next.into()),
+                None => Next::Missing {
+                    season: after.season,
+                    episode: after.episode,
+                },
+            };
+        }
+        // It was the last one when it was downloaded. Only the numbers tell what came since.
+        let here = current.order();
+        let later = episodes.iter().filter(|d| d.order() > here && here.0 != 0);
+        let Some(next) = later.min_by_key(|d| d.order()).cloned() else {
+            return Next::Nothing;
+        };
+        let there = next.order();
+        let first_missing = if there.0 == here.0 {
+            here.1.saturating_add(1)
+        } else {
+            1
+        };
+        if there.1 == first_missing || there.1 == i32::MAX {
+            return Next::Episode(next.into());
+        }
+        Next::Missing {
+            season: Some(there.0),
+            episode: Some(first_missing),
+        }
+    }
+}

@@ -81,6 +81,7 @@ impl CrustyFinState {
         let Some(primary) = self.active_session.clone() else {
             self.federated_sessions.clear();
             self.federation_snapshots.clear();
+            self.sync_downloads();
             return;
         };
         let mut previous: HashMap<String, FederatedEndpointState> = self
@@ -444,6 +445,7 @@ impl CrustyFinState {
                 self.save_hidden_next_up();
             }
             self.send_waiting_progress(Some(&id), cx);
+            self.look_at_downloads(&id);
             self.startup.unsaved.insert(id.clone());
             self.federation_snapshots.insert(id, snap);
         } else if was_online || self.is_loading_content || was_initializing {

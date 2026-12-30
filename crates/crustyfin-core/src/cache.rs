@@ -267,7 +267,7 @@ impl CacheManager {
                  PRIMARY KEY (server_id, user_id)
              );"
         ))?;
-        conn.execute_batch(crate::downloads::TABLES)?;
+        conn.execute_batch(&crate::downloads::TABLES.concat())?;
         conn.execute_batch(crate::progress::TABLES)?;
 
         ensure_column(&conn, "server_profiles", "local_url", "TEXT");

@@ -48,6 +48,19 @@ impl ReqwestHttpClient {
     }
 }
 
+/// Pictures of downloaded titles are loaded like the others, from an address only this client
+/// knows.
+const SAVED_PICTURE: &str = "saved://picture/";
+
+pub fn saved_picture(file: &std::path::Path) -> String {
+    format!("{SAVED_PICTURE}{}", urlencoding::encode(&file.to_string_lossy()))
+}
+
+fn saved_picture_file(address: &str) -> Option<std::path::PathBuf> {
+    let path = urlencoding::decode(address.strip_prefix(SAVED_PICTURE)?).ok()?;
+    Some(path.into_owned().into())
+}
+
 impl HttpClient for ReqwestHttpClient {
     fn type_name(&self) -> &'static str {
         "ReqwestHttpClient"
@@ -61,6 +74,16 @@ impl HttpClient for ReqwestHttpClient {
         &self,
         mut req: http_client::http::Request<AsyncBody>,
     ) -> BoxFuture<'static, Result<Response<AsyncBody>>> {
+        if let Some(file) = saved_picture_file(&req.uri().to_string()) {
+            return crate::tokio_rt::run_tokio(async move {
+                let read = tokio::task::spawn_blocking(move || std::fs::read(file)).await?;
+                Ok(match read {
+                    Ok(bytes) => Response::builder().body(AsyncBody::from_bytes(bytes.into()))?,
+                    Err(_) => Response::builder().status(404).body(AsyncBody::empty())?,
+                })
+            })
+            .boxed();
+        }
         let semaphore = self.turns_at(req.uri());
         let kept = (req.method() == http_client::http::Method::GET)
             .then(|| self.images.file_for(&req.uri().to_string()))
@@ -147,6 +170,21 @@ impl HttpClient for ReqwestHttpClient {
 
     fn proxy(&self) -> Option<&http_client::Url> {
         None
+    }
+}
+
+#[cfg(test)]
+mod saved_pictures {
+    use super::*;
+
+    #[test]
+    fn a_saved_picture_has_an_address_that_leads_back_to_its_file() {
+        for file in [r"D:\Films & more\ä 100%\art\poster.jpg", "/home/me/a?b#c/logo.png"] {
+            let address = saved_picture(std::path::Path::new(file));
+            let uri: http_client::http::Uri = address.parse().unwrap();
+            assert_eq!(saved_picture_file(&uri.to_string()).as_deref(), Some(file.as_ref()));
+        }
+        assert!(saved_picture_file("http://server/picture/x").is_none());
     }
 }
 

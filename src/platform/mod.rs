@@ -12,6 +12,30 @@ pub fn init_core() {
     )));
 }
 
+/// The bytes the app can write at `path`. `None` when the system doesn't say.
+pub fn free_space(path: &std::path::Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let found = rustix::fs::statvfs(path).ok()?;
+        found.f_bavail.checked_mul(found.f_frsize)
+    }
+    #[cfg(windows)]
+    {
+        let mut free = 0;
+        let path = windows::core::HSTRING::from(path);
+        unsafe {
+            windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                &path,
+                Some(&mut free),
+                None,
+                None,
+            )
+        }
+        .ok()?;
+        Some(free)
+    }
+}
+
 /// The saved engine settings, with a hardware decoder this computer has.
 pub fn mpv_settings(cache: &CacheManager) -> MpvEngineSettings {
     let mut settings = cache.get_mpv_settings();

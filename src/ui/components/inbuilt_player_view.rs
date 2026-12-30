@@ -38,7 +38,9 @@ use crate::backend::models::FederatedItemRef;
 use crate::backend::normalizer::build_image_url;
 use crate::ui::app_state::CrustyFinState;
 use crate::ui::icons::{IconName, icon, spinner};
+use crate::ui::app_state::downloads::missing_episode;
 use crate::ui::stream_change::{self, AskedStream};
+use crustyfin_core::downloads::{LocalFiles, Next};
 use crate::ui::theme::{
     self, format_bytes, format_kbps, format_runtime_hm, hover_pill_layer, lerp_hsla,
     player_colors as colors, radii,
@@ -75,12 +77,18 @@ const TRICKPLAY_PREVIEW_W: f32 = 224.0;
 /// The largest trickplay sheet decoded, in pixels per side.
 const TRICKPLAY_MAX_SHEET_SIDE: u32 = 16_384;
 
+#[derive(Clone)]
+enum SheetsFrom {
+    Server(JellyfinSession),
+    Disk(Arc<LocalFiles>),
+}
+
 /// The playing version's trickplay frames, and the sheets fetched so far.
 struct Trickplay {
     server: Option<String>,
     item_id: String,
     source_id: Option<String>,
-    session: JellyfinSession,
+    sheets_from: SheetsFrom,
     info: TrickplayInfo,
     /// Decoded sheets, least recently used first.
     sheets: Vec<(u32, Arc<RenderImage>)>,
@@ -91,6 +99,25 @@ struct Trickplay {
 }
 
 impl Trickplay {
+    fn new(
+        server: Option<String>,
+        item_id: String,
+        source_id: Option<String>,
+        sheets_from: SheetsFrom,
+        info: TrickplayInfo,
+    ) -> Self {
+        Self {
+            server,
+            item_id,
+            source_id,
+            sheets_from,
+            info,
+            sheets: Vec::new(),
+            pending: HashSet::new(),
+            failed: HashSet::new(),
+        }
+    }
+
     fn is_for(&self, server: &Option<String>, item_id: &str, source_id: &Option<String>) -> bool {
         &self.server == server && self.item_id == item_id && &self.source_id == source_id
     }
@@ -115,6 +142,8 @@ pub struct InbuiltPlaybackSession {
     /// A report a remote waits for.
     pub awaited: AwaitedReport,
     pub asked: AskedStream,
+    /// The download that plays.
+    pub local: Option<Arc<LocalFiles>>,
 }
 
 impl InbuiltPlaybackSession {
@@ -127,6 +156,7 @@ impl InbuiltPlaybackSession {
         asked: AskedStream,
     ) -> anyhow::Result<Self> {
         let title = req.title.clone();
+        let local = req.local.clone();
         if let Some(question) = &mut req.limited {
             question.reporter = Some(reporter.clone());
         }
@@ -139,6 +169,7 @@ impl InbuiltPlaybackSession {
             reporter,
             awaited: AwaitedReport::default(),
             asked,
+            local,
         })
     }
 
@@ -153,10 +184,10 @@ impl InbuiltPlaybackSession {
     }
 
     /// Whether it plays something the server keeps, so that its quality can be chosen. A Live TV
-    /// channel isn't.
+    /// channel isn't, and a download has the quality it has.
     fn has_quality(&self) -> bool {
         let media_type = self.item.media_type.as_deref().unwrap_or_default();
-        !media_type.eq_ignore_ascii_case("TvChannel")
+        self.local.is_none() && !media_type.eq_ignore_ascii_case("TvChannel")
     }
 
     fn bitrate(&self) -> Option<i64> {
@@ -389,6 +420,8 @@ pub struct InbuiltPlayerView {
     drawer_season_id: Option<String>,
     episodes_by_season: HashMap<String, Vec<MediaItem>>,
     episodes_loading: bool,
+    /// The next downloaded episode, or why there is none. `None`: the server knows.
+    next_on_disk: Option<Result<MediaItem, Option<String>>>,
     episodes_scroll: ScrollHandle,
     /// Skippable segments (intro, credits...) of the playing item, from `/MediaSegments`.
     segments: Vec<MediaSegment>,
@@ -472,6 +505,7 @@ impl InbuiltPlayerView {
             drawer_season_id: None,
             episodes_by_season: HashMap::new(),
             episodes_loading: false,
+            next_on_disk: None,
             episodes_scroll: ScrollHandle::new(),
             segments: Vec::new(),
             skip_prompt: None,
@@ -618,7 +652,15 @@ impl InbuiltPlayerView {
                         if this.up_next_will_autoplay(cx) {
                             this.play_next_episode(None, cx);
                         } else {
+                            let missing = match &this.next_on_disk {
+                                Some(Err(why)) if this.auto_play_next_enabled(cx) => why.clone(),
+                                _ => None,
+                            };
                             this.close_player(None, cx);
+                            if let Some(text) = missing {
+                                let state = this.app_state.clone();
+                                state.update(cx, |state, cx| state.show_toast(text, false, cx));
+                            }
                         }
                         should_stop = true;
                         return;
@@ -652,7 +694,11 @@ impl InbuiltPlayerView {
         let Some(sess_item) = self.session.as_ref().map(|s| s.item.clone()) else {
             return;
         };
+        self.next_on_disk = None;
         if sess_item.series_id.as_deref().is_none_or(str::is_empty) {
+            return;
+        }
+        if self.find_next_on_disk(cx) {
             return;
         }
         let (pool, series_origins, jf) = {
@@ -710,6 +756,24 @@ impl InbuiltPlayerView {
             });
         })
         .detach();
+    }
+
+    /// While the server of a downloaded episode is out of reach, only downloads come next.
+    /// Returns whether that is so.
+    fn find_next_on_disk(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(local) = self.session.as_ref().and_then(|s| s.local.clone()) else {
+            return false;
+        };
+        let state = self.app_state.read(cx);
+        let Some(next) = state.next_download(&local) else {
+            return false;
+        };
+        self.next_on_disk = Some(match next {
+            Next::Episode(next) => Ok(state.downloaded_item(&next, None)),
+            Next::Missing { season, episode } => Err(Some(missing_episode(season, episode))),
+            Next::Nothing => Err(None),
+        });
+        true
     }
 
     /// What fetching a season's episodes needs: the servers, every server's copy of the season
@@ -889,6 +953,11 @@ impl InbuiltPlayerView {
         {
             return;
         }
+        // The server may know more by now than when the title was downloaded.
+        if let Some(local) = self.session.as_ref().and_then(|s| s.local.clone()) {
+            self.segments = local.segments.clone();
+            self.prev_skip_pos = None;
+        }
         let Some(jelly_sess) = self.app_state.read(cx).session_for_item(&item) else {
             return;
         };
@@ -938,6 +1007,8 @@ impl InbuiltPlayerView {
                     return;
                 }
                 match res {
+                    // It may have failed to answer about them, which looks the same.
+                    Ok(segments) if segments.is_empty() && !this.segments.is_empty() => {}
                     Ok(segments) => {
                         this.segments = segments;
                         // Arriving segments count as a fresh start: an intro the playhead is
@@ -979,13 +1050,20 @@ impl InbuiltPlayerView {
         {
             return;
         }
+        let server = sess.item.origin_server_id.clone();
+        let item_id = sess.item.id.clone();
+        let source_id = sess.source_id.clone();
+        if let Some(local) = &sess.local
+            && let Some(info) = local.trickplay
+        {
+            let sheets_from = SheetsFrom::Disk(local.clone());
+            self.trickplay = Some(Trickplay::new(server, item_id, source_id, sheets_from, info));
+            return;
+        }
         let Some(jelly_sess) = self.app_state.read(cx).session_for_item(&sess.item) else {
             return;
         };
         let jf = self.app_state.read(cx).jellyfin.clone();
-        let server = sess.item.origin_server_id.clone();
-        let item_id = sess.item.id.clone();
-        let source_id = sess.source_id.clone();
 
         cx.spawn(async move |this, cx| {
             let req = (jelly_sess.clone(), item_id.clone(), source_id.clone());
@@ -1014,16 +1092,9 @@ impl InbuiltPlayerView {
                 }
                 match res {
                     Ok(Some(info)) => {
-                        this.trickplay = Some(Trickplay {
-                            server,
-                            item_id,
-                            source_id,
-                            session: jelly_sess,
-                            info,
-                            sheets: Vec::new(),
-                            pending: HashSet::new(),
-                            failed: HashSet::new(),
-                        });
+                        let sheets_from = SheetsFrom::Server(jelly_sess);
+                        this.trickplay =
+                            Some(Trickplay::new(server, item_id, source_id, sheets_from, info));
                         this.request_trickplay_sheet(cx);
                         cx.notify();
                     }
@@ -1060,7 +1131,7 @@ impl InbuiltPlayerView {
         }
         tp.pending.insert(sheet);
         let jf = self.app_state.read(cx).jellyfin.clone();
-        let jelly_sess = tp.session.clone();
+        let sheets_from = tp.sheets_from.clone();
         let server = tp.server.clone();
         let item_id = tp.item_id.clone();
         let source_id = tp.source_id.clone();
@@ -1070,15 +1141,23 @@ impl InbuiltPlayerView {
             let req = (item_id.clone(), source_id.clone());
             let fetched = crate::tokio_rt::run_tokio(async move {
                 let (item_id, source_id) = req;
-                jf.fetch_trickplay_sheet(
-                    &jelly_sess.server_url,
-                    &item_id,
-                    source_id.as_deref(),
-                    width,
-                    sheet,
-                    &jelly_sess.token,
-                )
-                .await
+                match sheets_from {
+                    SheetsFrom::Disk(local) => {
+                        let file = local.trickplay_sheet(sheet);
+                        Ok(tokio::task::spawn_blocking(move || std::fs::read(file)).await??)
+                    }
+                    SheetsFrom::Server(sess) => {
+                        jf.fetch_trickplay_sheet(
+                            &sess.server_url,
+                            &item_id,
+                            source_id.as_deref(),
+                            width,
+                            sheet,
+                            &sess.token,
+                        )
+                        .await
+                    }
+                }
             })
             .await;
             let decoded = match fetched {
@@ -1270,6 +1349,9 @@ impl InbuiltPlayerView {
     /// The episode that follows the playing one, once its season (and, for a season's last
     /// episode, the next season) has loaded.
     fn next_episode(&self) -> Option<MediaItem> {
+        if let Some(next) = &self.next_on_disk {
+            return next.as_ref().ok().cloned();
+        }
         let item = &self.session.as_ref()?.item;
         let season_id = self.current_season_id()?;
         let current = self.episodes_by_season.get(&season_id)?;
@@ -4900,7 +4982,9 @@ fn render_stream_info_popover(
     } else {
         "—".into()
     };
-    let network_tag = if s_info.server_is_local {
+    let network_tag = if s_info.local.is_some() {
+        tr("Downloaded")
+    } else if s_info.server_is_local {
         tr("Local LAN")
     } else {
         tr("Remote HTTPS")
