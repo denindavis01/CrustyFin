@@ -253,7 +253,7 @@ impl CrustyFinState {
         if !self.is_loading_content
             && matches!(
                 self.active_view_category(),
-                ViewCategory::Movies | ViewCategory::TvShows
+                ViewCategory::Movies | ViewCategory::TvShows | ViewCategory::YouTube
             )
         {
             self.ensure_active_view_loaded(cx);
