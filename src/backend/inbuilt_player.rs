@@ -2645,10 +2645,8 @@ fn run_mpv_session(
                     }
                 }
                 PlayerCmd::SetPropertyStr(prop, val) => {
-                    if prop == "sid"
-                        && shown_subtitle(&api, mpv).is_none_or(|(id, _)| id.to_string() != val)
-                    {
-                        give_ass_font(&api, mpv, &mut ass_font_waits);
+                    if prop == "sid" {
+                        give_ass_font_to(&api, mpv, &val, &mut ass_font_waits);
                     }
                     if let (Ok(cp), Ok(cv)) = (CString::new(prop), CString::new(val)) {
                         unsafe { (api.set_property_string)(mpv, cp.as_ptr(), cv.as_ptr()) };
@@ -2718,6 +2716,9 @@ fn run_mpv_session(
                 redraw_paused(&api, mpv);
             }
             redraw_until = redraw_until.filter(|_| Instant::now() < until);
+            if redraw_until.is_none() {
+                set_text(&api, mpv, "osd-scale", "1.0");
+            }
         }
         // On a clock: a steady stream of events (time-pos alone changes every frame) would
         // otherwise hold back a refresh that waits for a quiet moment.
@@ -3884,7 +3885,7 @@ fn show_loaded_subtitle(
     let Some(id) = loaded else {
         return false;
     };
-    give_ass_font(api, mpv, ass_font);
+    give_ass_font_to(api, mpv, &id.to_string(), ass_font);
     for (name, value) in [("sid", id.to_string()), ("sub-visibility", "yes".into())] {
         if let (Ok(name), Ok(value)) = (CString::new(name), CString::new(value)) {
             unsafe { (api.set_property_string)(mpv, name.as_ptr(), value.as_ptr()) };
@@ -4139,6 +4140,19 @@ fn set_ass_font(font: Option<&str>, mut set: impl FnMut(&str, &str) -> bool) {
 fn give_ass_font(api: &LibMpvApi, mpv: *mut MpvHandle, waits: &mut Option<Option<String>>) {
     if let Some(font) = waits.take() {
         set_ass_font(font.as_deref(), |name, value| set_text(api, mpv, name, value));
+    }
+}
+
+/// The same before track `sid` is chosen. If it is on already the font waits on: it would take away
+/// lines that are on screen.
+fn give_ass_font_to(
+    api: &LibMpvApi,
+    mpv: *mut MpvHandle,
+    sid: &str,
+    waits: &mut Option<Option<String>>,
+) {
+    if shown_subtitle(api, mpv).is_none_or(|(id, _)| id.to_string() != sid) {
+        give_ass_font(api, mpv, waits);
     }
 }
 

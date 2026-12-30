@@ -1084,6 +1084,40 @@ async fn marks_stay_on_one_server_when_the_profile_wants_that() {
 }
 
 #[tokio::test]
+async fn a_film_marked_on_one_server_is_watched_in_the_others_rows() {
+    // Marked itself, then along with its collection.
+    for collection in [false, true] {
+        let (a, b) = (Fake::start("a", "", 0).await, Fake::start("b", "", 0).await);
+        let (store, _events, [first, second]) = unified(&a, &b).await;
+        store.set_sync(false, false).unwrap();
+        // Only the second server still counts the film among its recent ones.
+        let film = shared(&store);
+        let mut row = store.lock().snapshots[&second].movies.clone();
+        row.retain(|m| m.title == "Arrival");
+        assert_eq!((row.len(), row[0].server_count()), (1, 1));
+        store.update(|st, _| st.lib.recent = row.clone());
+
+        let marked = match collection {
+            true => set_on(&store, &first),
+            false => copy_on(&film, &first),
+        };
+        store.details(&marked, None, false).await.unwrap();
+        store.set_watched(&marked, true).await;
+        assert_eq!(b.saw("PlayedItems"), 0);
+        let shown = || store.with_library(|lib| lib.recent[0].clone());
+        assert_eq!(shown().is_played, Some(true), "collection: {collection}");
+        // It is still the second server's film, and plays from there.
+        assert_eq!(shown().origin_server_id, Some(second.clone()));
+        let keys = |m: &MediaItem| m.media_sources.iter().flatten().map(|s| s.key()).collect();
+        let (now, before): (Vec<_>, Vec<_>) = (keys(&shown()), keys(&row[0]));
+        assert_eq!(now, before);
+
+        store.set_watched(&copy_on(&film, &first), false).await;
+        assert_eq!(shown().is_played, Some(false));
+    }
+}
+
+#[tokio::test]
 async fn titles_leave_a_row_and_come_back() {
     let a = Fake::start("a", "", 0).await;
     let (store, mut events) = new_store();

@@ -389,6 +389,8 @@ pub struct CrustyFinState {
     pub main_window_handle: Option<gpui::AnyWindowHandle>,
     /// Whether the main window filled the screen before the player opened, while one is open.
     full_screen_before_player: Option<bool>,
+    /// Full screen was asked for, and the window may not have it yet.
+    entering_full_screen: bool,
     pub remote: remote::RemoteControl,
     pub season_scroll_epoch: u64,
     pub toast: Option<ToastMessage>,
@@ -612,6 +614,7 @@ impl CrustyFinState {
             pip_placement_gen: 0,
             main_window_handle: None,
             full_screen_before_player: None,
+            entering_full_screen: false,
             remote,
             season_scroll_epoch: 0,
             toast: None,
@@ -3158,6 +3161,19 @@ impl CrustyFinState {
         for load in self.library_loading.values_mut() {
             load.changes.push((server.to_owned(), id.to_owned(), change));
         }
+        if matches!(change, UserChange::Watched(true)) {
+            let recent = [
+                &mut self.recently_added,
+                &mut self.recently_added_movies,
+                &mut self.recently_added_shows,
+            ];
+            let of_libraries = self.recent_libraries.iter_mut().map(|row| &mut row.items);
+            let cards = self.movies_catalog.iter().chain(&self.shows_catalog);
+            crate::library::add_watched_copies(
+                recent.into_iter().chain(of_libraries).flatten(),
+                cards.filter(|m| m.has_origin(Some(server), id)),
+            );
+        }
         if let Some(s) = self.federation_snapshots.get_mut(server) {
             s.apply_change(id, change);
             self.startup.unsaved.insert(server.to_owned());
@@ -3545,12 +3561,39 @@ impl CrustyFinState {
         let state = cx.entity();
         cx.defer(move |app| {
             let now = state.read(app);
-            if now.active_inbuilt_player.is_some()
-                && let Some(main_win) = now.main_window_handle
-            {
-                set_full_screen(main_win, true, app);
+            if now.active_inbuilt_player.is_none() {
+                return;
             }
+            let Some(main_win) = now.main_window_handle else {
+                return;
+            };
+            set_full_screen(main_win, true, app);
+            state.update(app, |state, cx| {
+                state.entering_full_screen = true;
+                // On Linux the window is full only once the desktop says so. Until then it can't be
+                // told to go back, so a player that closes sooner leaves that to this.
+                cx.spawn(async move |this, cx| {
+                    for _ in 0..40 {
+                        if !matches!(main_win.update(cx, |_, w, _| w.is_fullscreen()), Ok(false)) {
+                            break;
+                        }
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                    }
+                    let _ = this.update(cx, |state, cx| {
+                        state.entering_full_screen = false;
+                        Self::give_window_back(&cx.entity(), cx);
+                    });
+                })
+                .detach();
+            });
         });
+    }
+
+    /// The main window was made to fill the screen or not by hand, which stays with no player open.
+    pub fn full_screen_changed_by_hand(&mut self) {
+        if self.active_inbuilt_player.is_none() {
+            self.full_screen_before_player = None;
+        }
     }
 
     /// Once the current update is over, make the main window fill the screen or not, as it did
@@ -3559,7 +3602,7 @@ impl CrustyFinState {
         let state = state.clone();
         cx.defer(move |app| {
             let (before, main_win) = state.update(app, |state, _| {
-                if state.active_inbuilt_player.is_some() {
+                if state.active_inbuilt_player.is_some() || state.entering_full_screen {
                     return (None, None);
                 }
                 (state.full_screen_before_player.take(), state.main_window_handle)
