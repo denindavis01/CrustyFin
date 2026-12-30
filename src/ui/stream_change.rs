@@ -71,6 +71,11 @@ impl AskedStream {
         ask.count
     }
 
+    /// The playback is over, and nothing is wanted for it any more.
+    pub fn call_off(&self) {
+        self.ask(None);
+    }
+
     fn is_newest(&self, count: u64) -> bool {
         self.lock().count == count
     }

@@ -146,6 +146,8 @@ pub struct InbuiltPlaybackSession {
     /// The title with all its copies, and whether to resume it, when another copy that is on the
     /// disk may play should this one not open.
     pub title_if_it_fails: Option<(MediaItem, bool)>,
+    /// Said once the video has loaded.
+    pub news: Option<&'static str>,
 }
 
 impl InbuiltPlaybackSession {
@@ -173,6 +175,7 @@ impl InbuiltPlaybackSession {
             asked,
             local,
             title_if_it_fails: None,
+            news: None,
         })
     }
 
@@ -184,6 +187,7 @@ impl InbuiltPlaybackSession {
         )?;
         next.awaited = old.awaited;
         next.title_if_it_fails = old.title_if_it_fails;
+        next.news = old.news;
         Ok(next)
     }
 
@@ -658,6 +662,11 @@ impl InbuiltPlayerView {
                     throttle.tick(&sess, &snap, &this.app_state, cx);
                     if snap.broke_off {
                         stream_change::recover(&this.app_state, &sess, cx);
+                    }
+                    if snap.file_loaded
+                        && let Some(news) = this.session.as_mut().and_then(|s| s.news.take())
+                    {
+                        this.app_state.update(cx, |state, cx| state.show_toast(news, true, cx));
                     }
                     if (snap.file_loaded || snap.error.is_some())
                         && let Some((title, resume)) =
@@ -1706,6 +1715,24 @@ impl InbuiltPlayerView {
     /// Closes and shuts down the player when called synchronously from inside
     /// `CrustyFinState` so we never re-entrantly lease `app_state`. Returns any
     /// stopped session + live snapshot for `CrustyFinState` to report directly.
+    /// Let go of a video that never loaded, as if it was never started: its server heard nothing
+    /// of it, so it isn't told of a stop either, and its place stays. What the server prepared
+    /// for it ends with the reporter.
+    pub fn forget_failed(&mut self) -> Option<PlayerSnapshot> {
+        let sess = self.session.take()?;
+        let snap = sess.player.snapshot();
+        sess.player.shutdown();
+        sess.asked.call_off();
+        Some(snap)
+    }
+
+    /// Say `news` once what plays now has loaded.
+    pub fn say_when_loaded(&mut self, news: &'static str) {
+        if let Some(sess) = self.session.as_mut() {
+            sess.news = Some(news);
+        }
+    }
+
     pub fn close_from_state(&mut self, cx: &mut Context<Self>) -> Option<(InbuiltPlaybackSession, PlayerSnapshot)> {
         if self.is_closed {
             return None;
