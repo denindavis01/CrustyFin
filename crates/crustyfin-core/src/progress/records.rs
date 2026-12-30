@@ -38,6 +38,7 @@ impl From<OldNote> for Note {
         note.left = Some(Left {
             source_id: Some(old.source_id),
             play_session_id: Some(old.play_session_id),
+            begun: false,
             position_secs: old.position_secs,
             duration_secs: old.duration_secs,
             was_played: old.was_played,

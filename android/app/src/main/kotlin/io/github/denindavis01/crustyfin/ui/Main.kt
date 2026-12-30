@@ -441,7 +441,7 @@ private fun CardMenu(core: AppCore, card: Card, section: HomeSection?, navigator
                 if (here == null) {
                     Action(R.drawable.ic_cloud_download, tr("Download")) { downloader.get(listOf(key)) }
                 } else {
-                    Action(R.drawable.ic_hard_drive, if (here.state == DownloadState.DONE) tr("Downloaded") else tr("Downloading")) { downloader.open(here) }
+                    here.label().let { (icon, name) -> Action(icon, name) { downloader.open(here) } }
                 },
             )
         }

@@ -542,6 +542,26 @@ async fn after_a_crash_only_what_was_noted_counts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_whole_file_isnt_fetched_again_when_only_the_note_is_missing() {
+    let s = Setup::new(300_000).await;
+    let id = s.add();
+    s.until_state(&id, State::Done).await;
+    s.downloads.close().await;
+    s.cache
+        .db_lock()
+        .execute(
+            "UPDATE downloads SET state = '\"running\"', finished = NULL",
+            [],
+        )
+        .unwrap();
+    let (_, downloads) = open(&s.place, &s.free);
+    downloads.set_accounts(vec![s.account.clone()]);
+    let s = Setup { downloads, ..s };
+    s.assert_whole(&s.until_state(&id, State::Done).await);
+    assert_eq!(s.fake.videos_asked().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_changed_on_the_server_is_never_mixed_with_the_old_one() {
     let new = |etag| File {
         bytes: content(7, 900_000),
@@ -885,12 +905,14 @@ async fn a_newer_file_takes_the_place_of_the_old_one_once_it_is_whole() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // The old one can also be deleted before the new one is here.
+    // The old one can also be deleted before the new one is here, which goes where new ones go.
     s.downloads.set_gate(Gate::Closed);
+    let chosen = Place::new();
+    let root = s.downloads.keep_in(&chosen.0).unwrap();
     assert!(s.downloads.update(&new.id).unwrap());
     s.downloads.remove(&new.id).await.unwrap();
     let last = s.downloads.list(&s.account).pop().unwrap();
-    assert!(!last.is_update);
+    assert!(!last.is_update && last.folder().starts_with(&root));
     s.downloads.set_gate(Gate::Open);
     s.assert_whole(&s.until_state(&last.id, State::Done).await);
 

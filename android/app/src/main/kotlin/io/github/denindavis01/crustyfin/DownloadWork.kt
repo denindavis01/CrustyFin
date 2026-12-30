@@ -47,6 +47,7 @@ private const val JOB = 1
 private const val NOTICE = 1
 private const val CHANNEL = "downloads"
 private const val METERED = "metered"
+private const val TURN = "turn"
 
 /** The system doesn't start a job whose bytes wouldn't all arrive in time, unless it can be done in pieces like this. */
 private const val PIECE = 16L * 1024 * 1024
@@ -86,7 +87,10 @@ class JobKeeper(private val context: Context) : Keeper {
             .setUserInitiated(true)
             .setRequiredNetwork(network.build())
             .setEstimatedNetworkBytes(bytes ?: JobInfo.NETWORK_BYTES_UNKNOWN.toLong(), JobInfo.NETWORK_BYTES_UNKNOWN.toLong())
-            .setExtras(PersistableBundle().apply { putBoolean(METERED, metered) })
+            .setExtras(PersistableBundle().apply {
+                putBoolean(METERED, metered)
+                putLong(TURN, System.nanoTime())
+            })
         if (bytes != null && bytes >= PIECE) job.setMinimumNetworkChunkBytes(PIECE)
         // It takes the place of the one that runs, if any.
         if (scheduler.schedule(job.build()) != JobScheduler.RESULT_SUCCESS) Log.w("crustyfin", "The system takes no job for downloads now")
@@ -102,7 +106,7 @@ class JobKeeper(private val context: Context) : Keeper {
     private fun finish(again: Boolean) {
         val (job, params) = running ?: return
         job.jobFinished(params, again)
-        ended(job)
+        ended(job, params)
     }
 
     fun started(job: DownloadJob, params: JobParameters) {
@@ -110,7 +114,13 @@ class JobKeeper(private val context: Context) : Keeper {
         permit.value = Permit(params.extras.getBoolean(METERED))
     }
 
-    fun ended(job: DownloadJob) {
+    fun ended(job: DownloadJob, params: JobParameters) {
+        val now = running
+        // The system can say so of a job after another one took its place. Its parameters are a copy then.
+        if (now != null && now.second.extras.getLong(TURN) != params.extras.getLong(TURN)) {
+            if (now.first !== job) job.quiet()
+            return
+        }
         job.quiet()
         running = null
         permit.value = null
@@ -136,7 +146,7 @@ class DownloadJob : JobService() {
 
     override fun onStopJob(params: JobParameters): Boolean {
         Log.i("crustyfin", "The system stops the downloads: ${params.stopReason}")
-        keeper.ended(this)
+        keeper.ended(this, params)
         return params.stopReason != JobParameters.STOP_REASON_CANCELLED_BY_APP
     }
 

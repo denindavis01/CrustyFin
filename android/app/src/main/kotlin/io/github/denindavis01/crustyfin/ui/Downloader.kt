@@ -56,6 +56,15 @@ val Download.percent
         else -> size?.toLong()?.takeIf { it > 0 }?.let { (received.toLong() * 100 / it).toInt().coerceIn(0, 99) } ?: 0
     }
 
+/** How far it is, in a word or two, with a picture for it. */
+fun Download.label(): Pair<Int, String> = when (state) {
+    DownloadState.DONE -> R.drawable.ic_hard_drive to tr("Downloaded")
+    DownloadState.RUNNING -> R.drawable.ic_cloud_download to trf("Downloading… {}%", percent)
+    DownloadState.FAILED -> R.drawable.ic_alert_circle to tr("The download failed")
+    DownloadState.PAUSED -> R.drawable.ic_pause to tr("Paused")
+    else -> R.drawable.ic_clock to tr("Waiting for its turn")
+}
+
 /** Why it waits or failed, and what helps. */
 fun DownloadProblem.text(server: String, size: (Long) -> String): String = when (this) {
     DownloadProblem.Network -> trf("Waiting for {} to answer", server)

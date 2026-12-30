@@ -400,6 +400,9 @@ impl Worker {
             .report_playback_start(&self.server_url, &self.meta, ticks, paused, &self.token)
             .await;
         self.started = self.check(sent);
+        if let Some(kept) = self.kept.as_ref().filter(|_| self.started) {
+            kept.begun();
+        }
     }
 
     /// Returns whether the server got the stop.
@@ -739,14 +742,18 @@ impl PlaybackSessionReporter {
         let (ack, acked) = oneshot::channel();
         let ticks = Self::secs_to_ticks(pos_secs);
         let over = stop_asked(&self.token);
-        self.tx
-            .send(Command::Stop {
-                ticks,
-                failed,
-                ack,
-                over,
-            })
-            .ok()?;
+        let stop = Command::Stop {
+            ticks,
+            failed,
+            ack,
+            over,
+        };
+        if self.tx.send(stop).is_err() {
+            if let Some(kept) = self.kept_since_start() {
+                kept.wait();
+            }
+            return None;
+        }
         self.stop_now.notify_one();
         Some(async move {
             let answer = tokio::time::timeout(Duration::from_secs(4), acked).await;

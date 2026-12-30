@@ -85,13 +85,16 @@ fun LeaveDialog(core: AppCore, leave: Leave, onClose: () -> Unit) {
                 Label(tr("Telling the server what you watched…"), style = fonts.small, color = colors.textMuted)
             }
         }
-        if (!everyone) MenuLine(tr("Keep for next time"), first, R.drawable.ic_hard_drive) { go(keep = true) }
-        MenuLine(tr("Cancel"), if (everyone) first else Modifier, R.drawable.ic_x, onClick = onClose)
+        // What is lost is only known once the server was told, which takes 12 seconds at most.
+        if (!everyone) {
+            MenuLine(tr("Keep for next time"), if (telling) Modifier else first, R.drawable.ic_hard_drive, enabled = !telling) { go(keep = true) }
+        }
+        MenuLine(tr("Cancel"), if (everyone || telling) first else Modifier, R.drawable.ic_x, onClick = onClose)
         val delete = when {
             everyone -> tr("Delete and remove")
             now.downloads > 0u -> tr("Delete")
             else -> tr("Don't keep")
         }
-        MenuLine(delete, icon = R.drawable.ic_trash2) { go(keep = false) }
+        MenuLine(delete, icon = R.drawable.ic_trash2, enabled = !telling) { go(keep = false) }
     }
 }

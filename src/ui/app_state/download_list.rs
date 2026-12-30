@@ -574,26 +574,45 @@ impl CrustyFinState {
         LeftBehind { downloads: all, unsent: self.progress.waiting(&server, &user) }
     }
 
-    /// The sign-ins that can still tell the server what was watched, before `leaving`.
-    pub fn sessions_leaving(&self, leaving: &Leaving) -> Vec<(String, JellyfinSession)> {
-        let Some((id, user)) = self.leaves(leaving) else {
-            return Vec::new();
-        };
-        let Some(server) = self.saved_servers.iter().find(|s| s.id == id) else {
-            return Vec::new();
-        };
+    /// Tells the server what was watched before `leaving`, for each sign-in that still can.
+    pub fn catch_up_before(&self, leaving: &Leaving) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let (id, user) = self.leaves(leaving)?;
+        let server = self.saved_servers.iter().find(|s| s.id == id)?.clone();
         let profiles = self.saved_profiles.iter().filter(|p| {
             server.matches_url(&p.server_url)
                 && !p.token.is_empty()
                 && user.as_ref().is_none_or(|u| *u == p.user_id)
         });
-        let in_use = self.session_for_origin(Some(&id));
-        let sessions = profiles.map(|p| {
-            // One in use knows which address answers.
-            let known = in_use.clone().filter(|s| s.user_id == p.user_id);
-            (id.clone(), known.unwrap_or_else(|| p.clone()))
+        let profiles: Vec<JellyfinSession> = profiles.cloned().collect();
+        let expected = self.cache.jellyfin_id(&server).ok()?;
+        if profiles.is_empty() {
+            return None;
+        }
+        // One in use knows which address answers.
+        let in_use = self.session_for_origin(Some(&id)).filter(|s| {
+            self.is_reachable(&Account { server_id: id.clone(), user_id: s.user_id.clone() })
         });
-        sessions.collect()
+        let (progress, jf) = (self.progress.clone(), self.jellyfin.clone());
+        Some(async move {
+            // Sign-ins only go where the server was found to be itself.
+            let url = match in_use {
+                Some(session) => session.server_url,
+                None => {
+                    let (local, remote) = server.normalized_endpoints();
+                    let found = jf
+                        .resolve_verified_endpoint(local.as_deref(), remote.as_deref(), expected.as_deref())
+                        .await;
+                    match found {
+                        Ok(found) => found.url,
+                        Err(_) => return,
+                    }
+                }
+            };
+            for profile in profiles {
+                let session = JellyfinSession { server_url: url.clone(), ..profile };
+                progress.catch_up(&jf, &id, &session).await;
+            }
+        })
     }
 
     /// Sign out, forget a profile or remove a server. Asks first when that leaves something.

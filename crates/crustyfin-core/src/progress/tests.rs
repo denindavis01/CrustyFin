@@ -650,6 +650,83 @@ async fn a_playback_whose_connection_broke_is_told_later() {
     assert_eq!((after.secs, after.count, progress.left()), (3100, 1, 0));
 }
 
+/// The connection breaks while a title plays, and it is marked as unwatched elsewhere.
+#[tokio::test]
+async fn unwatched_elsewhere_since_is_left_alone() {
+    let fake = Fake::start(&[("film", Title::default())]).await;
+    let progress = progress();
+    let reporter = live(&progress, &fake, "film");
+    reporter.report_start(0.0, false);
+    reporter.report_progress(3000.0, false, "timeupdate");
+    while fake.told().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fake.rules(&[("/", 503)]);
+    assert!(!reporter.stop_with(3100.0, false).unwrap().await);
+    fake.rules(&[]);
+    locked(&fake.state)
+        .titles
+        .insert("film".into(), Title::default());
+    progress.reach(&fake).await;
+    assert_eq!((fake.title("film").secs, progress.left()), (0, 0));
+    assert_eq!(fake.title("film").date, None);
+}
+
+/// Without a date a server may also never have heard of the start.
+#[tokio::test]
+async fn a_start_that_never_arrived_isnt_taken_for_a_mark() {
+    let fake = Fake::start(&[("film", Title::default())]).await;
+    fake.rules(&[("/", 503)]);
+    let progress = progress();
+    let reporter = live(&progress, &fake, "film");
+    reporter.report_start(0.0, false);
+    assert!(!reporter.stop_with(3100.0, false).unwrap().await);
+    fake.rules(&[]);
+    assert!(progress.reach(&fake).await);
+    assert_eq!((fake.title("film").secs, progress.left()), (3100, 0));
+}
+
+#[tokio::test]
+async fn a_stop_nobody_can_send_is_told_later() {
+    let fake = Fake::start(&[("film", Title::default())]).await;
+    let progress = progress();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let meta = PlaybackReportMeta::new("film", None);
+    let kept = progress.play(title("film"), Heard::Live(meta.play_session_id.clone()));
+    let reporter = PlaybackSessionReporter::spawn_watched(
+        Arc::new(JellyfinService::new()),
+        fake.url.clone(),
+        "tok".into(),
+        meta,
+        0.0,
+        runtime.handle().clone(),
+        None,
+        Some(kept),
+    );
+    reporter.report_start(0.0, false);
+    let ended = std::thread::spawn(move || runtime.shutdown_timeout(Duration::from_secs(5)));
+    ended.join().unwrap();
+    assert!(reporter.stop_with(3000.0, false).is_none());
+    assert!(progress.reach(&fake).await);
+    assert_eq!((fake.title("film").secs, progress.left()), (3000, 0));
+}
+
+/// Marked as unwatched while away, and the server still has a place from before.
+#[tokio::test]
+async fn unwatched_takes_an_older_place_away() {
+    let before = begun(1200, 90 * HOUR);
+    let since = begun(2400, HOUR);
+    let fake = Fake::start(&[("a", before), ("b", since)]).await;
+    let progress = progress();
+    for id in ["a", "b"] {
+        progress.mark("s", "u", id, false, Some(before.marks()));
+        progress.backdate(id, 2 * HOUR);
+    }
+    progress.reach(&fake).await;
+    assert_eq!((fake.title("a").secs, progress.left()), (0, 0));
+    assert_eq!(fake.title("b").secs, 2400, "it was watched there later");
+}
+
 #[test]
 fn a_server_hears_only_what_it_doesnt_know_better() {
     const NOTED: i64 = 1_800_000_000;
@@ -658,6 +735,7 @@ fn a_server_hears_only_what_it_doesnt_know_better() {
         note.left = Some(Left {
             source_id: None,
             play_session_id: Some("p".into()),
+            begun: true,
             position_secs: at,
             duration_secs: 6000.0,
             was_played,

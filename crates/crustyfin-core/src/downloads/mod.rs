@@ -521,6 +521,7 @@ impl Downloads {
             return Ok(false);
         };
         let new = new_id();
+        let root = self.live().root.clone();
         let added = self.0.cache.add_download(&Download {
             folder: files::folder_name(&old.title.item, &new),
             id: new,
@@ -535,6 +536,8 @@ impl Downloads {
             source_tag: None,
             is_update: true,
             changed: None,
+            // Where the old one is may be full by now, or gone.
+            root,
             ..old
         })?;
         self.0.wake.notify_one();
@@ -880,6 +883,11 @@ impl Downloads {
         };
         let media = download.media_file();
         let part = files::part_of(&media);
+        let is_whole = download.mark.total == Some(download.mark.committed);
+        if is_whole && !part.exists() && download.check().is_ok() {
+            // The app was ended between naming the file and noting that it is finished.
+            std::fs::rename(&media, &part).map_err(|err| disk_trouble(&err, &download.root))?;
+        }
         let url = media_url(&session.server_url, &download.source_id);
         let (root, free) = (download.root.clone(), self.0.free.clone());
         let id = download.id.clone();
@@ -1213,8 +1221,7 @@ fn database_trouble(err: anyhow::Error) -> Stop {
 
 /// Delete a download's folder. A drive that isn't there keeps what it has.
 fn delete_files(download: &Download) -> io::Result<()> {
-    let own = files::is_plain_name(&download.folder) && download.folder.contains(&download.id);
-    if !own {
+    if !files::is_folder_of(&download.folder, &download.id) {
         return Err(io::Error::other("the folder isn't one of a download"));
     }
     match std::fs::remove_dir_all(download.folder()) {
@@ -1232,7 +1239,7 @@ fn adopt(cache: &CacheManager, root: &Path) {
             let id = cache.jellyfin_id(s).ok().flatten();
             id.is_some_and(|id| id.eq_ignore_ascii_case(&found.jellyfin_id))
         });
-        let Some(server) = server.filter(|_| folder.contains(&found.id)) else {
+        let Some(server) = server.filter(|_| files::is_folder_of(&folder, &found.id)) else {
             continue;
         };
         let download = Download {

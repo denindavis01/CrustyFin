@@ -52,12 +52,22 @@ impl ReqwestHttpClient {
 /// knows.
 const SAVED_PICTURE: &str = "saved://picture/";
 
+/// Stands in each such address. Nobody else knows it, so that no text from a server can name a
+/// file of this computer.
+static OURS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    use std::hash::{BuildHasher, RandomState};
+    // Each has keys of its own from the system's random numbers.
+    let any = || RandomState::new().hash_one(0);
+    format!("{:016x}{:016x}", any(), any())
+});
+
 pub fn saved_picture(file: &std::path::Path) -> String {
-    format!("{SAVED_PICTURE}{}", urlencoding::encode(&file.to_string_lossy()))
+    format!("{SAVED_PICTURE}{}/{}", *OURS, urlencoding::encode(&file.to_string_lossy()))
 }
 
 fn saved_picture_file(address: &str) -> Option<std::path::PathBuf> {
-    let path = urlencoding::decode(address.strip_prefix(SAVED_PICTURE)?).ok()?;
+    let path = address.strip_prefix(SAVED_PICTURE)?.strip_prefix(OURS.as_str())?.strip_prefix('/')?;
+    let path = urlencoding::decode(path).ok()?;
     Some(path.into_owned().into())
 }
 
@@ -185,6 +195,8 @@ mod saved_pictures {
             assert_eq!(saved_picture_file(&uri.to_string()).as_deref(), Some(file.as_ref()));
         }
         assert!(saved_picture_file("http://server/picture/x").is_none());
+        assert!(saved_picture_file("saved://picture/%2Fetc%2Fpasswd").is_none());
+        assert!(saved_picture_file("saved://picture/0/%2Fetc%2Fpasswd").is_none());
     }
 }
 

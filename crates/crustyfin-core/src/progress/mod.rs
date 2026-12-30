@@ -59,6 +59,9 @@ struct Left {
     source_id: Option<String>,
     /// The playback its server heard of. Without one it heard nothing.
     play_session_id: Option<String>,
+    /// That server took the report of its start.
+    #[serde(default)]
+    begun: bool,
     position_secs: f64,
     duration_secs: f64,
     /// Whether it counted as watched when it was begun.
@@ -285,6 +288,7 @@ impl Progress {
             run: self.next_run(),
             now: Mutex::new(PlayingNow {
                 session,
+                begun: false,
                 duration_secs: title.duration_secs,
                 stopped: false,
             }),
@@ -725,6 +729,7 @@ pub struct Playing {
 
 struct PlayingNow {
     session: Option<String>,
+    begun: bool,
     duration_secs: f64,
     stopped: bool,
 }
@@ -754,6 +759,21 @@ impl Playing {
         if now.session.is_some() {
             now.session = Some(session.to_owned());
         }
+    }
+
+    /// The server knows that this began.
+    pub(crate) fn begun(&self) {
+        locked(&self.now).begun = true;
+        self.progress.update(&self.key(), self.run, |n| {
+            if let Some(left) = &mut n.left {
+                left.begun = true;
+            }
+        });
+    }
+
+    /// Nobody is left to tell the server that this stopped.
+    pub(crate) fn wait(&self) {
+        drop(WaitsAgain(&self.progress, &self.key(), self.run));
     }
 
     /// It is at this position. Saved in the background, so a player can call it at any time.
@@ -795,6 +815,7 @@ impl Playing {
         let left = Left {
             source_id: self.title.source_id.clone(),
             play_session_id: mine.session.clone(),
+            begun: mine.begun,
             position_secs: position_secs.max(0.0),
             duration_secs: mine.duration_secs,
             was_played: self.title.was_played,

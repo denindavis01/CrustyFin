@@ -69,7 +69,9 @@ fn is_marked(mark: Mark, base: Option<&ItemMarks>, server: &ItemMarks) -> Option
         return None;
     }
     if !mark.watched {
-        return Some(server.last_played().is_none() && server.playback_position_ticks == 0);
+        // The mark takes the place away too, so with one there it hasn't arrived.
+        let has_no_place = server.playback_position_ticks == 0;
+        return has_no_place.then(|| server.last_played().is_none());
     }
     let ours = server
         .last_played()
@@ -100,7 +102,10 @@ fn is_news(left: &Left, server: &ItemMarks) -> bool {
         .last_played()
         .is_some_and(|at| at > left.at + CLOCKS_APART_SECS);
     let marked_since = server.played && !left.was_played;
+    // It dated the title when this began, and only marking it as unwatched takes the date away.
+    // A place dropped in the first 5 % leaves it.
+    let unmarked_since = left.begun && !server.played && server.last_played().is_none();
     let is_there = secs(server) >= left.position_secs - NEARBY_SECS;
     let seen = server.played && left.seen_through();
-    !played_since && !marked_since && !is_there && !seen
+    !played_since && !marked_since && !unmarked_since && !is_there && !seen
 }

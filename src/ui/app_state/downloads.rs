@@ -122,7 +122,7 @@ impl CrustyFinState {
     }
 
     /// The server of `account` can be asked now.
-    fn is_reachable(&self, account: &Account) -> bool {
+    pub(super) fn is_reachable(&self, account: &Account) -> bool {
         let pool = self.pool_view();
         pool.get(Some(&account.server_id))
             .is_some_and(|(_, s)| s.user_id == account.user_id)
@@ -286,7 +286,9 @@ impl CrustyFinState {
         cx: &mut Context<Self>,
     ) {
         let accounts = self.download_accounts();
-        let own = accounts.iter().find(|a| server.is_empty() || server == a.server_id);
+        // A title without a server is from the only one there is.
+        let is_only = server.is_empty() && accounts.len() == 1;
+        let own = accounts.iter().find(|a| is_only || server == a.server_id);
         let Some(download) = own.zip(self.downloads.as_ref()).and_then(|(account, downloads)| {
             downloads.versions(account, id).into_iter().next()
         }) else {

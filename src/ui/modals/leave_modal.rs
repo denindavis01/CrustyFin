@@ -42,18 +42,14 @@ impl LeaveModal {
 
     fn send_progress(&mut self, cx: &mut Context<Self>) {
         let state = self.app_state.read(cx);
-        let sessions = state.sessions_leaving(&self.leaving);
-        if self.left.unsent == 0 || sessions.is_empty() {
+        if self.left.unsent == 0 {
             return;
         }
-        let (progress, jf) = (state.progress.clone(), state.jellyfin.clone());
+        let Some(send) = state.catch_up_before(&self.leaving) else {
+            return;
+        };
         self.sending = true;
         cx.spawn(async move |this, cx| {
-            let send = async move {
-                for (server, session) in sessions {
-                    progress.catch_up(&jf, &server, &session).await;
-                }
-            };
             let sent = async move { tokio::time::timeout(PATIENCE, send).await.is_ok() };
             crate::tokio_rt::run_tokio(sent).await;
             let _ = this.update(cx, |this, cx| {

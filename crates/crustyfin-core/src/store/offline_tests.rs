@@ -348,6 +348,8 @@ async fn who_leaves_keeps_or_deletes_what_is_left() {
     let playing = store.play(&request(&store, film.clone()), caps()).await;
     let playing = playing.unwrap();
     assert!(store.remove_download(&id).await.is_err());
+    assert!(store.leave(&Leaving::SignOut, false).await.is_err());
+    assert_eq!(store.download_accounts().len(), 1);
     playing.started(0.0, false);
     playing.stop(1800.0, 7200.0, false, false).await;
     let left = store.left_behind(&Leaving::SignOut);

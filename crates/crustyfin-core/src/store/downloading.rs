@@ -299,6 +299,11 @@ impl LibraryStore {
         let keep = keep && !matches!(leaving, Leaving::RemoveServer { .. });
         let left = self.left_behind(leaving).downloads;
         if !keep && !left.is_empty() {
+            let downloads = self.downloads()?;
+            ensure!(
+                !left.iter().any(|d| downloads.is_held(&d.id)),
+                tr("A downloaded title is playing. Close the player first.")
+            );
             let ids = left.into_iter().map(|d| d.id).collect();
             let deleted = self.downloads()?.remove_all(ids).await;
             deleted.context(tr("Some files couldn't be deleted"))?;

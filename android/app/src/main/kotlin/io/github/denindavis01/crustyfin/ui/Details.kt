@@ -317,13 +317,7 @@ private fun DownloadButton(model: DetailsModel, page: Details, modifier: Modifie
         val get = { downloader.get(listOf(page.card.key), model.version, page.generation) }
         return RoundButton(R.drawable.ic_cloud_download, tr("Download"), get, modifier)
     }
-    val (icon, name) = when (here.state) {
-        DownloadState.DONE -> R.drawable.ic_hard_drive to tr("Downloaded")
-        DownloadState.RUNNING -> R.drawable.ic_cloud_download to trf("Downloading… {}%", here.percent)
-        DownloadState.FAILED -> R.drawable.ic_alert_circle to tr("The download failed")
-        DownloadState.PAUSED -> R.drawable.ic_pause to tr("Paused")
-        else -> R.drawable.ic_clock to tr("Waiting for its turn")
-    }
+    val (icon, name) = here.label()
     val tint = when (here.state) {
         DownloadState.DONE -> colors.success
         DownloadState.FAILED -> colors.error

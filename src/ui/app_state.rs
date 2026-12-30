@@ -4443,14 +4443,6 @@ impl CrustyFinState {
             self.show_toast(tr("The server this title is on isn't connected"), true, cx);
             return;
         };
-        let picked = TrackOverrides { audio: audio_override, ..TrackOverrides::default() };
-        if local.as_ref().is_some_and(|l| l.lacks_sound(&item, &prefs, picked)) {
-            self.show_toast(
-                tr("The chosen sound track isn't part of the download, so another one plays"),
-                false,
-                cx,
-            );
-        }
         let adapt = |req: &mut InbuiltPlaybackRequest| match &played_as {
             PlayedAs::Chosen => {}
             // A Live TV stream plays from where the server opened it, from "now".
