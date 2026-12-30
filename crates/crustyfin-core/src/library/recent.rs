@@ -89,9 +89,9 @@ pub(super) fn library_rows(
 
 /// A server asked for unwatched titles leaves its watched copy out, so a title can look unwatched
 /// in a row while its card in the library, made of every copy, says it is watched. The copies such
-/// a card has are added to the one in the row. Until the libraries are there, nothing is known of
-/// them.
-pub(super) fn add_watched_copies<'a>(
+/// a card has are added to the one in the row, which still plays its own. Until the libraries are
+/// there, nothing is known of them.
+pub fn add_watched_copies<'a>(
     rows: impl Iterator<Item = &'a mut MediaItem>,
     library: impl Iterator<Item = &'a MediaItem>,
 ) {
@@ -120,7 +120,6 @@ pub(super) fn add_watched_copies<'a>(
             }
         }
         item.merged_origins = copies;
-        item.media_sources = card.media_sources.clone();
         item.aggregate_copy_state();
     }
 }
