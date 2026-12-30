@@ -356,7 +356,13 @@ impl CrustyFinState {
     }
 
     /// Publish each verified server as it becomes ready. Other servers may still be loading.
-    pub(super) fn apply_member_snapshot(&mut self, snap: MemberSnapshot, cx: &mut Context<Self>) {
+    /// `edits` is what [`Self::settled_edits`] told when `snap` was asked for.
+    pub(super) fn apply_member_snapshot(
+        &mut self,
+        mut snap: MemberSnapshot,
+        edits: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let id = snap.tag.server_id.clone();
         let Some(m) = self
             .federated_sessions
@@ -418,6 +424,13 @@ impl CrustyFinState {
             self.startup.given_up.insert(id.clone());
         }
         let auth_changed = was_signed_out != m.auth_failed;
+        // Titles are only taken off the rows of a server that has answered before.
+        let shown = self.federation_snapshots.get(&id).filter(|s| s.is_live());
+        let outdated = online && edits != Some(self.row_edits) && shown.is_some();
+        if let Some(shown) = shown.filter(|_| outdated) {
+            snap.continue_watching = shown.continue_watching.clone();
+            snap.next_up = shown.next_up.clone();
+        }
         let name = m.tag.server_name.clone();
         let was_initializing = self.is_initializing;
         if online || !self.is_loading_content {
@@ -444,7 +457,7 @@ impl CrustyFinState {
                 self.save_hidden_next_up();
             }
             self.startup.unsaved.insert(id.clone());
-            self.federation_snapshots.insert(id, snap);
+            self.federation_snapshots.insert(id.clone(), snap);
         } else if was_online || self.is_loading_content || was_initializing {
             self.show_toast(trf("{} is unavailable", &[&name]), true, cx);
         }
@@ -461,6 +474,9 @@ impl CrustyFinState {
         }
         if was_online != online || auth_changed {
             self.invalidate_scoped_views(cx);
+        }
+        if outdated {
+            self.reload_watching(Some(&id), cx);
         }
         self.server_settled(cx);
         cx.notify();
@@ -544,6 +560,7 @@ impl CrustyFinState {
         }
         let epoch = self.load_epoch;
         let generation = self.content_generation;
+        let edits = self.settled_edits();
         let targets = self.member_targets();
         for (m, target) in self.federated_sessions.iter_mut().zip(targets) {
             if m.probe_in_flight || m.auth_failed || (m.is_online && !trouble) {
@@ -583,7 +600,7 @@ impl CrustyFinState {
                         return;
                     }
                     if let Some(snap) = snapshot {
-                        state.apply_member_snapshot(snap, cx);
+                        state.apply_member_snapshot(snap, edits, cx);
                     } else if let Some(m) = state
                         .federated_sessions
                         .iter_mut()
@@ -606,12 +623,13 @@ impl CrustyFinState {
             return;
         };
         let (epoch, generation) = (self.load_epoch, self.content_generation);
+        let edits = self.settled_edits();
         let jf = self.jellyfin.clone();
         cx.spawn(async move |this: gpui::WeakEntity<Self>, cx| {
             let snapshot = crate::tokio_rt::run_tokio(load_member_snapshot(jf, target)).await;
             let _ = this.update(cx, |state, cx| {
                 if state.content_generation == generation && state.load_epoch == epoch {
-                    state.apply_member_snapshot(snapshot, cx);
+                    state.apply_member_snapshot(snapshot, edits, cx);
                 }
             });
         })
