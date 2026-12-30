@@ -9,8 +9,8 @@ use super::{Events, Health, ItemRef, LibraryStore, PlaybackCopy, State, StoreEve
 use crate::federation;
 use crate::i18n::{tr, trf};
 use crate::library::{
-    PoolView, ShowEpisodes, UserChange, ViewCategory, classify_library, combine, search_items,
-    send_changes,
+    PoolView, ShowEpisodes, UserChange, ViewCategory, add_watched_copies, classify_library,
+    combine, search_items, send_changes,
 };
 use crate::models::{FederatedItemRef, LibraryView, MediaItem, SeasonItem, SourceKey};
 use crate::normalizer::normalize_jellyfin_item;
@@ -498,13 +498,18 @@ impl LibraryStore {
             send_changes(self.0.jf.clone(), targets, change, Some(&sink)),
             along
         );
-        // The copies of a collection's titles that were marked with it.
-        let along = |server: &str| federation::copies_on(&along, server);
+        let along = |server: &str| {
+            let along = along.iter().filter(move |a| a.server_id == server);
+            along.cloned().collect::<Vec<_>>()
+        };
         if let UserChange::Watched(_) = change {
             // Where it was left doesn't count any more, even if the server hasn't heard of it.
             for (server, id, _) in results.iter().filter(|(_, _, ok)| *ok) {
                 if let Some((_, session)) = pool.get(Some(server)) {
-                    for id in along(server).iter().chain([id]) {
+                    // Of a title that nobody confirmed, the server may still have to hear.
+                    let along = along(server);
+                    let sure = along.iter().filter(|a| a.confirmed);
+                    for id in sure.flat_map(|a| &a.ids).chain([id]) {
                         self.0.progress.forget(server, &session.user_id, id);
                     }
                 }
@@ -516,8 +521,8 @@ impl LibraryStore {
             for (server, id, ok) in results {
                 if ok {
                     st.apply(&server, &id, change, events);
-                    for id in along(&server) {
-                        st.apply(&server, &id, change, events);
+                    for id in along(&server).iter().flat_map(|a| &a.ids) {
+                        st.apply(&server, id, change, events);
                     }
                     saved += 1;
                 }
@@ -736,6 +741,10 @@ impl State {
         change: UserChange,
         events: &mut Events,
     ) {
+        let snap = self.snapshots.get(server);
+        for episode in snap.map_or(Vec::new(), |s| s.watched_along(id, change)) {
+            self.apply(server, &episode, change, events);
+        }
         let lib = &mut self.lib;
         for list in [
             &mut lib.continue_watching,
@@ -756,6 +765,19 @@ impl State {
             for item in list {
                 change.apply_to(item, server, id);
             }
+        }
+        if matches!(change, UserChange::Watched(true)) {
+            let recent = [
+                &mut lib.recent,
+                &mut lib.recent_movies,
+                &mut lib.recent_shows,
+            ];
+            let of_libraries = lib.recent_libraries.iter_mut().map(|row| &mut row.items);
+            let cards = lib.movies.iter().chain(&lib.shows);
+            add_watched_copies(
+                recent.into_iter().chain(of_libraries).flatten(),
+                cards.filter(|m| m.has_origin(Some(server), id)),
+            );
         }
         if let Some(snap) = self.snapshots.get_mut(server) {
             snap.apply_change(id, change);

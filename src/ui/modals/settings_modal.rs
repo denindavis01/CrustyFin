@@ -3339,7 +3339,7 @@ impl Render for SettingsModal {
                                                     .child(tr("Applies to the built-in player. Press F or Esc to leave full screen; closing the player leaves it too.")),
                                             ),
                                     )
-                                    .when(cfg!(target_os = "windows"), |col| {
+                                    .when(cfg!(target_os = "windows") || crate::ui::widgets::window_frame::can_take_over_title_bar(), |col| {
                                         col.child(
                                             div()
                                                 .flex()

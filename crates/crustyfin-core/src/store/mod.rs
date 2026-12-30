@@ -193,6 +193,8 @@ struct State {
     next_removal_id: u64,
     /// Counts the changes to Continue Watching made by hand.
     row_edits: u64,
+    /// Shared with each of them until its server has answered.
+    row_writes: Arc<()>,
     /// Servers whose sign-in is being checked after they refused it.
     confirming: HashSet<String>,
 }
@@ -342,13 +344,28 @@ impl LibraryStore {
     /// How the signed-in profile wants Home.
     pub fn home_prefs(&self) -> UserHomePreferences {
         self.active_session()
-            .map(|s| self.0.cache.get_user_home_prefs(&s.server_url, &s.user_id))
+            .map(|s| self.home_prefs_of(&s))
             .unwrap_or_default()
+    }
+
+    /// The same for the profile of `session`, whichever is signed in by now.
+    pub fn home_prefs_of(&self, session: &JellyfinSession) -> UserHomePreferences {
+        let cache = &self.0.cache;
+        cache
+            .get_user_home_prefs(&session.server_url, &session.user_id)
             .normalized()
     }
 
     pub fn set_home_prefs(&self, prefs: &UserHomePreferences) -> anyhow::Result<()> {
         let session = self.active_session().context(sign_in_first())?;
+        self.set_home_prefs_of(&session, prefs)
+    }
+
+    pub fn set_home_prefs_of(
+        &self,
+        session: &JellyfinSession,
+        prefs: &UserHomePreferences,
+    ) -> anyhow::Result<()> {
         let cache = &self.0.cache;
         cache.set_user_home_prefs(&session.server_url, &session.user_id, prefs)?;
         let loaded = self.lock().recent;

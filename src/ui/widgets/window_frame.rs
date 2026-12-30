@@ -2,8 +2,10 @@
 //!
 //! GNOME on Wayland draws no title bar, buttons or resize borders for other apps' windows. Windows
 //! opened there ask for client-side decorations (see `decorations_to_request`), GPUI then reports
-//! them as client-side, and this module draws them. Everywhere else (Windows, macOS, KDE, X11) the
-//! desktop draws them, `title_bar_height()` stays zero and nothing here renders.
+//! them as client-side, and this module draws them. Everywhere else (Windows, macOS, KDE, COSMIC,
+//! X11) the desktop draws them, `title_bar_height()` stays zero and nothing here renders. The
+//! exception is a video on Linux with **Hide With Controls** on: the main window then takes the
+//! frame over until the player closes (see `own_frame_for_playback`).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -63,6 +65,45 @@ pub fn title_bar_height() -> f32 {
 /// Compositors with the protocol keep drawing their own unless they ask the app to.
 pub fn decorations_to_request() -> Option<WindowDecorations> {
     compositor_leaves_decorations_to_apps().then_some(WindowDecorations::Client)
+}
+
+/// Whether the app can ask a Linux desktop that draws the title bar to leave it to the app.
+pub fn can_take_over_title_bar() -> bool {
+    cfg!(target_os = "linux") && !compositor_leaves_decorations_to_apps()
+}
+
+/// Whether the main window should draw its own frame, given whether it does `now`. With the
+/// setting on it does for as long as the player is open, and the bar then comes and goes with the
+/// controls over a picture that stays put. Asking the desktop to hide and show its bar each time
+/// instead would move the picture by the bar's height.
+///
+/// Nothing changes while the window is maximized or in fullscreen: COSMIC doesn't work out the
+/// size again when only the decorations change, which would leave a gap, or push the bottom edge
+/// off the screen. The change is made once the window is back to its normal size.
+pub fn own_frame_for_playback(now: bool, setting: bool, player_open: bool, windowed: bool) -> bool {
+    if windowed { setting && player_open } else { now }
+}
+
+/// Whether the window is at its normal size and staying there. A window that opens a video in full
+/// screen says it isn't full until the desktop confirms it. COSMIC loses a change of decorations
+/// that arrives in between, as it no longer counts the window among those it draws a frame for.
+pub fn at_normal_size(window: &Window, entering_full_screen: bool) -> bool {
+    !entering_full_screen && !window.is_fullscreen() && !window.is_maximized()
+}
+
+/// Asks the desktop to leave the main window's frame to the app, or to draw it again. The desktop
+/// may refuse; `sync_main_window` goes by what the window reports. Not done at once, because GPUI
+/// calls back into the window from here on X11, which panics while it is drawing a frame.
+pub fn request_own_frame(own: bool, window: &Window, cx: &App) {
+    let decorations = if own { WindowDecorations::Client } else { WindowDecorations::Server };
+    window
+        .spawn(cx, async move |cx| {
+            let _ = cx.update(|window, _| {
+                window.request_decorations(decorations);
+                window.refresh();
+            });
+        })
+        .detach();
 }
 
 #[cfg(target_os = "linux")]
@@ -355,6 +396,27 @@ mod tests {
     use gpui::point;
 
     #[test]
+    fn the_app_takes_the_frame_over_only_for_a_video_and_only_when_asked() {
+        assert!(own_frame_for_playback(false, true, true, true));
+        assert!(!own_frame_for_playback(false, false, true, true));
+        assert!(!own_frame_for_playback(false, true, false, true));
+        // Given back when the player closes, or when the setting is turned off.
+        assert!(!own_frame_for_playback(true, true, false, true));
+        assert!(!own_frame_for_playback(true, false, true, true));
+    }
+
+    #[test]
+    fn the_frame_never_changes_hands_while_maximized_or_fullscreen() {
+        for now in [false, true] {
+            for setting in [false, true] {
+                for player_open in [false, true] {
+                    assert_eq!(own_frame_for_playback(now, setting, player_open, false), now);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_small_wobble_between_clicks_is_not_a_drag() {
         let pressed = point(px(300.), px(18.));
         assert!(!past_drag_threshold(pressed, pressed));
@@ -362,5 +424,142 @@ mod tests {
         assert!(!past_drag_threshold(pressed, point(px(300.), px(22.))));
         assert!(past_drag_threshold(pressed, point(px(305.), px(18.))));
         assert!(past_drag_threshold(pressed, point(px(297.), px(14.))));
+    }
+
+    /// Takes the frame over and gives it back on a real desktop, asking from inside a frame as the
+    /// app does. Needs a session whose desktop draws title bars, so it runs only when told to.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_desktop_hands_the_frame_over_and_back() {
+        use gpui::{AppContext, Application, Bounds, Context, Render, WindowBounds, WindowOptions, size};
+        use std::time::Duration;
+
+        if std::env::var_os("CRUSTYFIN_TEST_DESKTOP").is_none() {
+            return;
+        }
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Press {
+            Nothing,
+            Fullscreen,
+            Maximize,
+        }
+        #[derive(Clone, Copy, PartialEq)]
+        enum Expect {
+            /// The desktop draws the frame.
+            Desktop,
+            /// The app draws it.
+            App,
+            /// Nobody does. Who the window names is up to the desktop: KWin draws nothing in
+            /// fullscreen but reports server-side, and goes back to what the app asked for after.
+            Fullscreen,
+        }
+        struct Page {
+            player_open: bool,
+            entering_full_screen: bool,
+            own: bool,
+        }
+        impl Render for Page {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                sync_main_window(window);
+                let settled = at_normal_size(window, self.entering_full_screen);
+                let own = own_frame_for_playback(self.own, true, self.player_open, settled);
+                if own != self.own {
+                    self.own = own;
+                    request_own_frame(own, window, cx);
+                }
+                div().size_full().bg(gpui::rgb(0x202020)).children(resize_edges(window))
+            }
+        }
+
+        assert!(can_take_over_title_bar(), "this desktop draws no title bars");
+        let done = Rc::new(Cell::new(false));
+        let finished = done.clone();
+        Application::new().run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(800.), px(500.)), cx);
+            let handle = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        window_decorations: decorations_to_request(),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| Page { player_open: false, entering_full_screen: false, own: false }),
+                )
+                .unwrap();
+            cx.spawn(async move |cx| {
+                use {Expect::*, Press::*};
+                // (what happens, player open, what is pressed, who draws the frame then, maximized)
+                let steps = [
+                    ("start", false, Nothing, Desktop, false),
+                    ("player opens", true, Nothing, App, false),
+                    ("fullscreen", true, Press::Fullscreen, Expect::Fullscreen, false),
+                    ("back to a window, still playing", true, Press::Fullscreen, App, false),
+                    ("fullscreen again", true, Press::Fullscreen, Expect::Fullscreen, false),
+                    ("player closes in fullscreen", false, Nothing, Expect::Fullscreen, false),
+                    ("back to a window", false, Press::Fullscreen, Desktop, false),
+                    // As with **Open in Full Screen** on: the frame is left alone until later.
+                    ("player opens in fullscreen", true, Press::Fullscreen, Expect::Fullscreen, false),
+                    ("out of it, still playing", true, Press::Fullscreen, App, false),
+                    ("player closes", false, Nothing, Desktop, false),
+                    ("maximized", false, Maximize, Desktop, true),
+                    ("player opens maximized", true, Nothing, Desktop, true),
+                    ("restored, still playing", true, Maximize, App, false),
+                    ("maximized while playing", true, Maximize, App, true),
+                    ("player closes maximized", false, Nothing, App, true),
+                    ("restored", false, Maximize, Desktop, false),
+                ];
+                let mut first_size = None;
+                for (what, open, press, expect, maximized) in steps {
+                    handle
+                        .update(cx, |page, window, cx| {
+                            page.entering_full_screen =
+                                open && !page.player_open && press == Press::Fullscreen;
+                            page.player_open = open;
+                            match press {
+                                Nothing => {}
+                                Press::Fullscreen => window.toggle_fullscreen(),
+                                Maximize => window.zoom_window(),
+                            }
+                            cx.notify();
+                        })
+                        .unwrap();
+                    cx.background_executor().timer(Duration::from_millis(1500)).await;
+                    let size = handle
+                        .update(cx, |page, window, _| {
+                            if page.entering_full_screen {
+                                assert!(!page.own, "{what}: asked for the frame on the way");
+                                page.entering_full_screen = false;
+                            }
+                            println!(
+                                "{what}: {:?}, {:?}, bar {}",
+                                window.window_decorations(),
+                                window.viewport_size(),
+                                title_bar_height()
+                            );
+                            assert_eq!(window.is_fullscreen(), expect == Expect::Fullscreen, "{what}");
+                            assert_eq!(window.is_maximized(), maximized, "{what}");
+                            if expect == Expect::Fullscreen {
+                                assert!(resize_edges(window).is_empty(), "{what}");
+                            } else {
+                                assert_eq!(client_side(window).is_some(), expect == App, "{what}");
+                            }
+                            let bar = if expect == App { BAR_HEIGHT } else { 0.0 };
+                            assert_eq!(title_bar_height(), bar, "{what}");
+                            window.viewport_size()
+                        })
+                        .unwrap();
+                    // Each time the desktop has its frame back, the window is as it was.
+                    if expect == Desktop && !maximized {
+                        assert_eq!(*first_size.get_or_insert(size), size, "{what}");
+                    }
+                }
+                finished.set(true);
+                cx.update(|cx| cx.quit()).unwrap();
+            })
+            .detach();
+        });
+        assert!(done.get(), "the desktop session ended early");
+        println!("the frame went over and back");
     }
 }

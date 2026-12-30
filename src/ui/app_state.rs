@@ -5,6 +5,7 @@ use crate::backend::models::SourceKey;
 
 use gpui::{App, AppContext, Context, Entity, Pixels, Point, Subscription, WeakEntity};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -234,6 +235,14 @@ impl ToastAction {
     }
 }
 
+/// A library's own list that is on its way.
+pub struct LibraryLoad {
+    /// Tells it from an older one for the same library.
+    number: u64,
+    /// Changes made meanwhile, by server and title.
+    changes: Vec<(String, String, UserChange)>,
+}
+
 pub struct CrustyFinState {
     pub cache: Arc<CacheManager>,
     pub jellyfin: Arc<JellyfinService>,
@@ -337,7 +346,8 @@ pub struct CrustyFinState {
     /// The channel being tuned, so a second click doesn't open a second tuner stream.
     pub live_tv_tuning: Option<String>,
     pub library_items: HashMap<String, Vec<MediaItem>>,
-    pub library_loading: HashSet<String>,
+    pub library_loading: HashMap<String, LibraryLoad>,
+    library_loads: u64,
 
     // Catalog filter state (Movies, Shows & Custom Collections)
     pub movies_filter: CatalogFilterMode,
@@ -390,6 +400,8 @@ pub struct CrustyFinState {
     pub main_window_handle: Option<gpui::AnyWindowHandle>,
     /// Whether the main window filled the screen before the player opened, while one is open.
     full_screen_before_player: Option<bool>,
+    /// Full screen was asked for, and the window may not have it yet.
+    entering_full_screen: bool,
     pub remote: remote::RemoteControl,
     pub season_scroll_epoch: u64,
     pub toast: Option<ToastMessage>,
@@ -402,6 +414,8 @@ pub struct CrustyFinState {
     next_removal_id: u64,
     /// Counts the changes to Continue Watching made by hand.
     row_edits: u64,
+    /// Shared with each of them until its server has answered.
+    row_writes: std::sync::Arc<()>,
     startup: startup::Startup,
 }
 
@@ -571,7 +585,8 @@ impl CrustyFinState {
             live_tv_loaded_at: None,
             live_tv_tuning: None,
             library_items: HashMap::new(),
-            library_loading: HashSet::new(),
+            library_loading: HashMap::new(),
+            library_loads: 0,
             movies_filter: CatalogFilterMode::All,
             movies_sort: CatalogSortBy::TitleAsc,
             movies_genre: None,
@@ -615,6 +630,7 @@ impl CrustyFinState {
             pip_placement_gen: 0,
             main_window_handle: None,
             full_screen_before_player: None,
+            entering_full_screen: false,
             remote,
             season_scroll_epoch: 0,
             toast: None,
@@ -624,6 +640,7 @@ impl CrustyFinState {
             row_removal: None,
             next_removal_id: 1,
             row_edits: 0,
+            row_writes: Default::default(),
             startup: Default::default(),
         };
 
@@ -865,6 +882,8 @@ impl CrustyFinState {
     pub fn clear_server_session_content(&mut self, cx: &mut Context<Self>) {
         // Closing players report to the original server without starting new writes.
         self.federated_sessions.clear();
+        // The next profile doesn't wait for this one's removals.
+        self.row_writes = Default::default();
         self.remote.call_off();
         self.sync_remote();
         self.stop_players(cx);
@@ -1124,6 +1143,7 @@ impl CrustyFinState {
         let jf = self.jellyfin.clone();
         self.load_epoch = self.load_epoch.wrapping_add(1);
         let epoch = self.load_epoch;
+        let edits = self.settled_edits();
         let targets = self.member_targets();
         // Each server tells of its Home rows first, then of everything.
         let mut left = targets.len();
@@ -1151,9 +1171,9 @@ impl CrustyFinState {
                         if whole {
                             left -= 1;
                             state.is_loading_content = left > 0;
-                            state.apply_member_snapshot(state.caught_up(snap), cx);
+                            state.apply_member_snapshot(state.caught_up(snap), edits, cx);
                         } else {
-                            state.apply_home_snapshot(snap, cx);
+                            state.apply_home_snapshot(snap, edits, cx);
                         }
                         true
                     })
@@ -1544,7 +1564,7 @@ impl CrustyFinState {
     }
 
     pub fn active_movies_loading(&self) -> bool {
-        self.library_loading.contains(&self.active_view_id)
+        self.library_loading.contains_key(&self.active_view_id)
             || ((self.is_loading_content || self.is_initializing)
                 && self.active_movies_items().is_empty())
     }
@@ -1557,7 +1577,7 @@ impl CrustyFinState {
     }
 
     pub fn active_shows_loading(&self) -> bool {
-        self.library_loading.contains(&self.active_view_id)
+        self.library_loading.contains_key(&self.active_view_id)
             || ((self.is_loading_content || self.is_initializing)
                 && self.active_shows_items().is_empty())
     }
@@ -1566,10 +1586,16 @@ impl CrustyFinState {
         if let Some(items) = self.library_items.get(&self.active_view_id) {
             return items;
         }
-        if self.library_loading.contains(&self.active_view_id) {
+        // It holds the first library's videos, so another one waits for its own.
+        if self.several_libraries(ViewCategory::YouTube) {
             return &[];
         }
         &self.youtube_catalog
+    }
+
+    fn several_libraries(&self, category: ViewCategory) -> bool {
+        let views = self.library_views.iter();
+        views.filter(|v| classify_library(v) == category).count() > 1
     }
 
     pub fn active_custom_items(&self) -> &[MediaItem] {
@@ -1580,7 +1606,7 @@ impl CrustyFinState {
     }
 
     pub fn active_custom_loading(&self) -> bool {
-        self.library_loading.contains(&self.active_view_id)
+        self.library_loading.contains_key(&self.active_view_id)
             || self
                 .active_library_view()
                 .is_some_and(|view| self.view_still_connecting(view))
@@ -1666,13 +1692,15 @@ impl CrustyFinState {
         if self.active_session.is_none() {
             return;
         }
-        if self.library_loading.contains(&view.id) {
+        if self.library_loading.contains_key(&view.id) {
             return;
         }
         let req_gen = self.content_generation;
         let availability_epoch = self.availability_epoch;
-        let vid = view.id.clone();
-        self.library_loading.insert(vid.clone());
+        self.library_loads += 1;
+        let number = self.library_loads;
+        let changes = Vec::new();
+        self.library_loading.insert(view.id.clone(), LibraryLoad { number, changes });
         cx.notify();
 
         let jf = self.jellyfin.clone();
@@ -1684,10 +1712,13 @@ impl CrustyFinState {
         let sources = view.targets();
 
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let failed = Arc::new(AtomicBool::new(false));
+            let failure = failed.clone();
             let lists = crate::tokio_rt::run_tokio(async move {
                 pool.fan_out(sources, move |_, sess, view_id| {
                     let jf = jf.clone();
                     let kind = kind.clone();
+                    let failure = failure.clone();
                     async move {
                         jf.fetch_library_media(
                             &sess.server_url,
@@ -1698,6 +1729,7 @@ impl CrustyFinState {
                             None,
                         )
                         .await
+                        .inspect_err(|_| failure.store(true, Ordering::Relaxed))
                     }
                 })
                 .await
@@ -1710,7 +1742,19 @@ impl CrustyFinState {
                 {
                     return;
                 }
-                let items = {
+                let loading = &mut state.library_loading;
+                if loading.get(&view.id).is_none_or(|load| load.number != number) {
+                    return;
+                }
+                let changes = loading.remove(&view.id).map(|load| load.changes);
+                cx.notify();
+                // What a refresh couldn't get stays as it was.
+                if (failed.load(Ordering::Relaxed) || lists.is_empty())
+                    && state.library_items.contains_key(&view.id)
+                {
+                    return;
+                }
+                let mut items = {
                     let multi = lists.len() > 1;
                     let mut merged = crate::backend::federation::merge_catalog(lists);
                     if multi {
@@ -1718,13 +1762,28 @@ impl CrustyFinState {
                     }
                     merged
                 };
-                state.library_loading.remove(&view.id);
+                for (server, id, change) in changes.into_iter().flatten() {
+                    items.iter_mut().for_each(|m| change.apply_to(m, &server, &id));
+                }
                 forget_catalog_memos();
                 state.library_items.insert(view.id.clone(), items);
-                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Load the open library's own list again; it stays until the new one is there. Other
+    /// libraries are loaded when they are opened.
+    fn refresh_library_items(&mut self, cx: &mut Context<Self>) {
+        let open = self.active_library_view().cloned().filter(|v| {
+            self.library_items.contains_key(&v.id) || self.library_loading.contains_key(&v.id)
+        });
+        self.library_loading.clear();
+        self.library_items
+            .retain(|id, _| open.as_ref().is_some_and(|v| v.id == *id));
+        if let Some(view) = open {
+            self.load_library_view_items(view, cx);
+        }
     }
 
     fn capture_nav_entry(&self) -> NavHistoryEntry {
@@ -1824,12 +1883,7 @@ impl CrustyFinState {
                     // An only YouTube library comes with Home.
                     _ => false,
                 };
-                let multi_libraries = self
-                    .library_views
-                    .iter()
-                    .filter(|v| classify_library(v) == cat)
-                    .count()
-                    > 1;
+                let multi_libraries = self.several_libraries(cat);
                 // An only library is on its way with everything else while that loads.
                 let on_its_way = !multi_libraries && self.is_loading_content;
                 if let Some(view) = active_view
@@ -2481,6 +2535,7 @@ impl CrustyFinState {
             }
             _ => {
                 self.load_content(cx);
+                self.refresh_library_items(cx);
                 self.show_toast(tr("Refreshing library feeds..."), false, cx);
             }
         }
@@ -3123,7 +3178,9 @@ impl CrustyFinState {
                     let Some(user) = user.as_ref().filter(|_| *ok) else {
                         continue;
                     };
-                    for id in crate::backend::federation::copies_on(&along, server).iter().chain([id]) {
+                    // Of a title that nobody confirmed, the server may still have to hear.
+                    let sure = along.iter().filter(|a| a.confirmed && a.server_id == *server);
+                    for id in sure.flat_map(|a| &a.ids).chain([id]) {
                         progress.forget(server, user, id);
                     }
                 }
@@ -3136,8 +3193,9 @@ impl CrustyFinState {
                     if ok {
                         state.apply_user_change(&server,&id,change);
                         // Jellyfin marks a collection with everything in it.
-                        for id in crate::backend::federation::copies_on(&along, &server) {
-                            state.apply_user_change(&server, &id, change);
+                        let along = along.iter().filter(|a| a.server_id == server);
+                        for id in along.flat_map(|a| &a.ids) {
+                            state.apply_user_change(&server, id, change);
                         }
                         saved+=1;
                     }
@@ -3164,6 +3222,10 @@ impl CrustyFinState {
     }
 
     fn apply_user_change(&mut self, server: &str, id: &str, change: UserChange) {
+        let snap = self.federation_snapshots.get(server);
+        for episode in snap.map_or(Vec::new(), |s| s.watched_along(id, change)) {
+            self.apply_user_change(server, &episode, change);
+        }
         let update = |m: &mut MediaItem| change.apply_to(m, server, id);
         for items in [
             &mut self.continue_watching,
@@ -3190,6 +3252,22 @@ impl CrustyFinState {
         .chain(self.library_items.values_mut())
         {
             items.iter_mut().for_each(update);
+        }
+        for load in self.library_loading.values_mut() {
+            load.changes.push((server.to_owned(), id.to_owned(), change));
+        }
+        if matches!(change, UserChange::Watched(true)) {
+            let recent = [
+                &mut self.recently_added,
+                &mut self.recently_added_movies,
+                &mut self.recently_added_shows,
+            ];
+            let of_libraries = self.recent_libraries.iter_mut().map(|row| &mut row.items);
+            let cards = self.movies_catalog.iter().chain(&self.shows_catalog);
+            crate::library::add_watched_copies(
+                recent.into_iter().chain(of_libraries).flatten(),
+                cards.filter(|m| m.has_origin(Some(server), id)),
+            );
         }
         if let Some(s) = self.federation_snapshots.get_mut(server) {
             s.apply_change(id, change);
@@ -3264,7 +3342,12 @@ impl CrustyFinState {
             let item = item.clone();
             if pool.copies(&item).is_empty() {
                 let Some(episode) = self.downloaded_episode_of(&item) else {
-                    self.show_toast(tr("The server this show is on isn't connected"), true, cx);
+                    let text = if is_series {
+                        tr("The server this show is on isn't connected")
+                    } else {
+                        tr("The server this title is on isn't connected")
+                    };
+                    self.show_toast(text, true, cx);
                     return;
                 };
                 let (prefs, mpv_cfg) = (self.media_prefs.clone(), self.mpv_settings.clone());
@@ -3623,12 +3706,44 @@ impl CrustyFinState {
         let state = cx.entity();
         cx.defer(move |app| {
             let now = state.read(app);
-            if now.active_inbuilt_player.is_some()
-                && let Some(main_win) = now.main_window_handle
-            {
-                set_full_screen(main_win, true, app);
+            if now.active_inbuilt_player.is_none() {
+                return;
             }
+            let Some(main_win) = now.main_window_handle else {
+                return;
+            };
+            set_full_screen(main_win, true, app);
+            state.update(app, |state, cx| {
+                state.entering_full_screen = true;
+                // On Linux the window is full only once the desktop says so. Until then it can't be
+                // told to go back, so a player that closes sooner leaves that to this.
+                cx.spawn(async move |this, cx| {
+                    for _ in 0..40 {
+                        if !matches!(main_win.update(cx, |_, w, _| w.is_fullscreen()), Ok(false)) {
+                            break;
+                        }
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                    }
+                    let _ = this.update(cx, |state, cx| {
+                        state.entering_full_screen = false;
+                        Self::give_window_back(&cx.entity(), cx);
+                    });
+                })
+                .detach();
+            });
         });
+    }
+
+    /// Whether full screen was asked for and the window may not have it yet.
+    pub fn entering_full_screen(&self) -> bool {
+        self.entering_full_screen
+    }
+
+    /// The main window was made to fill the screen or not by hand, which stays with no player open.
+    pub fn full_screen_changed_by_hand(&mut self) {
+        if self.active_inbuilt_player.is_none() {
+            self.full_screen_before_player = None;
+        }
     }
 
     /// Once the current update is over, make the main window fill the screen or not, as it did
@@ -3637,7 +3752,7 @@ impl CrustyFinState {
         let state = state.clone();
         cx.defer(move |app| {
             let (before, main_win) = state.update(app, |state, _| {
-                if state.active_inbuilt_player.is_some() {
+                if state.active_inbuilt_player.is_some() || state.entering_full_screen {
                     return (None, None);
                 }
                 (state.full_screen_before_player.take(), state.main_window_handle)
