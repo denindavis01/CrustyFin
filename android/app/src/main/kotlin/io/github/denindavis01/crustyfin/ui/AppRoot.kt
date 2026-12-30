@@ -120,6 +120,7 @@ class AppModel(val core: AppCore) : ViewModel() {
                 core.ask {
                     // Made to what is saved, so that a change that failed before isn't saved with this one.
                     val saved = homeSettings()
+                    if (saved.profile != old.profile) return@ask
                     val new = saved.change()
                     // The core leaves libraries that aren't sent as they are, and another profile's settings.
                     setHomeSettings(

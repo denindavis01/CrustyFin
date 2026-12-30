@@ -225,7 +225,7 @@ fun SettingsScreen(app: AppModel, accounts: Accounts) {
 
         home?.let { now ->
             panel(tr("Home")) {
-                HomeRows(now.sections, focus, { app.changeHome { copy(sections = it) } }) {
+                HomeRows(now.sections, focus, { change -> app.changeHome { copy(sections = sections.change()) } }) {
                     Percent("spotlight-size", tr("Spotlight size"), SpotlightSizes, now.spotlightPercent) { app.changeHome { copy(spotlightPercent = it) } }
                 }
                 if (now.sections.any { it.section == HomeSection.LIBRARIES && it.enabled }) now.libraries.forEach { library ->
@@ -362,12 +362,24 @@ fun SettingsPage(title: String, focus: FocusKeeper, onBack: (() -> Unit)? = null
 private val PanelShape = RoundedCornerShape(16.dp)
 private val RowHeight = 58.dp
 
+internal typealias Sections = List<HomeSectionChoice>
+
+internal fun Sections.turned(section: HomeSection, on: Boolean) = map { if (it.section == section) it.copy(enabled = on) else it }
+
+/** Puts [section] behind the row [after], or first. The spotlight, which isn't a row, keeps its place. */
+internal fun Sections.moved(section: HomeSection, after: HomeSection?): Sections {
+    val (moving, others) = filter { it.section != HomeSection.SPOTLIGHT }.partition { it.section == section }
+    val at = others.indexOfFirst { it.section == after } + 1
+    val rows = (others.take(at) + moving + others.drop(at)).iterator()
+    return map { if (it.section == HomeSection.SPOTLIGHT) it else rows.next() }
+}
+
 /** Which rows Home has, and their order. A finger drags a row by its handle; a remote picks it up there, moves it and puts it down. */
 @Composable
 private fun HomeRows(
-    sections: List<HomeSectionChoice>, focus: FocusKeeper, save: (List<HomeSectionChoice>) -> Unit, underSpotlight: @Composable () -> Unit,
+    sections: Sections, focus: FocusKeeper, save: (Sections.() -> Sections) -> Unit, underSpotlight: @Composable () -> Unit,
 ) {
-    fun turn(choice: HomeSectionChoice, on: Boolean) = save(sections.map { if (it.section == choice.section) it.copy(enabled = on) else it })
+    fun turn(choice: HomeSectionChoice, on: Boolean) = save { turned(choice.section, on) }
     // It is always at the top.
     sections.find { it.section == HomeSection.SPOTLIGHT }?.let {
         ToggleLine(it.title, tr("The large pictures at the top"), it.enabled, Modifier.keepsFocus(focus, "section/${it.section}")) { on -> turn(it, on) }
@@ -389,10 +401,10 @@ private fun HomeRows(
         held = null
         dragged = 0f
     }
-    fun drop() {
+    fun drop(section: HomeSection) {
         letGo()
-        val moved = rows.iterator()
-        if (rows != saved) latest(sections.map { if (it.section == HomeSection.SPOTLIGHT) it else moved.next() })
+        val after = rows.getOrNull(rows.indexOfFirst { it.section == section } - 1)?.section
+        if (rows != saved) latest { moved(section, after) }
     }
     val rowHeight = RowHeight * LocalDensity.current.fontScale.coerceAtLeast(1f)
     val height = with(LocalDensity.current) { rowHeight.toPx() }
@@ -411,7 +423,7 @@ private fun HomeRows(
                     val handle = if (sizes.isTv) {
                         Modifier
                             .keepsFocus(focus, "move/$section")
-                            .onFocusChanged { if (!it.isFocused && held == section) drop() }
+                            .onFocusChanged { if (!it.isFocused && held == section) drop(section) }
                             .onPreviewKeyEvent {
                                 val by = when (it.key) {
                                     Key.DirectionUp -> -1
@@ -421,12 +433,12 @@ private fun HomeRows(
                                 if (held == section && by != 0 && it.type == KeyEventType.KeyDown) move(section, by)
                                 held == section && by != 0
                             }
-                            .pressable(CircleShape, { if (held == section) drop() else held = section })
+                            .pressable(CircleShape, { if (held == section) drop(section) else held = section })
                     } else {
                         Modifier.pointerInput(section, height, sections) {
                             detectVerticalDragGestures(
                                 onDragStart = { held = section },
-                                onDragEnd = ::drop,
+                                onDragEnd = { drop(section) },
                                 onDragCancel = { letGo(); rows = saved },
                             ) { change, by ->
                                 change.consume()
@@ -443,8 +455,8 @@ private fun HomeRows(
                         handle.size(44.dp, rowHeight).semantics {
                             contentDescription = trf("Move {}", choice.title)
                             customActions = listOf(
-                                CustomAccessibilityAction(tr("Move up")) { move(section, -1).also { drop() } },
-                                CustomAccessibilityAction(tr("Move down")) { move(section, 1).also { drop() } },
+                                CustomAccessibilityAction(tr("Move up")) { move(section, -1).also { drop(section) } },
+                                CustomAccessibilityAction(tr("Move down")) { move(section, 1).also { drop(section) } },
                             )
                         },
                         Alignment.Center,
