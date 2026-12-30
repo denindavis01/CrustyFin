@@ -15,7 +15,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
-use crustyfin_core::cache::CacheManager;
+use crustyfin_core::cache::{CacheManager, profile_scoped_key};
 use crustyfin_core::downloads::Downloads;
 use crustyfin_core::host_policy::HostPolicy;
 use crustyfin_core::i18n::{self, tr, trf};
@@ -26,8 +26,8 @@ use crustyfin_core::library::{
     LibraryRow, collect_sorted_genres_uncached, filter_and_sort_catalog_uncached, recent_shown,
 };
 use crustyfin_core::models::{
-    HOME_CARD_PCT_DEFAULT, HOME_CARD_PCT_MAX, HomeSectionConfig, HomeSectionKind, LibraryView,
-    MediaItem, built_in_theme_presets,
+    HOME_CARD_PCT_DEFAULT, HOME_CARD_PCT_MAX, HomeSectionConfig, HomeSectionKind, JellyfinSession,
+    LibraryView, MediaItem, built_in_theme_presets,
 };
 use crustyfin_core::normalizer::{build_user_avatar_url, set_client_device_id, strip_url_api_key};
 use crustyfin_core::secrets::SecretStore;
@@ -812,45 +812,57 @@ impl CrustyCore {
     }
 
     /// Save which parts Home has, their order, and how big its cards and the spotlight are.
-    /// Libraries that `settings` leaves out stay as they are.
+    /// Libraries that `settings` leaves out stay as they are. Nothing is saved once another
+    /// profile is signed in.
     pub async fn set_home_settings(&self, settings: HomeSettings) -> Result<()> {
         let store = self.store.clone();
-        blocking(move || {
-            let mut prefs = store.home_prefs();
-            let percent = |p: u32| p.min(u8::MAX.into()) as u8;
-            prefs.home_card_size_pct = percent(settings.card_percent);
-            prefs.home_hero_height_pct = percent(settings.spotlight_percent);
-            prefs.hide_watched_recent = settings.hide_watched_recent;
-            for view in store.views() {
-                let mut choices = settings.libraries.iter();
-                if let Some(choice) = choices.find(|c| c.id == view.id) {
-                    prefs.set_home_library(&view, choice.shown);
-                }
-            }
-            store.with_library(|lib| {
-                for choice in &settings.recent_libraries {
-                    let mut rows = lib.recent_libraries.iter();
-                    if let Some(row) = rows.find(|r| r.view.id == choice.id) {
-                        prefs.set_recent_library(&row.view, choice.shown);
-                    }
-                }
-            });
-            prefs.sections = settings
-                .sections
-                .into_iter()
-                .map(|s| HomeSectionConfig {
-                    kind: s.section.into(),
-                    enabled: s.enabled,
-                })
-                .collect();
-            store.set_home_prefs(&prefs.normalized())
-        })
-        .await
+        blocking(move || save_home_settings(&store, settings)).await
     }
 }
 
+fn save_home_settings(store: &LibraryStore, settings: HomeSettings) -> anyhow::Result<()> {
+    let session = store.active_session();
+    let Some(session) = session.filter(|s| whose(s) == settings.profile) else {
+        return Ok(());
+    };
+    let mut prefs = store.home_prefs_of(&session);
+    let percent = |p: u32| p.min(u8::MAX.into()) as u8;
+    prefs.home_card_size_pct = percent(settings.card_percent);
+    prefs.home_hero_height_pct = percent(settings.spotlight_percent);
+    prefs.hide_watched_recent = settings.hide_watched_recent;
+    for view in store.views() {
+        let mut choices = settings.libraries.iter();
+        if let Some(choice) = choices.find(|c| c.id == view.id) {
+            prefs.set_home_library(&view, choice.shown);
+        }
+    }
+    store.with_library(|lib| {
+        for choice in &settings.recent_libraries {
+            let mut rows = lib.recent_libraries.iter();
+            if let Some(row) = rows.find(|r| r.view.id == choice.id) {
+                prefs.set_recent_library(&row.view, choice.shown);
+            }
+        }
+    });
+    prefs.sections = settings
+        .sections
+        .into_iter()
+        .map(|s| HomeSectionConfig {
+            kind: s.section.into(),
+            enabled: s.enabled,
+        })
+        .collect();
+    store.set_home_prefs_of(&session, &prefs.normalized())
+}
+
+fn whose(session: &JellyfinSession) -> String {
+    profile_scoped_key(&session.server_url, &session.user_id)
+}
+
 fn home_settings(store: &LibraryStore) -> HomeSettings {
-    let prefs = store.home_prefs();
+    let session = store.active_session();
+    let prefs = session.as_ref().map(|s| store.home_prefs_of(s));
+    let prefs = prefs.unwrap_or_default();
     let section = |HomeSectionConfig { kind, enabled }| {
         let section = HomeSection::from(kind);
         HomeSectionChoice {
@@ -879,6 +891,7 @@ fn home_settings(store: &LibraryStore) -> HomeSettings {
     let libraries = prefs.in_tab_order(&store.views());
     let libraries = libraries.into_iter().map(choice).collect();
     HomeSettings {
+        profile: session.as_ref().map(whose).unwrap_or_default(),
         libraries,
         hide_watched_recent: prefs.hide_watched_recent,
         recent_libraries,
@@ -941,4 +954,38 @@ fn library_part(
             loading: tab.loading,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_settings_are_only_saved_for_the_profile_they_are_from() {
+        let secrets = Arc::new(crustyfin_core::secrets::PlainStore);
+        let cache = CacheManager::new_in_memory_with_secrets(std::env::temp_dir(), secrets);
+        let cache = Arc::new(cache.unwrap());
+        let signed_in = |user: &str| {
+            let session = serde_json::json!({
+                "serverUrl": "http://nas", "userId": user, "username": user, "token": "t",
+            });
+            let session = serde_json::from_value(session).unwrap();
+            cache.set_active_session(Some(&session)).unwrap();
+            LibraryStore::new(Arc::new(JellyfinService::new()), cache.clone(), 7, |_| {})
+        };
+        let save = |store: &LibraryStore, card_percent| {
+            let settings = HomeSettings {
+                card_percent,
+                ..home_settings(store)
+            };
+            save_home_settings(store, settings.clone()).unwrap();
+            settings
+        };
+        let ana = save(&signed_in("ana"), 70);
+        let store = signed_in("ben");
+        save(&store, 90);
+        save_home_settings(&store, ana).unwrap();
+        assert_eq!(home_settings(&store).card_percent, 90);
+        assert_eq!(home_settings(&signed_in("ana")).card_percent, 70);
+    }
 }

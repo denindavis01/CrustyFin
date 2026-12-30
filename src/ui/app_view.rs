@@ -83,6 +83,8 @@ pub struct CrustyFinApp {
     main_scroll: ScrollHandle,
     /// Whether the desktop's title bar is currently taken away for playback.
     native_title_bar_hidden: bool,
+    /// Whether the main window took its frame over from a Linux desktop for playback.
+    own_frame: bool,
     cw_scroll: ScrollHandle,
     rec_all_scroll: ScrollHandle,
     rec_mov_scroll: ScrollHandle,
@@ -280,6 +282,7 @@ impl CrustyFinApp {
             smooth_scroll_token: 0,
             appearance_observed: false,
             native_title_bar_hidden: false,
+            own_frame: false,
             last_applied_is_light: None,
             music_seek_bounds: Rc::new(Cell::new(Bounds::default())),
             music_vol_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -491,6 +494,7 @@ impl CrustyFinApp {
         cx: &mut Context<Self>,
     ) {
         window.toggle_fullscreen();
+        self.state.update(cx, |s, _| s.full_screen_changed_by_hand());
         cx.notify();
     }
 
@@ -1087,10 +1091,20 @@ impl Render for CrustyFinApp {
             Some(hud) => hud.then_some(window_frame::BarSurface::Video),
         };
         // Optionally the desktop's own title bar goes too while the controls are hidden (#3).
-        let hide_native_bar = state.media_prefs.hide_title_bar_during_playback
-            && player_hud == Some(false)
-            && !window.is_fullscreen()
-            && !window.is_maximized();
+        // Windows can take it off and put it back around the picture; a Linux desktop is asked to
+        // leave the whole frame to the app while the player is open.
+        let hide_setting = state.media_prefs.hide_title_bar_during_playback;
+        let windowed = !window.is_fullscreen() && !window.is_maximized();
+        if window_frame::can_take_over_title_bar() {
+            let settled = window_frame::at_normal_size(window, state.entering_full_screen());
+            let own =
+                window_frame::own_frame_for_playback(self.own_frame, hide_setting, player_covers, settled);
+            if self.own_frame != own {
+                self.own_frame = own;
+                window_frame::request_own_frame(own, window, cx);
+            }
+        }
+        let hide_native_bar = hide_setting && player_hud == Some(false) && windowed;
         if self.native_title_bar_hidden != hide_native_bar {
             self.native_title_bar_hidden = hide_native_bar;
             crate::set_native_title_bar_hidden(window, hide_native_bar);
@@ -1451,9 +1465,7 @@ impl Render for CrustyFinApp {
                                                     &row.items,
                                                     scrolls.entry(row.view.id.clone()).or_default(),
                                                 );
-                                                if !feed.items.is_empty() {
-                                                    entries.push((sec.kind, Some(feed)));
-                                                }
+                                                entries.push((sec.kind, Some(feed)));
                                             }
                                             continue;
                                         }
@@ -1464,14 +1476,19 @@ impl Render for CrustyFinApp {
                                     };
                                     entries.push((sec.kind, Some(one)));
                                 }
+                                let count = |kind: HomeSectionKind, feed: &Option<RecentFeed>| match kind {
+                                    HomeSectionKind::HeroSpotlight => state.hero_items.len(),
+                                    HomeSectionKind::Libraries => home_libraries.len(),
+                                    HomeSectionKind::ContinueWatching => state.continue_watching.len(),
+                                    HomeSectionKind::NextUpEpisodes => state.next_up_shows.len(),
+                                    _ => feed.as_ref().map_or(0, |f| f.items.len()),
+                                };
+                                // An empty row leaves no gap. The spotlight says that it is empty.
+                                entries.retain(|(kind, feed)| {
+                                    *kind == HomeSectionKind::HeroSpotlight || count(*kind, feed) > 0
+                                });
                                 for (sec_idx, (kind, feed)) in entries.into_iter().enumerate() {
-                                    let item_count = match kind {
-                                        HomeSectionKind::HeroSpotlight => state.hero_items.len(),
-                                        HomeSectionKind::Libraries => home_libraries.len(),
-                                        HomeSectionKind::ContinueWatching => state.continue_watching.len(),
-                                        HomeSectionKind::NextUpEpisodes => state.next_up_shows.len(),
-                                        _ => feed.as_ref().map_or(0, |f| f.items.len()),
-                                    };
+                                    let item_count = count(kind, &feed);
                                     // Everything that sizes the section, apart from the window
                                     // size, which lazy_section checks itself.
                                     let key = gpui::SharedString::from(format!(
