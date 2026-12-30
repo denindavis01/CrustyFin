@@ -33,6 +33,8 @@ use crate::ui::components::{
     top_nav::render_top_nav,
 };
 use crate::ui::icons::{IconName, icon};
+use crate::ui::components::downloads_page::render_downloads_page;
+use crate::ui::modals::leave_modal::LeaveModal;
 use crate::ui::modals::{
     dashboard_modal::ServerDashboardModal,
     edit_images_modal::EditImagesModal,
@@ -65,6 +67,7 @@ enum MountedModal {
     EditImages(Entity<EditImagesModal>),
     EditMetadata(Entity<EditMetadataModal>),
     MediaInfo(Entity<MediaInfoModal>),
+    Leave(Entity<LeaveModal>),
 }
 
 /// One of Home's Recently Added rows.
@@ -460,6 +463,9 @@ impl CrustyFinApp {
                 ActiveModal::MediaInfo(item_id, origin) => {
                     MountedModal::MediaInfo(cx.new(|cx| MediaInfoModal::new(st, item_id, origin, cx)))
                 }
+                ActiveModal::Leave(leaving) => {
+                    MountedModal::Leave(cx.new(|cx| LeaveModal::new(st, leaving, cx)))
+                }
             }
         });
     }
@@ -646,6 +652,7 @@ impl CrustyFinApp {
                 Some(MountedModal::ServerDashboard(m)) => m.update(cx, |m, cx| m.back_out(cx)),
                 Some(MountedModal::EditImages(m)) => m.update(cx, |m, cx| m.back_out(cx)),
                 Some(MountedModal::EditMetadata(m)) => m.update(cx, |m, cx| m.back_out(cx)),
+                Some(MountedModal::Leave(m)) => m.update(cx, |m, cx| m.back_out(cx)),
                 Some(MountedModal::StartupWizard(_))
                 | Some(MountedModal::QuickSearch(_))
                 | Some(MountedModal::MediaInfo(_))
@@ -674,6 +681,7 @@ impl CrustyFinApp {
                 }
             }
             ActiveModal::Settings(_) => s.dismiss_settings_modal(cx),
+            ActiveModal::Leave(_) => s.open_profile_switcher(None, cx),
             ActiveModal::QuickSearch
             | ActiveModal::ServerDashboard
             | ActiveModal::EditImages { .. }
@@ -1279,6 +1287,14 @@ impl Render for CrustyFinApp {
                                 &self.cast_scroll,
                             ));
                         }
+                        // What is on the disk doesn't need the sign-in.
+                        if active_cat == ViewCategory::Downloads {
+                            return scroll_body.child(render_downloads_page(
+                                state,
+                                entity.clone(),
+                                &metrics,
+                            ));
+                        }
                         if auth_failed {
                             let st_reauth = entity.clone();
                             return scroll_body.child(
@@ -1592,6 +1608,8 @@ impl Render for CrustyFinApp {
                                 entity.clone(),
                                 &metrics,
                             )),
+                            // Shown before this.
+                            ViewCategory::Downloads => scroll_body,
                             ViewCategory::Other => scroll_body.child(
                                 render_custom_collection_catalog(state, entity.clone(), &metrics),
                             ),
@@ -1702,6 +1720,7 @@ impl Render for CrustyFinApp {
                     MountedModal::EditImages(m) => m.clone().into_any_element(),
                     MountedModal::EditMetadata(m) => m.clone().into_any_element(),
                     MountedModal::MediaInfo(m) => m.clone().into_any_element(),
+                    MountedModal::Leave(m) => m.clone().into_any_element(),
                 })
             })
             // TextInput Right-Click Menu (floats above modals and main canvas)

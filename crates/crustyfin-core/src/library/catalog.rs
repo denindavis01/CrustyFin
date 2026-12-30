@@ -58,6 +58,8 @@ pub enum ViewCategory {
     Music,
     Playlists,
     LiveTv,
+    /// What is on this device, from any library.
+    Downloads,
     Other,
 }
 

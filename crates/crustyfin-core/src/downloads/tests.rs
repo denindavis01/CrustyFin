@@ -750,9 +750,34 @@ async fn removing_takes_the_files_and_nothing_else() {
     let runs = s
         .until(&id, |d| d.state == State::Running && d.folder().exists())
         .await;
-    s.downloads.remove_all(&s.account).await.unwrap();
+    assert!(s.downloads.of_server("someone else's").is_empty());
+    let all = s.downloads.of_server(&s.account.server_id);
+    let ids = all.into_iter().map(|d| d.id).collect();
+    s.downloads.remove_all(ids).await.unwrap();
     assert!(!runs.folder().exists());
     assert!(s.downloads.list(&s.account).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_downloads_go_to_the_chosen_folder_and_the_others_stay() {
+    let s = Setup::new(300_000).await;
+    let first = s.add();
+    let before = s.until_state(&first, State::Done).await;
+    let chosen = Place::new();
+    assert!(s.downloads.keep_in(&chosen.0.join("not there")).is_err());
+    std::fs::create_dir_all(&chosen.0).unwrap();
+    let root = s.downloads.keep_in(&chosen.0).unwrap();
+    assert_eq!(root, chosen.0.join(FOLDER));
+    // Choosing that folder itself changes nothing.
+    assert_eq!(s.downloads.keep_in(&root).unwrap(), root);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    assert!(before.media_file().exists());
+
+    s.downloads.remove(&first).await.unwrap();
+    let second = s.add();
+    let after = s.until_state(&second, State::Done).await;
+    assert!(after.folder().starts_with(&root));
+    assert!(!after.is_away());
 }
 
 #[tokio::test(flavor = "multi_thread")]

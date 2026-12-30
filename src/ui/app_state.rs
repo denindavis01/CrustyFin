@@ -55,6 +55,8 @@ use futures::FutureExt as _;
 use crate::ui::stream_change::AskedStream;
 use crate::ui::widgets::text_input::TextInputMenuRequest;
 
+pub mod download_list;
+pub use download_list::{DOWNLOADS_VIEW, DownloadList, DownloadLook, DownloadRow, Leaving};
 pub mod downloads;
 mod federation;
 pub use federation::FederatedEndpointState;
@@ -189,6 +191,7 @@ pub enum ActiveModal {
     },
     /// Item id and the server it is on.
     MediaInfo(String, Option<String>),
+    Leave(Leaving),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +241,7 @@ pub struct CrustyFinState {
     pub progress: Progress,
     /// `None`: this computer keeps none.
     pub downloads: Option<Downloads>,
+    pub download_list: DownloadList,
 
     // Auth / Servers / Profiles
     pub saved_servers: Vec<JellyfinServer>,
@@ -488,6 +492,7 @@ impl CrustyFinState {
         let mut state = Self {
             progress: Progress::open(cache.clone()),
             downloads: downloads::open(&cache),
+            download_list: DownloadList::default(),
             cache,
             jellyfin,
             saved_servers,
@@ -626,6 +631,7 @@ impl CrustyFinState {
         state.read_profile_links();
         state.restore_home();
         state.start_background_tasks(cx);
+        state.follow_downloads(cx);
         if let Some(err) = cache_open_error {
             state.show_toast(
                 trf(
@@ -681,6 +687,9 @@ impl CrustyFinState {
     pub fn active_view_category(&self) -> ViewCategory {
         if self.active_view_id == "home" {
             return ViewCategory::Home;
+        }
+        if self.active_view_id == DOWNLOADS_VIEW {
+            return ViewCategory::Downloads;
         }
         if let Some(v) = self
             .library_views
@@ -830,11 +839,8 @@ impl CrustyFinState {
             .unwrap_or_else(|| "Jellyfin".to_string())
     }
 
-    pub fn clear_server_session_content(&mut self, cx: &mut Context<Self>) {
-        // Closing players report to the original server without starting new writes.
-        self.federated_sessions.clear();
-        self.remote.call_off();
-        self.sync_remote();
+    /// Close the player and the small window. Each tells its server where it was.
+    pub fn stop_players(&mut self, cx: &mut Context<Self>) {
         self.pip_release_sub = None;
         if let Some(prev_player) = self.active_inbuilt_player.take()
             && let Some((prev_sess, live_snap)) =
@@ -854,6 +860,14 @@ impl CrustyFinState {
                 });
             });
         }
+    }
+
+    pub fn clear_server_session_content(&mut self, cx: &mut Context<Self>) {
+        // Closing players report to the original server without starting new writes.
+        self.federated_sessions.clear();
+        self.remote.call_off();
+        self.sync_remote();
+        self.stop_players(cx);
         self.server_online = false;
         self.server_ping_ms = None;
         self.user_is_admin = None;
@@ -1040,10 +1054,11 @@ impl CrustyFinState {
         cx.notify();
     }
 
-    pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+    /// `keep`: what the server hasn't heard yet waits until the same user signs in again.
+    pub(super) fn sign_out(&mut self, keep: bool, cx: &mut Context<Self>) {
         self.content_generation = self.content_generation.wrapping_add(1);
         let leaving = self.session_for_origin(None);
-        let left_server = self.pool_view().get(None).map(|(tag, _)| tag.server_id.clone());
+        let left = self.leaves(&Leaving::SignOut);
         // What plays ends first: its last report, and giving back a channel, need the sign-in.
         self.clear_server_session_content(cx);
         if let Some(sess) = leaving {
@@ -1059,8 +1074,10 @@ impl CrustyFinState {
             })
             .detach();
         }
-        if let Some((server, sess)) = left_server.as_ref().zip(self.active_session.as_ref()) {
-            self.progress.forget_user(server, &sess.user_id);
+        if !keep
+            && let Some((server, Some(user))) = &left
+        {
+            self.progress.forget_user(server, user);
         }
         let delete_failed = self.active_session.as_ref().is_some_and(|sess| {
             self.cache

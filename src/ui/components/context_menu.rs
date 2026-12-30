@@ -7,7 +7,7 @@ use crate::i18n::tr;
 use crate::backend::models::federated_source_labels;
 
 use crate::backend::normalizer::{build_stream_url_with_options, redact_url_token};
-use crate::ui::app_state::{ActiveModal, ContextMenuState, CrustyFinState};
+use crate::ui::app_state::{ActiveModal, ContextMenuState, CrustyFinState, DownloadLook};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{AmbientPagePalette, colors, hover_pill_layer, lerp_hsla, radii};
 use crate::ui::transitions;
@@ -82,7 +82,9 @@ pub fn render_context_menu(
                 .collect()
         })
         .unwrap_or_default();
+    let download_look = state.download_look(&item, None);
     let rows = (can_open_series as u8)
+        + (download_look.is_some() as u8)
         + (in_continue_watching as u8)
         + (in_next_up as u8)
         + if show_admin { 4u8 } else { 0 }
@@ -177,6 +179,7 @@ pub fn render_context_menu(
                 .gap(px(2.))
                 .when(!versions.is_empty(), |col| {
                     let has_more = can_open_series
+                        || download_look.is_some()
                         || in_continue_watching
                         || in_next_up
                         || show_admin
@@ -237,6 +240,21 @@ pub fn render_context_menu(
                             });
                         },
                     ))
+                })
+                .when_some(download_look, |col, look| {
+                    let st = entity.clone();
+                    let item_c = item.clone();
+                    let (ic, label) = match look {
+                        DownloadLook::Get => (IconName::CloudDownload, tr("Download")),
+                        DownloadLook::Here => (IconName::HardDrive, tr("Show in Downloads")),
+                        _ => (IconName::CloudDownload, tr("Show in Downloads")),
+                    };
+                    col.child(ctx_row("ctx-download", ic, label, move |cx| {
+                        st.update(cx, |s, cx| {
+                            s.context_menu = None;
+                            s.press_download(item_c.clone(), None, cx);
+                        });
+                    }))
                 })
                 .when(in_continue_watching, |col| {
                     let st = entity.clone();

@@ -337,6 +337,12 @@ impl Progress {
         notes.iter().filter(|n| n.is_of(server_id, user_id)).count()
     }
 
+    /// The same, for everyone on that server.
+    pub fn waiting_on(&self, server_id: &str) -> usize {
+        let notes = locked(&self.0.notes);
+        notes.iter().filter(|n| n.server_id == server_id).count()
+    }
+
     /// Whether something happened to a title here that its server hasn't heard of.
     pub fn knows_more(&self, server_id: &str, user_id: &str, item_id: &str) -> bool {
         let notes = locked(&self.0.notes);

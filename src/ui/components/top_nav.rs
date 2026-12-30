@@ -6,7 +6,7 @@ use crate::i18n::tr;
 use crate::ui::widgets::ellipsis_text::ellipsis;
 
 use crate::backend::normalizer::build_user_avatar_url;
-use crate::ui::app_state::{ActiveModal, CrustyFinState, ViewCategory};
+use crate::ui::app_state::{ActiveModal, CrustyFinState, DOWNLOADS_VIEW, ViewCategory};
 use crate::ui::components::library_row::library_icon;
 use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{
@@ -200,6 +200,22 @@ pub fn render_top_nav(
                         },
                     )
                 }))
+                .when(state.downloads.is_some(), |row| {
+                    let st = entity.clone();
+                    row.child(nav_pill(
+                        "nav-downloads",
+                        IconName::CloudDownload,
+                        tr("Downloads"),
+                        !show_back && active_view_id == DOWNLOADS_VIEW,
+                        pill_h,
+                        font_sz,
+                        scale,
+                        compact,
+                        move |cx| {
+                            st.update(cx, |s, cx| s.select_nav_view(DOWNLOADS_VIEW, cx));
+                        },
+                    ))
+                })
         })
         .child(
             // Right utility bar

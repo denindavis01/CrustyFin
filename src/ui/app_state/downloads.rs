@@ -36,7 +36,7 @@ pub fn default_root() -> PathBuf {
 }
 
 /// The address the app's pictures are loaded from, for one on this computer.
-fn picture(file: &Path) -> String {
+pub(super) fn picture(file: &Path) -> String {
     crate::http::saved_picture(file)
 }
 
@@ -64,7 +64,8 @@ impl CrustyFinState {
             .collect()
     }
 
-    pub(super) fn sync_downloads(&self) {
+    pub(super) fn sync_downloads(&mut self) {
+        self.drop_foreign_rows();
         if let Some(downloads) = &self.downloads {
             downloads.set_accounts(self.download_accounts());
         }

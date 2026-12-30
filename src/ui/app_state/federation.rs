@@ -42,6 +42,8 @@ pub struct FederatedEndpointState {
     pub is_admin: Option<bool>,
     /// Whether the server converts video for this account. `None`: not known.
     pub can_convert: Option<bool>,
+    /// Whether this account may download files there. `None`: not known.
+    pub can_download: Option<bool>,
     pub auth_failed: bool,
     last_probe: Option<Instant>,
     probe_in_flight: bool,
@@ -91,10 +93,11 @@ impl CrustyFinState {
             .collect();
         let primary_tag = self.origin_tag_for_session(&primary);
         let (pl, pr) = self.endpoints_for_session(&primary);
-        let can_convert = previous
+        let known = previous
             .get(&primary_tag.server_id)
-            .filter(|m| m.session.user_id == primary.user_id)
-            .and_then(|m| m.can_convert);
+            .filter(|m| m.session.user_id == primary.user_id);
+        let can_convert = known.and_then(|m| m.can_convert);
+        let can_download = known.and_then(|m| m.can_download);
         let mut pool = vec![FederatedEndpointState {
             tag: primary_tag.clone(),
             session: primary,
@@ -107,6 +110,7 @@ impl CrustyFinState {
             last_error: None,
             is_admin: self.user_is_admin,
             can_convert,
+            can_download,
             auth_failed: self.session_auth_failed,
             last_probe: None,
             probe_in_flight: false,
@@ -154,6 +158,7 @@ impl CrustyFinState {
                         last_error: None,
                         is_admin: None,
                         can_convert: None,
+                        can_download: None,
                         auth_failed: false,
                         last_probe: None,
                         probe_in_flight: false,
@@ -388,6 +393,7 @@ impl CrustyFinState {
         m.is_online = snap.ping.is_ok() && snap.views_err.is_none() && !m.auth_failed;
         m.is_admin = snap.is_admin;
         m.can_convert = snap.can_convert;
+        m.can_download = snap.can_download;
         m.ping_ms = snap.ping.as_ref().ok().map(|(_, ms)| *ms);
         m.last_error = snap.views_err.clone();
         if let Ok((info, ms)) = &snap.ping {

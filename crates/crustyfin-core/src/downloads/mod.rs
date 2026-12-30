@@ -147,6 +147,11 @@ impl Download {
         self.folder().join(name)
     }
 
+    /// The drive it is on isn't connected.
+    pub fn is_away(&self) -> bool {
+        !self.root.is_dir()
+    }
+
     /// Whether the finished file is as it was left.
     fn check(&self) -> std::result::Result<(), Reason> {
         match std::fs::metadata(self.media_file()) {
@@ -178,6 +183,8 @@ pub type FreeSpace = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
 
 /// So much stays free on the drive.
 pub const RESERVE: u64 = 1024 * 1024 * 1024;
+/// What the app calls its folder in one that someone chose.
+const FOLDER: &str = "CrustyFin downloads";
 /// No file on a FAT32 drive is longer.
 const FAT32_LIMIT: u64 = u32::MAX as u64;
 
@@ -325,6 +332,13 @@ impl Downloads {
         all
     }
 
+    /// Everyone's downloads from a saved server.
+    pub fn of_server(&self, server_id: &str) -> Vec<Download> {
+        let mut all = self.all();
+        all.retain(|d| d.account.server_id == server_id);
+        all
+    }
+
     pub fn get(&self, id: &str) -> Option<Download> {
         let found = self.0.cache.download(id);
         let mut found = found
@@ -369,6 +383,7 @@ impl Downloads {
             }
         }
         self.0.wake.notify_one();
+        self.tell();
     }
 
     pub fn set_gate(&self, gate: Gate) {
@@ -399,7 +414,27 @@ impl Downloads {
     pub fn set_root(&self, root: PathBuf) -> Result<()> {
         anyhow::ensure!(root.is_dir(), "the folder for downloads doesn't exist");
         self.live().root = root;
+        self.tell();
         Ok(())
+    }
+
+    /// Keep new downloads in a folder of their own inside `chosen`. The others stay where they
+    /// are. Returns that folder, for [`Self::set_root`] at the next start.
+    pub fn keep_in(&self, chosen: &Path) -> Result<PathBuf> {
+        anyhow::ensure!(chosen.is_dir(), "the folder doesn't exist");
+        let is_own = chosen.file_name().is_some_and(|name| name == FOLDER);
+        let root = if is_own {
+            chosen.to_owned()
+        } else {
+            chosen.join(FOLDER)
+        };
+        files::make_private(&root)?;
+        // Better said now than at the first download.
+        let trial = root.join(".trial");
+        std::fs::write(&trial, "x")?;
+        std::fs::remove_file(trial)?;
+        self.set_root(root.clone())?;
+        Ok(root)
     }
 
     /// Put titles at the end of the queue. Those that are on the list already stay as they are.
@@ -472,12 +507,14 @@ impl Downloads {
         Ok(())
     }
 
-    /// Take everything of `account` off the list, for someone who signs out and keeps nothing.
-    /// What can't be deleted stays on the list, and the first failure is returned.
-    pub async fn remove_all(&self, account: &Account) -> Result<()> {
+    /// Take several off the list, for someone who signs out and keeps nothing. What can't be
+    /// deleted stays on the list, and the first failure is returned.
+    pub async fn remove_all(&self, ids: Vec<String>) -> Result<()> {
+        // None of them starts while the ones before it are deleted.
+        ids.iter().for_each(|id| self.pause(id));
         let mut result = Ok(());
-        for download in self.list(account) {
-            let removed = self.remove(&download.id).await;
+        for id in ids {
+            let removed = self.remove(&id).await;
             result = result.and(removed);
         }
         result

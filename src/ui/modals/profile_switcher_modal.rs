@@ -16,7 +16,7 @@ use crate::backend::{
         build_user_avatar_url, is_probable_local_url, normalize_server_url, server_urls_equal,
     },
 };
-use crate::ui::app_state::{ActiveModal, CrustyFinState};
+use crate::ui::app_state::{ActiveModal, CrustyFinState, Leaving};
 use crate::ui::components::loading_skeleton::status_loading_pill;
 use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{self, colors, ft, radii};
@@ -107,14 +107,14 @@ fn is_plain_http_off_lan(raw: &str) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Btn {
+pub(super) enum Btn {
     Primary,
     Plain,
     Danger,
     DangerArmed,
 }
 
-fn button(id: impl Into<ElementId>, kind: Btn) -> Stateful<Div> {
+pub(super) fn button(id: impl Into<ElementId>, kind: Btn) -> Stateful<Div> {
     let (bg, hover, border, fg) = match kind {
         Btn::Primary => (colors::accent(), colors::accent_hover(), colors::accent(), colors::on_accent()),
         Btn::Plain => (
@@ -665,17 +665,11 @@ impl ProfileSwitcherModal {
 
     fn forget_profile(&mut self, profile: &JellyfinSession, cx: &mut Context<Self>) {
         self.armed_profile = None;
-        let (url, uid) = (profile.server_url.clone(), profile.user_id.clone());
-        self.app_state.update(cx, |s, cx| {
-            if s.cache.delete_profile(Some(&url), &uid).is_err() {
-                s.show_toast(tr("Could not remove this profile"), true, cx);
-                return;
-            }
-            if let Some(server) = s.saved_servers.iter().find(|srv| srv.matches_url(&url)) {
-                s.progress.forget_user(&server.id, &uid);
-            }
-            s.saved_accounts_changed(false, cx);
-        });
+        let leaving = Leaving::ForgetProfile {
+            server_url: profile.server_url.clone(),
+            user_id: profile.user_id.clone(),
+        };
+        self.app_state.update(cx, |s, cx| s.leave(leaving, cx));
         cx.notify();
     }
 
@@ -1157,37 +1151,8 @@ impl ProfileSwitcherModal {
         let Some(s) = self.target_server.clone() else {
             return;
         };
-        self.app_state.update(cx, |st, cx| {
-            if st.cache.remove_server(&s.id).is_err() {
-                st.show_toast(tr("Could not remove server"), true, cx);
-                return;
-            }
-            st.progress.forget_server(&s.id);
-            let removed_active = st
-                .active_session
-                .as_ref()
-                .map(|a| s.matches_url(&a.server_url))
-                .unwrap_or(false);
-            st.persist_from_cache();
-            if removed_active {
-                let _ = st.cache.set_active_session(None);
-                st.active_session = None;
-                st.federation_settings = Default::default();
-                st.apply_copy_choice();
-                st.session_auth_failed = false;
-                st.server_ping_ms = None;
-                st.server_version = None;
-                st.is_loading_content = false;
-                st.clear_server_session_content(cx);
-                st.content_generation = st.content_generation.wrapping_add(1);
-                if st.saved_servers.is_empty() {
-                    st.active_modal = Some(ActiveModal::StartupWizard);
-                }
-            } else {
-                st.saved_accounts_changed(false, cx);
-            }
-            cx.notify();
-        });
+        let leaving = Leaving::RemoveServer { id: s.id };
+        self.app_state.update(cx, |st, cx| st.leave(leaving, cx));
         self.delete_confirm_server_id = None;
         self.target_server = self.app_state.read(cx).saved_servers.first().cloned();
         self.mode = ProfileViewMode::Home;
@@ -1593,7 +1558,7 @@ impl ProfileSwitcherModal {
                                         if this.armed_profile.as_deref() == Some(action_key.as_str()) {
                                             // Revokes the token and forgets the saved profile.
                                             this.armed_profile = None;
-                                            this.app_state.update(cx, |s, cx| s.sign_out(cx));
+                                            this.app_state.update(cx, |s, cx| s.leave(Leaving::SignOut, cx));
                                         } else {
                                             this.arm_profile(action_key.clone(), cx);
                                         }

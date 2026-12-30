@@ -464,6 +464,11 @@ pub struct InbuiltPlayerView {
 }
 
 impl InbuiltPlayerView {
+    /// The files of the download that plays.
+    pub fn local_files(&self) -> Option<Arc<LocalFiles>> {
+        self.session.as_ref()?.local.clone()
+    }
+
     pub fn open(
         app_state: Entity<CrustyFinState>,
         session: InbuiltPlaybackSession,

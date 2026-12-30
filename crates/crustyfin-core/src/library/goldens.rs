@@ -191,6 +191,7 @@ fn snapshot(server: &str) -> MemberSnapshot {
         auth_unauthorized: false,
         is_admin: Some(server == "a"),
         can_convert: None,
+        can_download: None,
         views_err: None,
         views,
         continue_watching: (0..12)

@@ -130,6 +130,8 @@ pub struct Member {
     pub is_admin: Option<bool>,
     /// Whether it converts video for this account, when it said.
     pub can_convert: Option<bool>,
+    /// Whether this account may download files there, when it said.
+    pub can_download: Option<bool>,
     pub last_error: Option<String>,
     local_url: Option<String>,
     remote_url: Option<String>,

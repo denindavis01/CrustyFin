@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::backend::audio_ranker;
 use crate::backend::metadata::{season_to_media_item, truncate_text_at_word};
-use crate::ui::app_state::{ActiveModal, ContextMenuState, CrustyFinState};
+use crate::ui::app_state::{ActiveModal, ContextMenuState, CrustyFinState, DownloadLook};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{
     self, AmbientPagePalette, DisplayMetrics, colors, format_duration_colon, format_end_time,
@@ -216,6 +216,10 @@ pub fn render_details_page(
     let st_watch = entity.clone();
     let st_fav = entity.clone();
     let st_info = entity.clone();
+    let st_download = entity.clone();
+    let item_download = item.clone();
+    let download_source = active_source.map(|s| s.key());
+    let download_look = state.download_look(item, download_source.as_ref());
     let st_refresh = entity.clone();
     // Metadata/image editing needs an administrator (the server answers 403 otherwise).
     let show_admin = state.is_admin_for(admin_origin.as_deref()) == Some(true);
@@ -606,6 +610,67 @@ pub fn render_details_page(
                                         });
                                     },
                                 ))
+                                // Download circle, for the version picked
+                                .when_some(download_look, |row, look| {
+                                    let (ic, color, bg, border) = match look {
+                                        DownloadLook::Here => (
+                                            IconName::HardDrive,
+                                            colors::emerald_light(),
+                                            colors::emerald_tint(),
+                                            colors::emerald_border(),
+                                        ),
+                                        DownloadLook::Trouble => (
+                                            IconName::AlertCircle,
+                                            colors::amber_light(),
+                                            colors::amber_tint(),
+                                            colors::amber_border(),
+                                        ),
+                                        DownloadLook::Later => (
+                                            IconName::Clock,
+                                            colors::white(),
+                                            gpui::rgba(0xFFFFFF12).into(),
+                                            colors::border_medium(),
+                                        ),
+                                        _ => (
+                                            IconName::CloudDownload,
+                                            colors::white(),
+                                            gpui::rgba(0xFFFFFF12).into(),
+                                            colors::border_medium(),
+                                        ),
+                                    };
+                                    let button = circle_action_btn(
+                                        "det-download-btn",
+                                        circle_sz,
+                                        ui_scale,
+                                        ic,
+                                        color,
+                                        bg,
+                                        border,
+                                        move |cx| {
+                                            st_download.update(cx, |s, cx| {
+                                                let source = download_source.clone();
+                                                s.press_download(item_download.clone(), source, cx);
+                                            });
+                                        },
+                                    );
+                                    let DownloadLook::Running { percent } = look else {
+                                        return row.child(button);
+                                    };
+                                    row.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(metrics.s(8.0)))
+                                            .child(button)
+                                            .child(
+                                                div()
+                                                    .text_size(px(metrics.t(13.0)))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(colors::white())
+                                                    .child(format!("{percent}%")),
+                                            ),
+                                    )
+                                })
                                 // Media Info circle (only for playable video items like movies/episodes, not shows)
                                 .when(show_media_info, |row| {
                                     row.child(circle_action_btn(
@@ -1588,6 +1653,46 @@ pub fn render_details_page(
                                                 ),
                                         )
                                 })
+                                .when(
+                                    state.downloads.is_some() && !state.details_episodes.is_empty(),
+                                    |right| {
+                                        let st_season = entity.clone();
+                                        right.child(
+                                            div()
+                                                .id("det-download-season")
+                                                .cursor_pointer()
+                                                .h(px(metrics.s(28.0)))
+                                                .px(px(metrics.s(10.0)))
+                                                .rounded(px(999.))
+                                                .bg(colors::ink_alpha(0.055))
+                                                .border_1()
+                                                .border_color(colors::ink_alpha(0.12))
+                                                .hover(|st| st.bg(colors::ink_alpha(0.11)))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(metrics.s(5.0)))
+                                                .on_click(move |_, _, cx| {
+                                                    st_season.update(cx, |s, cx| {
+                                                        let episodes = s.details_episodes.iter();
+                                                        let all = episodes.map(|e| (e.clone(), None));
+                                                        s.download(all.collect(), cx);
+                                                    });
+                                                })
+                                                .child(crate::ui::icons::icon(
+                                                    IconName::CloudDownload,
+                                                    metrics.s(12.0),
+                                                    colors::text_muted(),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(metrics.t(11.0)))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(colors::ink_alpha(0.85))
+                                                        .child(tr("Download season")),
+                                                ),
+                                        )
+                                    },
+                                )
                                 .when(!state.details_seasons.is_empty(), |right| {
                                     let posters_on = state.details_show_season_posters;
                                     let st_posters = entity.clone();
@@ -2291,6 +2396,7 @@ pub fn render_details_page(
                                         .unwrap_or(ep.duration_minutes * 60),
                                 );
                                 let is_ep_played = ep.is_played.unwrap_or(false);
+                                let ep_here = state.download_look(ep, None) == Some(DownloadLook::Here);
                                 let ep_id = ep.id.clone();
                                 let ep_origin = ep.origin_server_id.clone();
                                 let ep_name = ep.title.clone();
@@ -2583,6 +2689,16 @@ pub fn render_details_page(
                                                                     .font_family(theme::FONT_MONO)
                                                                     .text_size(px(crate::ui::theme::ft(10.)))
                                                                     .text_color(colors::white())
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(5.))
+                                                                    .when(ep_here, |chip| {
+                                                                        chip.child(icon(
+                                                                            IconName::HardDrive,
+                                                                            11.,
+                                                                            colors::emerald_light(),
+                                                                        ))
+                                                                    })
                                                                     .child(dur),
                                                             )
                                                             .child({
