@@ -391,6 +391,52 @@ class ModelTest {
         assertEquals(100u, model.home.value?.cardPercent)
     }
 
+    @Test fun `a change that could not be saved is not saved with the next one`() = check {
+        val core = object : HomeCore() {
+            var failures = 1
+
+            override suspend fun setHomeSettings(settings: HomeSettings) {
+                if (failures-- > 0) throw failure("The disk is full")
+                super.setHomeSettings(settings)
+            }
+        }
+        val model = AppModel(app(core)).used()
+        runCurrent()
+        model.changeHome { copy(cardPercent = 80u) }
+        model.changeHome { copy(spotlightPercent = 70u) }
+        runCurrent()
+        assertEquals(100u to 70u, core.saved.run { cardPercent to spotlightPercent })
+        assertEquals(core.saved, model.home.value)
+    }
+
+    @Test fun `a change that is still being saved is not for the next profile`() = check {
+        val gate = CompletableDeferred<Unit>()
+        val core = object : HomeCore() {
+            override suspend fun setHomeSettings(settings: HomeSettings) {
+                gate.await()
+                // As the core does.
+                if (settings.profile == saved.profile) super.setHomeSettings(settings)
+            }
+        }
+        core.saved = core.saved.copy(profile = "ana")
+        val model = AppModel(app(core)).used()
+        runCurrent()
+        model.changeHome { copy(cardPercent = 80u) }
+        runCurrent()
+        val ben = core.saved.copy(profile = "ben", cardPercent = 60u)
+        core.saved = ben
+        core.events.onEvent(CoreEvent.AccountChanged)
+        runCurrent()
+        assertEquals(ben, model.home.value)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(ben, core.saved)
+        assertEquals(ben, model.home.value)
+        model.changeHome { copy(cardPercent = 90u) }
+        runCurrent()
+        assertEquals(ben.copy(cardPercent = 90u), core.saved)
+    }
+
     // Language
 
     @Test fun `texts follow the chosen language or else the device's`() = check {

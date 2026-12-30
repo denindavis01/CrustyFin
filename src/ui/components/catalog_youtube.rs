@@ -94,7 +94,7 @@ pub fn render_youtube_catalog(
                 && videos.is_empty()
                 && (state.is_loading_content
                     || state.is_initializing
-                    || state.library_loading.contains(&state.active_view_id))
+                    || state.library_loading.contains_key(&state.active_view_id))
             {
                 col.child(
                     crate::ui::components::loading_skeleton::render_wide_grid_skeleton(
