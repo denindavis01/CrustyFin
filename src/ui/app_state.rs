@@ -1782,7 +1782,9 @@ impl CrustyFinState {
                 } else {
                     self.load_details_no_history(item, None, cx);
                 }
-            } else if self.pool_view().playback_target(&item, None).is_some() {
+            } else if self.pool_view().playback_target(&item, None).is_some()
+                || self.is_on_disk(&item)
+            {
                 self.load_details_no_history(item, self.selected_season_id.clone(), cx);
             } else {
                 self.close_details(cx);

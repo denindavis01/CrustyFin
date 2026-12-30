@@ -233,6 +233,11 @@ impl CrustyFinState {
         Some((seasons, chosen, episodes))
     }
 
+    /// The title is downloaded, or an episode of it is.
+    pub fn is_on_disk(&self, item: &MediaItem) -> bool {
+        self.downloaded(item, None).is_some() || self.downloaded_seasons(item, None).is_some()
+    }
+
     /// Fill the open details page from the disk. `false` when nothing of the title is there.
     pub(super) fn show_downloaded_details(
         &mut self,

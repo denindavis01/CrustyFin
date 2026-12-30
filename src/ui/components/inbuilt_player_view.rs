@@ -609,6 +609,8 @@ impl InbuiltPlayerView {
                         metadata_requested = true;
                         if load_drawer {
                             this.fetch_series_episodes_if_needed(cx);
+                        } else {
+                            this.look_for_next(cx);
                         }
                         this.fetch_media_segments(cx);
                         this.fetch_trickplay(cx);
@@ -648,6 +650,13 @@ impl InbuiltPlayerView {
                         stream_change::recover(&this.app_state, &sess, cx);
                     }
 
+                    // The server of a download can come and go while it plays.
+                    let server_changed = metadata_requested
+                        && (snap.eof_reached || ticks.is_multiple_of(100))
+                        && this.next_on_disk.is_some() == this.has_server(cx);
+                    if server_changed {
+                        this.look_for_next(cx);
+                    }
                     if snap.eof_reached {
                         if this.up_next_will_autoplay(cx) {
                             this.play_next_episode(None, cx);
@@ -756,6 +765,25 @@ impl InbuiltPlayerView {
             });
         })
         .detach();
+    }
+
+    /// Whether the server of what plays can be asked for more of the show.
+    fn has_server(&self, cx: &App) -> bool {
+        self.session.as_ref().is_none_or(|sess| {
+            let item = &sess.item;
+            sess.local.is_none()
+                || item.series_id.as_deref().is_none_or(str::is_empty)
+                || self.app_state.read(cx).pool_view().get(item.origin_server_id.as_deref()).is_some()
+        })
+    }
+
+    /// Find out again what comes next, now that something else plays or its server came or went.
+    fn look_for_next(&mut self, cx: &mut Context<Self>) {
+        let was_on_disk = self.next_on_disk.take().is_some();
+        if !self.find_next_on_disk(cx) && was_on_disk {
+            // Nobody asked the server about the show yet.
+            self.fetch_series_episodes_if_needed(cx);
+        }
     }
 
     /// While the server of a downloaded episode is out of reach, only downloads come next.
