@@ -494,6 +494,7 @@ impl CrustyFinApp {
         cx: &mut Context<Self>,
     ) {
         window.toggle_fullscreen();
+        self.state.update(cx, |s, _| s.full_screen_changed_by_hand());
         cx.notify();
     }
 
@@ -1463,9 +1464,7 @@ impl Render for CrustyFinApp {
                                                     &row.items,
                                                     scrolls.entry(row.view.id.clone()).or_default(),
                                                 );
-                                                if !feed.items.is_empty() {
-                                                    entries.push((sec.kind, Some(feed)));
-                                                }
+                                                entries.push((sec.kind, Some(feed)));
                                             }
                                             continue;
                                         }
@@ -1476,14 +1475,19 @@ impl Render for CrustyFinApp {
                                     };
                                     entries.push((sec.kind, Some(one)));
                                 }
+                                let count = |kind: HomeSectionKind, feed: &Option<RecentFeed>| match kind {
+                                    HomeSectionKind::HeroSpotlight => state.hero_items.len(),
+                                    HomeSectionKind::Libraries => home_libraries.len(),
+                                    HomeSectionKind::ContinueWatching => state.continue_watching.len(),
+                                    HomeSectionKind::NextUpEpisodes => state.next_up_shows.len(),
+                                    _ => feed.as_ref().map_or(0, |f| f.items.len()),
+                                };
+                                // An empty row leaves no gap. The spotlight says that it is empty.
+                                entries.retain(|(kind, feed)| {
+                                    *kind == HomeSectionKind::HeroSpotlight || count(*kind, feed) > 0
+                                });
                                 for (sec_idx, (kind, feed)) in entries.into_iter().enumerate() {
-                                    let item_count = match kind {
-                                        HomeSectionKind::HeroSpotlight => state.hero_items.len(),
-                                        HomeSectionKind::Libraries => home_libraries.len(),
-                                        HomeSectionKind::ContinueWatching => state.continue_watching.len(),
-                                        HomeSectionKind::NextUpEpisodes => state.next_up_shows.len(),
-                                        _ => feed.as_ref().map_or(0, |f| f.items.len()),
-                                    };
+                                    let item_count = count(kind, &feed);
                                     // Everything that sizes the section, apart from the window
                                     // size, which lazy_section checks itself.
                                     let key = gpui::SharedString::from(format!(

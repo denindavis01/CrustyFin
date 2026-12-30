@@ -9,8 +9,8 @@ use super::{Events, Health, ItemRef, LibraryStore, PlaybackCopy, State, StoreEve
 use crate::federation;
 use crate::i18n::{tr, trf};
 use crate::library::{
-    PoolView, ShowEpisodes, UserChange, ViewCategory, classify_library, combine, search_items,
-    send_changes,
+    PoolView, ShowEpisodes, UserChange, ViewCategory, add_watched_copies, classify_library,
+    combine, search_items, send_changes,
 };
 use crate::models::{FederatedItemRef, LibraryView, MediaItem, SeasonItem, SourceKey};
 use crate::normalizer::normalize_jellyfin_item;
@@ -705,6 +705,19 @@ impl State {
             for item in list {
                 change.apply_to(item, server, id);
             }
+        }
+        if matches!(change, UserChange::Watched(true)) {
+            let recent = [
+                &mut lib.recent,
+                &mut lib.recent_movies,
+                &mut lib.recent_shows,
+            ];
+            let of_libraries = lib.recent_libraries.iter_mut().map(|row| &mut row.items);
+            let cards = lib.movies.iter().chain(&lib.shows);
+            add_watched_copies(
+                recent.into_iter().chain(of_libraries).flatten(),
+                cards.filter(|m| m.has_origin(Some(server), id)),
+            );
         }
         if let Some(snap) = self.snapshots.get_mut(server) {
             snap.apply_change(id, change);
