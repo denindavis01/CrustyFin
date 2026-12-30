@@ -64,6 +64,8 @@ pub(super) struct Request<'a> {
     pub pace: Pace,
     /// How many bytes there is room for. `None` when the system doesn't say.
     pub free: &'a (dyn Fn() -> Option<u64> + Send + Sync),
+    /// How long the file should be, by what the server says of the title. It can be wrong.
+    pub expected: Option<u64>,
     /// Notes how far it got.
     pub note: &'a (dyn Fn(&Mark) -> anyhow::Result<()> + Send + Sync),
     /// Told the length after each write, for showing.
@@ -82,6 +84,7 @@ pub(super) async fn fetch(
 ) -> Result<End, Trouble> {
     let file = open(request.part, &mut mark).await?;
     let mut restarted = false;
+    let mut ended_at = None;
     loop {
         if *halt.borrow() {
             return Ok(End::Halted);
@@ -115,6 +118,11 @@ pub(super) async fn fetch(
             Ok(Err(err)) => return Err(broken(err, false)),
             Err(_) => return Err(Trouble::Network("no answer".into(), false)),
         };
+        if ended_at == Some(mark.committed) && says_whole(&resp, mark.committed) {
+            mark.total = Some(mark.committed);
+            note(&request, &mark)?;
+            return Ok(End::Done(mark));
+        }
         match place(&resp, &mark) {
             Place::At(new) => {
                 if new.committed == 0 {
@@ -144,8 +152,32 @@ pub(super) async fn fetch(
                 return Err(Trouble::Space { needed, free });
             }
         }
-        return receive(&request, resp, &file, mark, halt).await;
+        match receive(&request, resp, &file, mark, halt).await? {
+            Received::Whole(mark) => return Ok(End::Done(mark)),
+            Received::Halted => return Ok(End::Halted),
+            // It ended there before: the file is that long, and the expected length is wrong.
+            Received::Short(mut short) if ended_at == Some(short.committed) => {
+                short.total = Some(short.committed);
+                note(&request, &short)?;
+                return Ok(End::Done(short));
+            }
+            // Ask for the rest, once. If there is any, the answer tells the length.
+            Received::Short(short) if ended_at.is_none() => {
+                ended_at = Some(short.committed);
+                mark = short;
+            }
+            Received::Short(_) => {
+                return Err(Trouble::Network("the file ended too early".into(), true));
+            }
+        }
     }
+}
+
+enum Received {
+    Whole(Mark),
+    Halted,
+    /// An orderly end without a length, but before the expected one.
+    Short(Mark),
 }
 
 async fn receive(
@@ -154,13 +186,13 @@ async fn receive(
     file: &Arc<File>,
     mut mark: Mark,
     halt: &mut watch::Receiver<bool>,
-) -> Result<End, Trouble> {
+) -> Result<Received, Trouble> {
     let began_at = mark.committed;
     let mut written = mark.committed;
     let mut waiting: Vec<u8> = Vec::with_capacity(WRITE_AT_ONCE);
     let stopped = loop {
         let chunk = tokio::select! {
-            _ = halted(halt) => break Ok(End::Halted),
+            _ = halted(halt) => break Ok(Received::Halted),
             chunk = tokio::time::timeout(request.pace.patience, resp.chunk()) => chunk,
         };
         let ended = match chunk {
@@ -185,9 +217,12 @@ async fn receive(
             if mark.total.is_some_and(|total| written < total) {
                 break Err(("the file ended too early".to_owned(), None));
             }
+            if mark.total.is_none() && request.expected.is_some_and(|size| written < size) {
+                break Ok(Received::Short(Mark::default()));
+            }
             // Without a length, an orderly end is all there is to go by.
             mark.total = Some(written);
-            break Ok(End::Done(Mark::default()));
+            break Ok(Received::Whole(Mark::default()));
         }
         if written - mark.committed >= request.pace.commit_every {
             commit(request, file, &mut mark, written).await?;
@@ -201,8 +236,9 @@ async fn receive(
     }
     commit(request, file, &mut mark, written).await?;
     match stopped {
-        Ok(End::Done(_)) => Ok(End::Done(mark)),
-        Ok(End::Halted) => Ok(End::Halted),
+        Ok(Received::Whole(_)) => Ok(Received::Whole(mark)),
+        Ok(Received::Short(_)) => Ok(Received::Short(mark)),
+        Ok(Received::Halted) => Ok(Received::Halted),
         Err((what, err)) => {
             let what = err.map_or(what.clone(), |err| format!("{what}: {}", err.without_url()));
             Err(Trouble::Network(what, written > began_at))
@@ -250,6 +286,14 @@ fn place(resp: &reqwest::Response, mark: &Mark) -> Place {
         StatusCode::RANGE_NOT_SATISFIABLE if mark.committed > 0 => Place::StartAgain,
         status => Place::Refused(status),
     }
+}
+
+/// Asked to go on from `len`, the server says that nothing comes after it.
+fn says_whole(resp: &reqwest::Response, len: u64) -> bool {
+    let range = resp.headers().get(CONTENT_RANGE);
+    let total = range.and_then(|v| v.to_str().ok()?.trim().strip_prefix("bytes */"));
+    resp.status() == StatusCode::RANGE_NOT_SATISFIABLE
+        && total.and_then(|n| n.trim().parse().ok()) == Some(len)
 }
 
 /// `bytes 100-199/200` starts at 100 of 200.

@@ -17,7 +17,7 @@ mod transfer;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -272,6 +272,8 @@ struct Live {
     running: Option<Running>,
     /// Those that wait, and until when.
     waits: HashMap<String, Wait>,
+    /// Those someone wants tried again, so that their server is asked whatever is known of them.
+    insisted: HashSet<String>,
     /// When to ask each server next whether it still has the same files.
     looks: HashMap<Account, Instant>,
     /// Those that play, once for each player.
@@ -337,6 +339,7 @@ impl Downloads {
                 gate: Gate::Open,
                 running: None,
                 waits: HashMap::new(),
+                insisted: HashSet::new(),
                 looks: HashMap::new(),
                 playing: Vec::new(),
             }),
@@ -517,9 +520,11 @@ impl Downloads {
     /// Fetch the file that its server has now instead of a finished download. What is here plays
     /// until the new one is whole.
     pub fn update(&self, id: &str) -> Result<bool> {
-        let Some(old) = self.0.cache.download(id)? else {
+        let Some(mut old) = self.0.cache.download(id)? else {
             return Ok(false);
         };
+        // The new file has another one.
+        old.title.source.size = None;
         let new = new_id();
         let root = self.live().root.clone();
         let added = self.0.cache.add_download(&Download {
@@ -567,7 +572,11 @@ impl Downloads {
 
     /// Go on with a paused download, or try a failed one again.
     pub fn resume(&self, id: &str) {
-        self.live().waits.remove(id);
+        {
+            let mut live = self.live();
+            live.waits.remove(id);
+            live.insisted.insert(id.to_owned());
+        }
         let from = [State::Paused, State::Failed, State::Waiting];
         self.change(id, &from, State::Queued, None);
         self.0.wake.notify_one();
@@ -585,7 +594,11 @@ impl Downloads {
         deleted.context("Couldn't delete the files")?;
         self.0.cache.delete_download(id)?;
         self.0.cache.drop_old_places()?;
-        self.live().waits.remove(id);
+        {
+            let mut live = self.live();
+            live.waits.remove(id);
+            live.insisted.remove(id);
+        }
         self.tell();
         Ok(())
     }
@@ -898,6 +911,11 @@ impl Downloads {
             part: &part,
             pace: self.0.timing.pace,
             free: &move || free(&root).map(|n| n.saturating_sub(RESERVE)),
+            expected: download
+                .title
+                .source
+                .size
+                .and_then(|n| u64::try_from(n).ok()),
             note: &|mark| self.0.cache.note_download(&id, mark),
             progress: &|received| self.progress(received),
         };
@@ -1009,6 +1027,16 @@ impl Downloads {
         }
         // Before the server is asked for something that can't be kept.
         files::try_writing(&download.root).map_err(|err| disk_trouble(&err, &download.root))?;
+        // Nor again and again for something that doesn't fit: it notes each time that someone
+        // downloads. What is known of the size can be old, so whoever insists gets it asked.
+        let insists = self.live().insisted.remove(&download.id);
+        let free = (self.0.free)(&download.root).map(|n| n.saturating_sub(RESERVE));
+        if let (false, Some(size), Some(free)) = (insists, download.size(), free) {
+            let needed = size.saturating_sub(download.received());
+            if free < needed {
+                return Err(Stop::Wait(Reason::Space { needed, free }));
+            }
+        }
         let (session, jellyfin_id) = self.connect(&download.account).await?;
         self.describe(download, &session).await?;
         Ok((session, jellyfin_id))
@@ -1224,16 +1252,21 @@ fn delete_files(download: &Download) -> io::Result<()> {
     if !files::is_folder_of(&download.folder, &download.id) {
         return Err(io::Error::other("the folder isn't one of a download"));
     }
-    match std::fs::remove_dir_all(download.folder()) {
+    let unless_gone = |done: io::Result<()>| match done {
         Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
         _ => Ok(()),
-    }
+    };
+    // The video first. If a player has it open and Windows keeps it, nothing else is lost.
+    unless_gone(std::fs::remove_file(download.media_file()))?;
+    unless_gone(std::fs::remove_dir_all(download.folder()))
 }
 
 /// Put finished downloads back on an empty list, after the database was lost. Whatever doesn't
-/// belong to a saved server and profile is left where it is.
+/// belong to a saved server and profile is left where it is. Only the folder that is used at the
+/// start is searched: files in one chosen before, or once there is a new list, aren't found.
 fn adopt(cache: &CacheManager, root: &Path) {
     let servers = cache.get_saved_servers().unwrap_or_default();
+    let profiles = cache.get_saved_profiles().unwrap_or_default();
     for (folder, found) in files::manifests(root) {
         let server = servers.iter().find(|s| {
             let id = cache.jellyfin_id(s).ok().flatten();
@@ -1242,6 +1275,9 @@ fn adopt(cache: &CacheManager, root: &Path) {
         let Some(server) = server.filter(|_| files::is_folder_of(&folder, &found.id)) else {
             continue;
         };
+        if linked_profile(&profiles, server, &found.user_id).is_none() {
+            continue;
+        }
         let download = Download {
             id: found.id,
             account: Account {

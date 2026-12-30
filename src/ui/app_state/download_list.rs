@@ -1,6 +1,7 @@
 //! The list of downloads as the app shows it, what can be done with it, and what becomes of it
 //! when someone leaves a server.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -35,6 +36,8 @@ pub struct DownloadRow {
 pub struct DownloadList {
     /// The signed-in profiles' downloads, in the order they are fetched.
     pub rows: Vec<DownloadRow>,
+    /// Where in `rows` a title is, by its id on each server that has a copy.
+    by_item: HashMap<String, Vec<usize>>,
     /// What can still be written where new ones go.
     pub free: Option<u64>,
     /// The folder someone chose.
@@ -43,6 +46,32 @@ pub struct DownloadList {
     pub folder_missing: bool,
     /// The one whose delete button was clicked once.
     pub confirming: Option<String>,
+}
+
+impl DownloadList {
+    fn set_rows(&mut self, rows: Vec<DownloadRow>) {
+        self.by_item.clear();
+        for (at, row) in rows.iter().enumerate() {
+            let download = &row.download;
+            let copies = download.title.copies.iter().map(|c| &c.item_id);
+            for id in copies.chain([&download.item_id]) {
+                self.by_item.entry(id.clone()).or_default().push(at);
+            }
+        }
+        self.rows = rows;
+    }
+
+    /// The first download of `item`. Asked for every row of a page each time it is drawn.
+    fn copy_of(&self, item: &MediaItem) -> Option<&Download> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let origins = federation::item_origins(item);
+        let found = origins.iter().filter_map(|o| self.by_item.get(&o.item_id));
+        let found = found.flatten().map(|at| (at, &self.rows[*at].download));
+        let copies = found.filter(|(_, d)| d.is_copy_of(item));
+        copies.min_by_key(|(at, _)| **at).map(|(_, d)| d)
+    }
 }
 
 /// How a title's download button looks.
@@ -171,7 +200,8 @@ impl CrustyFinState {
                         && state.download_list.folder == chosen;
                     if is_current {
                         let list = &mut state.download_list;
-                        (list.rows, list.free) = (rows, free);
+                        list.set_rows(rows);
+                        list.free = free;
                         list.folder_missing = missing && list.folder.is_some();
                         // The player covers everything that shows downloads.
                         if state.active_inbuilt_player.is_none() {
@@ -197,8 +227,9 @@ impl CrustyFinState {
     /// Other profiles' downloads must not show for a moment after a switch.
     pub(super) fn drop_foreign_rows(&mut self) {
         let accounts = self.download_accounts();
-        let rows = &mut self.download_list.rows;
+        let mut rows = std::mem::take(&mut self.download_list.rows);
         rows.retain(|r| accounts.contains(&r.download.account));
+        self.download_list.set_rows(rows);
     }
 
     /// The account downloads from `server` belong to; `None` is the signed-in one.
@@ -219,16 +250,13 @@ impl CrustyFinState {
 
     /// `item` on the list: the version `source` names, or any when none is named.
     pub fn download_of(&self, item: &MediaItem, source: Option<&SourceKey>) -> Option<&Download> {
-        let mut rows = self.download_list.rows.iter().map(|r| &r.download);
-        if rows.len() == 0 {
-            return None;
-        }
         if let Some(key) = source {
+            let mut rows = self.download_list.rows.iter().map(|r| &r.download);
             let server = key.server_id.as_deref().or(item.origin_server_id.as_deref());
             let account = self.download_account(server)?;
             return rows.find(|d| d.account == account && d.source_id == key.source_id);
         }
-        rows.find(|d| d.is_copy_of(item))
+        self.download_list.copy_of(item)
     }
 
     /// How the download button of `item` looks. `None`: it has none.

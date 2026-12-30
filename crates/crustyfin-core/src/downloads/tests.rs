@@ -623,8 +623,68 @@ async fn a_full_drive_makes_it_wait_until_there_is_room() {
     let waits = s.until_state(&id, State::Waiting).await;
     let (needed, free) = (500_000, 499_999);
     assert_eq!(waits.reason, Some(Reason::Space { needed, free }));
+    // It looks again and again, and the server hears nothing of it.
+    tokio::time::sleep(QUICK.recheck * 4).await;
+    assert!(s.fake.seen.lock().unwrap().is_empty());
     s.free.store(RESERVE + 500_000, SeqCst);
     s.assert_whole(&s.until_state(&id, State::Done).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_size_that_was_wrong_doesnt_keep_it_waiting_for_room() {
+    let s = Setup::new(500_000).await;
+    *s.fake.source.lock().unwrap() = json!({ "Size": 900_000 });
+    s.free.store(RESERVE + 600_000, SeqCst);
+    let id = s.add();
+    s.until_state(&id, State::Waiting).await;
+    s.downloads.resume(&id);
+    s.assert_whole(&s.until_state(&id, State::Done).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_early_end_without_a_length_isnt_taken_for_the_whole_file() {
+    for no_ranges in [false, true] {
+        let s = Setup::new(500_000).await;
+        *s.fake.faults.lock().unwrap() = Faults {
+            cuts: vec![200_000],
+            no_length: true,
+            no_ranges,
+            ..Faults::default()
+        };
+        let id = s.add();
+        s.assert_whole(&s.until_state(&id, State::Done).await);
+
+        // The server is wrong about the size. It is asked once more, not for ever.
+        let s = Setup::new(500_000).await;
+        *s.fake.source.lock().unwrap() = json!({ "Size": 900_000 });
+        *s.fake.faults.lock().unwrap() = Faults {
+            no_length: true,
+            no_ranges,
+            ..Faults::default()
+        };
+        let id = s.add();
+        s.assert_whole(&s.until_state(&id, State::Done).await);
+        assert_eq!(s.fake.videos_asked().len(), 2);
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_video_another_program_has_open_keeps_everything() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let s = Setup::new(100_000).await;
+    let id = s.add();
+    let done = s.until_state(&id, State::Done).await;
+    // Others may read it, but not delete it.
+    let mut open = std::fs::OpenOptions::new();
+    let open = open.read(true).share_mode(1).open(done.media_file());
+    assert!(s.downloads.remove(&id).await.is_err());
+    let extras = done.title.files().map(|f| done.file(f));
+    assert!(extras.chain([done.file("title.json")]).all(|f| f.is_file()));
+    assert!(s.downloads.playable(&s.account, "film-4k").is_some());
+    drop(open);
+    s.downloads.remove(&id).await.unwrap();
+    assert!(!done.folder().exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -940,6 +1000,15 @@ async fn finished_downloads_are_found_again_when_the_database_was_lost() {
         .replace("Face Off (1997).mkv", "../../x.mkv");
     std::fs::write(bad.join("title.json"), text).unwrap();
     assert_eq!(files::manifests(&place.root()).len(), 1);
+    // So is one of somebody whose profile isn't saved.
+    let theirs = place.root().join("Theirs [y]");
+    std::fs::create_dir_all(&theirs).unwrap();
+    let text = serde_json::to_string(&good.1).unwrap();
+    let text = text.replace(&id, "y").replace(USER, "user-2");
+    std::fs::write(theirs.join("title.json"), text).unwrap();
+    let video = place.root().join(&good.0).join(&good.1.file);
+    std::fs::copy(video, theirs.join(&good.1.file)).unwrap();
+    assert_eq!(files::manifests(&place.root()).len(), 2);
 
     // Without its server signed in to, it isn't anyone's.
     let (_, downloads) = open(&place, &s.free);
@@ -949,6 +1018,7 @@ async fn finished_downloads_are_found_again_when_the_database_was_lost() {
     let (_, downloads) = open(&place, &s.free);
     let found = downloads.playable(&account, "film-4k").unwrap();
     assert_eq!(found.id, id);
+    assert_eq!(downloads.all().len(), 1);
     assert!(found.title.extras.is_some());
 }
 
