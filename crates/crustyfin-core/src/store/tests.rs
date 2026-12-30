@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
 
 use super::*;
-use crate::library::{HomeRow, UserChange};
+use crate::library::{HomeRow, PoolView, RESUME_LIMIT, UserChange};
 use crate::playback::DeviceCaps;
 
 #[path = "play_tests.rs"]
@@ -64,6 +64,8 @@ struct Fake {
     left_at: Mutex<HashMap<String, i64>>,
     /// The fourth episode was left halfway, so it is in Continue Watching and not in Next Up.
     halfway: AtomicBool,
+    /// Everything was taken out of its collection.
+    emptied: AtomicBool,
     /// It has a Collections library.
     collections: AtomicBool,
     movies: Vec<Value>,
@@ -158,6 +160,7 @@ impl Fake {
             reacts: Mutex::default(),
             left_at: Mutex::default(),
             halfway: AtomicBool::new(false),
+            emptied: AtomicBool::new(false),
             collections: AtomicBool::new(false),
             movies,
         });
@@ -186,7 +189,11 @@ impl Fake {
                     }
                     server.seen.lock().unwrap().push(line.clone());
                     let rule = server.rule_for(&line);
-                    let (mut status, mut body) = server.answer(&request, path);
+                    // What it refuses changes nothing on it.
+                    let (mut status, mut body) = match rule {
+                        Some(Rule::Status(_)) => ("", Value::Null),
+                        _ => server.answer(&request, path),
+                    };
                     if server.dub.load(Ordering::Relaxed) {
                         with_dub(&mut body);
                     }
@@ -240,6 +247,17 @@ impl Fake {
         let left = self.left_at.lock().unwrap();
         let left = left.get(&format!("{}-s1e4", self.key)).copied();
         self.halfway.load(Ordering::Relaxed) && left != Some(0)
+    }
+
+    /// Wait for one more request like `text` than `before`.
+    async fn until_asked(&self, text: &str, before: usize) {
+        let wait = async {
+            while self.saw(text) == before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let asked = tokio::time::timeout(Duration::from_secs(20), wait).await;
+        asked.expect("it was never asked");
     }
 
     fn saw(&self, text: &str) -> usize {
@@ -419,6 +437,12 @@ impl Fake {
                     _ if path == format!("/Items/{key}-short") => short(key),
                     _ if path == format!("/Items/{key}-set") => set(key),
                     // Asked recursively, Jellyfin lists the show's episodes too.
+                    "/Items"
+                        if query.contains(&format!("ParentId={key}-set"))
+                            && self.emptied.load(Ordering::Relaxed) =>
+                    {
+                        json!({ "Items": [] })
+                    }
                     "/Items" if query.contains(&format!("ParentId={key}-set")) => {
                         assert!(!query.contains("Recursive"));
                         let mut seen = short(key);
@@ -973,6 +997,8 @@ async fn marking_a_collection_marks_its_titles_everywhere() {
         Fake::start("a", "", 0).await,
         Fake::start("b", "/jf", 0).await,
     );
+    // Its show's fourth episode is in Continue Watching too.
+    a.halfway.store(true, Ordering::Relaxed);
     // Once with its page open, and once from its card.
     for opened in [true, false] {
         let (store, _events, [first, second]) = unified(&a, &b).await;
@@ -995,9 +1021,58 @@ async fn marking_a_collection_marks_its_titles_everywhere() {
         assert_eq!(saved.movies[0].is_played, Some(true));
         assert_eq!(saved.shows[0].is_played, Some(true));
         assert!(saved.continue_watching.is_empty());
+        let shown = store.with_library(|l| l.continue_watching.clone());
+        assert!(!shown.iter().any(|m| m.id == "a-s1e4"));
         // The other server's copy was left somewhere still.
         assert_eq!(store.lock().snapshots[&second].continue_watching.len(), 1);
     }
+}
+
+#[tokio::test]
+async fn only_what_is_in_a_collection_is_marked_with_it() {
+    let (a, b) = (
+        Fake::start("a", "", 0).await,
+        Fake::start("b", "/jf", 0).await,
+    );
+    // The film was taken out of it elsewhere, or the server doesn't say what is in it.
+    for emptied in [true, false] {
+        a.emptied.store(false, Ordering::Relaxed);
+        a.set(&[]);
+        let (store, _events, [first, _]) = unified(&a, &b).await;
+        let set = set_on(&store, &first);
+        let page = store.details(&set, None, false).await.unwrap();
+        assert_eq!(page.titles.len(), 3);
+        store.0.unfinished.push_for_test(&first, "u-a", "a-arrival");
+        if emptied {
+            a.emptied.store(true, Ordering::Relaxed);
+        } else {
+            a.set(&[("ParentId=a-set", Rule::Status("500 Internal Server Error"))]);
+        }
+        store.set_watched(&set, true).await;
+        let played = shared(&store).state_for(Some(&first), "a-arrival").played;
+        assert_eq!(played, Some(!emptied));
+        // Where it was left is only forgotten when the server said that the film is in it.
+        assert_eq!(store.0.unfinished.count_for_test(), 1, "emptied: {emptied}");
+    }
+}
+
+#[tokio::test]
+async fn play_says_why_a_collection_has_nothing_to_play() {
+    let a = Fake::start("a", "", 0).await;
+    let (store, mut events) = new_store();
+    let first = sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let card = store.details(&set_on(&store, &first), None, false).await;
+    let card = card.unwrap().item;
+    let why = async |pool: &PoolView| {
+        let next = pool.next_to_play(&store.0.jf, &card).await;
+        next.unwrap_err().to_string()
+    };
+    a.emptied.store(true, Ordering::Relaxed);
+    let nothing = why(&store.pool().0).await;
+    assert_eq!(nothing, "There is no video in this collection");
+    let offline = why(&PoolView::new(Vec::new(), true)).await;
+    assert_eq!(offline, "The server this title is on isn't connected");
 }
 
 #[tokio::test]
@@ -1170,28 +1245,128 @@ async fn an_episode_is_in_one_row_whatever_happens_to_it() {
     assert_eq!(rows(), (true, false));
 
     // Undo comes before the rows are there: they are out of date then.
-    let gate = Arc::new(Notify::new());
-    let asked = a.saw("/Items/Resume");
-    a.set(&[("/Items/Resume", Rule::Hold(gate.clone()))]);
+    let held = || {
+        let gate = Arc::new(Notify::new());
+        a.set(&[("/Items/Resume", Rule::Hold(gate.clone()))]);
+        (gate, a.saw("/Items/Resume"))
+    };
+    let (gate, asked) = held();
     tokio::join!(async { remove().await.unwrap() }, async {
         let (_, undo) = toast(&mut events).await;
-        while a.saw("/Items/Resume") == asked {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        a.until_asked("/Items/Resume", asked).await;
+        a.set(&[]);
         store.undo(undo.unwrap()).await;
         assert_eq!(rows(), (true, false));
         gate.notify_one();
     });
     assert_eq!(rows(), (true, false));
 
+    // The same, and the server refuses to put it back: it is in Next Up then.
+    let (gate, asked) = held();
+    tokio::join!(async { remove().await.unwrap() }, async {
+        let (_, undo) = toast(&mut events).await;
+        a.until_asked("/Items/Resume", asked).await;
+        a.set(&[NO_POINTS]);
+        store.undo(undo.unwrap()).await;
+        assert_eq!(rows(), (false, true));
+        gate.notify_one();
+    });
+    assert_eq!(rows(), (false, true));
+
     // The server refuses while Next Up has it already, as when another device cleared it.
+    a.set(&[]);
+    a.left_at.lock().unwrap().remove("a-s1e4");
+    store.refresh();
+    until_store(&store, &mut events, |s| {
+        loaded(s) && s.with_library(|l| l.continue_watching.len()) == 2
+    })
+    .await;
+    while events.try_recv().is_ok() {}
     let mut next = store.with_library(|l| l.continue_watching.clone());
     next.retain(|m| m.id == "a-s1e4");
     next[0].playback_position_seconds = None;
-    a.set(&[("/UserData", Rule::Status("500 Internal Server Error"))]);
     store.lock().lib.next_up = next;
-    remove().await.unwrap();
-    assert_eq!(rows(), (true, false));
+    let gate = Arc::new(Notify::new());
+    a.set(&[NO_POINTS, ("/Items/Resume", Rule::Hold(gate.clone()))]);
+    tokio::join!(async { remove().await.unwrap() }, async {
+        toast(&mut events).await;
+        // Before the rows are asked for again.
+        assert_eq!(rows(), (true, false));
+        gate.notify_one();
+    });
+}
+
+const NO_POINTS: (&str, Rule) = ("/UserData", Rule::Status("500 Internal Server Error"));
+
+#[tokio::test]
+async fn two_titles_removed_at_once_both_stay_away() {
+    let a = Fake::start("a", "", 0).await;
+    a.halfway.store(true, Ordering::Relaxed);
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let row = || store.with_library(|l| l.continue_watching.clone());
+    let named = |id: &str| ItemRef::of(row().iter().find(|m| m.id == id).unwrap());
+    let (film, episode) = (named("a-arrival"), named("a-s1e4"));
+    let remove = async |item: &ItemRef| {
+        let removed = store.remove_from_row(item, HomeRow::ContinueWatching);
+        removed.await.unwrap()
+    };
+
+    // The film's takes long, so the server still lists it when the episode's is done. That answer
+    // takes longer yet, and is the last to come.
+    let (writing, old) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    a.set(&[
+        ("UserItems/a-arrival", Rule::Hold(writing.clone())),
+        ("/Items/Resume", Rule::Hold(old.clone())),
+    ]);
+    tokio::join!(remove(&film), async {
+        a.until_asked("UserItems/a-arrival", 0).await;
+        a.left_at.lock().unwrap().remove("a-arrival");
+        tokio::join!(remove(&episode), async {
+            toast(&mut events).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            a.left_at.lock().unwrap().insert("a-arrival".into(), 0);
+            a.set(&[]);
+            writing.notify_one();
+            toast(&mut events).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            old.notify_one();
+        });
+    });
+    assert_eq!(row().len(), 0);
+    // Nor is the show's next episode forgotten.
+    assert_eq!(store.with_library(|l| l.next_up.len()), 1);
+}
+
+#[tokio::test]
+async fn undo_leaves_no_more_than_a_row_holds() {
+    let a = Fake::start("a", "", 0).await;
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let film = store.with_library(|l| l.continue_watching[0].clone());
+    let item = ItemRef::of(&film);
+    let removed = store.remove_from_row(&item, HomeRow::ContinueWatching);
+    removed.await.unwrap();
+    let (_, undo) = toast(&mut events).await;
+    // The row was filled up meanwhile.
+    store.lock().lib.continue_watching = (0..RESUME_LIMIT)
+        .map(|n| MediaItem {
+            id: format!("other-{n}"),
+            merged_origins: Vec::new(),
+            ..film.clone()
+        })
+        .collect();
+    let gate = Arc::new(Notify::new());
+    a.set(&[("/Items/Resume", Rule::Hold(gate.clone()))]);
+    tokio::join!(store.undo(undo.unwrap()), async {
+        let is_back = |s: &LibraryStore| s.with_library(|l| l.continue_watching[0].id == film.id);
+        until_store(&store, &mut events, is_back).await;
+        let shown = store.with_library(|l| l.continue_watching.len());
+        assert_eq!(shown, RESUME_LIMIT);
+        gate.notify_one();
+    });
 }
 
 #[tokio::test]

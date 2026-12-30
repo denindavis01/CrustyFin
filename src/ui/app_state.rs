@@ -391,6 +391,8 @@ pub struct CrustyFinState {
     next_removal_id: u64,
     /// Counts the changes to Continue Watching made by hand.
     row_edits: u64,
+    /// Shared with each of them until its server has answered.
+    row_writes: std::sync::Arc<()>,
     startup: startup::Startup,
 }
 
@@ -610,6 +612,7 @@ impl CrustyFinState {
             row_removal: None,
             next_removal_id: 1,
             row_edits: 0,
+            row_writes: Default::default(),
             startup: Default::default(),
         };
 
@@ -3054,8 +3057,9 @@ impl CrustyFinState {
                     if ok {
                         state.apply_user_change(&server,&id,change);
                         // Jellyfin marks a collection with everything in it.
-                        for id in crate::backend::federation::copies_on(&along, &server) {
-                            state.apply_user_change(&server, &id, change);
+                        let along = along.iter().filter(|a| a.server_id == server);
+                        for id in along.flat_map(|a| &a.ids) {
+                            state.apply_user_change(&server, id, change);
                         }
                         saved+=1;
                     }
@@ -3082,6 +3086,10 @@ impl CrustyFinState {
     }
 
     fn apply_user_change(&mut self, server: &str, id: &str, change: UserChange) {
+        let snap = self.federation_snapshots.get(server);
+        for episode in snap.map_or(Vec::new(), |s| s.watched_along(id, change)) {
+            self.apply_user_change(server, &episode, change);
+        }
         let update = |m: &mut MediaItem| change.apply_to(m, server, id);
         for items in [
             &mut self.continue_watching,
@@ -3179,7 +3187,12 @@ impl CrustyFinState {
             let pool = self.pool_view();
             let item = item.clone();
             if pool.copies(&item).is_empty() {
-                self.show_toast(tr("The server this show is on isn't connected"), true, cx);
+                let text = if is_series {
+                    tr("The server this show is on isn't connected")
+                } else {
+                    tr("The server this title is on isn't connected")
+                };
+                self.show_toast(text, true, cx);
                 return;
             }
             let jf = self.jellyfin.clone();

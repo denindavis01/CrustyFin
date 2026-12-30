@@ -5,6 +5,8 @@
 //! Jellyfin app. Jellyfin can't hide a show from Next Up, so that is remembered on this device
 //! for the account (`HiddenNextUp`) until Next Up offers another episode of the show.
 
+use std::sync::Arc;
+
 use crate::i18n::{tr, trf};
 use gpui::{Context, WeakEntity};
 
@@ -14,7 +16,7 @@ use crate::backend::federation;
 use crate::backend::models::{HiddenNextUp, MediaItem, release_watched_on};
 pub use crate::library::HomeRow;
 use crate::library::{
-    PositionWrite, TICKS_PER_SECOND, UserChange, load_watching, restore, row_title,
+    PositionWrite, RESUME_LIMIT, TICKS_PER_SECOND, UserChange, load_watching, restore, row_title,
     send_positions, show_title, shows_of, take_where,
 };
 
@@ -115,9 +117,13 @@ impl CrustyFinState {
         cx.notify();
 
         let jf = self.jellyfin.clone();
+        let writing = self.row_writes.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let results = crate::tokio_rt::run_tokio(send_positions(jf, writes, None)).await;
-            let _ = this.update(cx, |state, cx| state.finish_clearing(removal, results, cx));
+            let _ = this.update(cx, |state, cx| {
+                state.finish_clearing(removal, results, cx);
+                state.reload_watching(writing, cx);
+            });
         })
         .detach();
     }
@@ -189,6 +195,7 @@ impl CrustyFinState {
             Undo::ResumePoints(copies) => {
                 self.row_edits += 1;
                 let writes = self.position_writes(&copies, |c| c.secs);
+                let writing = self.row_writes.clone();
                 let jf = self.jellyfin.clone();
                 cx.spawn(async move |this: WeakEntity<Self>, cx| {
                     let results =
@@ -222,6 +229,7 @@ impl CrustyFinState {
                                 cx,
                             );
                         }
+                        state.reload_watching(writing, cx);
                         cx.notify();
                     });
                 })
@@ -254,7 +262,6 @@ impl CrustyFinState {
                 self.apply_user_change(&w.server_id, &w.item_id, UserChange::Progress(0));
             }
             self.offer_undo(removal, cx);
-            self.reload_watching(cx);
             return;
         };
         // A copy that kept its resume point keeps the title on the row.
@@ -271,9 +278,14 @@ impl CrustyFinState {
         self.show_toast(message, true, cx);
     }
 
-    /// Ask the servers for Continue Watching and Next Up again: an episode taken off the first
-    /// may be its show's next one now. After another removal or Undo the answers are out of date.
-    fn reload_watching(&mut self, cx: &mut Context<Self>) {
+    /// Ask the servers for Continue Watching and Next Up again once every removal and Undo is
+    /// through (`writing` is the one that just was): an episode taken off the first may be its
+    /// show's next one now. After another one the answers are out of date.
+    fn reload_watching(&mut self, writing: Arc<()>, cx: &mut Context<Self>) {
+        drop(writing);
+        if Arc::strong_count(&self.row_writes) > 1 {
+            return;
+        }
         let at = |s: &Self| (s.content_generation, s.load_epoch, s.row_edits);
         let asked_at = at(self);
         let members = self.federated_sessions.iter().zip(self.member_targets());
@@ -421,6 +433,7 @@ impl CrustyFinState {
                 self.startup.unsaved.insert(server);
             }
         }
+        self.continue_watching.truncate(RESUME_LIMIT);
         // Next Up may have got the episode meanwhile.
         let next_up = std::mem::take(&mut self.next_up_shows);
         self.next_up_shows =
