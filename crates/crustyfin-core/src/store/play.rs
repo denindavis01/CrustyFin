@@ -12,7 +12,8 @@ use crate::downloads::{Account, Wanted};
 use crate::federation;
 use crate::i18n::tr;
 use crate::library::{
-    PoolView, TrackOverrides, UserChange, audio_file, playback_selection, send_changes,
+    PoolView, TrackOverrides, UserChange, audio_file, load_watching, playback_selection,
+    send_changes,
 };
 use crate::models::{
     FederatedItemRef, JellyfinSession, MediaItem, MediaSourceItem, SourceKey, TrickplayInfo,
@@ -463,6 +464,16 @@ impl LibraryStore {
 
     /// Ask one server again for the rows that change with watching.
     pub(super) async fn reload_watching(&self, server_id: &str, at: Epoch) {
+        self.reload_watching_if(server_id, at, |_| true).await;
+    }
+
+    /// The same, unless `still` says that the answer is out of date by the time it comes.
+    pub(super) async fn reload_watching_if(
+        &self,
+        server_id: &str,
+        at: Epoch,
+        still: impl Fn(&State) -> bool,
+    ) {
         let target = {
             let st = self.lock();
             st.member(server_id).map(|m| st.target(m))
@@ -470,23 +481,13 @@ impl LibraryStore {
         let Some(target) = target else {
             return;
         };
-        let s = &target.session;
-        let (url, uid, token) = (&s.server_url, &s.user_id, &s.token);
-        let jf = &self.0.jf;
-        let (watching, next_up) = tokio::join!(
-            jf.fetch_continue_watching(url, uid, token),
-            jf.fetch_next_up(url, uid, token, target.next_up_limit, None),
-        );
+        let (watching, next_up) = load_watching(&self.0.jf, &target).await;
         let errors = [watching.as_ref().err(), next_up.as_ref().err()];
         self.note_errors(server_id, at.generation, errors.into_iter().flatten());
-        let tagged = |list: anyhow::Result<Vec<MediaItem>>| {
-            list.map(|mut items| {
-                federation::tag_items(&mut items, &target.tag);
-                items
-            })
-        };
-        let (watching, next_up) = (tagged(watching), tagged(next_up));
         self.update_at(at, |st, events| {
+            if !still(st) {
+                return;
+            }
             self.watching_arrived(st, server_id, watching, next_up);
             self.rebuild(st, events);
         });

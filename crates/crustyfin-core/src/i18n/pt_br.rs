@@ -166,6 +166,7 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("{}d ago", "há {} d"),
     // src/ui/app_state/federation.rs
     ("No server answered", "Nenhum servidor respondeu"),
+    ("Couldn't load what is in this collection", "Não foi possível carregar o conteúdo desta coleção"),
     ("No server is connected", "Nenhum servidor está conectado"),
     ("Sign in again to verify this server", "Entre novamente para verificar este servidor"),
     ("Sign in again from Profiles", "Entre novamente em Perfis"),

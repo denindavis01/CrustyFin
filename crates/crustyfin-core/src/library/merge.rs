@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use super::catalog::build_hero_spotlight;
 use super::pool::{MemberSnapshot, RECENT_KIND_LIMIT, RECENT_LIMIT, RESUME_LIMIT};
-use super::recent::{LibraryRow, library_rows};
+use super::recent::{LibraryRow, add_watched_copies, library_rows};
 use crate::federation;
 use crate::models::{HiddenNextUp, LibraryView, MediaItem, visible_next_up};
 
@@ -96,10 +96,21 @@ pub fn merge_library(inputs: MergeInputs) -> MergedLibrary {
         out.youtube = lists(|s| &s.youtube).into_iter().flatten().collect();
         federation::sort_by_title(&mut out.youtube);
     }
-    out.next_up = federation::exclude_resumable_next_up(out.next_up, &out.continue_watching);
+    // What there is no room for may be in Next Up.
     out.continue_watching.truncate(RESUME_LIMIT);
+    out.next_up = federation::exclude_resumable_next_up(out.next_up, &out.continue_watching);
     out.next_up.truncate(RESUME_LIMIT);
     out.recent_libraries = library_rows(order, snapshots);
+    let recent = [
+        &mut out.recent,
+        &mut out.recent_movies,
+        &mut out.recent_shows,
+    ];
+    let of_libraries = out.recent_libraries.iter_mut().map(|row| &mut row.items);
+    add_watched_copies(
+        recent.into_iter().chain(of_libraries).flatten(),
+        out.movies.iter().chain(&out.shows),
+    );
     out.hero = build_hero_spotlight(&out.recent, &out.movies, &out.shows, launch_seed);
     out
 }
@@ -162,25 +173,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn partly_played_episodes_stay_in_continue_watching_only() {
+    /// Home's rows with one server that lists these, as ids.
+    fn rows(watching: Vec<MediaItem>, next_up: Vec<MediaItem>) -> (Vec<String>, Vec<String>) {
         let (order, mut snapshots) = merge_case(&["a"], &["a"]);
         let snap = snapshots.get_mut("srv-a").unwrap();
-
-        let mut ep_resuming = snap.next_up[0].clone();
-        ep_resuming.id = "ep-resuming".into();
-        ep_resuming.title = "In Progress".into();
-        ep_resuming.playback_position_seconds = Some(420);
-
-        let mut ep_unplayed = snap.next_up[0].clone();
-        ep_unplayed.id = "ep-unplayed".into();
-        ep_unplayed.title = "Unplayed Next".into();
-        ep_unplayed.episode_number = Some(99);
-        ep_unplayed.playback_position_seconds = None;
-
-        snap.continue_watching.push(ep_resuming.clone());
-        snap.next_up = vec![ep_resuming, ep_unplayed];
-
+        (snap.continue_watching, snap.next_up) = (watching, next_up);
         let merged = merge_library(MergeInputs {
             order: &order,
             snapshots: &snapshots,
@@ -188,15 +185,72 @@ mod tests {
             combine_by_kind: false,
             launch_seed: 1,
         });
+        let ids = |row: Vec<MediaItem>| row.into_iter().map(|m| m.id).collect();
+        (ids(merged.continue_watching), ids(merged.next_up))
+    }
 
-        assert!(
-            merged
-                .continue_watching
-                .iter()
-                .any(|i| i.id == "ep-resuming")
+    /// Episode `number` of `show`, left at `secs`.
+    fn episode(id: &str, show: &str, number: i32, secs: Option<i64>) -> MediaItem {
+        let mut m = merge_case(&["a"], &["a"]).1["srv-a"].next_up[0].clone();
+        (m.id, m.series_title) = (id.into(), Some(show.into()));
+        (m.season_number, m.episode_number) = (Some(1), Some(number));
+        (m.playback_position_seconds, m.provider_ids) = (secs, None);
+        m
+    }
+
+    fn with_tvdb(mut item: MediaItem, id: &str) -> MediaItem {
+        item.provider_ids = Some([("Tvdb".into(), id.into())].into());
+        item
+    }
+
+    #[test]
+    fn a_partly_played_episode_is_not_next_up() {
+        // Continue Watching doesn't have it, so only its own resume point tells.
+        let next = vec![
+            episode("half", "Show", 1, Some(420)),
+            episode("new", "Show", 2, None),
+        ];
+        assert_eq!(rows(vec![], next).1, ["new"]);
+    }
+
+    #[test]
+    fn an_episode_in_continue_watching_is_not_next_up() {
+        // Next Up lists it without its resume point, so only the other row tells.
+        let watching = vec![episode("half", "Show", 1, Some(420))];
+        let next = vec![
+            episode("half", "Show", 1, None),
+            episode("new", "Show", 2, None),
+        ];
+        assert_eq!(
+            rows(watching, next),
+            (vec!["half".into()], vec!["new".into()])
         );
-        assert!(!merged.next_up.iter().any(|i| i.id == "ep-resuming"));
-        assert!(merged.next_up.iter().any(|i| i.id == "ep-unplayed"));
+    }
+
+    #[test]
+    fn an_episode_continue_watching_has_no_room_for_stays_in_next_up() {
+        let watching = (1..=17)
+            .map(|n| episode(&format!("e{n}"), &format!("Show {n}"), 1, Some(420)))
+            .collect();
+        let next = [16, 17].map(|n| episode(&format!("e{n}"), &format!("Show {n}"), 1, None));
+        let (watching, next) = rows(watching, next.into());
+        assert_eq!(watching.len(), RESUME_LIMIT);
+        assert_eq!(watching.last().unwrap(), "e16");
+        assert_eq!(next, ["e17"]);
+    }
+
+    #[test]
+    fn a_name_two_shows_share_hides_neither_from_next_up() {
+        let uk = || with_tvdb(episode("uk", "Ghosts", 2, None), "111");
+        let us = || with_tvdb(episode("us", "Ghosts", 2, None), "222");
+        let left = |id: &str| episode(id, "Ghosts", 2, Some(300));
+        assert_eq!(rows(vec![left("which")], vec![uk(), us()]).1, ["uk", "us"]);
+        // The same file and the same provider ID still tell.
+        assert_eq!(rows(vec![left("uk")], vec![uk(), us()]).1, ["us"]);
+        let known = with_tvdb(left("other-uk"), "111");
+        assert_eq!(rows(vec![known], vec![uk(), us()]).1, ["us"]);
+        // With one show of that name there is no doubt.
+        assert!(rows(vec![left("which")], vec![uk()]).1.is_empty());
     }
 
     #[test]

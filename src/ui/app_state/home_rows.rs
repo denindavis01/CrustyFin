@@ -11,11 +11,11 @@ use gpui::{Context, WeakEntity};
 use super::startup::Wait;
 use super::{CrustyFinState, ToastAction};
 use crate::backend::federation;
-use crate::backend::models::{HiddenNextUp, MediaItem};
+use crate::backend::models::{HiddenNextUp, MediaItem, release_watched_on};
 pub use crate::library::HomeRow;
 use crate::library::{
-    PositionWrite, TICKS_PER_SECOND, UserChange, restore, row_title, send_positions, show_title,
-    shows_of, take_where,
+    PositionWrite, TICKS_PER_SECOND, UserChange, load_watching, restore, row_title,
+    send_positions, show_title, shows_of, take_where,
 };
 
 /// Cards taken off a row and where they were, so Undo can put them back: the row as shown, and
@@ -105,6 +105,7 @@ impl CrustyFinState {
         .collect();
         let writes = self.position_writes(&copies, |_| 0);
         let taken = self.take_cards(HomeRow::ContinueWatching, &card);
+        self.row_edits += 1;
         let removal = self.new_removal(
             HomeRow::ContinueWatching,
             row_title(&card),
@@ -192,6 +193,7 @@ impl CrustyFinState {
                 self.put_back(row, taken);
             }
             Undo::ResumePoints(copies) => {
+                self.row_edits += 1;
                 let writes = self.position_writes(&copies, |c| c.secs);
                 let jf = self.jellyfin.clone();
                 cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -258,6 +260,7 @@ impl CrustyFinState {
                 self.apply_user_change(&w.server_id, &w.item_id, UserChange::Progress(0));
             }
             self.offer_undo(removal, cx);
+            self.reload_watching(cx);
             return;
         };
         // A copy that kept its resume point keeps the title on the row.
@@ -272,6 +275,52 @@ impl CrustyFinState {
             }
         }
         self.show_toast(message, true, cx);
+    }
+
+    /// Ask the servers for Continue Watching and Next Up again: an episode taken off the first
+    /// may be its show's next one now. After another removal or Undo the answers are out of date.
+    fn reload_watching(&mut self, cx: &mut Context<Self>) {
+        let at = |s: &Self| (s.content_generation, s.load_epoch, s.row_edits);
+        let asked_at = at(self);
+        let members = self.federated_sessions.iter().zip(self.member_targets());
+        let targets: Vec<_> = members
+            .filter(|(m, _)| m.is_online && !m.auth_failed)
+            .map(|(_, target)| target)
+            .collect();
+        for target in targets {
+            let jf = self.jellyfin.clone();
+            cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                let (tag, (watching, next_up)) = crate::tokio_rt::run_tokio(async move {
+                    let rows = load_watching(&jf, &target).await;
+                    (target.tag, rows)
+                })
+                .await;
+                let _ = this.update(cx, |state, cx| {
+                    if at(state) != asked_at {
+                        return;
+                    }
+                    let Some(snap) = state.federation_snapshots.get_mut(&tag.server_id) else {
+                        return;
+                    };
+                    if let Ok(watching) = watching {
+                        snap.continue_watching = watching;
+                    }
+                    if let Ok(next_up) = next_up {
+                        let hidden = &mut state.next_up_hidden;
+                        let released =
+                            release_watched_on(hidden, &tag.server_id, &tag.user_id, &next_up);
+                        snap.next_up = next_up;
+                        if released {
+                            state.save_hidden_next_up();
+                        }
+                    }
+                    state.startup.unsaved.insert(tag.server_id);
+                    state.rebuild_merged_content();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     fn new_removal(
@@ -378,6 +427,10 @@ impl CrustyFinState {
                 self.startup.unsaved.insert(server);
             }
         }
+        // Next Up may have got the episode meanwhile.
+        let next_up = std::mem::take(&mut self.next_up_shows);
+        self.next_up_shows =
+            federation::exclude_resumable_next_up(next_up, &self.continue_watching);
     }
 }
 
