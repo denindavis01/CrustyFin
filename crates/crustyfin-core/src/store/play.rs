@@ -154,6 +154,11 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Said when the version a title shows can't be opened, and another one that is here plays.
+pub fn downloaded_one_plays() -> &'static str {
+    tr("This version doesn't open, so the downloaded one plays")
+}
+
 impl LibraryStore {
     /// Get a title ready to play. A show plays the episode to go on with.
     /// What is downloaded plays from this device, unless another version is asked for.
@@ -188,18 +193,21 @@ impl LibraryStore {
             return self.open_download(download, choice.card, generation, from_start, caps);
         }
         let tracks = TrackOverrides::default();
-        let here = self.downloaded_anyway(&choice.card);
-        let here = here.filter(|_| request.source.is_none());
         let card = choice.card.clone();
         let opened = self.open(choice, generation, tracks, caps.clone(), Quality::default());
-        match (opened.await, here) {
-            // Its server doesn't answer after all.
-            (Err(err), Some(download)) => {
-                log::warn!("Playing the download instead: {err:#}");
-                self.open_download(download, card, generation, from_start, caps)
-            }
-            (opened, _) => opened,
-        }
+        let err = match opened.await {
+            Ok(playing) => return Ok(playing),
+            Err(err) => err,
+        };
+        // Its server doesn't answer after all.
+        let here = self.downloaded_anyway(&card);
+        let Some(download) = here.filter(|_| request.source.is_none()) else {
+            return Err(err);
+        };
+        log::warn!("Playing the download instead: {err:#}");
+        let playing = self.open_download(download, card, generation, from_start, caps)?;
+        locked(&playing.now).news = Some(downloaded_one_plays());
+        Ok(playing)
     }
 
     /// What to download for a title: the file it would play from. A show gives the episode to go
@@ -694,7 +702,8 @@ impl Playback {
             .can_convert
     }
 
-    /// Why the original plays although a limit was asked for. Said once.
+    /// Why the original plays although a limit was asked for, or the download instead of another
+    /// version. Said once.
     pub fn take_news(&self) -> Option<&'static str> {
         locked(&self.now).news.take()
     }
@@ -866,7 +875,7 @@ impl Playback {
         }
         let completed = ended || (duration > 60.0 && pos >= duration * 0.90);
         let (server, id) = (&self.server_id, &self.item.id);
-        let place = place_to_show(pos, duration);
+        let place = place_to_show(pos, duration, self.session.is_some());
         let place = UserChange::Progress(place.round() as i64);
         let at = self.store.update_for(self.generation, |st, events| {
             st.apply(server, id, place, events);

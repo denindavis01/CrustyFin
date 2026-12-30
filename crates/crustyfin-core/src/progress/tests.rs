@@ -792,3 +792,20 @@ fn a_server_hears_only_what_it_doesnt_know_better() {
         "watched again to the end"
     );
 }
+
+#[test]
+fn a_place_shows_when_this_device_or_the_server_keeps_it() {
+    // Stopped at, of a video this long: shown when the server heard of it, and when not.
+    for (at, of, heard, unheard) in [
+        (45.0, 600.0, 45.0, 0.0),
+        (29.0, 600.0, 0.0, 0.0),
+        (30.0, 7200.0, 0.0, 0.0),
+        (200.0, 7200.0, 200.0, 200.0),
+        (100.0, 300.0, 100.0, 0.0),
+        (100.0, 299.0, 0.0, 0.0),
+        (100.0, 0.0, 100.0, 100.0),
+    ] {
+        assert_eq!(place_to_show(at, of, true), heard, "{at} of {of}");
+        assert_eq!(place_to_show(at, of, false), unheard, "{at} of {of}");
+    }
+}

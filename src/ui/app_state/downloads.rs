@@ -121,7 +121,7 @@ impl CrustyFinState {
     }
 
     /// Like [`Self::downloaded`] without a source, for when no server can be asked.
-    fn downloaded_anyway(&self, item: &MediaItem) -> Option<Download> {
+    pub(super) fn downloaded_anyway(&self, item: &MediaItem) -> Option<Download> {
         let found = self.downloads.as_ref()?.copies(&self.download_accounts(), item);
         let card = self.with_downloads(item.clone(), &found);
         download_to_play(&card, found, |_| false)
@@ -313,6 +313,7 @@ impl CrustyFinState {
         let cross_server = self.federation_settings.sync_watched;
         for (server, id) in self.progress.mark_copies(&download, &accounts, watched, cross_server) {
             self.apply_user_change(&server, &id, crate::library::UserChange::Watched(watched));
+            self.follow_shown_copy();
             self.send_waiting_progress(Some(&server), cx);
         }
     }
@@ -339,6 +340,7 @@ impl CrustyFinState {
         let base = downloads.marks(account, id);
         self.progress.mark(server, &account.user_id, id, watched, base);
         self.apply_user_change(server, id, crate::library::UserChange::Watched(watched));
+        self.follow_shown_copy();
         self.mark_copies_later(server, id, watched, cx);
         let text = if watched { tr("Marked as watched") } else { tr("Marked as unwatched") };
         self.show_toast(text, false, cx);

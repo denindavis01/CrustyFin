@@ -441,6 +441,8 @@ fn merge_group_with(mut group: Vec<MediaItem>, base: MergeBase, best_only: bool)
     });
 
     let mut merged = group[0].clone();
+    merged.merged_origins = origins;
+    merged.aggregate_copy_state();
     // "Continue Watching" and Next Up should play the copy carrying the resume point,
     // even when a higher resolution alternate has never been started.
     if base == MergeBase::FurthestProgress
@@ -454,9 +456,19 @@ fn merge_group_with(mut group: Vec<MediaItem>, base: MergeBase, best_only: bool)
     if best_only {
         // Continue Watching resumes the copy it was watched on, whatever its quality.
         let resumed = (base == MergeBase::FurthestProgress
-            && merged.playback_position_seconds.is_some_and(|p| p > 0))
+            && group[0].playback_position_seconds.is_some_and(|p| p > 0))
         .then_some((&merged.origin_server_id, merged.id.as_str()));
+        // Another title goes on in the copy that was begun, so that keeps its best version.
+        let begun = merged.copy_in_progress();
+        let begun = begun.and_then(|c| sources.iter().find(|s| s.is_of(c)).cloned());
         keep_best(&mut sources, resumed);
+        if let Some(own) = begun
+            && !sources.iter().any(|s| {
+                s.origin_server_id == own.origin_server_id && s.origin_item_id == own.origin_item_id
+            })
+        {
+            sources.push(own);
+        }
     }
     if let Some(best) = group
         .iter()
@@ -489,8 +501,6 @@ fn merge_group_with(mut group: Vec<MediaItem>, base: MergeBase, best_only: bool)
     if !sources.is_empty() {
         merged.media_sources = Some(sources);
     }
-    merged.merged_origins = origins;
-    merged.aggregate_copy_state();
     merged
 }
 
@@ -2152,6 +2162,26 @@ mod tests {
         let card = merge_group_with(vec![sd, uhd, hd], MergeBase::FurthestProgress, true);
         assert_eq!(card.id, "a");
         assert_eq!(version_servers(&card), ["nas", "cloud"]);
+    }
+
+    #[test]
+    fn best_quality_only_keeps_the_copy_that_was_begun() {
+        let ids = serde_json::json!({"Tmdb": "603"});
+        let mut hd = movie("nas", "a", "The Matrix", 1999, ids.clone(), 1080);
+        hd.playback_position_seconds = Some(600);
+        hd.set_last_played(Some(2000));
+        let mut uhd = movie("cloud", "b", "The Matrix", 1999, ids.clone(), 2160);
+        let sd = movie("box", "c", "The Matrix", 1999, ids, 480);
+        let card = |uhd: &MediaItem| {
+            let group = vec![sd.clone(), uhd.clone(), hd.clone()];
+            merge_group_with(group, MergeBase::First, true)
+        };
+        assert_eq!(card(&uhd).playback_position_seconds, Some(600));
+        assert_eq!(version_servers(&card(&uhd)), ["cloud", "nas"]);
+        // The best one was watched to its end since.
+        uhd.is_played = Some(true);
+        uhd.set_last_played(Some(3000));
+        assert_eq!(version_servers(&card(&uhd)), ["cloud"]);
     }
 
     #[test]

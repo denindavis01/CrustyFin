@@ -45,7 +45,7 @@ pub use accounts::{QuickConnect, ServerRow, verified_address};
 pub use downloading::{Asked, Leaving, LeftBehind};
 pub use items::{DetailsPage, LibraryTab};
 pub use people::{PersonPage, PersonRef};
-pub use play::{PlayRequest, Playback, TrackPick};
+pub use play::{PlayRequest, Playback, TrackPick, downloaded_one_plays};
 pub use remote::{Refusal, RemoteDevice, RemoteDevices, TitleAt};
 
 /// Names one server's copy of a title. It means the same after the app restarts, so it is what

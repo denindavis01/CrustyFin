@@ -650,11 +650,36 @@ async fn what_the_page_shows_plays_also_when_another_copy_is_downloaded() {
     two.a
         .set(&[("/PlaybackInfo", Rule::Status("500 Internal Server Error"))]);
     let film = request(&two.store, two.on(&first));
-    assert!(two.store.play(&film, caps()).await.unwrap().is_local());
+    let playing = two.store.play(&film, caps()).await.unwrap();
+    assert!(playing.is_local());
+    assert_eq!(playing.take_news(), Some(downloaded_one_plays()));
+    let picked = PlayRequest {
+        source: of(&first),
+        ..request(&two.store, two.on(&first))
+    };
+    assert!(two.store.play(&picked, caps()).await.is_err());
     two.goes(&first).await;
     two.set(begun, (true, 0, Some(1000)));
     let film = request(&two.store, two.on(&first));
-    assert!(two.store.play(&film, caps()).await.unwrap().is_local());
+    let playing = two.store.play(&film, caps()).await.unwrap();
+    assert!(playing.is_local());
+    assert_eq!(playing.take_news(), None, "the page shows this one");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_was_left_does_not_play_the_download() {
+    let two = OnTwo::new("left").await;
+    two.set((false, 600, Some(2000)), (false, 0, None));
+    let gate = Arc::new(Notify::new());
+    two.a.set(&[("/PlaybackInfo", Rule::Hold(gate.clone()))]);
+    let (store, film) = (two.store.clone(), request(&two.store, two.on(&two.first)));
+    let start = tokio::spawn(async move { store.play(&film, caps()).await.is_err() });
+    while two.a.saw("/PlaybackInfo") == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    two.store.set_unified_library(false).unwrap();
+    gate.notify_one();
+    assert!(start.await.unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread")]

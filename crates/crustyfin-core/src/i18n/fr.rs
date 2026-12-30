@@ -1371,6 +1371,7 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("Watched", "Vu"),
     ("The server hasn't heard yet of everything you watched. What it hasn't heard is lost when you remove it.", "Le serveur ne connaît pas encore toute votre progression. Ce qu’il ne connaît pas est perdu quand vous le retirez."),
     ("The chosen sound track is a separate file that isn't downloaded, so another one plays", "La piste audio choisie est un fichier à part qui n’est pas téléchargé, une autre est donc lue"),
+    ("This version doesn't open, so the downloaded one plays", "Cette version ne s’ouvre pas, celle qui est téléchargée est donc lue"),
     ("This device can't show these subtitles without the server", "Cet appareil ne peut pas afficher ces sous-titres sans le serveur"),
     ("This device can't play this file without the server", "Cet appareil ne peut pas lire ce fichier sans le serveur"),
     ("The downloaded file can't be read", "Impossible de lire le fichier téléchargé"),
