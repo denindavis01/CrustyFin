@@ -1519,9 +1519,6 @@ impl InbuiltPlayerView {
         sess.player.set_subtitle_position(100);
         // PiP has no info panel. Left on, the GPU renderer would time each frame apart for it.
         sess.player.set_stats_enabled(false);
-        if window.is_fullscreen() {
-            window.toggle_fullscreen();
-        }
         self.transferred_to_pip = true;
         self.is_closed = true;
         self.release_current_frame(Some(&mut *window), cx);
@@ -1545,6 +1542,7 @@ impl InbuiltPlayerView {
             state.main_window_handle = Some(main_handle);
             cx.notify();
         });
+        CrustyFinState::give_window_back(&self.app_state, cx);
 
         window.defer(cx, move |_win, app| {
             if let Err(err) = open_pip_window(
@@ -1582,6 +1580,7 @@ impl InbuiltPlayerView {
         };
         self.release_current_frame(None, cx);
         self.release_trickplay(None, cx);
+        CrustyFinState::give_window_back(&self.app_state, cx);
         cx.notify();
         stopped
     }
@@ -1603,22 +1602,11 @@ impl InbuiltPlayerView {
         if let Some(window) = window {
             self.release_current_frame(Some(&mut *window), cx);
             self.release_trickplay(Some(&mut *window), cx);
-            if window.is_fullscreen() {
-                window.toggle_fullscreen();
-            }
         } else {
             self.release_current_frame(None, cx);
             self.release_trickplay(None, cx);
-            cx.defer(|app| {
-                for handle in app.windows() {
-                    let _ = handle.update(app, |_, win, _| {
-                        if win.is_fullscreen() {
-                            win.toggle_fullscreen();
-                        }
-                    });
-                }
-            });
         }
+        CrustyFinState::give_window_back(&self.app_state, cx);
         self.app_state.update(cx, |state, cx| {
             state.active_inbuilt_player = None;
             if let Some((sess, live_snap)) = stopped_sess {
@@ -6976,16 +6964,16 @@ fn pip_mini_button(
 }
 
 /// The installed fonts by name. Leaves out the system's hidden ones (`.SystemUIFont`), the ones for
-/// vertical writing (`@MS Gothic`), names mpv would split (at a comma), and the two that come
+/// vertical writing (`@MS Gothic`), names mpv would split (at a comma or `=`), and the two that come
 /// inside CrustyFin, which mpv can't see.
 fn subtitle_font_choices(names: Vec<String>) -> Vec<SharedString> {
     let mut names: Vec<String> = names
         .into_iter()
-        .filter(|n| !n.trim().is_empty() && !n.starts_with(['.', '@']) && !n.contains(','))
+        .filter(|n| !n.trim().is_empty() && !n.starts_with(['.', '@']) && !n.contains([',', '=', '\n', '\r']))
         .filter(|n| n != "Outfit" && n != theme::FONT_MONO)
         .collect();
     names.sort_by_cached_key(|n| n.to_lowercase());
-    names.dedup();
+    names.dedup_by_key(|n| n.to_lowercase());
     names.into_iter().map(SharedString::from).collect()
 }
 
@@ -7599,7 +7587,7 @@ mod tests {
 
     #[test]
     fn subtitle_fonts_are_the_ones_mpv_can_use_in_order() {
-        let names = ["Verdana", ".SystemUIFont", "arial", "@MS Gothic", "Outfit", "Bahnschrift", "", "Odd, name", "Verdana"];
+        let names = ["Verdana", ".SystemUIFont", "arial", "@MS Gothic", "Outfit", "Bahnschrift", "", "Odd, name", "A=B", "Two\nlines", "Arial", "Verdana"];
         let fonts = super::subtitle_font_choices(names.map(String::from).to_vec());
         assert_eq!(fonts, ["arial", "Bahnschrift", "Verdana"]);
     }

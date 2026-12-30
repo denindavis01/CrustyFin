@@ -1167,14 +1167,20 @@ impl CacheManager {
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
+            .map(|prefs| UserMediaPreferences {
+                // Copies saved by an earlier build can have it.
+                start_in_full_screen: false,
+                ..prefs
+            })
             .unwrap_or_default()
     }
 
     /// New profiles start from this copy, except that each viewer decides for themselves whether
-    /// the server converts video.
+    /// the server converts video and whether videos open in full screen.
     pub fn set_media_prefs(&self, prefs: &UserMediaPreferences) -> Result<()> {
         let json = serde_json::to_string(&UserMediaPreferences {
             max_bitrate: None,
+            start_in_full_screen: false,
             ..prefs.clone()
         })?;
         self.set_setting("media_preferences", &json)
@@ -1784,6 +1790,7 @@ mod tests {
         let denin_media = UserMediaPreferences {
             preferred_audio_language: "mal".into(),
             max_bitrate: Some(5_000_000),
+            start_in_full_screen: true,
             ..Default::default()
         };
         cache
@@ -1796,6 +1803,13 @@ mod tests {
         let newcomer = cache.get_user_media_prefs("http://192.168.2.104:8096", "user-new");
         assert_eq!(newcomer.preferred_audio_language, "mal");
         assert_eq!(newcomer.max_bitrate, None, "nobody inherits a limit");
+        assert!(loaded_media.start_in_full_screen && !newcomer.start_in_full_screen);
+        // A copy from before it was left out doesn't pass it on either.
+        let old_copy = serde_json::to_string(&denin_media).unwrap();
+        cache.set_setting("media_preferences", &old_copy).unwrap();
+        let newcomer = cache.get_user_media_prefs("http://192.168.2.104:8096", "user-new");
+        assert_eq!(newcomer.preferred_audio_language, "mal");
+        assert!(!newcomer.start_in_full_screen);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

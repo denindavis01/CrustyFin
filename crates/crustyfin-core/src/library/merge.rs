@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use super::catalog::build_hero_spotlight;
 use super::pool::{MemberSnapshot, RECENT_KIND_LIMIT, RECENT_LIMIT, RESUME_LIMIT};
-use super::recent::{LibraryRow, library_rows};
+use super::recent::{LibraryRow, add_watched_copies, library_rows};
 use crate::federation;
 use crate::models::{HiddenNextUp, LibraryView, MediaItem, visible_next_up};
 
@@ -101,6 +101,16 @@ pub fn merge_library(inputs: MergeInputs) -> MergedLibrary {
     out.next_up = federation::exclude_resumable_next_up(out.next_up, &out.continue_watching);
     out.next_up.truncate(RESUME_LIMIT);
     out.recent_libraries = library_rows(order, snapshots);
+    let recent = [
+        &mut out.recent,
+        &mut out.recent_movies,
+        &mut out.recent_shows,
+    ];
+    let of_libraries = out.recent_libraries.iter_mut().map(|row| &mut row.items);
+    add_watched_copies(
+        recent.into_iter().chain(of_libraries).flatten(),
+        out.movies.iter().chain(&out.shows),
+    );
     out.hero = build_hero_spotlight(&out.recent, &out.movies, &out.shows, launch_seed);
     out
 }

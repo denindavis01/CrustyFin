@@ -3,7 +3,7 @@
 use crate::i18n::{tr, trf};
 use crate::backend::models::SourceKey;
 
-use gpui::{AppContext, Context, Entity, Pixels, Point, Subscription, WeakEntity};
+use gpui::{App, AppContext, Context, Entity, Pixels, Point, Subscription, WeakEntity};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -377,6 +377,8 @@ pub struct CrustyFinState {
     /// Counts changes to `pip_placement`, so only the last of a burst (a drag) is saved.
     pip_placement_gen: u64,
     pub main_window_handle: Option<gpui::AnyWindowHandle>,
+    /// Whether the main window filled the screen before the player opened, while one is open.
+    full_screen_before_player: Option<bool>,
     pub remote: remote::RemoteControl,
     pub season_scroll_epoch: u64,
     pub toast: Option<ToastMessage>,
@@ -395,6 +397,14 @@ pub struct CrustyFinState {
 /// The app setting holding the interface language's code.
 const UI_LANGUAGE_KEY: &str = "ui_language";
 const SUBTITLE_FONT_KEY: &str = "subtitle_font";
+
+fn set_full_screen(window: gpui::AnyWindowHandle, full: bool, cx: &mut App) {
+    let _ = window.update(cx, |_, window, _| {
+        if window.is_fullscreen() != full {
+            window.toggle_fullscreen();
+        }
+    });
+}
 
 impl CrustyFinState {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -590,6 +600,7 @@ impl CrustyFinState {
             pip_placement,
             pip_placement_gen: 0,
             main_window_handle: None,
+            full_screen_before_player: None,
             remote,
             season_scroll_epoch: 0,
             toast: None,
@@ -3368,6 +3379,8 @@ impl CrustyFinState {
         stopped_inbuilt: Option<(InbuiltPlaybackSession, PlayerSnapshot)>,
     ) {
         self.active_inbuilt_player = None;
+        // The window is about to go.
+        self.full_screen_before_player = None;
         if let Some((sess, snap)) = stopped_inbuilt {
             let pos_secs = effective_playback_stop_secs(
                 snap.position_secs,
@@ -3459,26 +3472,53 @@ impl CrustyFinState {
         self.text_input_menu = None;
         self.details_more_menu_open = false;
         if let Some(main_win) = self.main_window_handle {
+            let state = cx.entity();
             cx.defer(move |app| {
-                let _ = main_win.update(app, |_, win, _| {
+                let full = main_win.update(app, |_, win, _| {
                     win.activate_window();
+                    win.is_fullscreen()
+                });
+                state.update(app, |state, _| {
+                    // Not for the next video in an open player.
+                    if state.active_inbuilt_player.is_some()
+                        && state.full_screen_before_player.is_none()
+                    {
+                        state.full_screen_before_player = full.ok();
+                    }
                 });
             });
         }
         cx.notify();
     }
 
-    /// Fill the screen with the main window. The player leaves full screen when it closes.
+    /// Fill the screen with the main window for the player that just opened.
     fn enter_full_screen(&self, cx: &mut Context<Self>) {
-        if let Some(main_win) = self.main_window_handle {
-            cx.defer(move |app| {
-                let _ = main_win.update(app, |_, win, _| {
-                    if !win.is_fullscreen() {
-                        win.toggle_fullscreen();
-                    }
-                });
+        let state = cx.entity();
+        cx.defer(move |app| {
+            let now = state.read(app);
+            if now.active_inbuilt_player.is_some()
+                && let Some(main_win) = now.main_window_handle
+            {
+                set_full_screen(main_win, true, app);
+            }
+        });
+    }
+
+    /// Once the current update is over, make the main window fill the screen or not, as it did
+    /// before the player opened. Nothing changes if another video plays there by then.
+    pub fn give_window_back(state: &Entity<Self>, cx: &mut App) {
+        let state = state.clone();
+        cx.defer(move |app| {
+            let (before, main_win) = state.update(app, |state, _| {
+                if state.active_inbuilt_player.is_some() {
+                    return (None, None);
+                }
+                (state.full_screen_before_player.take(), state.main_window_handle)
             });
-        }
+            if let (Some(before), Some(main_win)) = (before, main_win) {
+                set_full_screen(main_win, before, app);
+            }
+        });
     }
 
     /// Everything mpv needs to play `item`, plus the version picked, whether the server is on the
