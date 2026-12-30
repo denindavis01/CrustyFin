@@ -339,6 +339,9 @@ pub struct HomeSettings {
     /// The libraries that can have a card in [`HomeSection::Libraries`].
     #[uniffi(default = [])]
     pub libraries: Vec<LibraryChoice>,
+    /// Whose settings these are.
+    #[uniffi(default = "")]
+    pub profile: String,
 }
 
 /// Whether a library is shown in a section of Home that lets each be chosen.

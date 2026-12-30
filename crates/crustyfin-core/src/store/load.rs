@@ -184,14 +184,19 @@ impl LibraryStore {
             let (jf, member) = (jf.clone(), member.clone());
             async move { load_spotlight(&jf, &member).await }
         });
+        let edits = self.lock().settled_edits();
         let home = load_home_snapshot(jf, &member).await;
         let picks = tokio::time::timeout(PICKS_GRACE, &mut picking).await;
         self.note_errors(&id, at.generation, home_errors(&home));
+        let mut outdated = false;
         let youtube = self.update_at(at, |st, events| {
+            // Titles are only taken off the rows of a server that has answered before.
+            let answered = st.snapshots.get(&id).is_some_and(MemberSnapshot::is_live);
+            outdated = answered && edits != Some(st.row_edits);
             if let Ok(Ok(Ok(picks))) = &picks {
                 st.keep_picks(&id, picks, home.youtube.as_deref().unwrap_or_default());
             }
-            self.home_arrived(st, &member, home, events)
+            self.home_arrived(st, &member, home, outdated, events)
         });
         let Some(Some(youtube)) = youtube else {
             return;
@@ -214,7 +219,11 @@ impl LibraryStore {
                 }
             });
         }
-        let catalogs = load_catalogs(jf, &member, &youtube).await;
+        let (catalogs, ()) = tokio::join!(load_catalogs(jf, &member, &youtube), async {
+            if outdated {
+                self.reload_watching(&id, at).await;
+            }
+        });
         self.note_errors(&id, at.generation, catalog_errors(&catalogs));
         self.update_at(at, |st, events| {
             self.catalogs_arrived(st, &id, catalogs, events)
@@ -222,12 +231,14 @@ impl LibraryStore {
     }
 
     /// Returns the server's YouTube videos, which the catalogs leave out, or `None` when the
-    /// server didn't list its libraries and so counts as offline.
+    /// server didn't list its libraries and so counts as offline. `outdated` says that Continue
+    /// Watching was changed by hand since `home` was asked for.
     fn home_arrived(
         &self,
         st: &mut State,
         member: &ValidatedMember,
         home: HomeLists,
+        outdated: bool,
         events: &mut Events,
     ) -> Option<Vec<MediaItem>> {
         let id = member.tag.server_id.as_str();
@@ -276,7 +287,8 @@ impl LibraryStore {
         snap.ping = Ok((member.info.clone(), member.ping_ms));
         snap.views = views;
         st.snapshots.insert(id.to_owned(), snap);
-        let watching = self.watching_arrived(st, id, home.continue_watching, home.next_up);
+        let watching =
+            outdated || self.watching_arrived(st, id, home.continue_watching, home.next_up);
         let snap = st.snapshots.get_mut(id)?;
         let complete = [
             watching,
@@ -555,6 +567,8 @@ impl LibraryStore {
         st.seasons.clear();
         st.people.clear();
         st.removal = None;
+        // The next profile doesn't wait for this one's.
+        st.row_writes = Default::default();
         st.confirming.clear();
         st.revision += 1;
         events.push(StoreEvent::LibraryUpdated {

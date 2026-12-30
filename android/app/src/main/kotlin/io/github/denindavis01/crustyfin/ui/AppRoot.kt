@@ -45,6 +45,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** The default theme, until the saved one is read. */
 internal val StartColors = ThemeColors(
@@ -76,6 +78,7 @@ class AppModel(val core: AppCore) : ViewModel() {
 
     /** The latest change to [home], which may still be being saved. */
     private var homeSave: Job? = null
+    private val homeReads = Mutex()
 
     init {
         val events = core.events
@@ -94,30 +97,49 @@ class AppModel(val core: AppCore) : ViewModel() {
 
     /** Reads [home] again. A change made meanwhile stays on screen until it is saved. */
     suspend fun loadHome() {
-        do {
+        while (true) {
             val save = homeSave
-            save?.join()
-            core.events.attempt {
-                val read = core.ask { homeSettings() }
-                if (homeSave === save) homeNow.value = read
+            val saving = save?.isActive == true
+            // One at a time, so that an older answer never comes last.
+            homeReads.withLock {
+                var read: HomeSettings? = null
+                core.events.attempt { read = core.ask { homeSettings() } }
+                val now = read ?: return
+                // What another profile changed is not for this one, nor worth waiting for.
+                val another = now.profile != homeNow.value?.profile
+                if (another) homeSave = null
+                if (another || !saving && homeSave === save) {
+                    homeNow.value = now
+                    return
+                }
             }
-        } while (homeSave !== save)
+            homeSave?.join()
+        }
     }
 
     fun changeHome(change: HomeSettings.() -> HomeSettings) {
         val old = homeNow.value ?: return
-        val new = old.change()
-        homeNow.value = new
-        // The core leaves libraries that aren't sent as they are.
-        val sent = new.copy(
-            libraries = new.libraries - old.libraries.toSet(),
-            recentLibraries = new.recentLibraries - old.recentLibraries.toSet(),
-        )
+        homeNow.value = old.change()
         val before = homeSave
         homeSave = core.outlasting {
             before?.join()
-            val saved = core.events.attempt { core.ask { setHomeSettings(sent) } }
-            if (!saved) viewModelScope.launch { loadHome() }
+            val worked = core.events.attempt {
+                core.ask {
+                    // Made to what is saved, so that a change that failed before isn't saved with this one.
+                    val saved = homeSettings()
+                    if (saved.profile != old.profile) return@ask
+                    val new = saved.change()
+                    // The core leaves libraries that aren't sent as they are, and another profile's settings.
+                    setHomeSettings(
+                        new.copy(
+                            profile = old.profile,
+                            libraries = new.libraries - saved.libraries.toSet(),
+                            recentLibraries = new.recentLibraries - saved.recentLibraries.toSet(),
+                        ),
+                    )
+                }
+            }
+            if (!worked) viewModelScope.launch { loadHome() }
         }
     }
 
