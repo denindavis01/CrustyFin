@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use super::catalog::{ViewCategory, classify_library};
 use super::pool::{MemberSnapshot, RECENT_KIND_LIMIT};
 use crate::federation;
-use crate::models::{HomeSectionKind, LibraryView, MediaItem, UserHomePreferences};
+use crate::models::{
+    FederatedItemRef, HomeSectionKind, LibraryView, MediaItem, UserHomePreferences,
+};
 
 /// What the servers are asked for, by the profile's Home settings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -85,6 +87,44 @@ pub(super) fn library_rows(
         .collect()
 }
 
+/// A server asked for unwatched titles leaves its watched copy out, so a title can look unwatched
+/// in a row while its card in the library, made of every copy, says it is watched. The copies such
+/// a card has are added to the one in the row. Until the libraries are there, nothing is known of
+/// them.
+pub(super) fn add_watched_copies<'a>(
+    rows: impl Iterator<Item = &'a mut MediaItem>,
+    library: impl Iterator<Item = &'a MediaItem>,
+) {
+    let mut watched: HashMap<(String, String), &MediaItem> = HashMap::new();
+    for card in library.filter(|m| m.is_played == Some(true)) {
+        for copy in &card.merged_origins {
+            watched.insert((copy.server_id.clone(), copy.item_id.clone()), card);
+        }
+    }
+    for item in rows.filter(|m| m.is_played != Some(true)) {
+        let mut copies = federation::item_origins(item);
+        let card = copies.iter().find_map(|c| {
+            watched
+                .get(&(c.server_id.clone(), c.item_id.clone()))
+                .copied()
+        });
+        let Some(card) = card else {
+            continue;
+        };
+        // What the row says of its own copies can be newer.
+        for copy in &card.merged_origins {
+            let is_it =
+                |c: &FederatedItemRef| c.server_id == copy.server_id && c.item_id == copy.item_id;
+            if !copies.iter().any(is_it) {
+                copies.push(copy.clone());
+            }
+        }
+        item.merged_origins = copies;
+        item.media_sources = card.media_sources.clone();
+        item.aggregate_copy_state();
+    }
+}
+
 /// The titles a Recently Added row shows. Watched ones are left out here too, so that one leaves
 /// when it is marked and comes back when that is undone.
 pub fn recent_shown(items: &[MediaItem], hide_watched: bool) -> Vec<&MediaItem> {
@@ -97,7 +137,7 @@ pub fn recent_shown(items: &[MediaItem], hide_watched: bool) -> Vec<&MediaItem> 
 #[cfg(test)]
 mod tests {
     use super::super::goldens::merge_case;
-    use super::super::{MergeInputs, merge_library};
+    use super::super::{MergeInputs, UserChange, merge_library};
     use super::*;
 
     fn prefs(by_library: bool, hide_watched: bool) -> UserHomePreferences {
@@ -185,6 +225,67 @@ mod tests {
             assert_eq!(row("Kids srv-b").items.len(), 1);
             assert!(row("Shows").items.is_empty(), "nothing came for it");
         }
+    }
+
+    #[test]
+    fn a_title_watched_on_one_server_is_watched_in_every_row() {
+        let (order, mut snapshots) = merge_case(&["a", "b"], &["a", "b"]);
+        // Movie 12 is on both servers. A leaves its watched copy out of what is recent.
+        let is_it = |m: &MediaItem| m.title == "Movie 12";
+        let title = |list: &[MediaItem]| list.iter().any(is_it);
+        for (id, snap) in &mut snapshots {
+            let film = snap.movies.iter_mut().find(|m| is_it(m)).unwrap();
+            film.is_played = Some(id == "srv-a");
+            let recent = vec![film.clone()];
+            let recent = if id == "srv-a" { vec![] } else { recent };
+            (snap.recent, snap.recent_movies) = (recent.clone(), recent.clone());
+            snap.recent_libraries = vec![(snap.views[0].id.clone(), recent)];
+        }
+        let merge = |snapshots: &HashMap<String, MemberSnapshot>| {
+            merge_library(MergeInputs {
+                order: &order,
+                snapshots,
+                hidden_next_up: &[],
+                combine_by_kind: false,
+                launch_seed: 1,
+            })
+        };
+        let shown = |lib: &crate::library::MergedLibrary, hide| {
+            let rows = lib.recent_libraries.iter().map(|r| &r.items);
+            let rows = [&lib.recent, &lib.recent_movies].into_iter().chain(rows);
+            rows.map(|r| recent_shown(r, hide).len()).sum::<usize>()
+        };
+        let lib = merge(&snapshots);
+        assert!(title(&lib.movies));
+        assert_eq!((shown(&lib, true), shown(&lib, false)), (0, 3));
+        let card = &lib.recent[0];
+        assert_eq!((card.is_played, card.server_count()), (Some(true), 2));
+        assert_eq!(card.origin_server_id.as_deref(), Some("srv-b"));
+
+        // Marked as unwatched on A, it is back at once.
+        let a = card.merged_origins.iter().find(|c| c.server_id == "srv-a");
+        let (id, unwatched) = (a.unwrap().item_id.clone(), UserChange::Watched(false));
+        let mut row = card.clone();
+        unwatched.apply_to(&mut row, "srv-a", &id);
+        assert_eq!(row.is_played, Some(false));
+
+        // A's row is newer than the library that was loaded before.
+        let mut newer = snapshots.clone();
+        let mut film = newer["srv-a"]
+            .movies
+            .iter()
+            .find(|m| is_it(m))
+            .unwrap()
+            .clone();
+        film.is_played = Some(false);
+        newer.get_mut("srv-a").unwrap().recent = vec![film];
+        assert_eq!(recent_shown(&merge(&newer).recent, true).len(), 1);
+
+        // Nothing says so before the libraries are there.
+        for snap in snapshots.values_mut() {
+            snap.movies.clear();
+        }
+        assert_eq!(shown(&merge(&snapshots), true), 3);
     }
 
     #[test]

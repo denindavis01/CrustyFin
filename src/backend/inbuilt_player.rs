@@ -2472,8 +2472,10 @@ fn run_mpv_session(
     };
 
     // Control + event loop on mpv core handle
-    // Until when a paused picture is drawn again for subtitles that are on their way.
-    let mut redraw_until: Option<Instant> = None;
+    // Until when a paused picture is drawn again for subtitles that are on their way, and which.
+    let mut redraw_until: Option<(Instant, i64)> = None;
+    // The font ASS subtitles are to get before the next track shows.
+    let mut ass_font_waits: Option<Option<String>> = None;
     let mut next_redraw = Instant::now();
     let mut next_stats = Instant::now();
     let mut next_stats_line = Instant::now() + StatsLog::EVERY;
@@ -2643,6 +2645,11 @@ fn run_mpv_session(
                     }
                 }
                 PlayerCmd::SetPropertyStr(prop, val) => {
+                    if prop == "sid"
+                        && shown_subtitle(&api, mpv).is_none_or(|(id, _)| id.to_string() != val)
+                    {
+                        give_ass_font(&api, mpv, &mut ass_font_waits);
+                    }
                     if let (Ok(cp), Ok(cv)) = (CString::new(prop), CString::new(val)) {
                         unsafe { (api.set_property_string)(mpv, cp.as_ptr(), cv.as_ptr()) };
                     }
@@ -2652,20 +2659,21 @@ fn run_mpv_session(
                     }
                 }
                 PlayerCmd::SetSubtitleFont(font) => {
-                    let set = |name: &str, value: &str| match (CString::new(name), CString::new(value)) {
-                        (Ok(cp), Ok(cv)) => unsafe {
-                            (api.set_property_string)(mpv, cp.as_ptr(), cv.as_ptr()) >= 0
-                        },
-                        _ => false,
-                    };
-                    set_subtitle_font(font.as_deref(), set);
-                    // For new ASS styles mpv starts the track over and keeps only the last line it
-                    // read. Choosing the track again brings back the others that are on screen.
-                    let sid = unsafe { api.get_prop_str(mpv, "sid") };
-                    if let Some(sid) = sid.filter(|sid| sid.parse::<i64>().is_ok()) {
-                        set("sid", "no");
-                        set("sid", &sid);
-                        redraw_until = Some(Instant::now() + SUBTITLE_REDRAWS);
+                    let shown = shown_subtitle(&api, mpv);
+                    // For new ASS styles mpv starts any text track over and keeps only the last line
+                    // it read. Choosing the track again brings back the others that are on screen.
+                    // Plain text shows its new font without that, so the styles wait for a new track.
+                    set_plain_font(font.as_deref(), |name, value| set_text(&api, mpv, name, value));
+                    ass_font_waits = Some(font);
+                    match shown {
+                        Some((sid, true)) => {
+                            give_ass_font(&api, mpv, &mut ass_font_waits);
+                            set_text(&api, mpv, "sid", "no");
+                            set_text(&api, mpv, "sid", &sid.to_string());
+                            redraw_until = Some((Instant::now() + SUBTITLE_REDRAWS, sid));
+                        }
+                        Some((_, false)) => {}
+                        None => give_ass_font(&api, mpv, &mut ass_font_waits),
                     }
                 }
                 PlayerCmd::SetPropertyDouble(prop, val) => {
@@ -2683,7 +2691,7 @@ fn run_mpv_session(
                 }
                 PlayerCmd::ShowSubtitleFile(sub) => {
                     if snapshot.lock().is_ok_and(|s| s.file_loaded) {
-                        show_subtitle_file(&api, mpv, sub, &snapshot, &mut loading_subs);
+                        show_subtitle_file(&api, mpv, sub, &snapshot, &mut loading_subs, &mut ass_font_waits);
                     } else {
                         early_sub = Some(sub);
                     }
@@ -2700,11 +2708,13 @@ fn run_mpv_session(
         }
 
         let ev_ptr = unsafe { (api.wait_event)(mpv, 0.25) };
-        if let Some(until) = redraw_until
+        if let Some((until, sid)) = redraw_until
             && Instant::now() >= next_redraw
         {
             next_redraw = Instant::now() + Duration::from_millis(200);
-            if snapshot.lock().is_ok_and(|s| s.paused) {
+            if snapshot.lock().is_ok_and(|s| s.paused)
+                && shown_subtitle(&api, mpv).is_some_and(|(id, _)| id == sid)
+            {
                 redraw_paused(&api, mpv);
             }
             redraw_until = redraw_until.filter(|_| Instant::now() < until);
@@ -2826,7 +2836,7 @@ fn run_mpv_session(
                     // Not if something else was chosen, or none, while the film was loading.
                     let wanted = snapshot.lock().is_ok_and(|s| s.sub_wanted.as_ref() == Some(&sub.url));
                     if wanted {
-                        show_subtitle_file(&api, mpv, sub, &snapshot, &mut loading_subs);
+                        show_subtitle_file(&api, mpv, sub, &snapshot, &mut loading_subs, &mut ass_font_waits);
                     }
                 }
             }
@@ -2837,7 +2847,7 @@ fn run_mpv_session(
                     refresh_tracks(&api, mpv, &snapshot);
                     let wanted = snapshot.lock().is_ok_and(|s| s.sub_wanted.as_ref() == Some(&sub.url));
                     if wanted
-                        && !(ev.error >= 0 && show_loaded_subtitle(&api, mpv, &sub.url, &snapshot))
+                        && !(ev.error >= 0 && show_loaded_subtitle(&api, mpv, &sub.url, &snapshot, &mut ass_font_waits))
                         && let Ok(mut s) = snapshot.lock()
                     {
                         s.sub_wanted = None;
@@ -3867,12 +3877,14 @@ fn show_loaded_subtitle(
     mpv: *mut MpvHandle,
     url: &str,
     snapshot: &Arc<Mutex<PlayerSnapshot>>,
+    ass_font: &mut Option<Option<String>>,
 ) -> bool {
     let is_it = |t: &&PlayerTrack| t.track_type == "sub" && t.external_file.as_deref() == Some(url);
     let loaded = snapshot.lock().ok().and_then(|s| s.tracks.iter().find(is_it).map(|t| t.id));
     let Some(id) = loaded else {
         return false;
     };
+    give_ass_font(api, mpv, ass_font);
     for (name, value) in [("sid", id.to_string()), ("sub-visibility", "yes".into())] {
         if let (Ok(name), Ok(value)) = (CString::new(name), CString::new(value)) {
             unsafe { (api.set_property_string)(mpv, name.as_ptr(), value.as_ptr()) };
@@ -3893,8 +3905,9 @@ fn show_subtitle_file(
     sub: ExternalSubtitle,
     snapshot: &Arc<Mutex<PlayerSnapshot>>,
     loading: &mut Vec<Option<ExternalSubtitle>>,
+    ass_font: &mut Option<Option<String>>,
 ) {
-    if show_loaded_subtitle(api, mpv, &sub.url, snapshot)
+    if show_loaded_subtitle(api, mpv, &sub.url, snapshot, ass_font)
         || loading.iter().flatten().any(|l| l.url == sub.url)
     {
         return;
@@ -4106,12 +4119,50 @@ fn refresh_stream_stats(
 /// overridden, and only their font: sizes, colors and places stay. A font that a line switches to
 /// halfway (`\fn`) stays too, as mpv has no way to override it.
 fn set_subtitle_font(font: Option<&str>, mut set: impl FnMut(&str, &str) -> bool) {
+    set_plain_font(font, &mut set);
+    set_ass_font(font, set);
+}
+
+fn set_plain_font(font: Option<&str>, mut set: impl FnMut(&str, &str) -> bool) {
     set("sub-font", font.unwrap_or(MPV_SUB_FONT));
+}
+
+fn set_ass_font(font: Option<&str>, mut set: impl FnMut(&str, &str) -> bool) {
     let style = font.map(ass_font_override).unwrap_or_default();
     // Older mpv knows it by its old name.
     if !set("sub-ass-style-overrides", &style) {
         set("sub-ass-force-style", &style);
     }
+}
+
+/// Give ASS subtitles the font that `waits` for them, if one does.
+fn give_ass_font(api: &LibMpvApi, mpv: *mut MpvHandle, waits: &mut Option<Option<String>>) {
+    if let Some(font) = waits.take() {
+        set_ass_font(font.as_deref(), |name, value| set_text(api, mpv, name, value));
+    }
+}
+
+fn set_text(api: &LibMpvApi, mpv: *mut MpvHandle, name: &str, value: &str) -> bool {
+    match (CString::new(name), CString::new(value)) {
+        (Ok(cp), Ok(cv)) => unsafe {
+            (api.set_property_string)(mpv, cp.as_ptr(), cv.as_ptr()) >= 0
+        },
+        _ => false,
+    }
+}
+
+/// The subtitle track that is selected, and whether it is ASS.
+fn shown_subtitle(api: &LibMpvApi, mpv: *mut MpvHandle) -> Option<(i64, bool)> {
+    let text = |name: &str| unsafe { api.get_prop_str(mpv, name) };
+    let sid = text("sid")?.parse::<i64>().ok()?;
+    let count = unsafe { api.get_prop_i64(mpv, "track-list/count") }.unwrap_or(0);
+    let track = (0..count).find(|i| {
+        text(&format!("track-list/{i}/type")).as_deref() == Some("sub")
+            && unsafe { api.get_prop_i64(mpv, &format!("track-list/{i}/id")) } == Some(sid)
+            && unsafe { api.get_prop_flag(mpv, &format!("track-list/{i}/selected")) } == Some(true)
+    })?;
+    let codec = text(&format!("track-list/{track}/codec"));
+    Some((sid, matches!(codec.as_deref(), Some("ass" | "ssa"))))
 }
 
 /// How long a server may take to send the subtitles on screen again.
@@ -4128,7 +4179,8 @@ fn redraw_paused(api: &LibMpvApi, mpv: *mut MpvHandle) {
 /// mpv's own `sub-font`.
 const MPV_SUB_FONT: &str = "sans-serif";
 
-/// `FontName` for every ASS style. mpv splits the list at commas, so a name with one isn't offered.
+/// `FontName` for every ASS style. mpv splits the list at commas and the name starts after the last
+/// `=`, so a font with either in its name isn't offered.
 fn ass_font_override(font: &str) -> String {
     format!("FontName={font}")
 }

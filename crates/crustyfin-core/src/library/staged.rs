@@ -106,14 +106,33 @@ pub struct CatalogLists {
     pub shows: Loaded<MediaItem>,
 }
 
+/// The newest titles of one library, or of all of them, as Home wants them.
+async fn fetch_recent(
+    jf: &JellyfinService,
+    member: &ValidatedMember,
+    library: Option<&str>,
+    kind: &str,
+    limit: u32,
+) -> Loaded<MediaItem> {
+    let (url, uid, tok) = member.credentials();
+    let unwatched = member.recent.hide_watched;
+    // Asked for unwatched movies and shows at once, Jellyfin before 12 returns watched shows too.
+    let mixed = ["recently_added", "recently_added_any"].contains(&kind);
+    let ask_for = if unwatched && mixed { limit * 3 } else { limit };
+    let mut items = jf
+        .fetch_recent_media(url, uid, tok, library, kind, ask_for, unwatched)
+        .await?;
+    if unwatched {
+        items.retain(|m| m.is_played != Some(true));
+        items.truncate(limit as usize);
+    }
+    Ok(items)
+}
+
 /// The first stage: everything Home shows.
 pub async fn load_home_snapshot(jf: &JellyfinService, member: &ValidatedMember) -> HomeLists {
     let (url, uid, tok) = member.credentials();
-    let recent_in = |library, kind, limit| {
-        let unwatched = member.recent.hide_watched;
-        jf.fetch_recent_media(url, uid, tok, library, kind, limit, unwatched)
-    };
-    let recent = |kind, limit| recent_in(None, kind, limit);
+    let recent = |kind, limit| fetch_recent(jf, member, None, kind, limit);
     let (views, continue_watching, next_up, recent, recent_movies, recent_shows) = tokio::join!(
         jf.get_user_views(url, uid, tok),
         jf.fetch_continue_watching(url, uid, tok),
@@ -159,7 +178,7 @@ pub async fn load_home_snapshot(jf: &JellyfinService, member: &ValidatedMember) 
         .filter(|_| member.recent.by_library)
         .filter_map(|view| Some((view.id.as_str(), recent_kind(view)?)))
         .map(|(id, kind)| async move {
-            let items = recent_in(Some(id), kind, RECENT_KIND_LIMIT as u32).await;
+            let items = fetch_recent(jf, member, Some(id), kind, RECENT_KIND_LIMIT as u32).await;
             (id.to_owned(), member.tagged(items))
         });
     let (youtube, recent_libraries) = tokio::join!(youtube, join_all(rows));
@@ -546,6 +565,47 @@ mod tests {
             for (_, items) in &home.recent_libraries {
                 let items = items.as_ref().unwrap();
                 assert!(items.iter().all(|m| m.origin_server_id.is_some()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rows_are_full_when_a_server_returns_watched_shows_among_movies() {
+        for version in ["10.11.11", "12.4.0"] {
+            // As those answer when every other of 80 shows is watched.
+            let url = serve(move |path| {
+                let limit = path.split("Limit=").nth(1).unwrap_or("1000");
+                let limit: usize = limit.split('&').next().unwrap().parse().unwrap();
+                let unwatched = path.contains("IsPlayed=false");
+                let alone = path.contains("IncludeItemTypes=Series&");
+                let exact = unwatched && (alone || version == "12.4.0");
+                let shows = (0..80).filter(|n| !exact || n % 2 == 1);
+                let shows = shows.take(limit).map(|n| {
+                    json!({ "Id": format!("s{n}"), "Name": format!("Show {n}"), "Type": "Series",
+                        "UserData": { "Played": n % 2 == 0 } })
+                });
+                let body = if path.starts_with("/System/Info/Public") {
+                    json!({ "ServerName": "Server a", "Version": version, "Id": "jf-a" })
+                } else if path.starts_with("/Users/Me") {
+                    json!({ "Id": "u-a", "Name": "viewer" })
+                } else if path.contains("SortBy=DateCreated") {
+                    json!({ "Items": shows.collect::<Vec<_>>() })
+                } else {
+                    json!({ "Items": [] })
+                };
+                ("200 OK", body)
+            })
+            .await;
+            let jf = JellyfinService::new();
+            let mut target = target(&member("a", &url));
+            target.recent.hide_watched = true;
+            let member = validate_member(&jf, target).await.unwrap();
+            let home = load_home_snapshot(&jf, &member).await;
+            for (list, limit) in [(home.recent, 32), (home.recent_shows, 24)] {
+                let ids: Vec<String> = list.unwrap().into_iter().map(|m| m.id).collect();
+                let unwatched: Vec<String> =
+                    (0..limit).map(|n| format!("s{}", n * 2 + 1)).collect();
+                assert_eq!(ids, unwatched, "{version}");
             }
         }
     }
