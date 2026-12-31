@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.0.2] - 2026-12-30
+## [1.0.2] - 2026-12-31
 
 ### Added
 - **Downloads** (desktop and Android): take movies and episodes with you and watch them without your server. A title's page and its menu have **Download**, and a show has **Download season**. The new **Downloads** page shows what is on its way and what is here, where you can pause, go on, play and delete.
