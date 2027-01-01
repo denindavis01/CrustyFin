@@ -751,7 +751,7 @@ mod tests {
 
     #[test]
     fn a_release_with_android_apps_still_updates_the_desktop() {
-        // Every file of a release, in the order GitHub lists them.
+        // Every file of a release, with the AppImage's .zsync file before the AppImage.
         let base = "https://github.com/denindavis01/CrustyFin/releases";
         let names = [
             "CrustyFin-99.0.0-android-arm64-v8a.apk",
@@ -764,6 +764,7 @@ mod tests {
             "CrustyFin-macos-x64.dmg",
             "CrustyFin-windows-x86_64-setup.exe",
             "CrustyFin-windows-x86_64.zip",
+            "CrustyFin-x86_64.AppImage.zsync",
             "CrustyFin-x86_64.AppImage",
             "CrustyFin.exe",
             "SHA256SUMS.txt",
@@ -789,6 +790,12 @@ mod tests {
         assert_eq!(
             select_linux_x86_64_asset(&release.assets, None).map(|a| a.name.as_str()),
             Some("CrustyFin-linux-x86_64.tar.gz")
+        );
+        // The .zsync file is for AppImage tools; CrustyFin downloads the AppImage itself.
+        let appimage = Some(std::ffi::OsStr::new("/tmp/CrustyFin.AppImage"));
+        assert_eq!(
+            select_linux_x86_64_asset(&release.assets, appimage).map(|a| a.name.as_str()),
+            Some("CrustyFin-x86_64.AppImage")
         );
         let info = app_update_from_release(release, "1.0.0");
         assert!(info.update_available);
