@@ -29,6 +29,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,8 +39,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.dropUnlessResumed
 import androidx.lifecycle.viewModelScope
@@ -178,6 +181,14 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
         }
     }
 
+    /** Chooses [season], and gives the episode to start it with: the first that hasn't been watched, or else the first. */
+    suspend fun startOf(season: String): Card? {
+        select(season)
+        if (page?.episodes.isNullOrEmpty()) loading?.join()
+        val episodes = page?.takeIf { it.season == season }?.episodes.orEmpty().map { it.card }
+        return episodes.find { !it.played } ?: episodes.firstOrNull()
+    }
+
     /** Only a file picked by hand is named, so the core can take another server's when this one is down. */
     fun order(fromStart: Boolean) = page?.let { PlayOrder(key, stillThere, it.generation, fromStart) }
 
@@ -260,16 +271,21 @@ private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modif
     FactsLine(page.facts)
     // Several versions get a row of their own to choose from.
     page.versions.singleOrNull()?.detail?.ifEmpty { null }?.let { Label(it, style = fonts.small, color = colors.textMuted) }
-    FlowRow(Modifier.offset(x = (-3).dp), Arrangement.spacedBy(5.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-        val navigator = LocalNavigator.current
-        fun play(fromStart: Boolean) = model.order(fromStart)?.let(navigator::play)
+    val navigator = LocalNavigator.current
+    fun play(fromStart: Boolean) {
+        model.order(fromStart)?.let(navigator::play)
+    }
+    FlowRow(
+        Modifier.plays { play(false) }.offset(x = (-3).dp), Arrangement.spacedBy(5.dp), itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
         PillButton(
             card.playName(), dropUnlessResumed { play(false) }, Modifier.keepsFocus(focus, "play", first = true),
             R.drawable.ic_play_filled, filled = true,
         )
         if (card.progress != null) {
             RoundButton(
-                R.drawable.ic_rotate_ccw, tr("Play from the start"), dropUnlessResumed { play(true) }, Modifier.keepsFocus(focus, "restart"),
+                R.drawable.ic_rotate_ccw, tr("Play from the start"), dropUnlessResumed { play(true) },
+                Modifier.keepsFocus(focus, "restart").plays { play(true) },
             )
         }
         val watched = if (card.played) colors.success else colors.text
@@ -294,7 +310,7 @@ private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modif
         }
     }
     page.facts.tagline?.let { Label(it, style = fonts.label, color = colors.textSecondary, lines = 2) }
-    if (page.facts.overview.isNotEmpty()) LongText(page.facts.overview, 4, Modifier.keepsFocus(focus, "overview"))
+    if (page.facts.overview.isNotEmpty()) LongText(page.facts.overview, 4, Modifier.keepsFocus(focus, "overview").plays { play(false) })
     if (page.facts.genres.isNotEmpty()) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             page.facts.genres.forEach { Label(it, style = fonts.small, color = colors.textMuted) }
@@ -382,20 +398,35 @@ private fun Credits(work: String, id: String, people: List<Person>, focus: Focus
 
 @Composable
 private fun Versions(model: DetailsModel, page: Details, focus: FocusKeeper) = Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    val navigator = LocalNavigator.current
     Label(tr("Versions"), Modifier.padding(horizontal = sizes.sideMargin), fonts.section)
     LazyRow(contentPadding = PaddingValues(horizontal = sizes.buttonMargin), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
         itemsIndexed(page.versions) { i, version ->
             val name = listOfNotNull(version.server, version.detail.ifEmpty { version.name }).joinToString(" • ")
-            Chip(name, version.key == model.version, { model.picked = version.key }, Modifier.keepsFocus(focus, "version/$i"))
+            val pick = { model.picked = version.key }
+            val plays = Modifier.plays {
+                pick()
+                model.order(fromStart = false)?.let(navigator::play)
+            }
+            Chip(name, version.key == model.version, pick, plays.keepsFocus(focus, "version/$i"))
         }
     }
 }
 
 private fun androidx.compose.foundation.lazy.LazyListScope.seasons(model: DetailsModel, page: Details, focus: FocusKeeper, navigator: Navigator) {
     item("seasons") {
+        val scope = rememberCoroutineScope()
+        val owner = LocalLifecycleOwner.current
         LazyRow(contentPadding = PaddingValues(horizontal = sizes.buttonMargin), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
             items(page.seasons, { it.key }) {
-                Chip(it.name, it.key == page.season, { model.select(it.key) }, Modifier.keepsFocus(focus, "season/${it.key}"))
+                val plays = Modifier.plays {
+                    scope.launch {
+                        val episode = model.startOf(it.key) ?: return@launch
+                        // Its episodes may have taken a while, and something else been opened.
+                        if (owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) navigator.play(episode)
+                    }
+                }
+                Chip(it.name, it.key == page.season, { model.select(it.key) }, plays.keepsFocus(focus, "season/${it.key}"))
             }
         }
     }

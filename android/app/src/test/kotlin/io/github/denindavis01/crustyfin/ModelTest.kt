@@ -7,10 +7,12 @@ import androidx.lifecycle.viewModelScope
 import io.github.denindavis01.crustyfin.core.Accounts
 import io.github.denindavis01.crustyfin.core.CoreEvent
 import io.github.denindavis01.crustyfin.core.Details
+import io.github.denindavis01.crustyfin.core.Episode
 import io.github.denindavis01.crustyfin.core.HomeSection
 import io.github.denindavis01.crustyfin.core.HomeSectionChoice
 import io.github.denindavis01.crustyfin.core.HomeSettings
 import io.github.denindavis01.crustyfin.core.ItemKey
+import io.github.denindavis01.crustyfin.core.ItemKind
 import io.github.denindavis01.crustyfin.core.LibraryChoice
 import io.github.denindavis01.crustyfin.core.LibraryPart
 import io.github.denindavis01.crustyfin.core.LibraryQuery
@@ -285,6 +287,25 @@ class ModelTest {
         DetailsModel(app(core), key("m1"), saved).used()
         runCurrent()
         assertEquals(listOf(null, "s3"), asked)
+    }
+
+    @Test fun `playing a season starts its first episode that wasn't watched, and another season is loaded first`() = check {
+        fun episode(id: String, played: Boolean) = Episode(card(id).copy(kind = ItemKind.EPISODE, played = played), null, null, "")
+        val core = object : FakeCore() {
+            override suspend fun details(item: ItemKey, season: String?, merged: Boolean) =
+                details(item.itemId, season ?: "s1").copy(episodes = listOf(episode("e1", true), episode("e2", false), episode("e3", false)))
+
+            override suspend fun selectSeason(item: ItemKey, season: String) =
+                if (season == "s3") throw failure("No") else details(item.itemId, season).copy(episodes = listOf(episode("f1", true), episode("f2", true)))
+        }
+        val model = DetailsModel(app(core), key("show"), SavedStateHandle()).used()
+        runCurrent()
+        assertEquals("e2", model.startOf("s1")?.id)
+        // All of it was watched, so it begins again.
+        assertEquals("f1", model.startOf("s2")?.id)
+        assertEquals("s2", model.page?.season)
+        assertEquals("nothing of another season", null, model.startOf("s3"))
+        assertEquals("s2", model.page?.season)
     }
 
     // People

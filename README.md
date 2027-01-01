@@ -286,6 +286,7 @@ One app for phones, tablets, TVs and TV boxes, for Android 7.1 and later. Downlo
 - **Installing**: Android asks once whether your browser or file manager may install apps.
 - **Updating**: once a day the app asks GitHub for a new version. When there is one, it shows what's new and offers **Update**; Android then asks before installing it, and the first time also whether CrustyFin may install apps. **Settings → Look for new versions** turns the daily check off, and **Check for updates** looks right away. [Obtainium](https://github.com/ImranR98/Obtainium) works too.
 - **Watching on a phone**: swipe sideways to seek, up and down on the left for the brightness and on the right for the volume, and double-tap a side to jump 10 seconds. The lock button shuts all of that off. Leaving for the home screen keeps the video in a small window (Android 8 and later).
+- **With a TV's remote**: **Play** or **Play/Pause** starts the movie, show, episode or collection that has the focus. While another app plays music, the button is for the music.
 - **As a remote**: open a movie or episode and choose **Play on** to start it on a computer or TV where CrustyFin is open. The phone then has its controls. Tap the device's name at the top to move the video to another device, or back to the phone.
 - **Not in it yet**: music, Live TV, external players, and editing metadata.
 - **TVs**: it was built and tested for TVs on emulators only, so [reports](https://github.com/denindavis01/CrustyFin/issues) from real ones are welcome.

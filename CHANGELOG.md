@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The remote's Play button starts what you point at** (Android TV): on a movie, show, episode, collection, Home's banner or a download, **Play** or **Play/Pause** on the remote starts it, just as the title's own **Play** does, so a movie goes on where you left it and a show with its next episode. On a title's page it plays that title, and on a season its first unwatched episode. While another app plays music, the button still controls the music, and nothing changes in the player. ([#74](https://github.com/denindavis01/CrustyFin/issues/74))
+
 ## [1.0.2] - 2026-12-31
 
 ### Added

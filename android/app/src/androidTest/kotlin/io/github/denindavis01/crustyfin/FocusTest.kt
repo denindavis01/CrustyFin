@@ -1,6 +1,8 @@
 package io.github.denindavis01.crustyfin
 
+import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,6 +28,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.pressKey
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.platform.app.InstrumentationRegistry
+import io.github.denindavis01.crustyfin.player.PlayOrder
 import io.github.denindavis01.crustyfin.ui.AppModel
 import io.github.denindavis01.crustyfin.ui.Look
 import io.github.denindavis01.crustyfin.ui.Main
@@ -35,6 +38,7 @@ import io.github.denindavis01.crustyfin.ui.StartColors
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
@@ -47,6 +51,7 @@ class FocusTest {
     private val lasting = MainScope()
     private val core = FakeCore()
     private lateinit var app: AppModel
+    private val played = mutableListOf<PlayOrder>()
 
     @Before fun start() {
         app = AppModel(AppCore(core, core.events, lasting))
@@ -57,7 +62,7 @@ class FocusTest {
             Look(Palette(StartColors), isTv = true) {
                 Box(Modifier.fillMaxSize()) {
                     val accounts by app.accounts.collectAsStateWithLifecycle()
-                    accounts?.let { Main(app, it) {} }
+                    accounts?.let { Main(app, it, onPlay = played::add) }
                     Messages(app.core)
                 }
             }
@@ -270,6 +275,87 @@ class FocusTest {
             core.change()
         }
         focusIsOn("Title m2,")
+    }
+
+    private fun plays(vararg ids: String) = assertEquals(ids.toList(), played.map { it.item.itemId })
+
+    @Test fun thePlayButtonStartsWhatHasTheFocus() {
+        press(Key.MediaPlayPause)
+        plays("m1")
+        // "Next title" is still the banner.
+        press(Key.DirectionRight)
+        press(Key.MediaPlay)
+        plays("m1", "m1")
+        press(Key.DirectionDown)
+        press(Key.DirectionRight, 2)
+        focusIsOn("Title m3,")
+        // However long it is held.
+        rule.onAllNodes(isRoot()).onLast().performKeyInput {
+            keyDown(Key.MediaPlay)
+            advanceEventTime(3_000)
+        }
+        rule.waitForIdle()
+        plays("m1", "m1")
+        rule.onAllNodes(isRoot()).onLast().performKeyInput { keyUp(Key.MediaPlay) }
+        rule.waitForIdle()
+        plays("m1", "m1", "m3")
+        focusIsOn("Title m3,")
+    }
+
+    @Test fun thePlayButtonPlaysATitlesPage() {
+        press(Key.DirectionDown)
+        press(Key.DirectionCenter)
+        focusIsOn("Play")
+        press(Key.DirectionRight)
+        focusIsOn("Mark as watched")
+        press(Key.MediaPlayPause)
+        plays("m1")
+        // The page's own order, which is refused once another profile is signed in.
+        assertEquals(7uL, played.single().page)
+        press(Key.DirectionDown)
+        focusIsOn("Dee Director")
+        press(Key.MediaPlayPause)
+        plays("m1")
+    }
+
+    /** Whether a press of a real Play button is used by what has the focus. What isn't goes on to the system. */
+    private fun usesPlay(): Boolean {
+        val screen = rule.activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+        val now = SystemClock.uptimeMillis()
+        val used = listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP).map { action ->
+            rule.runOnUiThread { screen.dispatchKeyEvent(KeyEvent(now, now, action, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0)) }
+        }
+        rule.waitForIdle()
+        assertEquals("all of a press or nothing", 1, used.distinct().size)
+        return used.first()
+    }
+
+    @Test fun thePlayButtonIsLeftAloneWhereNothingPlays() {
+        assertEquals(true, usesPlay())
+        plays("m1")
+        // The card's menu has its own Play.
+        press(Key.DirectionDown)
+        press(Key.Menu)
+        focusIsOn("Resume")
+        press(Key.MediaPlay)
+        focusIsOn("Resume")
+        back()
+        focusIsOn("Title m1,")
+        back()
+        focusIsOn("Home")
+        assertEquals("the side menu", false, usesPlay())
+        press(Key.DirectionUp)
+        press(Key.DirectionCenter)
+        rule.waitUntil(5_000) { rule.onAllNodes(isFocused() and hasSetTextAction()).fetchSemanticsNodes().isNotEmpty() }
+        assertEquals("a text field", false, usesPlay())
+        back()
+        focusIsOn("Search")
+        press(Key.DirectionDown, 4)
+        focusIsOn("Settings")
+        press(Key.DirectionCenter)
+        focusIsOn("tester")
+        assertEquals("a setting", false, usesPlay())
+        plays("m1")
     }
 
     @Test fun arrowsLeaveTheSearchField() {
