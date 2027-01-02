@@ -155,6 +155,9 @@ class Navigator(private val nav: NavHostController, private val core: AppCore, p
     fun open(person: Person) = person.key.run { nav.navigate(PersonRoute(serverId, personId, name, person.image)) }
     fun library(id: String) = top(LibraryRoute(id))
     fun play(order: PlayOrder) = onPlay(order)
+
+    /** As its page's Play button does. */
+    fun play(card: Card) = play(PlayOrder(card.key))
     fun remote(device: RemoteDevice) = nav.navigate(RemoteRoute(device.id, device.name)) {
         // From one device's page to another's.
         popUpTo<RemoteRoute> { inclusive = true }
@@ -429,7 +432,7 @@ private fun CardMenu(core: AppCore, card: Card, section: HomeSection?, navigator
     val downloader = LocalDownloader.current
     val kept by core.downloads.list.collectAsStateWithLifecycle()
     val actions = buildList {
-        add(Action(R.drawable.ic_play_filled, card.playName()) { navigator.play(PlayOrder(key)) })
+        add(Action(R.drawable.ic_play_filled, card.playName()) { navigator.play(card) })
         add(Action(R.drawable.ic_info, tr("Details")) { navigator.open(key) })
         val show = key.seriesId
         if (card.kind == ItemKind.EPISODE && show != null) {

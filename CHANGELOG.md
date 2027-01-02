@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The remote's Play button starts what you point at** (Android TV): on a movie, show, episode, collection, Home's banner or a download, **Play** or **Play/Pause** on the remote starts it, just as the title's own **Play** does, so a movie goes on where you left it and a show with its next episode. On a title's page it plays that title, and on a season its first unwatched episode. While another app plays music, the button still controls the music, and nothing changes in the player. ([#74](https://github.com/denindavis01/CrustyFin/issues/74))
+
 ### Fixed
 - **AppImage tools can update the Linux AppImage** (desktop): AppImageUpdate, Gear Lever, AppImageLauncher and similar tools found no update information in it. It now says where new versions are, and each release has the `.zsync` file these tools need. Tools that support it download only what changed. An AppImage from 1.0.2 or older doesn't have this yet, so download the next version yourself once. ([#3](https://github.com/denindavis01/CrustyFin/issues/3))
 

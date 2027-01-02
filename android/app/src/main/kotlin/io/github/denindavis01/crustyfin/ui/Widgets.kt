@@ -320,6 +320,7 @@ private fun CardFrame(
     picture: @Composable (Dp) -> Unit,
 ) {
     Column(if (width == null) Modifier.fillMaxWidth() else Modifier.width(width)) {
+        val navigator = LocalNavigator.current
         val press = if (card == null) {
             Modifier
         } else {
@@ -327,6 +328,7 @@ private fun CardFrame(
                 .semantics(mergeDescendants = true) {
                     contentDescription = listOf(card.title, card.subtitle).filter(String::isNotEmpty).joinToString(", ")
                 }
+                .plays { navigator.play(card) }
                 .pressable(CardShape, { onOpen(card) }, { onHold(card) }, grow = 1.06f)
         }
         BoxWithConstraints(modifier.then(press).fillMaxWidth().aspectRatio(ratio).clip(CardShape).background(colors.placeholder)) {
