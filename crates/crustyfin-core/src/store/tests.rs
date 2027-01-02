@@ -1138,9 +1138,31 @@ async fn a_page_from_before_another_library_came_has_more_copies() {
     // As it was when only the first server's library was there.
     store.lock().pages.last_mut().unwrap().more_copies = false;
     assert!(store.known_details(&film).unwrap().more_copies);
+    // A copy that was asked and failed isn't another one.
+    b.set(&[("Items/b-arrival", Rule::Status("500 Error"))]);
+    let page = store.details(&film, None, true).await.unwrap();
+    assert_eq!(federation::item_origins(&page.item).len(), 1);
+    assert!(!store.known_details(&film).unwrap().more_copies);
+    b.set(&[]);
     let page = store.details(&film, None, true).await.unwrap();
     assert_eq!(page.item.merged_origins.len(), 2);
-    assert!(!store.known_details(&film).unwrap().more_copies);
+
+    // A season kept from one copy isn't what two have.
+    let season = |origins: &[&str]| {
+        let raw = json!({ "Id": "a-s2", "Name": "Season 2", "IndexNumber": 2 });
+        let seasons = origins.iter().map(|id| {
+            let mut season = crate::normalizer::normalize_season_item(&raw, "http://a");
+            season.id = (*id).to_owned();
+            season.origin_server_id = Some(id.to_string());
+            vec![season]
+        });
+        federation::merge_seasons(seasons.collect()).remove(0)
+    };
+    let (one, two) = (season(&["a"]), season(&["a", "b"]));
+    assert_eq!(one.key(), two.key());
+    let mut st = store.lock();
+    st.remember_season(&one, &[page.item]);
+    assert!(st.fresh_season(&one).is_some() && st.fresh_season(&two).is_none());
 }
 
 #[tokio::test]

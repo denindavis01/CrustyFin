@@ -1088,7 +1088,7 @@ impl JellyfinService {
             urlencoding::encode(series_id),
             urlencoding::encode(user_id)
         );
-        self.episodes_soon(&url, server_url, token).await
+        self.episodes_soon(&url, server_url, token, 3).await
     }
 
     /// All episodes of a show that the server has, with little more than their numbers.
@@ -1105,28 +1105,30 @@ impl JellyfinService {
             crate::normalizer::encode_path_segment(series_id),
             urlencoding::encode(user_id)
         );
-        self.episodes_soon(&url, server_url, token).await
+        // A long show takes longer.
+        self.episodes_soon(&url, server_url, token, 6).await
     }
 
-    /// A page waits for these, and is fine without them.
+    /// A page waits for these no longer than `seconds`, and is fine without them.
     async fn episodes_soon(
         &self,
         url: &str,
         server_url: &str,
         token: &str,
+        seconds: u64,
     ) -> Result<Vec<serde_json::Value>> {
         let resp = self
             .client
             .get(url)
-            .timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(seconds))
             .headers(Self::auth_headers(server_url, Some(token)))
             .send_tracked()
             .await?;
         let mut data: serde_json::Value = Self::send_json(resp, "Fetch upcoming episodes").await?;
-        Ok(match data["Items"].take() {
-            serde_json::Value::Array(items) => items,
-            _ => Vec::new(),
-        })
+        match data["Items"].take() {
+            serde_json::Value::Array(items) => Ok(items),
+            _ => anyhow::bail!("Fetch upcoming episodes: no list"),
+        }
     }
 
     /// The episode that follows `episode_id` in its show, over the end of a season too.

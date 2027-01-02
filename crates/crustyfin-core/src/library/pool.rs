@@ -2013,6 +2013,9 @@ pub(super) mod tests {
                     numbers.into_iter().map(season).collect()
                 } else if path.starts_with("/Shows/show/Episodes") {
                     assert!(path.contains("&isMissing=false"), "{path}");
+                    if key == "broken" && path.contains("enableUserData=false") {
+                        return ("500 Error", serde_json::Value::Null);
+                    }
                     let of = |s: i32| !path.contains("seasonId=") || path.contains(&format!("seasonId=s{s}&"));
                     let here = here.iter().filter(|(season, _)| of(*season));
                     here.map(|&(season, n)| episode(season, n)).collect()
@@ -2060,6 +2063,11 @@ pub(super) mod tests {
         .await;
         let (_, found) = pool.fetch_details_bundle(&jf, &show, None).await.unwrap();
         assert_eq!(numbers(&found), ["S01E03"]);
+        // It can't say what it has, and may have what the first one waits for.
+        let (broken, both, _) =
+            airing(&[("a", &[(1, 1)], &[(1, 2, 3)]), ("broken", &[(1, 1)], &[])]).await;
+        let found = broken.fetch_details_bundle(&jf, &both, None).await.unwrap();
+        assert!(found.1.upcoming.is_empty());
         // Asked for that server alone, a page doesn't say what is to come.
         asked.lock().unwrap().clear();
         let (_, found) = pool

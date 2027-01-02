@@ -270,6 +270,8 @@ pub struct CrustyFinState {
     availability_epoch: u64,
     pub view_epoch: u64,
     details_epoch: u64,
+    /// From how many copies the open page was asked for last.
+    details_asked: usize,
     /// The last `load_content` could not reach the server; reload once it is back.
     content_load_failed: bool,
     /// The open details page could not be fetched; re-fetch once the server is back.
@@ -531,6 +533,7 @@ impl CrustyFinState {
             availability_epoch: 0,
             view_epoch: 0,
             details_epoch: 0,
+            details_asked: 0,
             content_load_failed: false,
             details_fetch_failed: false,
             server_ping_ms: None,
@@ -2728,6 +2731,7 @@ impl CrustyFinState {
         let prefer_clicked = merged.is_some();
         let item = merged.unwrap_or(item);
         let available = self.pool_view();
+        self.details_asked = available.copies(&item).len();
         let pick_source = move |state: &Self, media: &MediaItem| -> Option<SourceKey> {
             if let Some(source) = state.source_to_go_on_with(media) {
                 return Some(source);
@@ -3026,6 +3030,7 @@ impl CrustyFinState {
                 match eps {
                     Ok(list) => {
                         state.details_episode_chunk = Self::default_episode_chunk(&list);
+                        upcoming::drop_loaded(&mut state.details_upcoming, &list);
                         state.details_episodes = list;
                     }
                     Err(err) => {
@@ -3108,7 +3113,7 @@ impl CrustyFinState {
         }
         let pool = self.pool_view();
         let full = self.full_card(item);
-        let more = full.filter(|full| pool.copies(full).len() > pool.copies(item).len());
+        let more = full.filter(|full| pool.copies(full).len() > self.details_asked);
         if let Some(full) = more.cloned() {
             self.refresh_details(full, cx);
         }
@@ -3119,9 +3124,11 @@ impl CrustyFinState {
         let kept_season_id = self.selected_season_id.clone();
         let jf = self.jellyfin.clone();
         let pool = self.pool_view();
+        self.details_asked = pool.copies(&current).len();
 
         let generation = self.content_generation;
         let epoch = self.details_epoch;
+        let asked = current.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let fetched = crate::tokio_rt::run_tokio(async move {
                 let page = pool.fetch_details_bundle(&jf, &current, kept_season_id).await?;
@@ -3135,7 +3142,14 @@ impl CrustyFinState {
             .await;
 
             let _ = this.update(cx, |state, cx| {
-                if state.content_generation != generation || state.details_epoch != epoch {
+                if state.content_generation != generation {
+                    return;
+                }
+                if state.details_epoch != epoch {
+                    // Another season was chosen meanwhile.
+                    if !state.details_loading && state.details_show(&asked) {
+                        state.refresh_details(asked, cx);
+                    }
                     return;
                 }
                 if let Ok(((details, show), titles)) = fetched

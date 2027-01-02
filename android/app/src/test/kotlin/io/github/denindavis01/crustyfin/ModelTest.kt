@@ -345,36 +345,62 @@ class ModelTest {
 
     @Test fun `a page loads again for a library that came later, and on another day`() = check {
         var loads = 0
-        var more = false
-        val first = CompletableDeferred<Unit>()
+        var line = "Next episode airs tomorrow"
+        var inLibrary = 1
+        var asked = 0
+        var offline = false
+        var gate = CompletableDeferred<Unit>()
         val core = object : FakeCore() {
-            override suspend fun knownDetails(item: ItemKey) = details(item.itemId, "s1", more)
+            fun page(season: String) = details("show", season, inLibrary > asked).copy(next = NextEpisode(line, "S01E02", "s1"))
+            override suspend fun knownDetails(item: ItemKey) = page("s1")
             override suspend fun details(item: ItemKey, season: String?, merged: Boolean): Details {
                 loads++
-                first.await()
-                more = false
-                return details(item.itemId, "s1").copy(next = NextEpisode("Next episode airs today", "S01E02", "s1"))
+                if (offline) throw failure("Offline")
+                asked = inLibrary
+                gate.await()
+                return page("s1").copy(moreCopies = false)
+            }
+
+            override suspend fun selectSeason(item: ItemKey, season: String): Details {
+                gate.await()
+                return page(season)
             }
         }
         val model = DetailsModel(app(core), key("show"), SavedStateHandle()).used()
+        suspend fun libraryComes() {
+            inLibrary++
+            core.events.onEvent(CoreEvent.LibraryChanged)
+        }
         runCurrent()
-        // While it loads, and when it is there.
-        core.events.onEvent(CoreEvent.LibraryChanged)
+        libraryComes()
         runCurrent()
-        assertEquals(1, loads)
-        first.complete(Unit)
+        assertEquals("not while it loads", 1, loads)
+        gate.complete(Unit)
         runCurrent()
-        assertEquals("nothing more to add", 1, loads)
-        more = true
-        core.events.onEvent(CoreEvent.LibraryChanged)
-        runCurrent()
-        assertEquals(2, loads)
-        model.lookAtDay()
-        runCurrent()
-        assertEquals(2, loads)
-        model.lookAtDay(now = 1)
+        assertEquals("but when it is done", 2, loads)
+        libraryComes()
         runCurrent()
         assertEquals(3, loads)
+        gate = CompletableDeferred()
+        model.select("s2")
+        runCurrent()
+        libraryComes()
+        runCurrent()
+        assertEquals(3, loads)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals("after another season too", 4, loads)
+        core.events.onEvent(CoreEvent.LibraryChanged)
+        model.lookAtDay()
+        runCurrent()
+        assertEquals("nothing is new", 4, loads)
+        // The day is right without a server too.
+        offline = true
+        line = "Next episode airs today"
+        model.lookAtDay(now = 1)
+        runCurrent()
+        assertEquals(5, loads)
+        assertEquals(line, model.page?.next?.line)
     }
 
     // People

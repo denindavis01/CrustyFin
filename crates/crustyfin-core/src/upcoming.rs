@@ -78,7 +78,7 @@ pub(crate) fn today() -> NaiveDate {
 
 /// The day a server means with an air date. It keeps a day as midnight, either in UTC or in its
 /// own time zone, which is most likely the user's too. Of another zone the nearest UTC midnight is
-/// right, unless the server is 13 or 14 hours ahead of UTC.
+/// right, unless the server is 13 or 14 hours ahead of UTC or 12 behind it.
 fn air_day(date: &str, zone: &impl TimeZone) -> Option<NaiveDate> {
     let at = DateTime::parse_from_rfc3339(date.trim()).ok()?.to_utc();
     // Jellyfin writes 0001-01-01 for "unknown".
@@ -157,6 +157,18 @@ pub(crate) fn unreleased(answers: &[(String, Vec<Value>)]) -> Vec<UpcomingEpisod
     found
 }
 
+/// Whether `episodes` has it.
+fn is_among(episode: &UpcomingEpisode, episodes: &[MediaItem]) -> bool {
+    let number = (Some(episode.season), Some(episode.episode));
+    let mut numbers = episodes.iter().map(|m| (m.season_number, m.episode_number));
+    numbers.any(|n| n == number)
+}
+
+/// Forget those that turned out to be on a server.
+pub fn drop_loaded(upcoming: &mut Vec<UpcomingEpisode>, loaded: &[MediaItem]) {
+    upcoming.retain(|e| !is_among(e, loaded));
+}
+
 /// The number of a season that [`shown`] added, from its key.
 pub fn unreleased_season(key: &str) -> Option<i32> {
     key.strip_prefix(SEASON_KEY)?.parse().ok()
@@ -205,15 +217,9 @@ fn shown_on(
     selected: Option<&str>,
     loaded: &[MediaItem],
 ) -> Shown {
-    let is_loaded = |e: &UpcomingEpisode| {
-        let number = (Some(e.season), Some(e.episode));
-        loaded
-            .iter()
-            .any(|m| (m.season_number, m.episode_number) == number)
-    };
     let coming: Vec<_> = upcoming
         .iter()
-        .filter(|e| e.airs >= today && !is_loaded(e))
+        .filter(|e| e.airs >= today && !is_among(e, loaded))
         .collect();
     let mut all = seasons.to_vec();
     // Specials that are all there is to come go last.

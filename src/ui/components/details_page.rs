@@ -2101,8 +2101,8 @@ pub fn render_details_page(
                         .iter()
                         .find(|ep| !ep.is_watched())
                 });
-            let active_season_name = state
-                .selected_season_id
+            let active_season_name = listed
+                .season
                 .as_deref()
                 .and_then(|sid| listed.seasons.iter().find(|s| s.key() == sid))
                 .or_else(|| listed.seasons.first())

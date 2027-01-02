@@ -101,7 +101,7 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
         private set
     private var isWhole = false
 
-    /** A library came while the page was loading. */
+    /** A library came while something of the page was loading. */
     private var libraryCame = false
     private var day = today()
 
@@ -152,9 +152,13 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
                 // Without a title the page is nothing but the problem.
                 if (page?.card?.title.isNullOrEmpty()) problem = e.forPeople() else core.events.say(e.forPeople(), isError = true)
             }
-            busy = false
-            if (libraryCame) viewModelScope.launch { addCopies() }
+            done()
         }
+    }
+
+    private fun done() {
+        busy = false
+        if (libraryCame) viewModelScope.launch { addCopies() }
     }
 
     /** A server whose library came after the page can have the title too, and with it what the page still waits for. */
@@ -167,7 +171,7 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
 
     /** What is still to come is told from the day it is. */
     fun lookAtDay(now: Int = today()) {
-        if (now != day && page?.next != null) load(known = false)
+        if (now != day && page?.next != null) load()
     }
 
     /** So that they are there at once when they are chosen. */
@@ -206,7 +210,7 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
                 saved[SEASON] = season
             }
             if (worked) loadOtherSeasons() else page = before
-            busy = false
+            done()
         }
     }
 

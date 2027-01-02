@@ -44,6 +44,8 @@ pub struct DetailsPage {
     /// Other servers have this title too, and [`LibraryStore::details`] with `merged` adds what
     /// they know.
     pub more_copies: bool,
+    /// The copies that were asked for it.
+    pub(super) asked: Vec<FederatedItemRef>,
     /// When all of it was loaded, unless something may have changed since.
     pub loaded: Option<Instant>,
 }
@@ -51,6 +53,8 @@ pub struct DetailsPage {
 /// A season's episodes, by its key.
 pub(super) struct SeasonKept {
     key: String,
+    /// How many copies of it they are from.
+    copies: usize,
     at: Instant,
     episodes: Vec<MediaItem>,
 }
@@ -194,13 +198,14 @@ impl LibraryStore {
         let st = self.lock();
         if let Some(page) = st.page(item) {
             let mut page = page.clone();
-            page.more_copies |= st.has_more_copies(&page.item);
+            page.more_copies |= st.has_more_copies(&page);
             return Some(page);
         }
         let card = st.full_card(st.find(item)?);
         Some(DetailsPage {
             source: st.first_source(card, item),
             more_copies: federation::item_origins(card).len() > 1,
+            asked: Vec::new(),
             item: card.clone(),
             seasons: Vec::new(),
             season: None,
@@ -285,6 +290,11 @@ impl LibraryStore {
             asked.origin_user_id = copy.user_id.clone();
             asked.merged_origins.clear();
         }
+        let online = |o: &FederatedItemRef| pool.get(Some(&o.server_id)).is_some();
+        let asked_copies: Vec<_> = federation::item_origins(&asked)
+            .into_iter()
+            .filter(online)
+            .collect();
         let early = |show: &ShowEpisodes| {
             self.update_for(generation, |st, events| {
                 st.page_arrived(item, &card, show, events)
@@ -305,7 +315,8 @@ impl LibraryStore {
                 let listed = st.page(item).map(|p| p.titles.clone());
                 listed.filter(|titles| !titles.is_empty())
             });
-            if let Some(season) = &show.season {
+            let mut seasons = show.seasons.iter();
+            if let Some(season) = seasons.find(|s| Some(s.key()) == show.season) {
                 st.remember_season(season, &show.episodes);
             }
             let upcoming = match st.page(item) {
@@ -315,6 +326,7 @@ impl LibraryStore {
             let page = DetailsPage {
                 source: st.first_source(&details, item),
                 more_copies,
+                asked: asked_copies,
                 item: details,
                 seasons: show.seasons,
                 season: show.season,
@@ -352,20 +364,24 @@ impl LibraryStore {
             .page(item)
             .cloned()
             .context(tr("Open the show again"))?;
-        let chosen = page.seasons.iter().find(|s| s.key() == season);
-        let kept = self.lock().fresh_season(season).map(<[_]>::to_vec);
+        let chosen = page.seasons.iter().find(|s| s.key() == season).cloned();
+        let kept = chosen.as_ref().and_then(|chosen| {
+            let st = self.lock();
+            st.fresh_season(chosen).map(<[_]>::to_vec)
+        });
         let known = kept.is_some();
-        page.episodes = match (kept, chosen) {
-            (Some(episodes), Some(_)) => episodes,
+        page.episodes = match (kept, &chosen) {
+            (Some(episodes), _) => episodes,
             (None, Some(chosen)) => self.fetch_season(&page.item, chosen).await?,
             // No server has anything of an unreleased one.
             _ if upcoming::unreleased_season(season).is_some() => Vec::new(),
             _ => anyhow::bail!(tr("This season isn't listed any more")),
         };
+        upcoming::drop_loaded(&mut page.upcoming, &page.episodes);
         page.season = Some(season.to_owned());
         self.update_for(generation, |st, _| {
-            if !known {
-                st.remember_season(season, &page.episodes);
+            if let Some(chosen) = chosen.as_ref().filter(|_| !known) {
+                st.remember_season(chosen, &page.episodes);
             }
             st.remember_page(page.clone());
         })
@@ -416,8 +432,7 @@ impl LibraryStore {
         // The next one goes before the one before.
         seasons.sort_by_key(|(i, _)| (i.abs_diff(shown), *i < shown));
         for (_, season) in seasons.into_iter().skip(1).take(SEASONS_AHEAD) {
-            let key = season.key();
-            if self.lock().fresh_season(&key).is_some() {
+            if self.lock().fresh_season(season).is_some() {
                 continue;
             }
             let Ok(_turn) = self.0.ahead.acquire().await else {
@@ -425,7 +440,7 @@ impl LibraryStore {
             };
             match self.fetch_season(&page.item, season).await {
                 Ok(episodes) => {
-                    self.update_for(generation, |st, _| st.remember_season(&key, &episodes));
+                    self.update_for(generation, |st, _| st.remember_season(season, &episodes));
                 }
                 Err(err) => log::debug!("A season wasn't loaded ahead: {err:#}"),
             }
@@ -627,8 +642,8 @@ impl DetailsPage {
         self.loaded.is_some_and(|at| at.elapsed() < FRESH)
     }
 
-    /// What is known to come, for when the page lists only `seasons` of it meanwhile. A season
-    /// that is missing there has begun all the same.
+    /// What is known to come, for while the page lists only `seasons`. Of a season that was on it
+    /// and isn't among them nothing is said, or it would look as if it hadn't begun.
     fn still_to_come(&self, seasons: &[SeasonItem]) -> Vec<UpcomingEpisode> {
         let lists = |seasons: &[SeasonItem], n| seasons.iter().any(|s| s.season_number == n);
         let upcoming = self.upcoming.iter();
@@ -679,6 +694,7 @@ impl State {
                 .and_then(|p| p.source.clone())
                 .or_else(|| self.first_source(card, opened)),
             more_copies: federation::item_origins(card).len() > 1,
+            asked: known.as_ref().map(|p| p.asked.clone()).unwrap_or_default(),
             item: known.map_or_else(|| card.clone(), |p| p.item),
             seasons,
             season,
@@ -694,21 +710,25 @@ impl State {
         });
     }
 
-    fn fresh_season(&self, key: &str) -> Option<&[MediaItem]> {
+    /// The episodes of `season` as they were just loaded, unless it has another copy since.
+    pub(super) fn fresh_season(&self, season: &SeasonItem) -> Option<&[MediaItem]> {
+        let (key, copies) = (season.key(), federation::season_origins(season).len());
         let kept = self.seasons.iter().find(|s| s.key == key)?;
-        (kept.at.elapsed() < FRESH).then_some(&kept.episodes)
+        (kept.copies == copies && kept.at.elapsed() < FRESH).then_some(&kept.episodes)
     }
 
-    fn remember_season(&mut self, key: &str, episodes: &[MediaItem]) {
+    pub(super) fn remember_season(&mut self, season: &SeasonItem, episodes: &[MediaItem]) {
         if episodes.is_empty() {
             return;
         }
+        let key = season.key();
         self.seasons.retain(|s| s.key != key);
         if self.seasons.len() >= SEASONS_KEPT {
             self.seasons.remove(0);
         }
         self.seasons.push(SeasonKept {
-            key: key.to_owned(),
+            key,
+            copies: federation::season_origins(season).len(),
             at: Instant::now(),
             episodes: episodes.to_vec(),
         });
@@ -747,15 +767,16 @@ impl State {
             .unwrap_or(item)
     }
 
-    /// Whether a server that answers has a copy that isn't part of `item` yet. Its library may
-    /// have come after the page.
-    fn has_more_copies(&self, item: &MediaItem) -> bool {
-        federation::item_origins(self.full_card(item))
-            .iter()
-            .any(|o| {
-                self.member_is_online(&o.server_id)
-                    && !item.has_origin(Some(&o.server_id), &o.item_id)
-            })
+    /// Whether a server that answers has a copy that wasn't asked for `page`. Its library may
+    /// have come later.
+    fn has_more_copies(&self, page: &DetailsPage) -> bool {
+        let was_asked = |o: &FederatedItemRef| {
+            let mut asked = page.asked.iter();
+            asked.any(|a| a.server_id == o.server_id && a.item_id == o.item_id)
+        };
+        let copies = federation::item_origins(self.full_card(&page.item));
+        let mut others = copies.iter().filter(|o| !was_asked(o));
+        others.any(|o| self.member_is_online(&o.server_id))
     }
 
     /// The version to choose first, on a server that answers.
