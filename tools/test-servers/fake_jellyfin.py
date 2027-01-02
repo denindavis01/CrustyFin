@@ -393,6 +393,10 @@ class Handler(BaseHTTPRequestHandler):
         found = re.fullmatch(r"/Items/([^/]+)", path)
         if found:
             parsed = parse_id(found.group(1))
+            if parsed and parsed[0] == "episode":
+                coming = [e for e in lib.upcoming(parsed[1] // 10_000) if e["Id"] == found.group(1)]
+                if coming:
+                    return self.json(coming[0])
             return self.json(lib.item(*parsed)) if parsed and lib.exists(*parsed) else self.empty(404)
         if re.fullmatch(r"/Videos/[^/]+/stream(\.\w+)?", path) and self.server.video:
             return self.send_video(self.server.video)

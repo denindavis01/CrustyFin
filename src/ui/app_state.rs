@@ -2966,6 +2966,7 @@ impl CrustyFinState {
             self.details_epoch = self.details_epoch.wrapping_add(1);
             self.details_episodes_loading = false;
             self.details_episodes.clear();
+            self.add_copies_to_details(cx);
             cx.notify();
             return;
         }
@@ -3150,7 +3151,7 @@ impl CrustyFinState {
                 }
                 if state.details_epoch != epoch {
                     // Another season was chosen meanwhile.
-                    if state.details_show(&asked) {
+                    if state.details_show(&asked) && state.details_asked <= copies {
                         state.details_asked = 0;
                         state.add_copies_to_details(cx);
                     }
@@ -3160,11 +3161,9 @@ impl CrustyFinState {
                     // More copies were asked since.
                     return;
                 }
+                // The copy on screen can have failed while another one answered.
                 if let Ok(((details, show), titles)) = fetched
-                    && state
-                        .selected_media_for_details
-                        .as_ref()
-                        .is_some_and(|m| m.same_card(&details))
+                    && state.details_show(&asked)
                 {
                     state.selected_media_for_details = Some(state.with_downloaded_copy(details));
                     state.follow_shown_copy();

@@ -53,8 +53,8 @@ pub struct DetailsPage {
 /// A season's episodes, by its key.
 pub(super) struct SeasonKept {
     key: String,
-    /// How many copies of it they are from.
-    copies: usize,
+    /// The servers and ids of the copies they are from.
+    copies: Vec<(String, String)>,
     at: Instant,
     episodes: Vec<MediaItem>,
 }
@@ -637,6 +637,11 @@ pub(super) fn source_to_offer(
         .map(|s| s.key())
 }
 
+fn copies_of(season: &SeasonItem) -> Vec<(String, String)> {
+    let copies = federation::season_origins(season).into_iter();
+    copies.map(|o| (o.server_id, o.item_id)).collect()
+}
+
 impl DetailsPage {
     fn is_fresh(&self) -> bool {
         self.loaded.is_some_and(|at| at.elapsed() < FRESH)
@@ -717,7 +722,7 @@ impl State {
 
     /// The episodes of `season` as they were just loaded, unless it has another copy since.
     pub(super) fn fresh_season(&self, season: &SeasonItem) -> Option<&[MediaItem]> {
-        let (key, copies) = (season.key(), federation::season_origins(season).len());
+        let (key, copies) = (season.key(), copies_of(season));
         let kept = self.seasons.iter().find(|s| s.key == key)?;
         (kept.copies == copies && kept.at.elapsed() < FRESH).then_some(&kept.episodes)
     }
@@ -733,7 +738,7 @@ impl State {
         }
         self.seasons.push(SeasonKept {
             key,
-            copies: federation::season_origins(season).len(),
+            copies: copies_of(season),
             at: Instant::now(),
             episodes: episodes.to_vec(),
         });

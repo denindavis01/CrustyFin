@@ -355,7 +355,8 @@ class ModelTest {
             override suspend fun knownDetails(item: ItemKey) = page("s1")
             override suspend fun details(item: ItemKey, season: String?, merged: Boolean): Details {
                 loads++
-                if (offline) throw failure("Offline")
+                // The opened copy fails once another server has the show.
+                if (offline || (inLibrary > 1 && !merged)) throw failure("Offline")
                 asked = inLibrary
                 gate.await()
                 return page("s1").copy(moreCopies = false)

@@ -123,8 +123,8 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
 
     fun load() = load(known = true)
 
-    /** With [known], what is known already shows meanwhile. */
-    private fun load(known: Boolean) {
+    /** With [known], what is known already shows meanwhile. With [merged], every server is asked at once. */
+    private fun load(known: Boolean, merged: Boolean = false) {
         problem = null
         loading?.cancel()
         busy = true
@@ -134,7 +134,7 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
             if (known) refresh()
             try {
                 val season = saved.get<String>(SEASON)
-                var loaded = core.ask { details(key, season, false) }
+                var loaded = core.ask { details(key, season, merged) }
                 page = loaded
                 if (loaded.moreCopies) {
                     // Other servers' copies follow, so a slow server doesn't hold up the page.
@@ -167,7 +167,7 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
         core.events.attempt {
             val more = core.ask { knownDetails(key) }?.moreCopies == true
             // A season can have been chosen meanwhile.
-            if (loading?.isActive == true) libraryCame = true else if (more) load(known = false)
+            if (loading?.isActive == true) libraryCame = true else if (more) load(known = false, merged = true)
         }
     }
 
