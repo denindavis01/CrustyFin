@@ -1125,8 +1125,8 @@ impl JellyfinService {
             .send_tracked()
             .await?;
         let mut data: serde_json::Value = Self::send_json(resp, "Fetch upcoming episodes").await?;
-        match data["Items"].take() {
-            serde_json::Value::Array(items) => Ok(items),
+        match data.get_mut("Items").map(serde_json::Value::take) {
+            Some(serde_json::Value::Array(items)) => Ok(items),
             _ => anyhow::bail!("Fetch upcoming episodes: no list"),
         }
     }

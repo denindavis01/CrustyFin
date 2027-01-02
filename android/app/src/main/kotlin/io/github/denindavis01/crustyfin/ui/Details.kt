@@ -104,6 +104,9 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
     /** What loads asks every server at once. */
     private var merges = false
 
+    /** How often the whole page came. */
+    private var arrived = 0
+
     /** A library came while something of the page was loading. */
     private var libraryCame = false
     private var day = today()
@@ -143,12 +146,14 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
                 if (loaded.moreCopies) {
                     // Other servers' copies follow, so a slow server doesn't hold up the page.
                     // A season that only they have, or know to be coming, isn't on this page yet.
+                    merges = true
                     loaded = core.ask { details(key, season ?: loaded.season, true) }
                     page = loaded
                 }
                 // The one that was chosen can be gone, or have another key once it has begun.
                 if (season != null) loaded.season?.let { saved[SEASON] = it }
                 isWhole = true
+                arrived++
                 loadOtherSeasons()
             } catch (e: CancellationException) {
                 throw e
@@ -187,11 +192,11 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
     }
 
     private suspend fun refresh() {
-        val early = !isWhole
+        val before = arrived
         core.events.attempt {
             val known = core.ask { knownDetails(key) } ?: return@attempt
             // The whole page came meanwhile, and this is from before it.
-            if (early && isWhole) return@attempt
+            if (arrived != before) return@attempt
             // While the page loads, a season that was just left can still arrive.
             val wanted = saved.get<String>(SEASON)
             when {

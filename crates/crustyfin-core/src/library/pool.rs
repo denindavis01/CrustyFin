@@ -2016,7 +2016,7 @@ pub(super) mod tests {
                 } else if path.starts_with("/Shows/show/Episodes") {
                     assert!(path.contains("&isMissing=false"), "{path}");
                     if key == "broken" && path.contains("enableUserData=false") {
-                        return ("500 Error", serde_json::Value::Null);
+                        return ("200 OK", serde_json::json!([]));
                     }
                     let of = |s: i32| !path.contains("seasonId=") || path.contains(&format!("seasonId=s{s}&"));
                     let here = here.iter().filter(|(season, _)| of(*season));

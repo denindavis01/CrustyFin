@@ -418,8 +418,8 @@ class ModelTest {
 
             override suspend fun details(item: ItemKey, season: String?, merged: Boolean): Details {
                 asked += season to merged
-                rest.await()
-                return details("show", season ?: "s1").copy(next = NextEpisode("Tomorrow", "S01E02", "s1"))
+                if (merged) rest.await()
+                return details("show", season ?: "s1", more = !merged).copy(next = NextEpisode("Tomorrow", "S01E02", "s1"))
             }
         }
         val model = DetailsModel(app(core), key("show"), SavedStateHandle()).used()
@@ -438,7 +438,18 @@ class ModelTest {
         runCurrent()
         model.select("s2")
         runCurrent()
-        assertEquals(listOf(null to false, null to true, "s2" to true), asked)
+        rest.complete(Unit)
+        runCurrent()
+        assertEquals("s2", model.page?.season)
+        // The same when the opened server's page is there and the others' is on its way.
+        rest = CompletableDeferred()
+        model.load()
+        runCurrent()
+        model.select("s3")
+        rest.complete(Unit)
+        runCurrent()
+        assertEquals("s3", model.page?.season)
+        assertEquals(listOf(null to false, "s1" to true, null to true, "s2" to true, "s2" to false, "s2" to true, "s3" to true), asked)
     }
 
     // People
