@@ -5262,6 +5262,7 @@ fn catalog_fingerprint(items: &[MediaItem]) -> u64 {
         mix(m.title.as_ptr() as u64 ^ ((m.title.len() as u64) << 48));
         mix(m.genres.as_ptr() as u64 ^ ((m.genres.len() as u64) << 48));
         mix(m.series_title.as_ref().map_or(0, |t| t.as_ptr() as u64));
+        mix(m.date_created.as_ref().map_or(0, |d| d.as_ptr() as u64));
         mix(m.year as u64 ^ ((m.duration_minutes as u64) << 20));
         mix(m.community_rating.map_or(u64::MAX, |r| r.to_bits() as u64)
             ^ (m.is_watched() as u64) << 33
@@ -5519,6 +5520,21 @@ mod tests {
         let favs = filter_and_sort_catalog(&items, CatalogFilterMode::Favorites, CatalogSortBy::TitleAsc, Some("Action"), "alp");
         assert_eq!(favs.len(), 1);
         assert_eq!(favs[0].id, "2");
+    }
+
+    #[test]
+    fn a_changed_date_added_is_seen_by_the_kept_order() {
+        let mut items = vec![
+            sample_item("1", "Alpha", 2020, false, false, None),
+            sample_item("2", "Zebra", 2020, false, false, None),
+        ];
+        let first = |items: &[MediaItem]| {
+            let sort = CatalogSortBy::AddedDesc;
+            filter_and_sort_catalog(items, CatalogFilterMode::All, sort, None, "")[0].id.clone()
+        };
+        assert_eq!(first(&items), "1");
+        items[1].date_created = Some("2026-01-02T10:00:00Z".into());
+        assert_eq!(first(&items), "2");
     }
 
     fn test_media_item(id: &str, genres: &[&str]) -> MediaItem {

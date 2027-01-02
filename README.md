@@ -19,7 +19,13 @@ From the [latest release](https://github.com/denindavis01/CrustyFin/releases/lat
 | **Linux** (x86_64) | `CrustyFin-x86_64.AppImage` or `CrustyFin-linux-x86_64.tar.gz`. Both need [your system's mpv](#prerequisites) and glibc 2.35 or later |
 | **Android and Android TV** 7.1 and later | `CrustyFin-<version>-android-arm64-v8a.apk` for most devices. See [which one to pick](#android-and-android-tv) |
 
-Or with a package manager. Both include the player:
+Or with a package manager. All of them include the player:
+
+- **Windows**, with [winget](https://learn.microsoft.com/windows/package-manager/winget/), which comes with Windows. A new version can take a few days to get there:
+
+  ```
+  winget install denindavis01.CrustyFin
+  ```
 
 - **Windows**, with [Scoop](https://scoop.sh):
 
