@@ -23,6 +23,7 @@ import io.github.denindavis01.crustyfin.core.QuickConnect
 import io.github.denindavis01.crustyfin.core.SearchResults
 import io.github.denindavis01.crustyfin.core.Season
 import io.github.denindavis01.crustyfin.core.SortBy
+import io.github.denindavis01.crustyfin.core.Upcoming
 import io.github.denindavis01.crustyfin.core.WatchFilter
 import io.github.denindavis01.crustyfin.ui.AppModel
 import io.github.denindavis01.crustyfin.ui.DetailsModel
@@ -306,6 +307,39 @@ class ModelTest {
         assertEquals("s2", model.page?.season)
         assertEquals("nothing of another season", null, model.startOf("s3"))
         assertEquals("s2", model.page?.season)
+    }
+
+    @Test fun `a season that hasn't begun has nothing to play, and the page stays on it`() = check {
+        val asked = mutableListOf<Pair<String?, Boolean>>()
+        val coming = "unreleased::2"
+        val seasons = listOf(Season("s1", "Season 1", false), Season(coming, "Season 2", false, unreleased = true))
+        val soon = listOf(Upcoming("S02E01", "Back", "", "Tomorrow", null, null))
+        var begun = false
+        val core = object : FakeCore() {
+            override suspend fun details(item: ItemKey, season: String?, merged: Boolean): Details {
+                asked += season to merged
+                val page = details(item.itemId, if (begun) "s2" else season ?: "s1", more = !merged).copy(seasons = seasons)
+                // The opened server doesn't know of it, so its page is on no season.
+                return if (merged) page.copy(upcoming = soon) else page.copy(season = page.season.takeIf { it != coming })
+            }
+
+            override suspend fun selectSeason(item: ItemKey, season: String) = details(item.itemId, season).copy(seasons = seasons, upcoming = soon)
+        }
+        val saved = SavedStateHandle()
+        val model = DetailsModel(app(core), key("show"), saved).used()
+        runCurrent()
+        assertNull(model.startOf(coming))
+        assertEquals(coming, model.page?.season)
+        assertEquals(soon, model.page?.upcoming)
+        model.load()
+        runCurrent()
+        assertEquals(coming, model.page?.season)
+        begun = true
+        model.load()
+        runCurrent()
+        model.load()
+        runCurrent()
+        assertEquals(listOf(null to false, "s1" to true, coming to false, coming to true, coming to false, coming to true, "s2" to false, "s2" to true), asked)
     }
 
     // People

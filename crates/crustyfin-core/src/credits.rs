@@ -135,7 +135,7 @@ fn month(m: usize) -> Option<&'static str> {
 
 /// "12 March 1970" from a Jellyfin date ("1970-03-12T00:00:00.0000000Z"); `None` when the date
 /// isn't one.
-fn long_date(raw: Option<&str>) -> Option<String> {
+pub(crate) fn long_date(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
     let (y, rest) = s.split_once('-')?;
     let (m, rest) = rest.split_once('-')?;

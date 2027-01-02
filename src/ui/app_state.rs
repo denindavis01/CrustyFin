@@ -51,6 +51,7 @@ use crate::ui::components::inbuilt_player_view::{
 use crustyfin_core::live_channel::TunedChannel;
 use crustyfin_core::downloads::{Account, Downloads};
 use crustyfin_core::progress::{Heard, PlayedTitle, Progress, place_to_show};
+use crustyfin_core::upcoming::{self, UpcomingEpisode};
 use crustyfin_core::{playback, quality};
 use futures::FutureExt as _;
 use crate::ui::stream_change::AskedStream;
@@ -303,6 +304,8 @@ pub struct CrustyFinState {
     pub details_seasons: Vec<SeasonItem>,
     pub selected_season_id: Option<String>,
     pub details_episodes: Vec<MediaItem>,
+    /// The open show's episodes that haven't come out yet, for [`upcoming::shown`].
+    pub details_upcoming: Vec<UpcomingEpisode>,
     pub details_episodes_loading: bool,
     pub selected_source: Option<SourceKey>,
     /// The viewer picked that version, so the page shows the state of that copy alone.
@@ -550,6 +553,7 @@ impl CrustyFinState {
             details_seasons: Vec::new(),
             selected_season_id: None,
             details_episodes: Vec::new(),
+            details_upcoming: Vec::new(),
             details_episodes_loading: false,
             selected_source: None,
             source_by_hand: false,
@@ -964,6 +968,7 @@ impl CrustyFinState {
         self.details_seasons.clear();
         self.selected_season_id = None;
         self.details_episodes.clear();
+        self.details_upcoming.clear();
         self.details_episodes_loading = false;
         self.selected_source = None;
         self.source_by_hand = false;
@@ -2748,6 +2753,7 @@ impl CrustyFinState {
         self.selected_media_for_details = Some(item.clone());
         self.details_seasons.clear();
         self.details_episodes.clear();
+        self.details_upcoming.clear();
         self.details_titles.clear();
         self.selected_season_id = None;
         self.details_loading = true;
@@ -2809,7 +2815,7 @@ impl CrustyFinState {
                 }
                 state.details_loading = false;
                 state.details_fetch_failed = fetched.is_err();
-                if let Ok(((details, seasons, first_sid, episodes), titles)) = fetched {
+                if let Ok(((details, show), titles)) = fetched {
                     let details = state.with_downloaded_copy(details);
                     if !state.selected_source.as_ref().is_some_and(|key| {
                         details
@@ -2829,10 +2835,11 @@ impl CrustyFinState {
                     // change in Settings shows on it at once.
                     state.selected_media_for_details = Some(details);
                     state.follow_shown_copy();
-                    state.details_seasons = seasons;
-                    state.selected_season_id = first_sid;
-                    state.details_episode_chunk = Self::default_episode_chunk(&episodes);
-                    state.details_episodes = episodes;
+                    state.details_seasons = show.seasons;
+                    state.selected_season_id = show.season;
+                    state.details_episode_chunk = Self::default_episode_chunk(&show.episodes);
+                    state.details_episodes = show.episodes;
+                    state.details_upcoming = show.upcoming;
                     state.details_fetch_failed = titles.is_err();
                     state.details_titles = titles.unwrap_or_default();
                 }
@@ -2877,6 +2884,7 @@ impl CrustyFinState {
         self.selected_subtitle_stream_index = None;
         self.details_seasons.clear();
         self.details_episodes.clear();
+        self.details_upcoming.clear();
         self.selected_season_id = None;
         self.details_titles.clear();
         self.selected_media_for_details = Some(person.clone());
@@ -2947,6 +2955,14 @@ impl CrustyFinState {
         self.details_episode_search.clear();
         self.details_episodes_unwatched_only = false;
         self.details_episode_chunk = None;
+        if upcoming::unreleased_season(&season_id).is_some() {
+            // No server has anything of it. What is still loading is for another season.
+            self.details_epoch = self.details_epoch.wrapping_add(1);
+            self.details_episodes_loading = false;
+            self.details_episodes.clear();
+            cx.notify();
+            return;
+        }
         self.details_episodes_loading = true;
 
         if let Some(show) = self.selected_media_for_details.clone()
@@ -3098,7 +3114,7 @@ impl CrustyFinState {
                 if state.content_generation != generation || state.details_epoch != epoch {
                     return;
                 }
-                if let Ok(((details, seasons, sid, episodes), titles)) = fetched
+                if let Ok(((details, show), titles)) = fetched
                     && state
                         .selected_media_for_details
                         .as_ref()
@@ -3106,10 +3122,11 @@ impl CrustyFinState {
                 {
                     state.selected_media_for_details = Some(state.with_downloaded_copy(details));
                     state.follow_shown_copy();
-                    if !seasons.is_empty() {
-                        state.details_seasons = seasons;
-                        state.selected_season_id = sid;
-                        state.details_episodes = episodes;
+                    state.details_upcoming = show.upcoming;
+                    if !show.seasons.is_empty() {
+                        state.details_seasons = show.seasons;
+                        state.selected_season_id = show.season;
+                        state.details_episodes = show.episodes;
                     }
                     if let Some(titles) = titles {
                         state.details_titles = titles;

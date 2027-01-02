@@ -16,6 +16,7 @@ use crate::models::{
     SeasonItem, SourceKey,
 };
 use crate::normalizer::normalize_jellyfin_item;
+use crate::upcoming::{self, UpcomingEpisode};
 
 /// How many items each Home row keeps when several servers' rows are combined.
 pub(crate) const RECENT_LIMIT: usize = 32;
@@ -77,8 +78,11 @@ impl std::fmt::Debug for MemberErrorSink {
 #[derive(Debug, Clone, Default)]
 pub struct ShowEpisodes {
     pub seasons: Vec<SeasonItem>,
+    /// It can also be one that [`upcoming::shown`] adds, which has no episodes here.
     pub season: Option<String>,
     pub episodes: Vec<MediaItem>,
+    /// Those of all seasons that haven't come out yet. They come last.
+    pub upcoming: Vec<UpcomingEpisode>,
 }
 
 /// The titles that were marked with a collection on one server.
@@ -209,20 +213,22 @@ impl PoolView {
         jf: &JellyfinService,
         item: &MediaItem,
         preferred_season: Option<String>,
-    ) -> anyhow::Result<(MediaItem, Vec<SeasonItem>, Option<String>, Vec<MediaItem>)> {
-        self.fetch_details_telling(jf, item, preferred_season, &|_| {})
+    ) -> anyhow::Result<(MediaItem, ShowEpisodes)> {
+        self.fetch_details_telling(jf, item, preferred_season, true, &|_| {})
             .await
     }
 
     /// Like [`Self::fetch_details_bundle`]. `early` is told of a show's seasons, and then of its
-    /// episodes, as they come.
+    /// episodes, as they come. Without `with_upcoming` the servers aren't asked what is still to
+    /// come, as when `item` leaves out copies that may have it already.
     pub async fn fetch_details_telling(
         &self,
         jf: &JellyfinService,
         item: &MediaItem,
         preferred_season: Option<String>,
+        with_upcoming: bool,
         early: &(dyn Fn(&ShowEpisodes) + Send + Sync),
-    ) -> anyhow::Result<(MediaItem, Vec<SeasonItem>, Option<String>, Vec<MediaItem>)> {
+    ) -> anyhow::Result<(MediaItem, ShowEpisodes)> {
         let targets = self.copies(item);
         if targets.is_empty() {
             anyhow::bail!(tr("The server this title is on isn't connected"));
@@ -250,7 +256,10 @@ impl PoolView {
         let preferred = preferred_season.clone();
         let show = async {
             match &known {
-                Some(show) => Some(self.fetch_show(jf, show, preferred, early).await),
+                Some(show) => {
+                    let show = self.fetch_show(jf, show, preferred, with_upcoming, early);
+                    Some(show.await)
+                }
                 None => None,
             }
         };
@@ -272,45 +281,81 @@ impl PoolView {
         let details = federation::merge_group(copies, MergeBase::First);
 
         if !is_series(&details) {
-            return Ok((details, Vec::new(), None, Vec::new()));
+            return Ok((details, ShowEpisodes::default()));
         }
         let show = match show {
             Some(show) => show,
             None => {
                 let origins = federation::item_origins(&details);
-                self.fetch_show(jf, &origins, preferred_season, early).await
+                self.fetch_show(jf, &origins, preferred_season, with_upcoming, early)
+                    .await
             }
         };
-        Ok((details, show.seasons, show.season, show.episodes))
+        Ok((details, show))
     }
 
-    /// A show's seasons, and the episodes of `preferred_season` or else of the first one.
+    /// A show's seasons, the episodes of `preferred_season` or else of the first one, and what is
+    /// still to come.
     async fn fetch_show(
         &self,
         jf: &JellyfinService,
         series_origins: &[FederatedItemRef],
         preferred_season: Option<String>,
+        with_upcoming: bool,
         early: &(dyn Fn(&ShowEpisodes) + Send + Sync),
     ) -> ShowEpisodes {
-        let seasons = self.fetch_merged_seasons(jf, series_origins).await;
-        let season = preferred_season
-            .and_then(|want| {
-                seasons
-                    .iter()
-                    .find(|s| s.contains_key(&want))
-                    .map(SeasonItem::key)
-            })
-            .or_else(|| seasons.first().map(SeasonItem::key));
-        let origins = season
+        let unreleased = preferred_season
             .as_deref()
-            .and_then(|id| seasons.iter().find(|s| s.key() == id))
-            .map(federation::season_origins);
-        let mut show = ShowEpisodes {
-            seasons,
-            season,
-            episodes: Vec::new(),
+            .and_then(upcoming::unreleased_season);
+        let on_servers = async {
+            let seasons = self.fetch_merged_seasons(jf, series_origins).await;
+            let found = preferred_season.as_ref().and_then(|want| {
+                // The first episode of an unreleased season may be there by now.
+                let is_it = |s: &&SeasonItem| {
+                    s.contains_key(want) || unreleased.is_some_and(|n| n == s.season_number)
+                };
+                seasons.iter().find(is_it).map(SeasonItem::key)
+            });
+            let season = match found {
+                None if unreleased.is_some() => preferred_season.clone(),
+                None => seasons.first().map(SeasonItem::key),
+                found => found,
+            };
+            let show = ShowEpisodes {
+                seasons,
+                season,
+                ..Default::default()
+            };
+            self.with_episodes(jf, series_origins, show, early).await
         };
-        if let Some(origins) = origins {
+        let to_come = async {
+            match with_upcoming {
+                true => self.fetch_upcoming(jf, series_origins).await,
+                false => Vec::new(),
+            }
+        };
+        let (mut show, upcoming) = tokio::join!(on_servers, to_come);
+        show.upcoming = upcoming;
+        let chosen = show.season.as_deref();
+        let chosen = chosen.and_then(upcoming::unreleased_season);
+        if with_upcoming && chosen.is_some_and(|n| !upcoming::has_season(&show.upcoming, n)) {
+            show.season = show.seasons.first().map(SeasonItem::key);
+            show = self.with_episodes(jf, series_origins, show, early).await;
+        }
+        show
+    }
+
+    /// Add the episodes of the season that is chosen, when it is on a server.
+    async fn with_episodes(
+        &self,
+        jf: &JellyfinService,
+        series_origins: &[FederatedItemRef],
+        mut show: ShowEpisodes,
+        early: &(dyn Fn(&ShowEpisodes) + Send + Sync),
+    ) -> ShowEpisodes {
+        let mut seasons = show.seasons.iter();
+        let chosen = seasons.find(|s| Some(s.key()) == show.season);
+        if let Some(origins) = chosen.map(federation::season_origins) {
             early(&show);
             show.episodes = self
                 .fetch_merged_episodes(jf, &origins, series_origins)
@@ -319,6 +364,45 @@ impl PoolView {
             early(&show);
         }
         show
+    }
+
+    /// The episodes of a show that haven't come out yet, as far as its servers know of them. One
+    /// that any of them has already isn't among them. A server that fails is left out.
+    async fn fetch_upcoming(
+        &self,
+        jf: &JellyfinService,
+        series_origins: &[FederatedItemRef],
+    ) -> Vec<UpcomingEpisode> {
+        let copies: Vec<_> = series_origins
+            .iter()
+            .filter_map(|o| {
+                let (tag, session) = self.get(Some(&o.server_id))?;
+                let same = o.user_id.as_ref().is_none_or(|id| id == &session.user_id);
+                same.then_some((tag, session, &o.item_id))
+            })
+            .collect();
+        let answers = join_all(copies.iter().map(|(tag, s, id)| async move {
+            let (url, user, token) = (&s.server_url, &s.user_id, &s.token);
+            let list = jf.upcoming_episodes(url, user, id, token).await;
+            let list = list.inspect_err(|err| self.report(&tag.server_id, err));
+            (url.clone(), list.unwrap_or_default())
+        }))
+        .await;
+        let mut upcoming = upcoming::unreleased(&answers);
+        if upcoming.is_empty() || copies.len() < 2 {
+            return upcoming;
+        }
+        // Another server can have one early, or know another date for it.
+        let lists = join_all(copies.iter().map(|(tag, s, id)| async move {
+            let (url, user, token) = (&s.server_url, &s.user_id, &s.token);
+            let list = jf.episodes_on_server(url, user, id, token).await;
+            list.inspect_err(|err| self.report(&tag.server_id, err))
+                .unwrap_or_default()
+        }))
+        .await;
+        let real = upcoming::on_servers(lists.iter().flatten());
+        upcoming.retain(|e| !real.contains(&(e.season, e.episode)));
+        upcoming
     }
 
     async fn tagged_seasons(
@@ -1292,13 +1376,14 @@ pub(super) mod tests {
             error_sink: None,
         };
         let jf = JellyfinService::new();
-        let (_, seasons, selected, _) = tokio::time::timeout(
+        let (_, show) = tokio::time::timeout(
             Duration::from_secs(5),
             pool.fetch_details_bundle(&jf, &card, None),
         )
         .await
         .unwrap()
         .unwrap();
+        let (seasons, selected) = (show.seasons, show.season);
         assert_eq!(seasons.len(), 1);
         assert_eq!(seasons[0].series_id, "parallel-series");
         assert_eq!(seasons[0].origin_user_id.as_deref(), Some("u-a"));
@@ -1467,8 +1552,8 @@ pub(super) mod tests {
             members: vec![ma.clone(), mb.clone()],
             error_sink: None,
         };
-        let (details, seasons, _, _) = pool.fetch_details_bundle(&jf, arrival, None).await.unwrap();
-        assert!(seasons.is_empty());
+        let (details, show) = pool.fetch_details_bundle(&jf, arrival, None).await.unwrap();
+        assert!(show.seasons.is_empty());
         assert_eq!(details.media_sources.as_ref().map(Vec::len), Some(2));
         assert!(
             a.seen
@@ -1507,7 +1592,7 @@ pub(super) mod tests {
         };
         let mut half = arrival.clone();
         half.merged_origins[1].server_id = "srv-c".into();
-        let (d2, _, _, _) = pool_with_offline
+        let (d2, _) = pool_with_offline
             .fetch_details_bundle(&jf, &half, None)
             .await
             .unwrap();
@@ -1766,15 +1851,16 @@ pub(super) mod tests {
         assert_eq!(origins.len(), 2);
 
         // Each answer is the same as without a sink.
-        let (details, seasons, chosen, episodes) =
-            pool.fetch_details_bundle(&jf, &show, None).await.unwrap();
+        let bundle = || pool.fetch_details_bundle(&jf, &show, None);
+        let parts = |(details, show): (MediaItem, ShowEpisodes)| {
+            assert!(show.upcoming.is_empty());
+            json(&(details, show.seasons, show.season, show.episodes))
+        };
+        let (details, found) = bundle().await.unwrap();
+        assert_eq!((found.seasons.len(), found.episodes.len()), (1, 1));
         expect_b("details");
         let plain = quiet.fetch_details_bundle(&jf, &show, None).await.unwrap();
-        assert_eq!(
-            json(&(&details, &seasons, &chosen, &episodes)),
-            json(&plain)
-        );
-        assert_eq!((seasons.len(), episodes.len()), (1, 1));
+        assert_eq!(parts((details, found)), parts(plain));
 
         let seasons = pool.fetch_merged_seasons(&jf, &origins).await;
         expect_b("seasons");
@@ -1880,12 +1966,157 @@ pub(super) mod tests {
         );
         federation::tag_item(&mut card, &a.0);
         let pool = PoolView::new(vec![a], false).with_error_sink(sink);
-        let (details, seasons, _, _) = pool
+        let (details, show) = pool
             .fetch_details_bundle(&JellyfinService::new(), &card, None)
             .await
             .unwrap();
         assert_eq!(details.title, "Show");
-        assert!(seasons.is_empty());
-        assert_eq!(*heard.lock().unwrap(), 2, "the preview and the seasons");
+        assert!(show.seasons.is_empty());
+        let heard = *heard.lock().unwrap();
+        assert_eq!(heard, 3, "the preview, the seasons and what is to come");
+    }
+
+    /// A show on servers that answer with these episodes: `here` have files, and `coming` air in
+    /// so many days.
+    async fn airing(
+        servers: &'static [(
+            &'static str,
+            &'static [(i32, i32)],
+            &'static [(i32, i32, u64)],
+        )],
+    ) -> (PoolView, MediaItem, Arc<Mutex<Vec<String>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (mut members, mut copies) = (Vec::new(), Vec::new());
+        for &(key, here, coming) in servers {
+            let asked = asked.clone();
+            let url = serve(move |path| {
+                asked.lock().unwrap().push(format!("{key} {path}"));
+                let episode = |season: i32, n: i32| {
+                    serde_json::json!({ "Id": format!("{key}{season}-{n}"), "Name": "Part", "Type": "Episode",
+                        "SeriesId": "show", "ParentIndexNumber": season, "IndexNumber": n })
+                };
+                let items: Vec<_> = if path.starts_with("/Shows/Upcoming?parentId=show&") {
+                    let coming = coming.iter().map(|&(season, n, days)| {
+                        let mut raw = episode(season, n);
+                        raw["LocationType"] = "Virtual".into();
+                        raw["PremiereDate"] = upcoming::in_days(days).into();
+                        raw
+                    });
+                    coming.collect()
+                } else if path.starts_with("/Shows/show/Seasons") {
+                    assert!(path.contains("&isMissing=false"), "{path}");
+                    let numbers: BTreeSet<_> = here.iter().map(|(season, _)| season).collect();
+                    let season = |n| serde_json::json!({ "Id": format!("s{n}"), "Name": "Season", "IndexNumber": n });
+                    numbers.into_iter().map(season).collect()
+                } else if path.starts_with("/Shows/show/Episodes") {
+                    assert!(path.contains("&isMissing=false"), "{path}");
+                    let of = |s: i32| !path.contains("seasonId=") || path.contains(&format!("seasonId=s{s}&"));
+                    let here = here.iter().filter(|(season, _)| of(*season));
+                    here.map(|&(season, n)| episode(season, n)).collect()
+                } else {
+                    let show = serde_json::json!({ "Id": "show", "Name": "Show", "Type": "Series" });
+                    return ("200 OK", show);
+                };
+                ("200 OK", serde_json::json!({ "Items": items }))
+            })
+            .await;
+            let (tag, session) = member(key, &url);
+            let mut copy = crate::normalizer::normalize_jellyfin_item(
+                &serde_json::json!({ "Id": "show", "Name": "Show", "Type": "Series" }),
+                &url,
+            );
+            federation::tag_item(&mut copy, &tag);
+            copies.push(copy);
+            members.push((tag, session));
+        }
+        let show = federation::merge_group(copies, MergeBase::First);
+        (PoolView::new(members, false), show, asked)
+    }
+
+    fn numbers(show: &ShowEpisodes) -> Vec<String> {
+        show.upcoming.iter().map(UpcomingEpisode::number).collect()
+    }
+
+    #[tokio::test]
+    async fn what_is_to_come_is_asked_for_apart_and_a_file_on_any_server_wins() {
+        let (pool, show, asked) =
+            airing(&[("a", &[(1, 1)], &[(1, 2, 3), (1, 3, 10), (2, 1, 30)])]).await;
+        let jf = JellyfinService::new();
+        let (_, found) = pool.fetch_details_bundle(&jf, &show, None).await.unwrap();
+        assert_eq!(numbers(&found), ["S01E02", "S01E03", "S02E01"]);
+        assert_eq!((found.seasons.len(), found.episodes.len()), (1, 1));
+        // One server leaves out itself what it has.
+        let light = |p: &String| p.contains("enableUserData=false");
+        assert!(!asked.lock().unwrap().iter().any(light));
+
+        // The other server has one early, and a season the first one waits for.
+        let (pool, show, _) = airing(&[
+            ("a", &[(1, 1)], &[(1, 2, 3), (1, 3, 10), (2, 1, 30)]),
+            ("b", &[(1, 1), (1, 2), (2, 1)], &[]),
+        ])
+        .await;
+        let (_, found) = pool.fetch_details_bundle(&jf, &show, None).await.unwrap();
+        assert_eq!(numbers(&found), ["S01E03"]);
+        // Asked for that server alone, a page doesn't say what is to come.
+        let (_, found) = pool
+            .fetch_details_telling(&jf, &show, None, false, &|_| {})
+            .await
+            .unwrap();
+        assert!(found.upcoming.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_page_stays_on_a_season_that_has_nothing_yet() {
+        let (pool, show, _) = airing(&[("a", &[(1, 1), (3, 1)], &[(2, 1, 30), (3, 2, 5)])]).await;
+        let jf = JellyfinService::new();
+        let on = async |season: &str| {
+            let (_, found) = pool
+                .fetch_details_bundle(&jf, &show, Some(season.to_owned()))
+                .await
+                .unwrap();
+            (found.season.unwrap(), found.episodes.len())
+        };
+        assert_eq!(on("unreleased::2").await, ("unreleased::2".to_owned(), 0));
+        // It has begun meanwhile.
+        assert_eq!(on("unreleased::3").await, ("srv-a::s3".to_owned(), 1));
+        // Nothing of it is to come any more.
+        assert_eq!(on("unreleased::9").await, ("srv-a::s1".to_owned(), 1));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_say_what_is_to_come_changes_nothing_else() {
+        let url = serve(|path| {
+            let body = match path {
+                _ if path.starts_with("/Shows/Upcoming") => {
+                    return ("500 Error", serde_json::Value::Null);
+                }
+                _ if path.contains("/Seasons") => {
+                    serde_json::json!({ "Items": [{ "Id": "s1", "IndexNumber": 1 }] })
+                }
+                _ if path.contains("/Episodes") => {
+                    serde_json::json!({ "Items": [{ "Id": "e1", "Type": "Episode" }] })
+                }
+                _ => serde_json::json!({ "Id": "show", "Name": "Show", "Type": "Series" }),
+            };
+            ("200 OK", body)
+        })
+        .await;
+        let a = member("a", &url);
+        let raw = serde_json::json!({ "Id": "show", "Name": "Show", "Type": "Series" });
+        let mut show = crate::normalizer::normalize_jellyfin_item(&raw, &url);
+        federation::tag_item(&mut show, &a.0);
+        let pool = PoolView::new(vec![a], false);
+        let found = pool
+            .fetch_details_bundle(&JellyfinService::new(), &show, None)
+            .await;
+        let found = found.unwrap().1;
+        assert_eq!(
+            (
+                found.seasons.len(),
+                found.episodes.len(),
+                found.upcoming.len()
+            ),
+            (1, 1, 0)
+        );
     }
 }

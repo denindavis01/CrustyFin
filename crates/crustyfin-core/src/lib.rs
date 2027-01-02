@@ -30,6 +30,7 @@ pub mod secrets;
 pub mod store;
 pub mod theme;
 pub mod tokio_rt;
+pub mod upcoming;
 
 pub use platform::{ClientIdentity, CorePlatform, init, platform, use_computer_name};
 

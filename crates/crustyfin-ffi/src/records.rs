@@ -13,6 +13,7 @@ use crustyfin_core::models::{
 };
 use crustyfin_core::normalizer::{build_user_avatar_url, normalize_server_url};
 use crustyfin_core::store::{self, DetailsPage, Health, ItemRef, PersonRef, ServerRow, StoreEvent};
+use crustyfin_core::upcoming::{UpcomingEpisode, unreleased_season};
 
 /// Which title, on which server. It survives the app being closed, so screens keep it.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -600,6 +601,33 @@ pub struct Season {
     pub key: String,
     pub name: String,
     pub played: bool,
+    /// Nothing of it is on a server yet.
+    #[uniffi(default = false)]
+    pub unreleased: bool,
+}
+
+/// An episode that hasn't come out yet. There is nothing to play, mark or download.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Upcoming {
+    /// "S02E01".
+    pub number: String,
+    pub title: String,
+    pub overview: String,
+    /// The day it comes out, such as "Tomorrow".
+    pub day: String,
+    pub picture: Option<String>,
+    pub fallback: Option<String>,
+}
+
+/// The episode of a show that comes out next.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NextEpisode {
+    /// "Next episode airs tomorrow".
+    pub line: String,
+    /// Its number and title.
+    pub name: String,
+    /// The key of its season.
+    pub season: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -635,11 +663,17 @@ pub struct Details {
     pub more_copies: bool,
     /// Which sign-in it was made under. It goes with `play`.
     pub generation: u64,
+    #[uniffi(default = None)]
+    pub next: Option<NextEpisode>,
+    /// The season's episodes that haven't come out yet.
+    #[uniffi(default = [])]
+    pub upcoming: Vec<Upcoming>,
 }
 
 pub(crate) fn details(page: &DetailsPage, generation: u64, shows_servers: bool) -> Details {
     let item = &page.item;
     let is_episode = kind_of(item) == ItemKind::Episode;
+    let shown = page.shown();
     let credits = credits(item.people.as_deref().unwrap_or_default());
     let people =
         |list: &[CastMember]| -> Vec<Person> { list.iter().map(|p| person(p, item)).collect() };
@@ -659,8 +693,8 @@ pub(crate) fn details(page: &DetailsPage, generation: u64, shows_servers: bool) 
             .map(|s| version(s, shows_servers))
             .collect(),
         version: page.source.clone().map(Into::into),
-        seasons: page.seasons.iter().map(season).collect(),
-        season: page.season.clone(),
+        seasons: shown.seasons.iter().map(season).collect(),
+        season: shown.season,
         episodes: page
             .episodes
             .iter()
@@ -675,6 +709,23 @@ pub(crate) fn details(page: &DetailsPage, generation: u64, shows_servers: bool) 
         titles_failed: page.titles_failed,
         more_copies: page.more_copies,
         generation,
+        next: shown.next.map(|(episode, season)| NextEpisode {
+            line: episode.headline(),
+            name: [episode.number(), episode.title].join("  •  "),
+            season,
+        }),
+        upcoming: shown.episodes.into_iter().map(upcoming).collect(),
+    }
+}
+
+fn upcoming(episode: UpcomingEpisode) -> Upcoming {
+    Upcoming {
+        number: episode.number(),
+        day: episode.day(),
+        picture: url(&episode.picture),
+        fallback: url(&episode.picture_fallback),
+        title: episode.title,
+        overview: episode.overview,
     }
 }
 
@@ -701,6 +752,7 @@ fn season(s: &SeasonItem) -> Season {
         key: s.key(),
         name: s.name.clone(),
         played: s.is_played.unwrap_or(false),
+        unreleased: unreleased_season(&s.key()).is_some(),
     }
 }
 

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::backend::audio_ranker;
 use crate::backend::metadata::{season_to_media_item, truncate_text_at_word};
+use crate::backend::upcoming::{self, UpcomingEpisode, unreleased_season};
 use crate::ui::app_state::{ActiveModal, ContextMenuState, CrustyFinState, DownloadLook};
 use crate::ui::icons::{IconName, icon};
 use crate::ui::theme::{
@@ -114,6 +115,13 @@ pub fn render_details_page(
             state, entity, metrics, ambient,
         );
     }
+    // The show's seasons with those that haven't begun yet, and what is still to come.
+    let listed = upcoming::shown(
+        &state.details_upcoming,
+        &state.details_seasons,
+        state.selected_season_id.as_deref(),
+        &state.details_episodes,
+    );
     let credits = crate::backend::credits::credits(item.people.as_deref().unwrap_or(&[]));
     let credit_block = credit_lines(&credits, item, &entity, metrics);
 
@@ -892,6 +900,9 @@ pub fn render_details_page(
                                     .child(item.overview.clone()),
                             )
                         })
+                        .when_some(listed.next.as_ref(), |col, (episode, season)| {
+                            col.child(next_episode_line(episode, season, item, &entity, metrics))
+                        })
                         .when_some(credit_block, |col, block| col.child(block))
                         .when(!item.genres.is_empty(), |col| {
                             col.child(
@@ -1146,18 +1157,18 @@ pub fn render_details_page(
         )
         // OPTION C: COMPACT SEASON PILLS / AUTO DROPDOWN + EPISODE FILTER CONTROLS
         .when(
-            !state.details_seasons.is_empty()
+            !listed.seasons.is_empty()
                 || !state.details_episodes.is_empty()
                 || state.details_episodes_loading,
             |col| {
                 let ui_scale = metrics.scale;
                 let use_dropdown =
-                    should_use_season_dropdown(&state.details_seasons, usable_w, ui_scale);
+                    should_use_season_dropdown(&listed.seasons, usable_w, ui_scale);
                 let active_season = state
                     .selected_season_id
                     .as_deref()
-                    .and_then(|sid| state.details_seasons.iter().find(|s| s.key() == sid))
-                    .or_else(|| state.details_seasons.first());
+                    .and_then(|sid| listed.seasons.iter().find(|s| s.key() == sid))
+                    .or_else(|| listed.seasons.first());
                 let unwatched_total = state
                     .details_episodes
                     .iter()
@@ -1181,7 +1192,7 @@ pub fn render_details_page(
                                 .min_w(px(metrics.s(220.0)))
                                 .flex()
                                 .items_center()
-                                .when(!state.details_seasons.is_empty(), |left| {
+                                .when(!listed.seasons.is_empty(), |left| {
                                     if state.details_show_season_posters {
                                         let active_label = active_season
                                             .map(|s| s.name.clone())
@@ -1198,7 +1209,7 @@ pub fn render_details_page(
                                                         .text_color(colors::text_muted())
                                                         .child(trf(
                                                             "SEASONS ({})",
-                                                            &[&state.details_seasons.len()],
+                                                            &[&listed.seasons.len()],
                                                         )),
                                                 )
                                                 .when(!active_label.is_empty(), |b| {
@@ -1282,7 +1293,7 @@ pub fn render_details_page(
                                                                 .text_color(colors::text_muted())
                                                                 .child(trf(
                                                                     "· {} seasons",
-                                                                    &[&state.details_seasons.len()],
+                                                                    &[&listed.seasons.len()],
                                                                 )),
                                                         )
                                                         .child(crate::ui::icons::icon(
@@ -1317,7 +1328,7 @@ pub fn render_details_page(
                                                                     |_, _, cx| cx.stop_propagation(),
                                                                 )
                                                                 .children(
-                                                                    state.details_seasons.iter().map(
+                                                                    listed.seasons.iter().map(
                                                                         |season| {
                                                                             let sid = season.key();
                                                                             let is_sel = state
@@ -1398,6 +1409,13 @@ pub fn render_details_page(
                                                                                                     .child(format!("{cnt}")),
                                                                                             )
                                                                                         })
+                                                                                        .when(unreleased_season(&season.key()).is_some(), |r| {
+                                                                                            r.child(icon(
+                                                                                                IconName::Clock,
+                                                                                                metrics.s(11.5),
+                                                                                                colors::text_muted(),
+                                                                                            ))
+                                                                                        })
                                                                                         .when(is_sel, |r| {
                                                                                             r.child(crate::ui::icons::icon(
                                                                                                 crate::ui::icons::IconName::Check,
@@ -1421,7 +1439,7 @@ pub fn render_details_page(
                                                 .flex_wrap()
                                                 .items_center()
                                                 .gap(px(metrics.s(6.0)))
-                                                .children(state.details_seasons.iter().map(|season| {
+                                                .children(listed.seasons.iter().map(|season| {
                                                     let sid = season.key();
                                                     let is_sel = state.selected_season_id.as_deref()
                                                         == Some(sid.as_str())
@@ -1431,6 +1449,8 @@ pub fn render_details_page(
                                                                 .unwrap_or(false));
                                                     let is_played =
                                                         season.is_played.unwrap_or(false);
+                                                    let is_unreleased =
+                                                        unreleased_season(&sid).is_some();
                                                     let st_pill = entity.clone();
 
                                                     div()
@@ -1473,9 +1493,13 @@ pub fn render_details_page(
                                                                 s.select_season(show_id, sid.clone(), cx);
                                                             });
                                                         })
-                                                        .when(is_played, |p| {
+                                                        .when(is_played || is_unreleased, |p| {
                                                             p.child(crate::ui::icons::icon(
-                                                                crate::ui::icons::IconName::Check,
+                                                                if is_played {
+                                                                    IconName::Check
+                                                                } else {
+                                                                    IconName::Clock
+                                                                },
                                                                 metrics.s(10.0),
                                                                 if is_sel {
                                                                     colors::on_accent()
@@ -1695,7 +1719,7 @@ pub fn render_details_page(
                                         )
                                     },
                                 )
-                                .when(!state.details_seasons.is_empty(), |right| {
+                                .when(!listed.seasons.is_empty(), |right| {
                                     let posters_on = state.details_show_season_posters;
                                     let st_posters = entity.clone();
                                     right.child(
@@ -1766,7 +1790,7 @@ pub fn render_details_page(
         )
         // TOGGLEABLE COMPACT SEASON POSTERS GRID (shown when "Posters" toggle is active)
         .when(
-            state.details_show_season_posters && !state.details_seasons.is_empty(),
+            state.details_show_season_posters && !listed.seasons.is_empty(),
             |col| {
                 col.child(
                     div()
@@ -1780,7 +1804,7 @@ pub fn render_details_page(
                                 .grid()
                                 .grid_cols(cols_seasons)
                                 .gap(px(metrics.s(12.0)))
-                                .children(state.details_seasons.iter().map(|season| {
+                                .children(listed.seasons.iter().map(|season| {
                                 let selected = state
                                     .selected_season_id
                                     .as_deref()
@@ -1790,6 +1814,11 @@ pub fn render_details_page(
                                 let ser_id = item.id.clone();
                                 let sname = season.name.clone();
                                 let is_s_played = season.is_played.unwrap_or(false);
+                                // No server has it, so there is nothing to mark or edit.
+                                let is_unreleased = unreleased_season(&sid).is_some();
+                                let can_edit = !is_unreleased
+                                    && state.is_admin_for(season.origin_server_id.as_deref())
+                                        == Some(true);
                                 let st_sel = entity.clone();
                                 let st_ctx_s = entity.clone();
                                 let st_edit_s = entity.clone();
@@ -1833,6 +1862,9 @@ pub fn render_details_page(
                                     })
                                     .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                                         cx.stop_propagation();
+                                        if is_unreleased {
+                                            return;
+                                        }
                                         let pos = ev.position;
                                         st_ctx_s.update(cx, |s, cx| {
                                             s.context_menu = Some(ContextMenuState {
@@ -1910,7 +1942,7 @@ pub fn render_details_page(
                                                                     .flex()
                                                                     .items_center()
                                                                     .gap(px(5.))
-                                                                    .when(state.is_admin_for(season.origin_server_id.as_deref()) == Some(true), |d| d.child({
+                                                                    .when(can_edit, |d| d.child({
                                                                         let sid2 = season.id.clone();
                                                                         let sid2_origin = season.origin_server_id.clone();
                                                                         let sname2 = sname.clone();
@@ -1938,7 +1970,7 @@ pub fn render_details_page(
                                                                             },
                                                                         )
                                                                     }))
-                                                                    .when(state.is_admin_for(season.origin_server_id.as_deref()) == Some(true), |d| d.child({
+                                                                    .when(can_edit, |d| d.child({
                                                                         let sid_m = season.id.clone();
                                                                         let sid_m_origin = season.origin_server_id.clone();
                                                                         let sname_m = sname.clone();
@@ -1967,7 +1999,7 @@ pub fn render_details_page(
                                                                             },
                                                                         )
                                                                     }))
-                                                                    .when(state.is_admin_for(season.origin_server_id.as_deref()) == Some(true), |d| d.child({
+                                                                    .when(can_edit, |d| d.child({
                                                                         let sid_i = season.id.clone();
                                                                         let sid_i_origin = season.origin_server_id.clone();
                                                                         let sname_i = sname.clone();
@@ -1996,6 +2028,9 @@ pub fn render_details_page(
                                                                             },
                                                                         )
                                                                     }))
+                                                                    .when(is_unreleased, |d| {
+                                                                        d.child(day_badge(tr("Not out yet").to_string()))
+                                                                    })
                                                                     .when(is_s_played, |d| {
                                                                         d.child(
                                                                             div()
@@ -2077,8 +2112,8 @@ pub fn render_details_page(
             let active_season_name = state
                 .selected_season_id
                 .as_deref()
-                .and_then(|sid| state.details_seasons.iter().find(|s| s.key() == sid))
-                .or_else(|| state.details_seasons.first())
+                .and_then(|sid| listed.seasons.iter().find(|s| s.key() == sid))
+                .or_else(|| listed.seasons.first())
                 .map(|s| s.name.clone());
             let show_filtered_empty =
                 !state.details_episodes.is_empty() && visible_episodes.is_empty();
@@ -2778,6 +2813,10 @@ pub fn render_details_page(
                     }),
             )
         })
+        .when(
+            !listed.episodes.is_empty() && state.details_episode_search.trim().is_empty(),
+            |col| col.child(upcoming_section(&listed, cols_episodes, ep_h, metrics, ambient)),
+        )
         // WHAT IS IN A COLLECTION
         .when(item.is_collection(), |col| {
             col.child(
@@ -2947,6 +2986,190 @@ pub fn render_details_page(
             |this, delta| this.opacity(0.2 + delta * 0.8),
         )
         .into_any_element()
+}
+
+/// "Next episode airs tomorrow", with the episode. It opens the season that is in.
+fn next_episode_line(
+    episode: &UpcomingEpisode,
+    season: &str,
+    show: &crate::backend::models::MediaItem,
+    entity: &Entity<CrustyFinState>,
+    metrics: &DisplayMetrics,
+) -> impl IntoElement {
+    let st = entity.clone();
+    let (show, season) = (show.id.clone(), season.to_owned());
+    div().flex().child(
+        div()
+            .id("details-next-episode")
+            .cursor_pointer()
+            .max_w(px(780.))
+            .px(px(metrics.s(12.)))
+            .py(px(metrics.s(5.)))
+            .rounded(radii::pill())
+            .bg(gpui::rgba(0xFFFFFF14))
+            .border_1()
+            .border_color(gpui::rgba(0xFFFFFF24))
+            .hover(|st| st.bg(gpui::rgba(0xFFFFFF24)))
+            .flex()
+            .items_center()
+            .gap(px(metrics.s(8.)))
+            .text_size(px(metrics.t(12.5)))
+            .text_color(gpui::rgba(0xFFFFFFE6))
+            .on_click(move |_, _, cx| {
+                st.update(cx, |s, cx| {
+                    s.select_season_and_scroll(show.clone(), season.clone(), cx);
+                });
+            })
+            .child(icon(IconName::Clock, metrics.s(13.), colors::white()))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(episode.headline()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .text_color(gpui::rgba(0xFFFFFFA8))
+                    .child(ellipsis(format!("{} · {}", episode.number(), episode.title))),
+            ),
+    )
+}
+
+/// The day an episode comes out, on its picture.
+fn day_badge(text: String) -> impl IntoElement {
+    div()
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(radii::pill())
+        .bg(gpui::rgba(0x000000B0))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .text_size(px(crate::ui::theme::ft(10.)))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(colors::white())
+        .child(icon(IconName::Clock, 10., colors::white()))
+        .child(text)
+}
+
+/// The season's episodes that haven't come out yet. There is nothing to play, mark or edit.
+fn upcoming_section(
+    shown: &upcoming::Shown,
+    columns: u16,
+    picture_h: f32,
+    metrics: &DisplayMetrics,
+    ambient: &AmbientPagePalette,
+) -> impl IntoElement {
+    let season = shown.seasons.iter().find(|s| Some(s.key()) == shown.season);
+    let season = season.map_or("", |s| s.name.as_str());
+    let line_h = (metrics.card_sub_px * 1.42).round();
+    div()
+        .px(px(metrics.page_pad_x))
+        .mt(px(metrics.s(22.0)))
+        .flex()
+        .flex_col()
+        .gap(px(metrics.s(12.0)))
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(metrics.s(10.0)))
+                .child(
+                    div()
+                        .text_size(px(metrics.section_title_px))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(colors::text_primary())
+                        .child(tr("Not out yet")),
+                )
+                .child(
+                    div()
+                        .text_size(px(metrics.t(12.5)))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(colors::text_muted())
+                        .child(format!("{season} · {}", shown.episodes.len())),
+                ),
+        )
+        .child(
+            div()
+                .grid()
+                .grid_cols(columns)
+                .gap(px(metrics.s(16.0)))
+                .children(shown.episodes.iter().map(|episode| {
+                    let number = episode.number();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(metrics.s(10.)))
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(picture_h))
+                                .rounded(radii::media_card())
+                                .overflow_hidden()
+                                .bg(ambient.card_placeholder)
+                                .child(
+                                    div().size_full().opacity(0.55).child(
+                                        cover_img(
+                                            format!("upcoming-img-{number}"),
+                                            episode.picture.clone(),
+                                        )
+                                        .with_fallback_uri(episode.picture_fallback.clone())
+                                        .rounded(radii::media_card()),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(10.))
+                                        .left(px(10.))
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(radii::pill())
+                                        .bg(colors::cream_badge())
+                                        .font_family(theme::FONT_MONO)
+                                        .text_size(px(crate::ui::theme::ft(10.)))
+                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                        .text_color(colors::black())
+                                        .child(trf("EP {}", &[&episode.episode])),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(10.))
+                                        .right(px(10.))
+                                        .child(day_badge(episode.day())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .px(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(metrics.card_title_px))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(colors::text_primary())
+                                        .truncate()
+                                        .child(ellipsis(episode.title.clone())),
+                                )
+                                .when(!episode.overview.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(metrics.card_sub_px))
+                                            .line_height(px(line_h))
+                                            .max_h(px(line_h * 3.0))
+                                            .overflow_hidden()
+                                            .text_color(colors::text_muted())
+                                            .child(truncate_text_at_word(&episode.overview, 160)),
+                                    )
+                                }),
+                        )
+                })),
+        )
 }
 
 /// The "Directed by", "Written by" and "Cinematography" lines under the overview, for the

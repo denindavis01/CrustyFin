@@ -14,6 +14,7 @@ use crate::library::{
 };
 use crate::models::{FederatedItemRef, LibraryView, MediaItem, SeasonItem, SourceKey};
 use crate::normalizer::normalize_jellyfin_item;
+use crate::upcoming::{self, UpcomingEpisode};
 
 /// How many details pages are kept, for going back to and as those that were loaded ahead.
 const PAGES_KEPT: usize = 40;
@@ -34,6 +35,8 @@ pub struct DetailsPage {
     /// The key of the season `episodes` are from.
     pub season: Option<String>,
     pub episodes: Vec<MediaItem>,
+    /// A show's episodes that haven't come out yet, as [`Self::shown`] needs them.
+    pub upcoming: Vec<UpcomingEpisode>,
     /// What is in it, when it is a collection.
     pub titles: Vec<MediaItem>,
     /// They couldn't be listed.
@@ -200,6 +203,7 @@ impl LibraryStore {
             seasons: Vec::new(),
             season: None,
             episodes: Vec::new(),
+            upcoming: Vec::new(),
             titles: Vec::new(),
             titles_failed: false,
             loaded: None,
@@ -284,8 +288,10 @@ impl LibraryStore {
                 st.page_arrived(item, &card, show, events)
             });
         };
-        let (details, seasons, season, episodes) = pool
-            .fetch_details_telling(&self.0.jf, &asked, season, &early)
+        let more_copies = !merged && copies.iter().any(|c| c.server_id != item.server_id);
+        // Another server may have what this one still waits for.
+        let (details, show) = pool
+            .fetch_details_telling(&self.0.jf, &asked, season, !more_copies, &early)
             .await?;
         let titles = if details.is_collection() {
             pool.fetch_collection_titles(&self.0.jf, &details).await
@@ -297,16 +303,21 @@ impl LibraryStore {
                 let listed = st.page(item).map(|p| p.titles.clone());
                 listed.filter(|titles| !titles.is_empty())
             });
-            if let Some(season) = &season {
-                st.remember_season(season, &episodes);
+            if let Some(season) = &show.season {
+                st.remember_season(season, &show.episodes);
             }
+            let upcoming = match st.page(item) {
+                Some(known) if more_copies => known.upcoming.clone(),
+                _ => show.upcoming,
+            };
             let page = DetailsPage {
                 source: st.first_source(&details, item),
-                more_copies: !merged && copies.iter().any(|c| c.server_id != item.server_id),
+                more_copies,
                 item: details,
-                seasons,
-                season,
-                episodes,
+                seasons: show.seasons,
+                season: show.season,
+                episodes: show.episodes,
+                upcoming,
                 titles_failed: titles.is_none(),
                 titles: titles.unwrap_or_default(),
                 loaded: Some(Instant::now()),
@@ -339,16 +350,15 @@ impl LibraryStore {
             .page(item)
             .cloned()
             .context(tr("Open the show again"))?;
-        let chosen = page
-            .seasons
-            .iter()
-            .find(|s| s.key() == season)
-            .context(tr("This season isn't listed any more"))?;
+        let chosen = page.seasons.iter().find(|s| s.key() == season);
         let kept = self.lock().fresh_season(season).map(<[_]>::to_vec);
         let known = kept.is_some();
-        page.episodes = match kept {
-            Some(episodes) => episodes,
-            None => self.fetch_season(&page.item, chosen).await?,
+        page.episodes = match (kept, chosen) {
+            (Some(episodes), Some(_)) => episodes,
+            (None, Some(chosen)) => self.fetch_season(&page.item, chosen).await?,
+            // No server has anything of an unreleased one.
+            _ if upcoming::unreleased_season(season).is_some() => Vec::new(),
+            _ => anyhow::bail!(tr("This season isn't listed any more")),
         };
         page.season = Some(season.to_owned());
         self.update_for(generation, |st, _| {
@@ -614,6 +624,12 @@ impl DetailsPage {
     fn is_fresh(&self) -> bool {
         self.loaded.is_some_and(|at| at.elapsed() < FRESH)
     }
+
+    /// What to show of its seasons and of the episodes that haven't come out yet.
+    pub fn shown(&self) -> upcoming::Shown {
+        let season = self.season.as_deref();
+        upcoming::shown(&self.upcoming, &self.seasons, season, &self.episodes)
+    }
 }
 
 impl State {
@@ -634,6 +650,7 @@ impl State {
             seasons,
             season,
             episodes,
+            upcoming: _,
         } = show.clone();
         let known = self.page(opened).cloned();
         // Episodes shown already stay until the new ones are there.
@@ -641,6 +658,8 @@ impl State {
             .as_ref()
             .filter(|p| episodes.is_empty() && p.season == season)
             .map(|p| p.episodes.clone());
+        // What is still to come is known last.
+        let upcoming = known.as_ref().map(|p| p.upcoming.clone());
         self.remember_page(DetailsPage {
             source: known
                 .as_ref()
@@ -651,6 +670,7 @@ impl State {
             seasons,
             season,
             episodes: shown.unwrap_or(episodes),
+            upcoming: upcoming.unwrap_or_default(),
             titles: Vec::new(),
             titles_failed: false,
             loaded: None,

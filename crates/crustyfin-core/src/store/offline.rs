@@ -231,6 +231,7 @@ impl LibraryStore {
             seasons: Vec::new(),
             season: None,
             episodes: Vec::new(),
+            upcoming: Vec::new(),
             titles: Vec::new(),
             titles_failed: false,
             more_copies: false,

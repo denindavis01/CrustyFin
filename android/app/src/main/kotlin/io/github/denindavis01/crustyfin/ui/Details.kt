@@ -33,6 +33,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
@@ -58,6 +59,7 @@ import io.github.denindavis01.crustyfin.core.ItemKey
 import io.github.denindavis01.crustyfin.core.ItemKind
 import io.github.denindavis01.crustyfin.core.Person
 import io.github.denindavis01.crustyfin.core.RemoteDevice
+import io.github.denindavis01.crustyfin.core.Upcoming
 import io.github.denindavis01.crustyfin.core.VersionKey
 import io.github.denindavis01.crustyfin.forPeople
 import io.github.denindavis01.crustyfin.player.PlayOrder
@@ -126,9 +128,12 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
                 page = loaded
                 if (loaded.moreCopies) {
                     // Other servers' copies follow, so a slow server doesn't hold up the page.
-                    loaded = core.ask { details(key, loaded.season, true) }
+                    // A season that only they have, or know to be coming, isn't on this page yet.
+                    loaded = core.ask { details(key, season ?: loaded.season, true) }
                     page = loaded
                 }
+                // The one that was chosen can be gone, or have another key once it has begun.
+                if (season != null) loaded.season?.let { saved[SEASON] = it }
                 isWhole = true
                 loadOtherSeasons()
             } catch (e: CancellationException) {
@@ -163,7 +168,7 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
     fun select(season: String) {
         val before = page ?: return
         if (before.season == season) return
-        page = before.copy(season = season, episodes = emptyList())
+        page = before.copy(season = season, episodes = emptyList(), upcoming = emptyList())
         if (!isWhole) {
             // The rest of the page isn't there yet. It is asked for again, with this season.
             saved[SEASON] = season
@@ -311,6 +316,19 @@ private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modif
     }
     page.facts.tagline?.let { Label(it, style = fonts.label, color = colors.textSecondary, lines = 2) }
     if (page.facts.overview.isNotEmpty()) LongText(page.facts.overview, 4, Modifier.keepsFocus(focus, "overview").plays { play(false) })
+    page.next?.let { next ->
+        Row(
+            Modifier.offset(x = (-8).dp).keepsFocus(focus, "next").pressable(CardShape, { model.select(next.season) }, grow = 1f)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            Arrangement.spacedBy(10.dp), Alignment.CenterVertically,
+        ) {
+            Glyph(R.drawable.ic_clock, colors.textSecondary, 16.dp)
+            Column {
+                Label(next.line, style = fonts.label)
+                Label(next.name, style = fonts.small, color = colors.textMuted)
+            }
+        }
+    }
     if (page.facts.genres.isNotEmpty()) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             page.facts.genres.forEach { Label(it, style = fonts.small, color = colors.textMuted) }
@@ -426,11 +444,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.seasons(model: Detail
                         if (owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) navigator.play(episode)
                     }
                 }
-                Chip(it.name, it.key == page.season, { model.select(it.key) }, plays.keepsFocus(focus, "season/${it.key}"))
+                Chip(it.name, it.key == page.season, { model.select(it.key) }, plays.keepsFocus(focus, "season/${it.key}"), R.drawable.ic_clock.takeIf { _ -> it.unreleased })
             }
         }
     }
-    if (page.episodes.isEmpty()) {
+    if (page.episodes.isNotEmpty()) {
+        episodes(model, page, focus, navigator)
+    } else if (page.seasons.none { it.key == page.season && it.unreleased }) {
         item("episodes") {
             if (model.busy) {
                 Loading(Modifier.height(160.dp))
@@ -438,8 +458,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.seasons(model: Detail
                 PillButton(tr("Try again"), model::load, Modifier.padding(horizontal = sizes.buttonMargin), R.drawable.ic_refresh_cw)
             }
         }
-        return
     }
+    if (page.upcoming.isEmpty()) return
+    item("upcoming") { Label(tr("Not out yet"), Modifier.padding(horizontal = sizes.sideMargin), fonts.section) }
+    items(page.upcoming, { "upcoming/${it.number}" }) { UpcomingLine(it, Modifier.keepsFocus(focus, "upcoming/${it.number}")) }
+}
+
+private fun androidx.compose.foundation.lazy.LazyListScope.episodes(model: DetailsModel, page: Details, focus: FocusKeeper, navigator: Navigator) {
     item("download-season") { SeasonButton(model, page, focus) }
     item("strip") {
         if (sizes.isTv) {
@@ -479,6 +504,31 @@ private fun EpisodeLine(core: AppCore, episode: Episode, navigator: Navigator) =
         }
         episode.minutes?.let { Label(duration(it), style = fonts.small, color = colors.textMuted) }
         Label(episode.overview, style = fonts.small, color = colors.textSecondary, lines = 2)
+    }
+}
+
+/** An episode there is nothing to play of yet. Pressed, it shows all of what it is about. */
+@Composable
+private fun UpcomingLine(episode: Upcoming, modifier: Modifier) {
+    var all by remember { mutableStateOf(false) }
+    Row(
+        modifier.pressable(CardShape, { all = !all }, grow = 1f).fillMaxWidth().padding(horizontal = sizes.sideMargin),
+        Arrangement.spacedBy(12.dp),
+    ) {
+        Picture(
+            episode.picture, 132.dp, Modifier.width(132.dp).aspectRatio(16f / 9f).clip(CardShape).alpha(0.55f),
+            fallback = episode.fallback, missing = R.drawable.ic_tv,
+        )
+        Column(Modifier.weight(1f), Arrangement.spacedBy(3.dp)) {
+            Label("${episode.number}  •  ${episode.title}", style = fonts.label)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Glyph(R.drawable.ic_clock, colors.textSecondary, 13.dp)
+                Label(episode.day, style = fonts.small, color = colors.textSecondary)
+            }
+            if (episode.overview.isNotEmpty()) {
+                Label(episode.overview, style = fonts.small, color = colors.textSecondary, lines = if (all) Int.MAX_VALUE else 2)
+            }
+        }
     }
 }
 

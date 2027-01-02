@@ -72,6 +72,8 @@ struct Fake {
     emptied: AtomicBool,
     /// It has a Collections library.
     collections: AtomicBool,
+    /// It knows of a third episode and a third season that haven't come out yet.
+    waits: AtomicBool,
     movies: Vec<Value>,
 }
 
@@ -167,6 +169,7 @@ impl Fake {
             halfway: AtomicBool::new(false),
             emptied: AtomicBool::new(false),
             collections: AtomicBool::new(false),
+            waits: AtomicBool::new(false),
             movies,
         });
         let (server, base) = (fake.clone(), base.to_owned());
@@ -353,6 +356,20 @@ impl Fake {
                     vec![episode(key, 1, 1), episode(key, 1, 2)]
                 };
                 json!({ "Items": season })
+            }
+            "/Shows/Upcoming" if self.waits.load(Ordering::Relaxed) => {
+                let coming = [(1, 3, 2), (3, 1, 40)].map(|(season, number, days)| {
+                    let mut episode = episode(key, season, number);
+                    episode["LocationType"] = json!("Virtual");
+                    episode["PremiereDate"] = json!(crate::upcoming::in_days(days));
+                    episode
+                });
+                json!({ "Items": coming })
+            }
+            _ if route.ends_with("/Items/a-s3e1") => {
+                let mut episode = episode(key, 3, 1);
+                episode["LocationType"] = json!("Virtual");
+                episode
             }
             _ if route.starts_with("/MediaSegments/") => json!({ "Items": [
                 { "Type": "Intro", "StartTicks": 100_000_000, "EndTicks": 900_000_000 },
@@ -1791,4 +1808,52 @@ async fn a_shows_episodes_come_before_the_rest_and_other_seasons_are_loaded_ahea
     // What was just loaded isn't loaded ahead again.
     store.load_ahead(&[show]).await;
     assert_eq!(a.saw("/Episodes"), asked + 1);
+}
+
+#[tokio::test]
+async fn episodes_to_come_are_shown_beside_a_shows_own_and_never_among_them() {
+    let a = Fake::start("a", "", 0).await;
+    a.waits.store(true, Ordering::Relaxed);
+    let (store, mut events) = new_store();
+    sign_in(&store, &a, false).await;
+    until_store(&store, &mut events, loaded).await;
+    let show = store.with_library(|l| ItemRef::of(&l.shows[0]));
+    let coming = |page: &DetailsPage| -> Vec<String> {
+        let shown = page.shown().episodes;
+        shown.iter().map(|e| e.number()).collect()
+    };
+
+    let page = store.details(&show, None, false).await.unwrap();
+    assert_eq!((page.seasons.len(), page.episodes.len()), (2, 2));
+    assert_eq!(coming(&page), ["S01E03"]);
+    let shown = page.shown();
+    assert_eq!(shown.seasons.len(), 3);
+    assert_eq!(shown.next.unwrap().0.number(), "S01E03");
+
+    // The season nobody has anything of opens without asking a server.
+    let asked = a.saw("/Episodes");
+    let page = store.select_season(&show, "unreleased::3").await.unwrap();
+    assert_eq!((page.seasons.len(), page.episodes.len()), (2, 0));
+    assert_eq!(coming(&page), ["S03E01"]);
+    assert_eq!(a.saw("/Episodes"), asked);
+    assert_eq!(coming(&store.known_details(&show).unwrap()), ["S03E01"]);
+    let page = store.select_season(&show, &page.seasons[0].key()).await;
+    assert_eq!(coming(&page.unwrap()), ["S01E03"]);
+
+    // A remote that names one gets nothing to play.
+    let title = crate::remote::TitleAt {
+        server_id: show.server_id.clone(),
+        item_id: "a-s3e1".into(),
+        start_secs: 0.0,
+        source_id: None,
+        audio: None,
+        subtitle: None,
+    };
+    let refused = store.remote_tracks(&title).await.unwrap_err();
+    assert_eq!(refused.to_string(), "There is no file to play");
+
+    // Marking the show sends nothing about them.
+    store.set_watched(&show, true).await;
+    assert!(a.saw("PlayedItems/a-show") > 0);
+    assert_eq!(a.saw("PlayedItems/a-s1e3") + a.saw("PlayedItems/a-s3"), 0);
 }

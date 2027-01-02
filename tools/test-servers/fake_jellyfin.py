@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 import zlib
+from datetime import date, timedelta
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -130,6 +131,21 @@ class Library:
                             SeasonId=make_id(self.server, "season", show * 100 + season), SeasonName=f"Season {season}",
                             ProviderIds={"Tvdb": str(number)})
         return item
+
+    def upcoming(self, show):
+        """Every second show has made-up episodes without a file, as Jellyfin's TMDb and TheTVDB plugins add: two for
+        its last season and two for one that hasn't begun. Of every fourth show they are all over."""
+        if show % 2 == 0:
+            return []
+        rows = []
+        for season, number, days in ((2, 7, 0), (2, 8, 7), (3, 1, 60), (3, 2, 67)):
+            item = self.item("episode", show * 10_000 + season * 100 + number)
+            for key in ("MediaSources", "MediaStreams", "MediaType", "RunTimeTicks"):
+                del item[key]
+            airs = date.today() + timedelta(days=days - (100 if show % 4 == 3 else 0))
+            item.update(LocationType="Virtual", PremiereDate=f"{airs}T00:00:00.0000000Z", Name=f"Not out yet {number}")
+            rows.append(item)
+        return rows
 
     def state(self, item_id):
         return {"PlaybackPositionTicks": 0, "PlayCount": 0, "Played": False, "IsFavorite": False, "Key": item_id,
@@ -327,6 +343,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.json([lib.item(*r) for r in rows[:int(query.get("limit") or 16)]])
         if path == "/Shows/NextUp":
             return self.json(self.page(lib, [("episode", n * 10_000 + 103) for n in range(1, min(13, lib.shows + 1))], query))
+        if path == "/Shows/Upcoming":
+            kind, show = parse_id(query.get("parentid", "")) or (None, 0)
+            rows = lib.upcoming(show) if kind == "series" and lib.exists(kind, show) else []
+            return self.json({"Items": rows, "TotalRecordCount": len(rows)})
         found = re.fullmatch(r"/Shows/([^/]+)/(Seasons|Episodes)", path)
         if found:
             kind, show = parse_id(found.group(1)) or (None, 0)

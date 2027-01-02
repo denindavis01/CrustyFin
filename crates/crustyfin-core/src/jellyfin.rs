@@ -1018,6 +1018,9 @@ impl JellyfinService {
         Ok(res.items)
     }
 
+    // `isMissing=false` keeps the episodes a server only knows of, without a file, out of these
+    // lists. It adds them for a user who chose to see missing episodes; see [`crate::upcoming`].
+
     /// Fetch episodes for a given series
     pub async fn get_series_episodes(
         &self,
@@ -1027,7 +1030,7 @@ impl JellyfinService {
         token: &str,
     ) -> Result<Vec<JellyfinItem>> {
         let url = format!(
-            "{}/Shows/{}/Episodes?userId={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,DateCreated,PremiereDate,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags,ProviderIds",
+            "{}/Shows/{}/Episodes?userId={}&isMissing=false&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,DateCreated,PremiereDate,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags,ProviderIds",
             server_url.trim_end_matches('/'),
             crate::normalizer::encode_path_segment(series_id),
             urlencoding::encode(user_id)
@@ -1053,7 +1056,7 @@ impl JellyfinService {
     ) -> Result<Vec<serde_json::Value>> {
         let lim = limit.unwrap_or(10);
         let url = format!(
-            "{}/Shows/{}/Episodes?userId={}&Limit={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags,ProviderIds",
+            "{}/Shows/{}/Episodes?userId={}&Limit={}&isMissing=false&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags,ProviderIds",
             server_url.trim_end_matches('/'),
             crate::normalizer::encode_path_segment(series_id),
             urlencoding::encode(user_id),
@@ -1068,6 +1071,62 @@ impl JellyfinService {
         let res: serde_json::Value = Self::send_json(resp, "Fetch series episodes preview").await?;
         let items = res["Items"].as_array().cloned().unwrap_or_default();
         Ok(items)
+    }
+
+    /// The episodes of a show that air from yesterday on, whether the server has them or only
+    /// knows of them.
+    pub(crate) async fn upcoming_episodes(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        series_id: &str,
+        token: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let url = format!(
+            "{}/Shows/Upcoming?parentId={}&userId={}&Limit=200&Fields=Overview",
+            normalize_server_url(server_url),
+            urlencoding::encode(series_id),
+            urlencoding::encode(user_id)
+        );
+        self.episodes_soon(&url, server_url, token).await
+    }
+
+    /// All episodes of a show that the server has, with little more than their numbers.
+    pub(crate) async fn episodes_on_server(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        series_id: &str,
+        token: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let url = format!(
+            "{}/Shows/{}/Episodes?userId={}&isMissing=false&enableImages=false&enableUserData=false",
+            normalize_server_url(server_url),
+            crate::normalizer::encode_path_segment(series_id),
+            urlencoding::encode(user_id)
+        );
+        self.episodes_soon(&url, server_url, token).await
+    }
+
+    /// A page waits for these, and is fine without them.
+    async fn episodes_soon(
+        &self,
+        url: &str,
+        server_url: &str,
+        token: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let resp = self
+            .client
+            .get(url)
+            .timeout(Duration::from_secs(5))
+            .headers(Self::auth_headers(server_url, Some(token)))
+            .send_tracked()
+            .await?;
+        let mut data: serde_json::Value = Self::send_json(resp, "Fetch upcoming episodes").await?;
+        Ok(match data["Items"].take() {
+            serde_json::Value::Array(items) => items,
+            _ => Vec::new(),
+        })
     }
 
     /// The episode that follows `episode_id` in its show, over the end of a season too.
@@ -1573,7 +1632,7 @@ impl JellyfinService {
         token: &str,
     ) -> Result<Vec<serde_json::Value>> {
         let url = format!(
-            "{}/Shows/{}/Seasons?userId={}&Fields=Overview,PrimaryImageAspectRatio,UserData,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ImageTags",
+            "{}/Shows/{}/Seasons?userId={}&isMissing=false&Fields=Overview,PrimaryImageAspectRatio,UserData,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ImageTags",
             server_url.trim_end_matches('/'),
             series_id,
             user_id
@@ -1605,7 +1664,7 @@ impl JellyfinService {
         token: &str,
     ) -> Result<Vec<serde_json::Value>> {
         let url = format!(
-            "{}/Shows/{}/Episodes?seasonId={}&userId={}&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,DateCreated,PremiereDate,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags,ProviderIds",
+            "{}/Shows/{}/Episodes?seasonId={}&userId={}&isMissing=false&Fields=Overview,Genres,MediaStreams,MediaSources,ProductionLocations,OriginalTitle,CommunityRating,OfficialRating,PrimaryImageAspectRatio,UserData,DateCreated,PremiereDate,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ParentLogoItemId,ParentLogoImageTag,ParentThumbItemId,ParentThumbImageTag,SeriesThumbImageTag,ImageTags,ProviderIds",
             server_url.trim_end_matches('/'),
             series_id,
             season_id,
@@ -2755,7 +2814,8 @@ impl JellyfinService {
             .await?;
         let res: serde_json::Value = Self::send_json(resp, "Fetch collection").await?;
         let items = res["Items"].as_array().map(Vec::as_slice).unwrap_or_default();
-        Ok(items.iter().map(|v| normalize_jellyfin_item(v, &clean)).collect())
+        let items = items.iter().filter(|v| !crate::upcoming::is_virtual(v));
+        Ok(items.map(|v| normalize_jellyfin_item(v, &clean)).collect())
     }
 
     /// Fetch tracks for an album, playlist, collection, or audio suggestion reliably.
