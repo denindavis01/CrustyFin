@@ -101,6 +101,9 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
         private set
     private var isWhole = false
 
+    /** What loads asks every server at once. */
+    private var merges = false
+
     /** A library came while something of the page was loading. */
     private var libraryCame = false
     private var day = today()
@@ -129,6 +132,7 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
         loading?.cancel()
         busy = true
         isWhole = false
+        merges = merged
         day = today()
         loading = viewModelScope.launch {
             if (known) refresh()
@@ -183,8 +187,11 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
     }
 
     private suspend fun refresh() {
+        val early = !isWhole
         core.events.attempt {
             val known = core.ask { knownDetails(key) } ?: return@attempt
+            // The whole page came meanwhile, and this is from before it.
+            if (early && isWhole) return@attempt
             // While the page loads, a season that was just left can still arrive.
             val wanted = saved.get<String>(SEASON)
             when {
@@ -202,7 +209,7 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
         if (!isWhole) {
             // The rest of the page isn't there yet. It is asked for again, with this season.
             saved[SEASON] = season
-            return load(known = false)
+            return load(known = false, merged = merges)
         }
         loading?.cancel()
         busy = true

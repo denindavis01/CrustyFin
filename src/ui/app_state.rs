@@ -2822,18 +2822,8 @@ impl CrustyFinState {
                 state.details_fetch_failed = fetched.is_err();
                 if let Ok(((details, show), titles)) = fetched {
                     let details = state.with_downloaded_copy(details);
-                    if !state.selected_source.as_ref().is_some_and(|key| {
-                        details
-                            .media_sources
-                            .iter()
-                            .flatten()
-                            .any(|s| s.matches(key))
-                    }) {
+                    if state.drop_lost_source(&details) {
                         state.selected_source = pick_source(state, &details);
-                        state.source_by_hand = false;
-                        // Track numbers mean nothing in another file.
-                        state.selected_audio_stream_index = None;
-                        state.selected_subtitle_stream_index = None;
                     }
                     // The tracks are not chosen here: the page works out those not picked by
                     // hand from the settings each time it is drawn (`details_tracks`), so a
@@ -2847,12 +2837,27 @@ impl CrustyFinState {
                     state.details_upcoming = show.upcoming;
                     state.details_fetch_failed = titles.is_err();
                     state.details_titles = titles.unwrap_or_default();
-                    state.add_copies_to_details(cx);
                 }
+                state.add_copies_to_details(cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Forgets the picked file when `details` no longer has it, and tells whether it did.
+    fn drop_lost_source(&mut self, details: &MediaItem) -> bool {
+        let mut sources = details.media_sources.iter().flatten();
+        let picked = self.selected_source.as_ref();
+        if picked.is_some_and(|key| sources.any(|s| s.matches(key))) {
+            return false;
+        }
+        self.selected_source = None;
+        self.source_by_hand = false;
+        // Track numbers mean nothing in another file.
+        self.selected_audio_stream_index = None;
+        self.selected_subtitle_stream_index = None;
+        true
     }
 
     /// The open details page (or person's page), or what is in a collection, could not be fetched.
@@ -3165,7 +3170,11 @@ impl CrustyFinState {
                 if let Ok(((details, show), titles)) = fetched
                     && state.details_show(&asked)
                 {
-                    state.selected_media_for_details = Some(state.with_downloaded_copy(details));
+                    let details = state.with_downloaded_copy(details);
+                    if state.drop_lost_source(&details) {
+                        state.selected_source = shown_source(&details, None).map(|s| s.key());
+                    }
+                    state.selected_media_for_details = Some(details);
                     state.follow_shown_copy();
                     state.details_upcoming = show.upcoming;
                     if !show.seasons.is_empty() {

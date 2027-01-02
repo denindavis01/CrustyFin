@@ -404,6 +404,43 @@ class ModelTest {
         assertEquals(line, model.page?.next?.line)
     }
 
+    @Test fun `what was on its way doesn't undo a page, and a season chosen meanwhile still asks every server`() = check {
+        val asked = mutableListOf<Pair<String?, Boolean>>()
+        var early: CompletableDeferred<Unit>? = null
+        var rest = CompletableDeferred<Unit>()
+        var more = false
+        val core = object : FakeCore() {
+            override suspend fun knownDetails(item: ItemKey): Details {
+                val known = details("show", "s1", more)
+                early?.await()
+                return known
+            }
+
+            override suspend fun details(item: ItemKey, season: String?, merged: Boolean): Details {
+                asked += season to merged
+                rest.await()
+                return details("show", season ?: "s1").copy(next = NextEpisode("Tomorrow", "S01E02", "s1"))
+            }
+        }
+        val model = DetailsModel(app(core), key("show"), SavedStateHandle()).used()
+        runCurrent()
+        early = CompletableDeferred()
+        core.events.onEvent(CoreEvent.PageArrived("server", "show"))
+        runCurrent()
+        rest.complete(Unit)
+        runCurrent()
+        early.complete(Unit)
+        runCurrent()
+        assertEquals("Tomorrow", model.page?.next?.line)
+        rest = CompletableDeferred()
+        more = true
+        core.events.onEvent(CoreEvent.LibraryChanged)
+        runCurrent()
+        model.select("s2")
+        runCurrent()
+        assertEquals(listOf(null to false, null to true, "s2" to true), asked)
+    }
+
     // People
 
     @Test fun `a person that failed to load can be tried again and shows new marks`() = check {
