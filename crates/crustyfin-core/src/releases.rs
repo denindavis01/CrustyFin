@@ -220,6 +220,14 @@ mod tests {
     }
 
     #[test]
+    fn the_appimage_has_its_own_checksum_beside_its_zsync_file() {
+        let (image, zsync) = ("a".repeat(64), "b".repeat(64));
+        let manifest =
+            format!("{zsync}  CrustyFin-x86_64.AppImage.zsync\n{image}  CrustyFin-x86_64.AppImage\n");
+        assert_eq!(parse_expected_sha256(&manifest, "CrustyFin-x86_64.AppImage"), Some(image));
+    }
+
+    #[test]
     fn validate_external_http_url_rejects_dangerous_schemes_and_injections() {
         assert!(validate_external_http_url("https://github.com/denindavis01/CrustyFin/releases").is_ok());
         assert!(validate_external_http_url("http://192.168.1.20:8096").is_ok());
