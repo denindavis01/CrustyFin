@@ -642,6 +642,11 @@ impl DetailsPage {
         self.loaded.is_some_and(|at| at.elapsed() < FRESH)
     }
 
+    fn was_asked(&self, server_id: &str, item_id: &str) -> bool {
+        let mut asked = self.asked.iter();
+        asked.any(|o| o.server_id == server_id && o.item_id == item_id)
+    }
+
     /// What is known to come, for while the page lists only `seasons`. Of a season that was on it
     /// and isn't among them nothing is said, or it would look as if it hadn't begun.
     fn still_to_come(&self, seasons: &[SeasonItem]) -> Vec<UpcomingEpisode> {
@@ -770,12 +775,9 @@ impl State {
     /// Whether a server that answers has a copy that wasn't asked for `page`. Its library may
     /// have come later.
     fn has_more_copies(&self, page: &DetailsPage) -> bool {
-        let was_asked = |o: &FederatedItemRef| {
-            let mut asked = page.asked.iter();
-            asked.any(|a| a.server_id == o.server_id && a.item_id == o.item_id)
-        };
         let copies = federation::item_origins(self.full_card(&page.item));
-        let mut others = copies.iter().filter(|o| !was_asked(o));
+        let asked = |o: &&FederatedItemRef| page.was_asked(&o.server_id, &o.item_id);
+        let mut others = copies.iter().filter(|o| !asked(o));
         others.any(|o| self.member_is_online(&o.server_id))
     }
 
@@ -791,7 +793,11 @@ impl State {
         self.pages
             .iter()
             .rev()
-            .find(|p| p.item.has_origin(Some(&item.server_id), &item.item_id))
+            .find(|p| {
+                // The copy that was opened can have failed while another one answered.
+                p.item.has_origin(Some(&item.server_id), &item.item_id)
+                    || p.was_asked(&item.server_id, &item.item_id)
+            })
     }
 
     fn remember_page(&mut self, page: DetailsPage) {

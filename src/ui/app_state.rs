@@ -2720,6 +2720,7 @@ impl CrustyFinState {
         // A card clicked inside a single library tab won't list copies from sibling libraries or
         // other servers; promote from the combined catalogs while keeping the clicked copy active.
         self.details_epoch = self.details_epoch.wrapping_add(1);
+        self.details_episodes_loading = false;
         let details_epoch = self.details_epoch;
         if item.is_person() {
             self.load_person_page(item, details_epoch, cx);
@@ -3042,6 +3043,7 @@ impl CrustyFinState {
                         );
                     }
                 }
+                state.add_copies_to_details(cx);
                 cx.notify();
             });
         })
@@ -3107,8 +3109,8 @@ impl CrustyFinState {
         let Some(item) = self.selected_media_for_details.as_ref() else {
             return;
         };
-        // A page that is loading looks for them when it is done.
-        if self.details_loading || item.is_person() {
+        // What is loading looks for them when it is done, or it could replace them.
+        if self.details_loading || self.details_episodes_loading || item.is_person() {
             return;
         }
         let pool = self.pool_view();
@@ -3124,7 +3126,8 @@ impl CrustyFinState {
         let kept_season_id = self.selected_season_id.clone();
         let jf = self.jellyfin.clone();
         let pool = self.pool_view();
-        self.details_asked = pool.copies(&current).len();
+        let copies = pool.copies(&current).len();
+        self.details_asked = copies;
 
         let generation = self.content_generation;
         let epoch = self.details_epoch;
@@ -3147,9 +3150,14 @@ impl CrustyFinState {
                 }
                 if state.details_epoch != epoch {
                     // Another season was chosen meanwhile.
-                    if !state.details_loading && state.details_show(&asked) {
-                        state.refresh_details(asked, cx);
+                    if state.details_show(&asked) {
+                        state.details_asked = 0;
+                        state.add_copies_to_details(cx);
                     }
+                    return;
+                }
+                if state.details_asked > copies {
+                    // More copies were asked since.
                     return;
                 }
                 if let Ok(((details, show), titles)) = fetched

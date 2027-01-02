@@ -165,7 +165,9 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
     private suspend fun addCopies() {
         libraryCame = false
         core.events.attempt {
-            if (core.ask { knownDetails(key) }?.moreCopies == true) load(known = false)
+            val more = core.ask { knownDetails(key) }?.moreCopies == true
+            // A season can have been chosen meanwhile.
+            if (loading?.isActive == true) libraryCame = true else if (more) load(known = false)
         }
     }
 

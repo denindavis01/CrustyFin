@@ -336,6 +336,8 @@ impl PoolView {
         };
         let (mut show, upcoming) = tokio::join!(on_servers, to_come);
         show.upcoming = upcoming;
+        // A file can come between the two answers.
+        upcoming::drop_loaded(&mut show.upcoming, &show.episodes);
         let chosen = show.season.as_deref();
         let chosen = chosen.and_then(upcoming::unreleased_season);
         if with_upcoming && chosen.is_some_and(|n| !upcoming::has_season(&show.upcoming, n)) {

@@ -1132,18 +1132,19 @@ async fn a_collections_page_opens_without_its_titles() {
 #[tokio::test]
 async fn a_page_from_before_another_library_came_has_more_copies() {
     let (a, b) = (Fake::start("a", "", 0).await, Fake::start("b", "", 0).await);
-    let (store, _events, [first, _]) = unified(&a, &b).await;
+    let (store, _events, [first, second]) = unified(&a, &b).await;
     let film = copy_on(&shared(&store), &first);
     store.details(&film, None, false).await.unwrap();
     // As it was when only the first server's library was there.
     store.lock().pages.last_mut().unwrap().more_copies = false;
     assert!(store.known_details(&film).unwrap().more_copies);
-    // A copy that was asked and failed isn't another one.
-    b.set(&[("Items/b-arrival", Rule::Status("500 Error"))]);
-    let page = store.details(&film, None, true).await.unwrap();
-    assert_eq!(federation::item_origins(&page.item).len(), 1);
-    assert!(!store.known_details(&film).unwrap().more_copies);
-    b.set(&[]);
+    // The copy that was opened fails. It was asked, so it isn't another one, and the page is its
+    // page all the same.
+    a.set(&[("Items/a-arrival", Rule::Status("500 Error"))]);
+    store.details(&film, None, true).await.unwrap();
+    let known = store.known_details(&film).unwrap();
+    assert!(!known.more_copies && known.item.has_origin(Some(&second), "b-arrival"));
+    a.set(&[]);
     let page = store.details(&film, None, true).await.unwrap();
     assert_eq!(page.item.merged_origins.len(), 2);
 
