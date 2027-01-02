@@ -475,7 +475,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
+      - id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
@@ -518,3 +523,14 @@ jobs:
             release-assets/CrustyFin-x86_64.AppImage.zsync
             release-assets/CrustyFin-*-android-*.apk
             release-assets/SHA256SUMS.txt
+
+  # A failure here doesn't touch the release. Fix it, then start winget.yml by hand.
+  winget:
+    name: winget
+    # Needs the release's public files. Skipped, like the job it needs, unless a tag was pushed.
+    needs: publish-release
+    uses: ./.github/workflows/winget.yml
+    with:
+      version: ${{ needs.publish-release.outputs.version }}
+    secrets:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
