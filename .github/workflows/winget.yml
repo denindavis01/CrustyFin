@@ -1,0 +1,93 @@
+name: winget
+
+# Tests a published release with winget and submits it to Microsoft's catalog. release.yml calls this
+# after publishing. Start it by hand to try again, or to check that WINGET_TOKEN still works.
+on:
+  workflow_call:
+    inputs:
+      version: { type: string, required: true }
+      submit: { type: boolean, default: true }
+    secrets:
+      WINGET_TOKEN: { required: false }
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, such as 1.2.3. Empty for the latest release.
+        type: string
+      submit:
+        description: Submit it, if winget doesn't have it yet
+        type: boolean
+        default: true
+  # A change to these files is tested with the latest release. Nothing is submitted.
+  push:
+    branches-ignore: [main]
+    paths:
+      - .github/workflows/winget.yml
+      - .github/scripts/winget.py
+      - packaging/windows/test-winget.ps1
+      - packaging/windows/winget/**
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Install and uninstall with winget
+    runs-on: windows-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.make.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - id: make
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [ -z "$VERSION" ]; then
+            tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+            VERSION=${tag#v}
+          fi
+          python .github/scripts/winget.py make "$VERSION" manifests
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - shell: pwsh
+        env:
+          VERSION: ${{ steps.make.outputs.version }}
+        run: packaging\windows\test-winget.ps1 -Manifests manifests -Version $env:VERSION
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: winget-manifests
+          path: manifests
+
+  # Apart from the test, so that the token is never on the machine that runs the installer.
+  submit:
+    name: Submit to winget
+    needs: test
+    if: inputs.submit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: winget-manifests
+          path: manifests
+      - env:
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          VERSION: ${{ needs.test.outputs.version }}
+        run: |
+          # Say what is wrong before anything is submitted. A classic token lists its scopes.
+          [ -n "$GH_TOKEN" ] || { echo "::error::The secret WINGET_TOKEN is missing"; exit 1; }
+          scopes=$(gh api -i user | tr -d '\r' | sed -n 's/^x-oauth-scopes: //Ip') ||
+            { echo "::error::GitHub refuses WINGET_TOKEN; it may have expired"; exit 1; }
+          case ", $scopes, " in
+            *", public_repo, "* | *", repo, "*) ;;
+            *) echo "::error::WINGET_TOKEN needs the public_repo scope; it has: $scopes"; exit 1 ;;
+          esac
+          python3 .github/scripts/winget.py submit "$VERSION" manifests \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

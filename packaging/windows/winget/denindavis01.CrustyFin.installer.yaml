@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+
+PackageIdentifier: denindavis01.CrustyFin
+PackageVersion: {version}
+MinimumOSVersion: 10.0.0.0
+InstallerType: inno
+Scope: user
+InstallModes:
+- interactive
+- silent
+- silentWithProgress
+UpgradeBehavior: install
+ProductCode: '{819ED456-3D4D-42C1-8382-E53EC40ED5C9}_is1'
+ReleaseDate: {date}
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/denindavis01/CrustyFin/releases/download/v{version}/CrustyFin-windows-x86_64-setup.exe
+  InstallerSha256: {sha256}
+ManifestType: installer
+ManifestVersion: 1.28.0
