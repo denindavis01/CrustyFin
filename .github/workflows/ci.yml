@@ -120,6 +120,32 @@ jobs:
       - name: Run the core's tests on their own
         run: cargo test --package crustyfin-core --locked
 
+  # Packs a stand-in for the app, since only release.yml builds the real one.
+  appimage:
+    name: AppImage updates
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Test the check itself
+        run: python3 -m unittest discover -s .github/scripts
+
+      - name: Build an AppImage
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y file
+          cp /bin/true "$RUNNER_TEMP/crustyfin"
+          head -c 8000000 /dev/urandom >> "$RUNNER_TEMP/crustyfin"
+          packaging/linux/build-appimage.sh "$RUNNER_TEMP/crustyfin" dist
+
+      - name: Check its update information
+        run: python3 .github/scripts/check_appimage_update.py dist/CrustyFin-x86_64.AppImage
+
+      - name: Update an older AppImage to it
+        run: .github/scripts/test_appimage_update.sh dist/CrustyFin-x86_64.AppImage dist/appimage_tools
+
   android:
     name: Android
     uses: ./.github/workflows/android.yml
