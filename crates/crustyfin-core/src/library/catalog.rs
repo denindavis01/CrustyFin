@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use chrono::{DateTime, Datelike, FixedOffset};
+
 use crate::i18n::tr;
 use crate::models::{LibraryView, MediaItem};
 
@@ -19,6 +21,9 @@ pub enum CatalogFilterMode {
 pub enum CatalogSortBy {
     TitleAsc,
     TitleDesc,
+    /// Newest first, by when the title itself came to the server, as on Home. New episodes don't
+    /// move a show.
+    AddedDesc,
     RatingDesc,
     YearDesc,
     YearAsc,
@@ -30,6 +35,7 @@ impl CatalogSortBy {
         match self {
             Self::TitleAsc => tr("Title (A–Z)"),
             Self::TitleDesc => tr("Title (Z–A)"),
+            Self::AddedDesc => tr("Recently Added"),
             Self::RatingDesc => tr("Highest Rated"),
             Self::YearDesc => tr("Release Year (New)"),
             Self::YearAsc => tr("Release Year (Old)"),
@@ -37,10 +43,11 @@ impl CatalogSortBy {
         }
     }
 
-    pub fn all() -> [Self; 6] {
+    pub fn all() -> [Self; 7] {
         [
             Self::TitleAsc,
             Self::TitleDesc,
+            Self::AddedDesc,
             Self::RatingDesc,
             Self::YearDesc,
             Self::YearAsc,
@@ -186,6 +193,12 @@ fn shuffle_slice_deterministic<T>(slice: &mut [T], seed: u64) {
     }
 }
 
+/// When a title was added to its server. Jellyfin says year 1 when it doesn't know.
+fn date_added(item: &MediaItem) -> Option<DateTime<FixedOffset>> {
+    let date = DateTime::parse_from_rfc3339(item.date_created.as_deref()?).ok()?;
+    (date.year() > 1).then_some(date)
+}
+
 pub fn filter_and_sort_catalog_uncached<'a>(
     items: &'a [MediaItem],
     filter: CatalogFilterMode,
@@ -228,6 +241,10 @@ pub fn filter_and_sort_catalog_uncached<'a>(
         }
         CatalogSortBy::TitleDesc => {
             out.sort_by_cached_key(|a| std::cmp::Reverse(a.title.to_lowercase()));
+        }
+        CatalogSortBy::AddedDesc => {
+            // No date is less than any date, so those titles go last, in the library's order.
+            out.sort_by_cached_key(|a| std::cmp::Reverse(date_added(a)));
         }
         CatalogSortBy::RatingDesc => {
             out.sort_by(|a, b| {
@@ -322,6 +339,29 @@ mod tests {
         let hero = build_hero_spotlight(&list, &[], &[], 42);
         assert_eq!(hero.len(), 10);
         assert!(hero.iter().all(|m| !m.is_played.unwrap_or(false)));
+    }
+
+    #[test]
+    fn recently_added_is_newest_first_and_titles_without_a_date_go_last() {
+        let added = |n, date: Option<&str>| MediaItem {
+            date_created: date.map(str::to_owned),
+            ..movie(n, false)
+        };
+        let items = [
+            added(1, None),
+            added(2, Some("2026-01-02T10:00:00.0000000Z")),
+            added(3, Some("0001-01-01T00:00:00.0000000Z")),
+            // Later than the next one, though its text sorts before it.
+            added(4, Some("2026-03-01T23:00:00-05:00")),
+            added(5, Some("2026-03-02T01:00:00Z")),
+            added(6, Some("2026-01-02T10:00:00Z")),
+            added(7, Some("soon")),
+        ];
+        let sort = CatalogSortBy::AddedDesc;
+        let all = CatalogFilterMode::All;
+        let sorted = filter_and_sort_catalog_uncached(&items, all, sort, None, "");
+        let ids: Vec<_> = sorted.iter().map(|m| &*m.id).collect();
+        assert_eq!(ids, ["4", "5", "2", "6", "1", "3", "7"]);
     }
 
     #[test]

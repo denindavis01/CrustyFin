@@ -1065,6 +1065,7 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("Mark as unwatched", "Marcar como não assistido"),
     ("Add to favorites", "Adicionar aos favoritos"),
     ("Remove from favorites", "Remover dos favoritos"),
+    ("Recently added", "Adicionados recentemente"),
     ("Newest", "Mais recentes"),
     ("Oldest", "Mais antigos"),
     ("Longest", "Mais longos"),

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Sort a library by when its titles were added** (desktop and Android): the sort menu of Movies, Shows and other libraries has **Recently Added**, newest first. It goes by the same date as Recently Added on Home: a show by when the show itself was added, not its newest episode. A title on several servers goes by its newest copy, and titles without a date come last. Libraries still open sorted by title. ([#77](https://github.com/denindavis01/CrustyFin/issues/77))
+
 ### Fixed
 - **AppImage tools can update the Linux AppImage** (desktop): AppImageUpdate, Gear Lever, AppImageLauncher and similar tools found no update information in it. It now says where new versions are, and each release has the `.zsync` file these tools need. Tools that support it download only what changed. An AppImage from 1.0.2 or older doesn't have this yet, so download the next version yourself once. ([#3](https://github.com/denindavis01/CrustyFin/issues/3))
 
