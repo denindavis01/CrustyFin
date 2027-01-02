@@ -317,7 +317,7 @@ private fun SpotlightBanner(titles: List<Spotlight>, focus: FocusKeeper, inSight
         // Outside the fade, so the buttons keep the focus while the title changes.
         val card = titles[at].card
         Row(
-            Modifier.align(Alignment.BottomStart).padding(horizontal = sizes.buttonMargin, vertical = 10.dp),
+            Modifier.align(Alignment.BottomStart).plays { navigator.play(card) }.padding(horizontal = sizes.buttonMargin, vertical = 10.dp),
             Arrangement.spacedBy(8.dp),
             Alignment.CenterVertically,
         ) {

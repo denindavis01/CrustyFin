@@ -1,5 +1,6 @@
 package io.github.denindavis01.crustyfin.ui
 
+import android.media.AudioManager
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
@@ -32,10 +33,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
 
 /**
@@ -190,6 +195,50 @@ fun Modifier.pressable(
             onLongClick = onHold,
             onClick = onClick,
         )
+}
+
+/**
+ * One press of the remote's Play button. It counts when the button is let go, and only once however long it was held,
+ * so that nothing of it is left for the player that opens.
+ */
+class PlayPress {
+    /** When the press began that is used here, which tells it from others. */
+    private var began: Long? = null
+
+    /** Whether the event is used here. [free] is asked once, when the button goes down. */
+    fun handle(key: Key, type: KeyEventType, began: Long, held: Int, calledOff: Boolean, free: () -> Boolean, play: () -> Unit): Boolean {
+        if (key != Key.MediaPlay && key != Key.MediaPlayPause) return false
+        if (type == KeyEventType.KeyDown && held == 0) this.began = began.takeIf { free() }
+        val ours = this.began == began
+        if (ours && type == KeyEventType.KeyUp) {
+            this.began = null
+            if (!calledOff) play()
+        }
+        return ours
+    }
+}
+
+/**
+ * Calls [onPlay] for the remote's Play button while this, or something in it, has the focus. What is inside comes first.
+ * Only on a TV: elsewhere such a button is a headset's or a keyboard's, and for what plays already. While another app
+ * plays music the button is for that on a TV too.
+ */
+@Composable
+fun Modifier.plays(onPlay: (() -> Unit)?): Modifier {
+    if (onPlay == null || !sizes.isTv) return this
+    val context = LocalContext.current
+    val owner = LocalLifecycleOwner.current
+    val press = remember { PlayPress() }
+    return onKeyEvent { event ->
+        val native = event.nativeKeyEvent
+        press.handle(
+            event.key, event.type, native.downTime, native.repeatCount, native.isCanceled,
+            free = { context.getSystemService(AudioManager::class.java)?.isMusicActive != true },
+        ) {
+            // Not once more while the player opens.
+            if (owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) onPlay()
+        }
+    }
 }
 
 /** Going down to this group lands on [first] if it can have the focus, not on what is nearest. */

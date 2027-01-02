@@ -70,7 +70,9 @@ fun DownloadsScreen(core: AppCore, onSignIn: (() -> Unit)?) {
         }
         items(those, { it.id }) { one ->
             val (text, trouble) = one.status(net, metered == true, context::bytes)
-            DownloadRow(one, text, trouble, Modifier.keepsFocus(focus, "download/${one.id}"), { downloader.open(one) }) { one.act(core, navigator) }
+            val act = { one.act(core, navigator) }
+            val row = Modifier.keepsFocus(focus, "download/${one.id}").plays(act.takeIf { one.state == DownloadState.DONE })
+            DownloadRow(one, text, trouble, row, { downloader.open(one) }, act)
         }
     }
 
