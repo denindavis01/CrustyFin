@@ -21,6 +21,7 @@ import io.github.denindavis01.crustyfin.core.PersonKey
 import io.github.denindavis01.crustyfin.core.PublicUser
 import io.github.denindavis01.crustyfin.core.QuickConnect
 import io.github.denindavis01.crustyfin.core.SearchResults
+import io.github.denindavis01.crustyfin.core.NextEpisode
 import io.github.denindavis01.crustyfin.core.Season
 import io.github.denindavis01.crustyfin.core.SortBy
 import io.github.denindavis01.crustyfin.core.Upcoming
@@ -312,18 +313,18 @@ class ModelTest {
     @Test fun `a season that hasn't begun has nothing to play, and the page stays on it`() = check {
         val asked = mutableListOf<Pair<String?, Boolean>>()
         val coming = "unreleased::2"
-        val seasons = listOf(Season("s1", "Season 1", false), Season(coming, "Season 2", false, unreleased = true))
+        fun seasons(begun: Boolean) = listOf(Season("s1", "Season 1", false), if (begun) Season("s2", "Season 2", false) else Season(coming, "Season 2", false, unreleased = true))
         val soon = listOf(Upcoming("S02E01", "Back", "", "Tomorrow", null, null))
         var begun = false
         val core = object : FakeCore() {
             override suspend fun details(item: ItemKey, season: String?, merged: Boolean): Details {
                 asked += season to merged
-                val page = details(item.itemId, if (begun) "s2" else season ?: "s1", more = !merged).copy(seasons = seasons)
+                val page = details(item.itemId, if (begun) "s2" else season ?: "s1", more = !merged).copy(seasons = seasons(begun))
                 // The opened server doesn't know of it, so its page is on no season.
-                return if (merged) page.copy(upcoming = soon) else page.copy(season = page.season.takeIf { it != coming })
+                return if (merged) page.copy(upcoming = soon.takeIf { page.season == coming }.orEmpty()) else page.copy(season = page.season.takeIf { it != coming })
             }
 
-            override suspend fun selectSeason(item: ItemKey, season: String) = details(item.itemId, season).copy(seasons = seasons, upcoming = soon)
+            override suspend fun selectSeason(item: ItemKey, season: String) = details(item.itemId, season).copy(seasons = seasons(begun), upcoming = soon)
         }
         val saved = SavedStateHandle()
         val model = DetailsModel(app(core), key("show"), saved).used()
@@ -340,6 +341,40 @@ class ModelTest {
         model.load()
         runCurrent()
         assertEquals(listOf(null to false, "s1" to true, coming to false, coming to true, coming to false, coming to true, "s2" to false, "s2" to true), asked)
+    }
+
+    @Test fun `a page loads again for a library that came later, and on another day`() = check {
+        var loads = 0
+        var more = false
+        val first = CompletableDeferred<Unit>()
+        val core = object : FakeCore() {
+            override suspend fun knownDetails(item: ItemKey) = details(item.itemId, "s1", more)
+            override suspend fun details(item: ItemKey, season: String?, merged: Boolean): Details {
+                loads++
+                first.await()
+                more = false
+                return details(item.itemId, "s1").copy(next = NextEpisode("Next episode airs today", "S01E02", "s1"))
+            }
+        }
+        val model = DetailsModel(app(core), key("show"), SavedStateHandle()).used()
+        runCurrent()
+        // While it loads, and when it is there.
+        core.events.onEvent(CoreEvent.LibraryChanged)
+        runCurrent()
+        assertEquals(1, loads)
+        first.complete(Unit)
+        runCurrent()
+        assertEquals("nothing more to add", 1, loads)
+        more = true
+        core.events.onEvent(CoreEvent.LibraryChanged)
+        runCurrent()
+        assertEquals(2, loads)
+        model.lookAtDay()
+        runCurrent()
+        assertEquals(2, loads)
+        model.lookAtDay(now = 1)
+        runCurrent()
+        assertEquals(3, loads)
     }
 
     // People

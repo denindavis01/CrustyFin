@@ -1130,6 +1130,20 @@ async fn a_collections_page_opens_without_its_titles() {
 }
 
 #[tokio::test]
+async fn a_page_from_before_another_library_came_has_more_copies() {
+    let (a, b) = (Fake::start("a", "", 0).await, Fake::start("b", "", 0).await);
+    let (store, _events, [first, _]) = unified(&a, &b).await;
+    let film = copy_on(&shared(&store), &first);
+    store.details(&film, None, false).await.unwrap();
+    // As it was when only the first server's library was there.
+    store.lock().pages.last_mut().unwrap().more_copies = false;
+    assert!(store.known_details(&film).unwrap().more_copies);
+    let page = store.details(&film, None, true).await.unwrap();
+    assert_eq!(page.item.merged_origins.len(), 2);
+    assert!(!store.known_details(&film).unwrap().more_copies);
+}
+
+#[tokio::test]
 async fn a_page_opens_on_one_copy_then_adds_the_others() {
     let (a, b) = (
         Fake::start("a", "", 0).await,
@@ -1851,9 +1865,11 @@ async fn episodes_to_come_are_shown_beside_a_shows_own_and_never_among_them() {
     };
     let refused = store.remote_tracks(&title).await.unwrap_err();
     assert_eq!(refused.to_string(), "There is no file to play");
-
-    // Marking the show sends nothing about them.
-    store.set_watched(&show, true).await;
-    assert!(a.saw("PlayedItems/a-show") > 0);
-    assert_eq!(a.saw("PlayedItems/a-s1e3") + a.saw("PlayedItems/a-s3"), 0);
+    // Nor does one have a page, such as one that is opened again at launch.
+    let one = ItemRef {
+        item_id: "a-s3e1".into(),
+        ..show
+    };
+    let refused = store.details(&one, None, false).await.unwrap_err();
+    assert_eq!(refused.to_string(), "There is no file to play");
 }

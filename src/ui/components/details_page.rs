@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::backend::audio_ranker;
 use crate::backend::metadata::{season_to_media_item, truncate_text_at_word};
+use crate::backend::models::SeasonItem;
 use crate::backend::upcoming::{self, UpcomingEpisode, unreleased_season};
 use crate::ui::app_state::{ActiveModal, ContextMenuState, CrustyFinState, DownloadLook};
 use crate::ui::icons::{IconName, icon};
@@ -26,7 +27,7 @@ const AUTO_DROPDOWN_MAX_PILLS: usize = 7;
 /// Decide automatically whether season pills would overflow the controls row and
 /// should collapse into a compact season selector dropdown.
 pub fn should_use_season_dropdown(
-    seasons: &[crate::backend::models::SeasonItem],
+    seasons: &[SeasonItem],
     usable_w: f32,
     ui_scale: f32,
 ) -> bool {
@@ -1164,11 +1165,12 @@ pub fn render_details_page(
                 let ui_scale = metrics.scale;
                 let use_dropdown =
                     should_use_season_dropdown(&listed.seasons, usable_w, ui_scale);
-                let active_season = state
-                    .selected_season_id
+                let active_season = listed
+                    .season
                     .as_deref()
                     .and_then(|sid| listed.seasons.iter().find(|s| s.key() == sid))
                     .or_else(|| listed.seasons.first());
+                let active_key = active_season.map(SeasonItem::key);
                 let unwatched_total = state
                     .details_episodes
                     .iter()
@@ -1287,6 +1289,16 @@ pub fn render_details_page(
                                                                 .text_color(colors::text_primary())
                                                                 .child(trigger_label),
                                                         )
+                                                        .when(
+                                                            active_key.as_deref().and_then(unreleased_season).is_some(),
+                                                            |b| {
+                                                                b.child(icon(
+                                                                    IconName::Clock,
+                                                                    metrics.s(11.5),
+                                                                    colors::text_muted(),
+                                                                ))
+                                                            },
+                                                        )
                                                         .child(
                                                             div()
                                                                 .text_size(px(metrics.t(10.5)))
@@ -1331,18 +1343,7 @@ pub fn render_details_page(
                                                                     listed.seasons.iter().map(
                                                                         |season| {
                                                                             let sid = season.key();
-                                                                            let is_sel = state
-                                                                                .selected_season_id
-                                                                                .as_deref()
-                                                                                == Some(sid.as_str())
-                                                                                || (state
-                                                                                    .selected_season_id
-                                                                                    .is_none()
-                                                                                    && active_season
-                                                                                        .map(|a| {
-                                                                                            a.key() == season.key()
-                                                                                        })
-                                                                                        .unwrap_or(false));
+                                                                            let is_sel = active_key.as_ref() == Some(&sid);
                                                                             let st_pick =
                                                                                 entity.clone();
                                                                             div()
@@ -1441,12 +1442,7 @@ pub fn render_details_page(
                                                 .gap(px(metrics.s(6.0)))
                                                 .children(listed.seasons.iter().map(|season| {
                                                     let sid = season.key();
-                                                    let is_sel = state.selected_season_id.as_deref()
-                                                        == Some(sid.as_str())
-                                                        || (state.selected_season_id.is_none()
-                                                            && active_season
-                                                                .map(|a| a.key() == season.key())
-                                                                .unwrap_or(false));
+                                                    let is_sel = active_key.as_ref() == Some(&sid);
                                                     let is_played =
                                                         season.is_played.unwrap_or(false);
                                                     let is_unreleased =
@@ -1805,12 +1801,8 @@ pub fn render_details_page(
                                 .grid_cols(cols_seasons)
                                 .gap(px(metrics.s(12.0)))
                                 .children(listed.seasons.iter().map(|season| {
-                                let selected = state
-                                    .selected_season_id
-                                    .as_deref()
-                                    .map(|s| s == season.key())
-                                    .unwrap_or(false);
                                 let sid = season.key();
+                                let selected = listed.season.as_ref() == Some(&sid);
                                 let ser_id = item.id.clone();
                                 let sname = season.name.clone();
                                 let is_s_played = season.is_played.unwrap_or(false);
@@ -3527,7 +3519,7 @@ fn track_select_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::models::{MediaItem, SeasonItem};
+    use crate::backend::models::MediaItem;
 
     fn make_season(id: &str, name: &str, count: Option<i32>) -> SeasonItem {
         serde_json::from_value(serde_json::json!({

@@ -1118,7 +1118,7 @@ impl JellyfinService {
         let resp = self
             .client
             .get(url)
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(3))
             .headers(Self::auth_headers(server_url, Some(token)))
             .send_tracked()
             .await?;
@@ -3193,6 +3193,11 @@ impl JellyfinService {
     ) -> Result<MediaItem> {
         let clean = normalize_server_url(server_url);
         let raw = self.get_item_details(&clean, user_id, item_id, token).await?;
+        // A page kept from before can be of an episode that has lost its file.
+        anyhow::ensure!(
+            raw["Type"].as_str() != Some("Episode") || !crate::upcoming::is_virtual(&raw),
+            tr("There is no file to play")
+        );
         let mut details = normalize_jellyfin_item(&raw, &clean);
 
         let is_series = details

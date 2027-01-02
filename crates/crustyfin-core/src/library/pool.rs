@@ -397,9 +397,12 @@ impl PoolView {
             let (url, user, token) = (&s.server_url, &s.user_id, &s.token);
             let list = jf.episodes_on_server(url, user, id, token).await;
             list.inspect_err(|err| self.report(&tag.server_id, err))
-                .unwrap_or_default()
         }))
         .await;
+        // Rather nothing than one that the server that failed may have.
+        let Ok(lists) = lists.into_iter().collect::<Result<Vec<_>, _>>() else {
+            return Vec::new();
+        };
         let real = upcoming::on_servers(lists.iter().flatten());
         upcoming.retain(|e| !real.contains(&(e.season, e.episode)));
         upcoming
@@ -2050,7 +2053,7 @@ pub(super) mod tests {
         assert!(!asked.lock().unwrap().iter().any(light));
 
         // The other server has one early, and a season the first one waits for.
-        let (pool, show, _) = airing(&[
+        let (pool, show, asked) = airing(&[
             ("a", &[(1, 1)], &[(1, 2, 3), (1, 3, 10), (2, 1, 30)]),
             ("b", &[(1, 1), (1, 2), (2, 1)], &[]),
         ])
@@ -2058,11 +2061,14 @@ pub(super) mod tests {
         let (_, found) = pool.fetch_details_bundle(&jf, &show, None).await.unwrap();
         assert_eq!(numbers(&found), ["S01E03"]);
         // Asked for that server alone, a page doesn't say what is to come.
+        asked.lock().unwrap().clear();
         let (_, found) = pool
             .fetch_details_telling(&jf, &show, None, false, &|_| {})
             .await
             .unwrap();
         assert!(found.upcoming.is_empty());
+        let upcoming = |p: &String| p.contains("/Shows/Upcoming");
+        assert!(!asked.lock().unwrap().iter().any(upcoming));
     }
 
     #[tokio::test]

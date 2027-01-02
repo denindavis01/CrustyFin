@@ -2842,6 +2842,7 @@ impl CrustyFinState {
                     state.details_upcoming = show.upcoming;
                     state.details_fetch_failed = titles.is_err();
                     state.details_titles = titles.unwrap_or_default();
+                    state.add_copies_to_details(cx);
                 }
                 cx.notify();
             });
@@ -3092,6 +3093,29 @@ impl CrustyFinState {
             self.load_details_no_history(current, None, cx);
             return;
         }
+        self.refresh_details(current, cx);
+    }
+
+    /// A server whose library came after the open page can have the title too, and with it what
+    /// the page still waits for.
+    pub(super) fn add_copies_to_details(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected_media_for_details.as_ref() else {
+            return;
+        };
+        // A page that is loading looks for them when it is done.
+        if self.details_loading || item.is_person() {
+            return;
+        }
+        let pool = self.pool_view();
+        let full = self.full_card(item);
+        let more = full.filter(|full| pool.copies(full).len() > pool.copies(item).len());
+        if let Some(full) = more.cloned() {
+            self.refresh_details(full, cx);
+        }
+    }
+
+    /// Loads the open page again while it stays on screen.
+    fn refresh_details(&mut self, current: MediaItem, cx: &mut Context<Self>) {
         let kept_season_id = self.selected_season_id.clone();
         let jf = self.jellyfin.clone();
         let pool = self.pool_view();

@@ -31,6 +31,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -46,6 +47,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.dropUnlessResumed
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.R
@@ -67,7 +69,9 @@ import io.github.denindavis01.crustyfin.tr
 import io.github.denindavis01.crustyfin.trf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Calendar
 
 private const val SEASON = "season"
 
@@ -97,6 +101,10 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
         private set
     private var isWhole = false
 
+    /** A library came while the page was loading. */
+    private var libraryCame = false
+    private var day = today()
+
     init {
         load()
         viewModelScope.launch {
@@ -106,6 +114,7 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
                     is CoreEvent.PageArrived -> if (!isWhole && event.serverId == key.serverId && event.itemId == key.itemId) refresh()
                     // A mark made here or elsewhere shows on the page.
                     is CoreEvent.ItemChanged -> if (loading?.isActive != true) refresh()
+                    is CoreEvent.LibraryChanged -> if (loading?.isActive == true) libraryCame = true else addCopies()
                     else -> {}
                 }
             }
@@ -120,6 +129,7 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
         loading?.cancel()
         busy = true
         isWhole = false
+        day = today()
         loading = viewModelScope.launch {
             if (known) refresh()
             try {
@@ -143,7 +153,21 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
                 if (page?.card?.title.isNullOrEmpty()) problem = e.forPeople() else core.events.say(e.forPeople(), isError = true)
             }
             busy = false
+            if (libraryCame) viewModelScope.launch { addCopies() }
         }
+    }
+
+    /** A server whose library came after the page can have the title too, and with it what the page still waits for. */
+    private suspend fun addCopies() {
+        libraryCame = false
+        core.events.attempt {
+            if (core.ask { knownDetails(key) }?.moreCopies == true) load(known = false)
+        }
+    }
+
+    /** What is still to come is told from the day it is. */
+    fun lookAtDay(now: Int = today()) {
+        if (now != day && page?.next != null) load(known = false)
     }
 
     /** So that they are there at once when they are chosen. */
@@ -186,6 +210,12 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
         }
     }
 
+    /** Chooses [season], and waits until its episodes are there. */
+    suspend fun open(season: String) {
+        select(season)
+        loading?.join()
+    }
+
     /** Chooses [season], and gives the episode to start it with: the first that hasn't been watched, or else the first. */
     suspend fun startOf(season: String): Card? {
         select(season)
@@ -205,10 +235,21 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
     fun setFavorite(favorite: Boolean) = page?.card?.key?.let { core.act { setFavorite(it, favorite) } }
 }
 
+private fun today() = Calendar.getInstance().let { it[Calendar.YEAR] * 1000 + it[Calendar.DAY_OF_YEAR] }
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DetailsScreen(model: DetailsModel) {
     val navigator = LocalNavigator.current
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(model) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                model.lookAtDay()
+                delay(60_000)
+            }
+        }
+    }
     val page = model.page
     val problem = model.problem
     if (page == null || (problem != null && page.card.title.isEmpty())) {
@@ -223,6 +264,20 @@ fun DetailsScreen(model: DetailsModel) {
         // On a TV the picture stays behind the page; on a phone it scrolls away with the title.
         if (sizes.isTv) Backdrop(art, Modifier.fillMaxSize())
         val list = rememberLazyListState()
+        val scope = rememberCoroutineScope()
+        val barHeight = with(LocalDensity.current) { 110.dp.roundToPx() }
+        val isTv = sizes.isTv
+        fun openNext(season: String) {
+            scope.launch {
+                model.open(season)
+                val now = model.page?.takeIf { it.season == season && it.upcoming.isNotEmpty() } ?: return@launch
+                // On a TV the focus stays where it is, and the page with it.
+                if (isTv) return@launch
+                // The list has them from the next frame on.
+                withFrameNanos {}
+                list.animateScrollToItem(now.placeOfUpcoming(), -barHeight)
+            }
+        }
         LazyColumn(
             Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 40.dp), verticalArrangement = Arrangement.spacedBy(sizes.rowGap),
             cacheWindow = Ahead,
@@ -231,7 +286,7 @@ fun DetailsScreen(model: DetailsModel) {
                 val window = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
                 Box(Modifier.fillMaxWidth()) {
                     if (!sizes.isTv) Backdrop(art, Modifier.fillMaxWidth().aspectRatio(1.15f).align(Alignment.TopCenter))
-                    Header(model, page, focus, Modifier.padding(top = if (sizes.isTv) window * 0.3f else window * 0.2f))
+                    Header(model, page, focus, ::openNext, Modifier.padding(top = if (sizes.isTv) window * 0.3f else window * 0.2f))
                 }
             }
             if (page.versions.size > 1) item("versions") { Versions(model, page, focus) }
@@ -267,7 +322,7 @@ fun DetailsScreen(model: DetailsModel) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modifier: Modifier) = Column(
+private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, openNext: (String) -> Unit, modifier: Modifier) = Column(
     modifier.padding(horizontal = sizes.sideMargin).widthIn(max = 640.dp), Arrangement.spacedBy(12.dp),
 ) {
     val card = page.card
@@ -318,7 +373,7 @@ private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modif
     if (page.facts.overview.isNotEmpty()) LongText(page.facts.overview, 4, Modifier.keepsFocus(focus, "overview").plays { play(false) })
     page.next?.let { next ->
         Row(
-            Modifier.offset(x = (-8).dp).keepsFocus(focus, "next").pressable(CardShape, { model.select(next.season) }, grow = 1f)
+            Modifier.offset(x = (-8).dp).keepsFocus(focus, "next").pressable(CardShape, { openNext(next.season) }, grow = 1f)
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             Arrangement.spacedBy(10.dp), Alignment.CenterVertically,
         ) {
@@ -428,6 +483,16 @@ private fun Versions(model: DetailsModel, page: Details, focus: FocusKeeper) = C
             }
             Chip(name, version.key == model.version, pick, plays.keepsFocus(focus, "version/$i"))
         }
+    }
+}
+
+/** Where [DetailsScreen] and [seasons] put the heading of what is still to come. */
+private fun Details.placeOfUpcoming(): Int {
+    val above = if (versions.size > 1) 3 else 2
+    return above + when {
+        episodes.isNotEmpty() -> 2 + episodes.size
+        seasons.none { it.key == season && it.unreleased } -> 1
+        else -> 0
     }
 }
 
