@@ -132,6 +132,7 @@ val SortBy.label
     get() = when (this) {
         SortBy.TITLE -> tr("Title (A–Z)")
         SortBy.TITLE_DESCENDING -> tr("Title (Z–A)")
+        SortBy.RECENTLY_ADDED -> tr("Recently added")
         SortBy.SCORE -> tr("Highest rated")
         SortBy.NEWEST -> tr("Newest")
         SortBy.OLDEST -> tr("Oldest")

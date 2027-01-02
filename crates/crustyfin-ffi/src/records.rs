@@ -391,6 +391,7 @@ impl From<&LibraryView> for MediaLibrary {
 pub enum SortBy {
     Title,
     TitleDescending,
+    RecentlyAdded,
     Score,
     Newest,
     Oldest,
@@ -402,6 +403,7 @@ impl From<SortBy> for CatalogSortBy {
         match s {
             SortBy::Title => Self::TitleAsc,
             SortBy::TitleDescending => Self::TitleDesc,
+            SortBy::RecentlyAdded => Self::AddedDesc,
             SortBy::Score => Self::RatingDesc,
             SortBy::Newest => Self::YearDesc,
             SortBy::Oldest => Self::YearAsc,

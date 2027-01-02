@@ -992,6 +992,7 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("Mark as unwatched", "Позначити як непереглянуте"),
     ("Add to favorites", "Додати до обраного"),
     ("Remove from favorites", "Прибрати з обраного"),
+    ("Recently added", "Нещодавно додані"),
     ("Newest", "Найновіші"),
     ("Oldest", "Найстаріші"),
     ("Longest", "Найдовші"),

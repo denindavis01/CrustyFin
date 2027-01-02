@@ -1840,6 +1840,19 @@ mod tests {
     }
 
     #[test]
+    fn a_library_title_on_two_servers_goes_by_its_newest_copy() {
+        let mut a = movie("nas", "a1", "A", 2001, serde_json::json!({"Tmdb": "1"}), 1080);
+        let mut b = movie("cloud", "b1", "A", 2001, serde_json::json!({"Tmdb": "1"}), 1080);
+        let undated = movie("lan", "c1", "A", 2001, serde_json::json!({"Tmdb": "1"}), 1080);
+        a.date_created = Some("2025-01-02T00:00:00.0000000Z".into());
+        b.date_created = Some("2026-01-03T00:00:00.0000000Z".into());
+        let newest = b.date_created.clone();
+        let merged = merge_catalog(vec![vec![undated], vec![a], vec![b]]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].date_created, newest);
+    }
+
+    #[test]
     fn series_merge_by_tvdb_and_seasons_split_across_servers_combine() {
         let a = series(
             "nas",
