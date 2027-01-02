@@ -8,6 +8,7 @@ use crate::i18n::tr;
 use crate::jellyfin::JellyfinService;
 use crate::library::TrackOverrides;
 use crate::models::{JellyfinSession, MediaItem, SourceKey};
+use crate::normalizer::normalize_jellyfin_item;
 
 /// What to play, and how.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,9 +65,12 @@ impl TitleAt {
         session: &JellyfinSession,
     ) -> anyhow::Result<FoundTitle> {
         let (url, user, token) = (&session.server_url, &session.user_id, &session.token);
-        let mut item = jf
-            .fetch_typed_item_details(url, user, &self.item_id, token)
-            .await?;
+        let raw = jf.get_item_details(url, user, &self.item_id, token).await?;
+        ensure!(
+            !crate::upcoming::is_virtual(&raw),
+            tr("There is no file to play")
+        );
+        let mut item = normalize_jellyfin_item(&raw, url);
         ensure!(is_video(&item), tr("This can't be played here"));
         federation::tag_item(&mut item, tag);
         let sources = item.media_sources.as_deref().unwrap_or_default();

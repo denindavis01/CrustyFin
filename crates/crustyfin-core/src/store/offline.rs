@@ -231,9 +231,11 @@ impl LibraryStore {
             seasons: Vec::new(),
             season: None,
             episodes: Vec::new(),
+            upcoming: Vec::new(),
             titles: Vec::new(),
             titles_failed: false,
             more_copies: false,
+            asked: Vec::new(),
             loaded: None,
         };
         if let Some(download) = self.downloaded_anyway(&page.item) {

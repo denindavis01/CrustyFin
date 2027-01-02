@@ -51,6 +51,7 @@ use crate::ui::components::inbuilt_player_view::{
 use crustyfin_core::live_channel::TunedChannel;
 use crustyfin_core::downloads::{Account, Downloads};
 use crustyfin_core::progress::{Heard, PlayedTitle, Progress, place_to_show};
+use crustyfin_core::upcoming::{self, UpcomingEpisode};
 use crustyfin_core::{playback, quality};
 use futures::FutureExt as _;
 use crate::ui::stream_change::AskedStream;
@@ -269,6 +270,8 @@ pub struct CrustyFinState {
     availability_epoch: u64,
     pub view_epoch: u64,
     details_epoch: u64,
+    /// From how many copies the open page was asked for last.
+    details_asked: usize,
     /// The last `load_content` could not reach the server; reload once it is back.
     content_load_failed: bool,
     /// The open details page could not be fetched; re-fetch once the server is back.
@@ -303,6 +306,8 @@ pub struct CrustyFinState {
     pub details_seasons: Vec<SeasonItem>,
     pub selected_season_id: Option<String>,
     pub details_episodes: Vec<MediaItem>,
+    /// The open show's episodes that haven't come out yet, for [`upcoming::shown`].
+    pub details_upcoming: Vec<UpcomingEpisode>,
     pub details_episodes_loading: bool,
     pub selected_source: Option<SourceKey>,
     /// The viewer picked that version, so the page shows the state of that copy alone.
@@ -528,6 +533,7 @@ impl CrustyFinState {
             availability_epoch: 0,
             view_epoch: 0,
             details_epoch: 0,
+            details_asked: 0,
             content_load_failed: false,
             details_fetch_failed: false,
             server_ping_ms: None,
@@ -550,6 +556,7 @@ impl CrustyFinState {
             details_seasons: Vec::new(),
             selected_season_id: None,
             details_episodes: Vec::new(),
+            details_upcoming: Vec::new(),
             details_episodes_loading: false,
             selected_source: None,
             source_by_hand: false,
@@ -964,6 +971,7 @@ impl CrustyFinState {
         self.details_seasons.clear();
         self.selected_season_id = None;
         self.details_episodes.clear();
+        self.details_upcoming.clear();
         self.details_episodes_loading = false;
         self.selected_source = None;
         self.source_by_hand = false;
@@ -2712,6 +2720,7 @@ impl CrustyFinState {
         // A card clicked inside a single library tab won't list copies from sibling libraries or
         // other servers; promote from the combined catalogs while keeping the clicked copy active.
         self.details_epoch = self.details_epoch.wrapping_add(1);
+        self.details_episodes_loading = false;
         let details_epoch = self.details_epoch;
         if item.is_person() {
             self.load_person_page(item, details_epoch, cx);
@@ -2723,6 +2732,7 @@ impl CrustyFinState {
         let prefer_clicked = merged.is_some();
         let item = merged.unwrap_or(item);
         let available = self.pool_view();
+        self.details_asked = available.copies(&item).len();
         let pick_source = move |state: &Self, media: &MediaItem| -> Option<SourceKey> {
             if let Some(source) = state.source_to_go_on_with(media) {
                 return Some(source);
@@ -2748,6 +2758,7 @@ impl CrustyFinState {
         self.selected_media_for_details = Some(item.clone());
         self.details_seasons.clear();
         self.details_episodes.clear();
+        self.details_upcoming.clear();
         self.details_titles.clear();
         self.selected_season_id = None;
         self.details_loading = true;
@@ -2809,37 +2820,44 @@ impl CrustyFinState {
                 }
                 state.details_loading = false;
                 state.details_fetch_failed = fetched.is_err();
-                if let Ok(((details, seasons, first_sid, episodes), titles)) = fetched {
+                if let Ok(((details, show), titles)) = fetched {
                     let details = state.with_downloaded_copy(details);
-                    if !state.selected_source.as_ref().is_some_and(|key| {
-                        details
-                            .media_sources
-                            .iter()
-                            .flatten()
-                            .any(|s| s.matches(key))
-                    }) {
+                    if state.drop_lost_source(&details) {
                         state.selected_source = pick_source(state, &details);
-                        state.source_by_hand = false;
-                        // Track numbers mean nothing in another file.
-                        state.selected_audio_stream_index = None;
-                        state.selected_subtitle_stream_index = None;
                     }
                     // The tracks are not chosen here: the page works out those not picked by
                     // hand from the settings each time it is drawn (`details_tracks`), so a
                     // change in Settings shows on it at once.
                     state.selected_media_for_details = Some(details);
                     state.follow_shown_copy();
-                    state.details_seasons = seasons;
-                    state.selected_season_id = first_sid;
-                    state.details_episode_chunk = Self::default_episode_chunk(&episodes);
-                    state.details_episodes = episodes;
+                    state.details_seasons = show.seasons;
+                    state.selected_season_id = show.season;
+                    state.details_episode_chunk = Self::default_episode_chunk(&show.episodes);
+                    state.details_episodes = show.episodes;
+                    state.details_upcoming = show.upcoming;
                     state.details_fetch_failed = titles.is_err();
                     state.details_titles = titles.unwrap_or_default();
                 }
+                state.add_copies_to_details(cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Forgets the picked file when `details` no longer has it, and tells whether it did.
+    fn drop_lost_source(&mut self, details: &MediaItem) -> bool {
+        let mut sources = details.media_sources.iter().flatten();
+        let picked = self.selected_source.as_ref();
+        if picked.is_some_and(|key| sources.any(|s| s.matches(key))) {
+            return false;
+        }
+        self.selected_source = None;
+        self.source_by_hand = false;
+        // Track numbers mean nothing in another file.
+        self.selected_audio_stream_index = None;
+        self.selected_subtitle_stream_index = None;
+        true
     }
 
     /// The open details page (or person's page), or what is in a collection, could not be fetched.
@@ -2877,6 +2895,7 @@ impl CrustyFinState {
         self.selected_subtitle_stream_index = None;
         self.details_seasons.clear();
         self.details_episodes.clear();
+        self.details_upcoming.clear();
         self.selected_season_id = None;
         self.details_titles.clear();
         self.selected_media_for_details = Some(person.clone());
@@ -2947,6 +2966,15 @@ impl CrustyFinState {
         self.details_episode_search.clear();
         self.details_episodes_unwatched_only = false;
         self.details_episode_chunk = None;
+        if upcoming::unreleased_season(&season_id).is_some() {
+            // No server has anything of it. What is still loading is for another season.
+            self.details_epoch = self.details_epoch.wrapping_add(1);
+            self.details_episodes_loading = false;
+            self.details_episodes.clear();
+            self.add_copies_to_details(cx);
+            cx.notify();
+            return;
+        }
         self.details_episodes_loading = true;
 
         if let Some(show) = self.selected_media_for_details.clone()
@@ -3009,6 +3037,7 @@ impl CrustyFinState {
                 match eps {
                     Ok(list) => {
                         state.details_episode_chunk = Self::default_episode_chunk(&list);
+                        upcoming::drop_loaded(&mut state.details_upcoming, &list);
                         state.details_episodes = list;
                     }
                     Err(err) => {
@@ -3020,6 +3049,7 @@ impl CrustyFinState {
                         );
                     }
                 }
+                state.add_copies_to_details(cx);
                 cx.notify();
             });
         })
@@ -3076,12 +3106,38 @@ impl CrustyFinState {
             self.load_details_no_history(current, None, cx);
             return;
         }
+        self.refresh_details(current, cx);
+    }
+
+    /// A server whose library came after the open page can have the title too, and with it what
+    /// the page still waits for.
+    pub(super) fn add_copies_to_details(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.selected_media_for_details.as_ref() else {
+            return;
+        };
+        // What is loading looks for them when it is done, or it could replace them.
+        if self.details_loading || self.details_episodes_loading || item.is_person() {
+            return;
+        }
+        let pool = self.pool_view();
+        let full = self.full_card(item);
+        let more = full.filter(|full| pool.copies(full).len() > self.details_asked);
+        if let Some(full) = more.cloned() {
+            self.refresh_details(full, cx);
+        }
+    }
+
+    /// Loads the open page again while it stays on screen.
+    fn refresh_details(&mut self, current: MediaItem, cx: &mut Context<Self>) {
         let kept_season_id = self.selected_season_id.clone();
         let jf = self.jellyfin.clone();
         let pool = self.pool_view();
+        let copies = pool.copies(&current).len();
+        self.details_asked = copies;
 
         let generation = self.content_generation;
         let epoch = self.details_epoch;
+        let asked = current.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let fetched = crate::tokio_rt::run_tokio(async move {
                 let page = pool.fetch_details_bundle(&jf, &current, kept_season_id).await?;
@@ -3095,21 +3151,36 @@ impl CrustyFinState {
             .await;
 
             let _ = this.update(cx, |state, cx| {
-                if state.content_generation != generation || state.details_epoch != epoch {
+                if state.content_generation != generation {
                     return;
                 }
-                if let Ok(((details, seasons, sid, episodes), titles)) = fetched
-                    && state
-                        .selected_media_for_details
-                        .as_ref()
-                        .is_some_and(|m| m.same_card(&details))
+                if state.details_epoch != epoch {
+                    // Another season was chosen meanwhile.
+                    if state.details_show(&asked) && state.details_asked <= copies {
+                        state.details_asked = 0;
+                        state.add_copies_to_details(cx);
+                    }
+                    return;
+                }
+                if state.details_asked > copies {
+                    // More copies were asked since.
+                    return;
+                }
+                // The copy on screen can have failed while another one answered.
+                if let Ok(((details, show), titles)) = fetched
+                    && state.details_show(&asked)
                 {
-                    state.selected_media_for_details = Some(state.with_downloaded_copy(details));
+                    let details = state.with_downloaded_copy(details);
+                    if state.drop_lost_source(&details) {
+                        state.selected_source = shown_source(&details, None).map(|s| s.key());
+                    }
+                    state.selected_media_for_details = Some(details);
                     state.follow_shown_copy();
-                    if !seasons.is_empty() {
-                        state.details_seasons = seasons;
-                        state.selected_season_id = sid;
-                        state.details_episodes = episodes;
+                    state.details_upcoming = show.upcoming;
+                    if !show.seasons.is_empty() {
+                        state.details_seasons = show.seasons;
+                        state.selected_season_id = show.season;
+                        state.details_episodes = show.episodes;
                     }
                     if let Some(titles) = titles {
                         state.details_titles = titles;

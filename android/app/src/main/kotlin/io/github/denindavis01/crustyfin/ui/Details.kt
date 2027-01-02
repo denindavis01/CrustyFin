@@ -31,8 +31,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
@@ -45,6 +47,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.dropUnlessResumed
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import io.github.denindavis01.crustyfin.AppCore
 import io.github.denindavis01.crustyfin.R
@@ -58,6 +61,7 @@ import io.github.denindavis01.crustyfin.core.ItemKey
 import io.github.denindavis01.crustyfin.core.ItemKind
 import io.github.denindavis01.crustyfin.core.Person
 import io.github.denindavis01.crustyfin.core.RemoteDevice
+import io.github.denindavis01.crustyfin.core.Upcoming
 import io.github.denindavis01.crustyfin.core.VersionKey
 import io.github.denindavis01.crustyfin.forPeople
 import io.github.denindavis01.crustyfin.player.PlayOrder
@@ -65,7 +69,9 @@ import io.github.denindavis01.crustyfin.tr
 import io.github.denindavis01.crustyfin.trf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Calendar
 
 private const val SEASON = "season"
 
@@ -95,6 +101,16 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
         private set
     private var isWhole = false
 
+    /** What loads asks every server at once. */
+    private var merges = false
+
+    /** How often the whole page came. */
+    private var arrived = 0
+
+    /** A library came while something of the page was loading. */
+    private var libraryCame = false
+    private var day = today()
+
     init {
         load()
         viewModelScope.launch {
@@ -104,6 +120,7 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
                     is CoreEvent.PageArrived -> if (!isWhole && event.serverId == key.serverId && event.itemId == key.itemId) refresh()
                     // A mark made here or elsewhere shows on the page.
                     is CoreEvent.ItemChanged -> if (loading?.isActive != true) refresh()
+                    is CoreEvent.LibraryChanged -> if (loading?.isActive == true) libraryCame = true else addCopies()
                     else -> {}
                 }
             }
@@ -112,24 +129,31 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
 
     fun load() = load(known = true)
 
-    /** With [known], what is known already shows meanwhile. */
-    private fun load(known: Boolean) {
+    /** With [known], what is known already shows meanwhile. With [merged], every server is asked at once. */
+    private fun load(known: Boolean, merged: Boolean = false) {
         problem = null
         loading?.cancel()
         busy = true
         isWhole = false
+        merges = merged
+        day = today()
         loading = viewModelScope.launch {
             if (known) refresh()
             try {
                 val season = saved.get<String>(SEASON)
-                var loaded = core.ask { details(key, season, false) }
+                var loaded = core.ask { details(key, season, merged) }
                 page = loaded
                 if (loaded.moreCopies) {
                     // Other servers' copies follow, so a slow server doesn't hold up the page.
-                    loaded = core.ask { details(key, loaded.season, true) }
+                    // A season that only they have, or know to be coming, isn't on this page yet.
+                    merges = true
+                    loaded = core.ask { details(key, season ?: loaded.season, true) }
                     page = loaded
                 }
+                // The one that was chosen can be gone, or have another key once it has begun.
+                if (season != null) loaded.season?.let { saved[SEASON] = it }
                 isWhole = true
+                arrived++
                 loadOtherSeasons()
             } catch (e: CancellationException) {
                 throw e
@@ -137,8 +161,28 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
                 // Without a title the page is nothing but the problem.
                 if (page?.card?.title.isNullOrEmpty()) problem = e.forPeople() else core.events.say(e.forPeople(), isError = true)
             }
-            busy = false
+            done()
         }
+    }
+
+    private fun done() {
+        busy = false
+        if (libraryCame) viewModelScope.launch { addCopies() }
+    }
+
+    /** A server whose library came after the page can have the title too, and with it what the page still waits for. */
+    private suspend fun addCopies() {
+        libraryCame = false
+        core.events.attempt {
+            val more = core.ask { knownDetails(key) }?.moreCopies == true
+            // A season can have been chosen meanwhile.
+            if (loading?.isActive == true) libraryCame = true else if (more) load(known = false, merged = true)
+        }
+    }
+
+    /** What is still to come is told from the day it is. */
+    fun lookAtDay(now: Int = today()) {
+        if (now != day && page?.next != null) load()
     }
 
     /** So that they are there at once when they are chosen. */
@@ -148,8 +192,11 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
     }
 
     private suspend fun refresh() {
+        val before = arrived
         core.events.attempt {
             val known = core.ask { knownDetails(key) } ?: return@attempt
+            // The whole page came meanwhile, and this is from before it.
+            if (arrived != before) return@attempt
             // While the page loads, a season that was just left can still arrive.
             val wanted = saved.get<String>(SEASON)
             when {
@@ -163,11 +210,11 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
     fun select(season: String) {
         val before = page ?: return
         if (before.season == season) return
-        page = before.copy(season = season, episodes = emptyList())
+        page = before.copy(season = season, episodes = emptyList(), upcoming = emptyList())
         if (!isWhole) {
             // The rest of the page isn't there yet. It is asked for again, with this season.
             saved[SEASON] = season
-            return load(known = false)
+            return load(known = false, merged = merges)
         }
         loading?.cancel()
         busy = true
@@ -177,8 +224,14 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
                 saved[SEASON] = season
             }
             if (worked) loadOtherSeasons() else page = before
-            busy = false
+            done()
         }
+    }
+
+    /** Chooses [season], and waits until its episodes are there. */
+    suspend fun open(season: String) {
+        select(season)
+        loading?.join()
     }
 
     /** Chooses [season], and gives the episode to start it with: the first that hasn't been watched, or else the first. */
@@ -200,10 +253,21 @@ class DetailsModel(val core: AppCore, private val key: ItemKey, private val save
     fun setFavorite(favorite: Boolean) = page?.card?.key?.let { core.act { setFavorite(it, favorite) } }
 }
 
+private fun today() = Calendar.getInstance().let { it[Calendar.YEAR] * 1000 + it[Calendar.DAY_OF_YEAR] }
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DetailsScreen(model: DetailsModel) {
     val navigator = LocalNavigator.current
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(model) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                model.lookAtDay()
+                delay(60_000)
+            }
+        }
+    }
     val page = model.page
     val problem = model.problem
     if (page == null || (problem != null && page.card.title.isEmpty())) {
@@ -218,6 +282,20 @@ fun DetailsScreen(model: DetailsModel) {
         // On a TV the picture stays behind the page; on a phone it scrolls away with the title.
         if (sizes.isTv) Backdrop(art, Modifier.fillMaxSize())
         val list = rememberLazyListState()
+        val scope = rememberCoroutineScope()
+        val barHeight = with(LocalDensity.current) { 110.dp.roundToPx() }
+        val isTv = sizes.isTv
+        fun openNext(season: String) {
+            scope.launch {
+                model.open(season)
+                val now = model.page?.takeIf { it.season == season && it.upcoming.isNotEmpty() } ?: return@launch
+                // On a TV the focus stays where it is, and the page with it.
+                if (isTv) return@launch
+                // The list has them from the next frame on.
+                withFrameNanos {}
+                list.animateScrollToItem(now.placeOfUpcoming(), -barHeight)
+            }
+        }
         LazyColumn(
             Modifier.fillMaxSize(), list, contentPadding = PaddingValues(bottom = 40.dp), verticalArrangement = Arrangement.spacedBy(sizes.rowGap),
             cacheWindow = Ahead,
@@ -226,7 +304,7 @@ fun DetailsScreen(model: DetailsModel) {
                 val window = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
                 Box(Modifier.fillMaxWidth()) {
                     if (!sizes.isTv) Backdrop(art, Modifier.fillMaxWidth().aspectRatio(1.15f).align(Alignment.TopCenter))
-                    Header(model, page, focus, Modifier.padding(top = if (sizes.isTv) window * 0.3f else window * 0.2f))
+                    Header(model, page, focus, ::openNext, Modifier.padding(top = if (sizes.isTv) window * 0.3f else window * 0.2f))
                 }
             }
             if (page.versions.size > 1) item("versions") { Versions(model, page, focus) }
@@ -262,7 +340,7 @@ fun DetailsScreen(model: DetailsModel) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modifier: Modifier) = Column(
+private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, openNext: (String) -> Unit, modifier: Modifier) = Column(
     modifier.padding(horizontal = sizes.sideMargin).widthIn(max = 640.dp), Arrangement.spacedBy(12.dp),
 ) {
     val card = page.card
@@ -311,6 +389,19 @@ private fun Header(model: DetailsModel, page: Details, focus: FocusKeeper, modif
     }
     page.facts.tagline?.let { Label(it, style = fonts.label, color = colors.textSecondary, lines = 2) }
     if (page.facts.overview.isNotEmpty()) LongText(page.facts.overview, 4, Modifier.keepsFocus(focus, "overview").plays { play(false) })
+    page.next?.let { next ->
+        Row(
+            Modifier.offset(x = (-8).dp).keepsFocus(focus, "next").pressable(CardShape, { openNext(next.season) }, grow = 1f)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            Arrangement.spacedBy(10.dp), Alignment.CenterVertically,
+        ) {
+            Glyph(R.drawable.ic_clock, colors.textSecondary, 16.dp)
+            Column {
+                Label(next.line, style = fonts.label)
+                Label(next.name, style = fonts.small, color = colors.textMuted)
+            }
+        }
+    }
     if (page.facts.genres.isNotEmpty()) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             page.facts.genres.forEach { Label(it, style = fonts.small, color = colors.textMuted) }
@@ -413,6 +504,16 @@ private fun Versions(model: DetailsModel, page: Details, focus: FocusKeeper) = C
     }
 }
 
+/** Where [DetailsScreen] and [seasons] put the heading of what is still to come. */
+private fun Details.placeOfUpcoming(): Int {
+    val above = if (versions.size > 1) 3 else 2
+    return above + when {
+        episodes.isNotEmpty() -> 2 + episodes.size
+        seasons.none { it.key == season && it.unreleased } -> 1
+        else -> 0
+    }
+}
+
 private fun androidx.compose.foundation.lazy.LazyListScope.seasons(model: DetailsModel, page: Details, focus: FocusKeeper, navigator: Navigator) {
     item("seasons") {
         val scope = rememberCoroutineScope()
@@ -426,11 +527,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.seasons(model: Detail
                         if (owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) navigator.play(episode)
                     }
                 }
-                Chip(it.name, it.key == page.season, { model.select(it.key) }, plays.keepsFocus(focus, "season/${it.key}"))
+                Chip(it.name, it.key == page.season, { model.select(it.key) }, plays.keepsFocus(focus, "season/${it.key}"), R.drawable.ic_clock.takeIf { _ -> it.unreleased })
             }
         }
     }
-    if (page.episodes.isEmpty()) {
+    if (page.episodes.isNotEmpty()) {
+        episodes(model, page, focus, navigator)
+    } else if (page.seasons.none { it.key == page.season && it.unreleased }) {
         item("episodes") {
             if (model.busy) {
                 Loading(Modifier.height(160.dp))
@@ -438,8 +541,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.seasons(model: Detail
                 PillButton(tr("Try again"), model::load, Modifier.padding(horizontal = sizes.buttonMargin), R.drawable.ic_refresh_cw)
             }
         }
-        return
     }
+    if (page.upcoming.isEmpty()) return
+    item("upcoming") { Label(tr("Not out yet"), Modifier.padding(horizontal = sizes.sideMargin), fonts.section) }
+    items(page.upcoming, { "upcoming/${it.number}" }) { UpcomingLine(it, Modifier.keepsFocus(focus, "upcoming/${it.number}")) }
+}
+
+private fun androidx.compose.foundation.lazy.LazyListScope.episodes(model: DetailsModel, page: Details, focus: FocusKeeper, navigator: Navigator) {
     item("download-season") { SeasonButton(model, page, focus) }
     item("strip") {
         if (sizes.isTv) {
@@ -479,6 +587,31 @@ private fun EpisodeLine(core: AppCore, episode: Episode, navigator: Navigator) =
         }
         episode.minutes?.let { Label(duration(it), style = fonts.small, color = colors.textMuted) }
         Label(episode.overview, style = fonts.small, color = colors.textSecondary, lines = 2)
+    }
+}
+
+/** An episode there is nothing to play of yet. Pressed, it shows all of what it is about. */
+@Composable
+private fun UpcomingLine(episode: Upcoming, modifier: Modifier) {
+    var all by remember { mutableStateOf(false) }
+    Row(
+        modifier.pressable(CardShape, { all = !all }, grow = 1f).fillMaxWidth().padding(horizontal = sizes.sideMargin),
+        Arrangement.spacedBy(12.dp),
+    ) {
+        Picture(
+            episode.picture, 132.dp, Modifier.width(132.dp).aspectRatio(16f / 9f).clip(CardShape).alpha(0.55f),
+            fallback = episode.fallback, missing = R.drawable.ic_tv,
+        )
+        Column(Modifier.weight(1f), Arrangement.spacedBy(3.dp)) {
+            Label("${episode.number}  •  ${episode.title}", style = fonts.label)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Glyph(R.drawable.ic_clock, colors.textSecondary, 13.dp)
+                Label(episode.day, style = fonts.small, color = colors.textSecondary)
+            }
+            if (episode.overview.isNotEmpty()) {
+                Label(episode.overview, style = fonts.small, color = colors.textSecondary, lines = if (all) Int.MAX_VALUE else 2)
+            }
+        }
     }
 }
 

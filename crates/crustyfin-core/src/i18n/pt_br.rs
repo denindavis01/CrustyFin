@@ -861,6 +861,13 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("Unlock Profile", "Desbloquear perfil"),
     ("You're All Set!", "Tudo pronto!"),
     ("Launch CrustyFin", "Abrir o CrustyFin"),
+    // crates/crustyfin-core/src/upcoming.rs
+    ("Not out yet", "Ainda não lançados"),
+    ("Today", "Hoje"),
+    ("Tomorrow", "Amanhã"),
+    ("Next episode airs today", "Próximo episódio: hoje"),
+    ("Next episode airs tomorrow", "Próximo episódio: amanhã"),
+    ("Next episode airs on {}", "Próximo episódio: {}"),
     // src/ui/widgets/breadcrumbs.rs
     ("Specials", "Especiais"),
     ("Season {}", "Temporada {}"),

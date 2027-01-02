@@ -21,8 +21,10 @@ import io.github.denindavis01.crustyfin.core.PersonKey
 import io.github.denindavis01.crustyfin.core.PublicUser
 import io.github.denindavis01.crustyfin.core.QuickConnect
 import io.github.denindavis01.crustyfin.core.SearchResults
+import io.github.denindavis01.crustyfin.core.NextEpisode
 import io.github.denindavis01.crustyfin.core.Season
 import io.github.denindavis01.crustyfin.core.SortBy
+import io.github.denindavis01.crustyfin.core.Upcoming
 import io.github.denindavis01.crustyfin.core.WatchFilter
 import io.github.denindavis01.crustyfin.ui.AppModel
 import io.github.denindavis01.crustyfin.ui.DetailsModel
@@ -306,6 +308,148 @@ class ModelTest {
         assertEquals("s2", model.page?.season)
         assertEquals("nothing of another season", null, model.startOf("s3"))
         assertEquals("s2", model.page?.season)
+    }
+
+    @Test fun `a season that hasn't begun has nothing to play, and the page stays on it`() = check {
+        val asked = mutableListOf<Pair<String?, Boolean>>()
+        val coming = "unreleased::2"
+        fun seasons(begun: Boolean) = listOf(Season("s1", "Season 1", false), if (begun) Season("s2", "Season 2", false) else Season(coming, "Season 2", false, unreleased = true))
+        val soon = listOf(Upcoming("S02E01", "Back", "", "Tomorrow", null, null))
+        var begun = false
+        val core = object : FakeCore() {
+            override suspend fun details(item: ItemKey, season: String?, merged: Boolean): Details {
+                asked += season to merged
+                val page = details(item.itemId, if (begun) "s2" else season ?: "s1", more = !merged).copy(seasons = seasons(begun))
+                // The opened server doesn't know of it, so its page is on no season.
+                return if (merged) page.copy(upcoming = soon.takeIf { page.season == coming }.orEmpty()) else page.copy(season = page.season.takeIf { it != coming })
+            }
+
+            override suspend fun selectSeason(item: ItemKey, season: String) = details(item.itemId, season).copy(seasons = seasons(begun), upcoming = soon)
+        }
+        val saved = SavedStateHandle()
+        val model = DetailsModel(app(core), key("show"), saved).used()
+        runCurrent()
+        assertNull(model.startOf(coming))
+        assertEquals(coming, model.page?.season)
+        assertEquals(soon, model.page?.upcoming)
+        model.load()
+        runCurrent()
+        assertEquals(coming, model.page?.season)
+        begun = true
+        model.load()
+        runCurrent()
+        model.load()
+        runCurrent()
+        assertEquals(listOf(null to false, "s1" to true, coming to false, coming to true, coming to false, coming to true, "s2" to false, "s2" to true), asked)
+    }
+
+    @Test fun `a page loads again for a library that came later, and on another day`() = check {
+        var loads = 0
+        var line = "Next episode airs tomorrow"
+        var inLibrary = 1
+        var asked = 0
+        var offline = false
+        var gate = CompletableDeferred<Unit>()
+        val core = object : FakeCore() {
+            fun page(season: String) = details("show", season, inLibrary > asked).copy(next = NextEpisode(line, "S01E02", "s1"))
+            override suspend fun knownDetails(item: ItemKey) = page("s1")
+            override suspend fun details(item: ItemKey, season: String?, merged: Boolean): Details {
+                loads++
+                // The opened copy fails once another server has the show.
+                if (offline || (inLibrary > 1 && !merged)) throw failure("Offline")
+                asked = inLibrary
+                gate.await()
+                return page("s1").copy(moreCopies = false)
+            }
+
+            override suspend fun selectSeason(item: ItemKey, season: String): Details {
+                gate.await()
+                return page(season)
+            }
+        }
+        val model = DetailsModel(app(core), key("show"), SavedStateHandle()).used()
+        suspend fun libraryComes() {
+            inLibrary++
+            core.events.onEvent(CoreEvent.LibraryChanged)
+        }
+        runCurrent()
+        libraryComes()
+        runCurrent()
+        assertEquals("not while it loads", 1, loads)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals("but when it is done", 2, loads)
+        libraryComes()
+        runCurrent()
+        assertEquals(3, loads)
+        gate = CompletableDeferred()
+        model.select("s2")
+        runCurrent()
+        libraryComes()
+        runCurrent()
+        assertEquals(3, loads)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals("after another season too", 4, loads)
+        core.events.onEvent(CoreEvent.LibraryChanged)
+        model.lookAtDay()
+        runCurrent()
+        assertEquals("nothing is new", 4, loads)
+        // The day is right without a server too.
+        offline = true
+        line = "Next episode airs today"
+        model.lookAtDay(now = 1)
+        runCurrent()
+        assertEquals(5, loads)
+        assertEquals(line, model.page?.next?.line)
+    }
+
+    @Test fun `what was on its way doesn't undo a page, and a season chosen meanwhile still asks every server`() = check {
+        val asked = mutableListOf<Pair<String?, Boolean>>()
+        var early: CompletableDeferred<Unit>? = null
+        var rest = CompletableDeferred<Unit>()
+        var more = false
+        val core = object : FakeCore() {
+            override suspend fun knownDetails(item: ItemKey): Details {
+                val known = details("show", "s1", more)
+                early?.await()
+                return known
+            }
+
+            override suspend fun details(item: ItemKey, season: String?, merged: Boolean): Details {
+                asked += season to merged
+                if (merged) rest.await()
+                return details("show", season ?: "s1", more = !merged).copy(next = NextEpisode("Tomorrow", "S01E02", "s1"))
+            }
+        }
+        val model = DetailsModel(app(core), key("show"), SavedStateHandle()).used()
+        runCurrent()
+        early = CompletableDeferred()
+        core.events.onEvent(CoreEvent.PageArrived("server", "show"))
+        runCurrent()
+        rest.complete(Unit)
+        runCurrent()
+        early.complete(Unit)
+        runCurrent()
+        assertEquals("Tomorrow", model.page?.next?.line)
+        rest = CompletableDeferred()
+        more = true
+        core.events.onEvent(CoreEvent.LibraryChanged)
+        runCurrent()
+        model.select("s2")
+        runCurrent()
+        rest.complete(Unit)
+        runCurrent()
+        assertEquals("s2", model.page?.season)
+        // The same when the opened server's page is there and the others' is on its way.
+        rest = CompletableDeferred()
+        model.load()
+        runCurrent()
+        model.select("s3")
+        rest.complete(Unit)
+        runCurrent()
+        assertEquals("s3", model.page?.season)
+        assertEquals(listOf(null to false, "s1" to true, null to true, "s2" to true, "s2" to false, "s2" to true, "s3" to true), asked)
     }
 
     // People

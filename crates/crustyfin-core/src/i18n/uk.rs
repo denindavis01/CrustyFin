@@ -882,6 +882,13 @@ pub static STRINGS: &[(&str, &str)] = &[
     ("Unlock Profile", "Розблокувати профіль"),
     ("You're All Set!", "Усе готово!"),
     ("Launch CrustyFin", "Запустити CrustyFin"),
+    // crates/crustyfin-core/src/upcoming.rs
+    ("Not out yet", "Ще не вийшли"),
+    ("Today", "Сьогодні"),
+    ("Tomorrow", "Завтра"),
+    ("Next episode airs today", "Наступний епізод: сьогодні"),
+    ("Next episode airs tomorrow", "Наступний епізод: завтра"),
+    ("Next episode airs on {}", "Наступний епізод: {}"),
     // src/ui/widgets/breadcrumbs.rs
     ("Specials", "Спецепізоди"),
     ("Season {}", "Сезон {}"),

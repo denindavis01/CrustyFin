@@ -510,6 +510,8 @@ impl CrustyFinState {
         }
         if was_online != online || auth_changed {
             self.invalidate_scoped_views(cx);
+        } else {
+            self.add_copies_to_details(cx);
         }
         if outdated {
             self.reload_watching(Some(&id), cx);
