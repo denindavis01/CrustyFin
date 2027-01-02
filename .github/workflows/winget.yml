@@ -77,7 +77,9 @@ jobs:
         with:
           name: winget-manifests
           path: manifests
-      - env:
+      # Naming bash turns pipefail on, so that a refused token is noticed below.
+      - shell: bash
+        env:
           GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
           VERSION: ${{ needs.test.outputs.version }}
         run: |
